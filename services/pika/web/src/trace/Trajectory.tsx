@@ -1,5 +1,5 @@
 import { useQueries, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { cx } from "../components/ui";
 import { useApi } from "../lib/api";
@@ -12,12 +12,12 @@ import { foldGaps, makeScale, traceIntervals, type Interval, type OverviewItem }
 import { fetchTrace, traceKey } from "./data";
 import { formatClock } from "./format";
 import { Inspector, type InspectorTab, type InspectorTarget } from "./Inspector";
-import { COST_DIAMETERS, COST_STEPS, formatCost, formatCount, plural } from "../lib/format";
-import { FAMILIES, FAMILY_LABELS, hasProviderTiming, isSubagentTool, recordFamily, recordIsError, recordKey, recordSpan, type Family } from "./kinds";
+import { formatCount, plural } from "../lib/format";
+import { hasProviderTiming, isSubagentTool, recordFamily, recordIsError, recordKey, recordSpan, type Family } from "./kinds";
 import { Ledger, type LedgerHandle } from "./Ledger";
 import { TimeBreakdown } from "./TimeBreakdown";
 import { createHoverChannel, Overview } from "./Overview";
-import { KindBullet, PhaseSwatch } from "./parts";
+import { PhaseSwatch } from "./parts";
 import { currentStop, initialReplay, REPLAY_SPEEDS, replayReducer, type ReplayState } from "./replay";
 import {
 	buildLedger,
@@ -35,6 +35,10 @@ import {
 
 const HIGHLIGHT_MS = 2500;
 const TAB_KEY = "pika-inspector-tab";
+const SPLIT_KEY = "pika-trajectory-split";
+const SPLIT_MIN = 38;
+const SPLIT_MAX = 72;
+const SPLIT_DEFAULT = 56;
 const REDUCED_STEP_MS = 650;
 
 function storedTab(): InspectorTab {
@@ -46,18 +50,33 @@ function storedTab(): InspectorTab {
 	}
 }
 
+function clampSplit(value: number): number {
+	return Number.isFinite(value) ? Math.min(SPLIT_MAX, Math.max(SPLIT_MIN, value)) : SPLIT_DEFAULT;
+}
+
+function storedSplit(): number {
+	try {
+		const raw = localStorage.getItem(SPLIT_KEY);
+		if (!raw) return SPLIT_DEFAULT;
+		const parsed = Number(raw);
+		return Number.isFinite(parsed) ? clampSplit(parsed) : SPLIT_DEFAULT;
+	} catch {
+		return SPLIT_DEFAULT;
+	}
+}
+
 /** Below this viewport width the inspector is a slide-over. */
 const WIDE_QUERY = "(min-width: 1200px)";
 
 
 /**
  * Whether the ledger's navigation keys apply to a key press: on the page itself or in the ledger, but never on a
- * control that handles keys itself (buttons, links, tabs, the view switch, form fields) or inside the inspector.
+ * control that handles keys itself (buttons, links, tabs, the splitter, the view switch, form fields) or inside the inspector.
  */
 function navigationTarget(target: EventTarget | null): boolean {
 	if (!(target instanceof Element)) return true;
 	if (target === document.body || target === document.documentElement) return true;
-	if (target.closest("button, a, [role=tab], [role=radio], [role=checkbox], [role=switch], [role=menuitem], [contenteditable=''], [contenteditable=true], [data-inspector], [role=dialog]")) return false;
+	if (target.closest("button, a, [role=tab], [role=radio], [role=checkbox], [role=switch], [role=menuitem], [role=separator], [contenteditable=''], [contenteditable=true], [data-inspector], [role=dialog]")) return false;
 	return target.closest("[data-ledger]") !== null || target.matches("[data-scroll-root], main");
 }
 
@@ -77,8 +96,8 @@ function ReplayControls({ state, dispatch, origin }: { state: ReplayState; dispa
 				type="button"
 				onClick={() => dispatch({ type: "toggle" })}
 				className={cx(
-					"inline-flex h-7 items-center gap-1.5 rounded-sm border border-ink px-2.5 text-[13px] font-medium transition-colors duration-150",
-					playing ? "bg-ink text-page hover:bg-ink/82" : "bg-page text-ink hover:bg-hover",
+					"inline-flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-[12.5px] font-medium transition-colors duration-150",
+					playing ? "border-accent bg-accent text-on-accent hover:bg-accent/90" : "border-line-strong bg-raised text-ink hover:bg-hover",
 				)}
 				aria-label={playing ? "Pause replay" : "Replay the session"}
 				data-replay-toggle=""
@@ -95,7 +114,7 @@ function ReplayControls({ state, dispatch, origin }: { state: ReplayState; dispa
 				)}
 				{playing ? "Pause" : state.status === "paused" && state.position < state.duration ? "Resume" : "Replay"}
 			</button>
-			<div className="flex h-7 items-center gap-px rounded-sm border border-line p-0.5" role="group" aria-label="Replay speed">
+			<div className="flex h-7 items-center gap-0.5 rounded-[5px] border border-line bg-soft p-0.5" role="group" aria-label="Replay speed">
 				{REPLAY_SPEEDS.map((speed) => (
 					<button
 						key={speed}
@@ -103,8 +122,8 @@ function ReplayControls({ state, dispatch, origin }: { state: ReplayState; dispa
 						onClick={() => dispatch({ type: "speed", speed })}
 						aria-pressed={state.speed === speed}
 						className={cx(
-							"tnum h-full rounded-sm px-1.5 text-[12px] font-medium transition-colors duration-150",
-							state.speed === speed ? "bg-ink text-page" : "text-muted hover:bg-hover hover:text-ink",
+							"tnum h-full rounded-[4px] px-1.5 text-[12px] font-medium transition-colors duration-150",
+							state.speed === speed ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
 						)}
 						data-speed={speed}
 					>
@@ -640,54 +659,81 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 
 	// While playing, the inspector previews the playhead's record; otherwise it shows the selection.
 	const replayTarget = replay.status === "playing" ? targetForKey(replayKey) : undefined;
-	const inspected = replayTarget ?? selectedTarget;
+	const rawInspected = replayTarget ?? selectedTarget;
+	const filterEmpty = (filterActive(filter) || range !== undefined) && rows.length === 0;
+	const inspected = filterEmpty && replayTarget === undefined ? undefined : rawInspected;
+	const paneShown = Boolean(rawInspected);
+
+	const [ledgerShare, setLedgerShareState] = useState(storedSplit);
+	const splitContainer = useRef<HTMLDivElement>(null);
+	const draggingSplit = useRef(false);
+
+	const setLedgerShare = useCallback((next: number) => {
+		const clamped = clampSplit(next);
+		setLedgerShareState(clamped);
+		try {
+			localStorage.setItem(SPLIT_KEY, String(Math.round(clamped * 10) / 10));
+		} catch {
+			// Not remembered without storage.
+		}
+	}, []);
+
+	const onSplitterPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+		if (event.button !== 0) return;
+		event.preventDefault();
+		draggingSplit.current = true;
+		event.currentTarget.setPointerCapture?.(event.pointerId);
+	};
+
+	const onSplitterPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+		if (!draggingSplit.current || !splitContainer.current) return;
+		const rect = splitContainer.current.getBoundingClientRect();
+		if (rect.width <= 0) return;
+		setLedgerShare(((event.clientX - rect.left) / rect.width) * 100);
+	};
+
+	const onSplitterPointerUp = () => {
+		draggingSplit.current = false;
+	};
+
+	const onSplitterKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+		const step = event.shiftKey ? 5 : 2;
+		if (event.key === "ArrowLeft") {
+			event.preventDefault();
+			setLedgerShare(ledgerShare - step);
+		} else if (event.key === "ArrowRight") {
+			event.preventDefault();
+			setLedgerShare(ledgerShare + step);
+		} else if (event.key === "Home") {
+			event.preventDefault();
+			setLedgerShare(SPLIT_MIN);
+		} else if (event.key === "End") {
+			event.preventDefault();
+			setLedgerShare(SPLIT_MAX);
+		}
+	};
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-trajectory="">
-			<section className="shrink-0 border-y border-line px-6 pt-2 pb-3" aria-label="Timeline">
-				<div className="mb-1.5 flex h-8 min-w-0 items-center gap-3 whitespace-nowrap">
+			<section className="shrink-0 border-b border-line px-6 pt-1.5 pb-2" aria-label="Timeline">
+				<div className="mb-1 flex h-7 min-w-0 items-center gap-3 whitespace-nowrap">
 					<h2 className="text-[13px] font-semibold">Trajectory</h2>
 					<span className="tnum text-[12px] text-muted" data-trajectory-counts="">
 						{plural(trace.turns.length, "turn")} · {formatCount(trace.records.length)} {trace.records.length === 1 ? "record" : "records"}
 					</span>
-					<ul
-						className={cx("ml-auto flex min-w-0 items-center gap-3 overflow-hidden text-[12px] max-lg:hidden", timed && "max-[1439px]:gap-2.5")}
-						aria-label="Record kinds"
-						data-kind-legend=""
-					>
-						{FAMILIES.map((family) => (
-							<li key={family} className="flex shrink-0 items-center gap-1.5">
-								<KindBullet family={family} size={14} />
-								{FAMILY_LABELS[family]}
-							</li>
-						))}
-						<li
-							className="flex shrink-0 items-center gap-1.5 border-l border-line pl-3"
-							title={`A model call's bar is as thick as it cost: up to ${COST_STEPS.record.map(formatCost).join(", ")}, and more`}
-							data-cost-key=""
-						>
-							Cost
-							<span className="flex items-center gap-1" aria-hidden="true">
-								{COST_DIAMETERS.map((thickness) => (
-									<span key={thickness} className="w-[10px] bg-k-llm" style={{ height: thickness }} />
-								))}
-							</span>
-						</li>
+					<div className="ml-auto flex shrink-0 items-center gap-3">
 						{timed && (
-							<li
-								className="flex shrink-0 items-center gap-1.5 border-l border-line pl-3"
+							<span
+								className="flex shrink-0 items-center gap-1.5 text-[12px] text-muted max-sm:hidden"
 								title="On the provider row, a timed model call is hatched while it waits for its first token and solid while it streams"
 								data-phase-key=""
 							>
-								{/* Below 1440 px there is room only for the swatches; the words stay for screen readers. */}
 								<PhaseSwatch phase="waiting" />
-								<span className="max-[1439px]:sr-only">Waiting</span>
-								<PhaseSwatch phase="streaming" className="min-[1440px]:ml-1.5" />
-								<span className="max-[1439px]:sr-only">Streaming</span>
-							</li>
+								<span className="max-[1279px]:sr-only">Waiting</span>
+								<PhaseSwatch phase="streaming" className="min-[1280px]:ml-1" />
+								<span className="max-[1279px]:sr-only">Streaming</span>
+							</span>
 						)}
-					</ul>
-					<div className="ml-auto shrink-0 border-l border-line pl-3 lg:ml-0">
 						<ReplayControls state={replay} dispatch={dispatch} origin={formatClock(replay.position)} />
 					</div>
 				</div>
@@ -706,8 +752,11 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 				</ErrorBoundary>
 				<TimeBreakdown trace={trace} live={live} range={range} rangeLabel={rangeLabel} onClearRange={clearRange} />
 			</section>
-			<div className="relative flex min-h-0 flex-1">
-				<div className="min-w-0 flex-1">
+			<div ref={splitContainer} className="relative flex min-h-0 flex-1">
+				<div
+					className={cx("min-w-0", wide && paneShown ? "shrink-0" : "flex-1")}
+					style={wide && paneShown ? { width: `${ledgerShare}%` } : undefined}
+				>
 					<Ledger
 						ref={ledger}
 						rows={rows}
@@ -736,23 +785,46 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 						primaryModel={primaryModel}
 					/>
 				</div>
+				{paneShown && (
+					<div
+						role="separator"
+						aria-orientation="vertical"
+						aria-label="Resize ledger and inspector"
+						aria-valuenow={Math.round(ledgerShare)}
+						aria-valuemin={SPLIT_MIN}
+						aria-valuemax={SPLIT_MAX}
+						tabIndex={0}
+						onPointerDown={onSplitterPointerDown}
+						onPointerMove={onSplitterPointerMove}
+						onPointerUp={onSplitterPointerUp}
+						onPointerCancel={onSplitterPointerUp}
+						onKeyDown={onSplitterKeyDown}
+						className="group relative z-10 -mx-1 hidden w-2 shrink-0 cursor-col-resize items-stretch justify-center outline-none select-none min-[1200px]:flex"
+						data-trajectory-splitter=""
+					>
+						<span
+							aria-hidden="true"
+							className="w-px bg-line transition-colors duration-150 group-hover:bg-line-strong group-focus-visible:w-[2px] group-focus-visible:bg-accent"
+						/>
+					</div>
+				)}
 				<aside
 					ref={aside}
 					className={cx(
-						"flex flex-col border-l border-ink bg-page min-[1200px]:border-line",
+						"flex flex-col border-l border-line-strong bg-page min-[1200px]:border-l-0",
 						"fixed inset-y-0 right-0 z-30 w-[min(560px,100vw)] transition-transform duration-150",
 						// The shadow only while open: off screen it would still darken the page's right edge.
-						overlayOpen ? "translate-x-0 shadow-[0_8px_24px_rgba(0,0,0,0.14)]" : "pointer-events-none translate-x-full",
-						"min-[1200px]:pointer-events-auto min-[1200px]:static min-[1200px]:z-auto min-[1200px]:w-[40%] min-[1200px]:max-w-[680px] min-[1200px]:min-w-[420px] min-[1200px]:translate-x-0 min-[1200px]:shadow-none",
+						overlayOpen ? "translate-x-0 shadow-float" : "pointer-events-none translate-x-full",
+						"min-[1200px]:pointer-events-auto min-[1200px]:static min-[1200px]:z-auto min-[1200px]:min-w-0 min-[1200px]:flex-1 min-[1200px]:translate-x-0 min-[1200px]:shadow-none",
 						// With nothing to inspect, the ledger takes the whole width.
-						!inspected && "min-[1200px]:hidden",
+						!paneShown && "min-[1200px]:hidden",
 					)}
 					aria-label="Inspector"
 					// Off screen as a closed slide-over: out of the tab order and the accessibility tree.
 					inert={overlay && !overlayOpen}
 					aria-hidden={overlay && !overlayOpen ? true : undefined}
 					data-slide-over={overlay ? (overlayOpen ? "open" : "closed") : undefined}
-					data-inspector-pane={inspected ? "shown" : "hidden"}
+					data-inspector-pane={paneShown ? "shown" : "hidden"}
 				>
 					<Inspector
 						ref={inspector}
@@ -762,6 +834,7 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 						onTab={setTab}
 						preview={replayTarget !== undefined}
 						live={live}
+						filterEmpty={filterEmpty}
 						onClose={closeInspector}
 						onSelectCall={onSelectCall}
 					/>

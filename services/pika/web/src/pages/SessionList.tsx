@@ -37,7 +37,7 @@ const FAMILY_REFRESH_MS = 30_000;
  */
 const FAMILY_GC_MS = 60_000;
 /** How far below a row's top its title line's middle sits: its caret and its branch meet there. */
-const CARD_ELBOW = 16;
+const CARD_ELBOW = 18;
 /** A branch ends at its row's caret, or past a leaf's empty caret column, at its row's left edge. */
 const CARET_REACH = 2;
 const LEAF_REACH = 18;
@@ -92,15 +92,15 @@ interface CardProps {
 	subtree?: { cost: number; sessions: number };
 }
 
-/** Token kinds as ink steps, lightest to darkest: what the prompt cache served, what was new, and what the model wrote. */
+/** Token kinds as accent tints, lightest to strongest: cache read, cache write, new input, and model output. */
 const TOKEN_PARTS: [keyof Tokens, string, string][] = [
-	["cacheRead", "cache read", "bg-ink/20"],
-	["cacheWrite", "cache write", "bg-ink/45"],
-	["input", "input", "bg-ink/70"],
-	["output", "output", "bg-ink"],
+	["cacheRead", "cache read", "bg-accent/22"],
+	["cacheWrite", "cache write", "bg-accent/42"],
+	["input", "input", "bg-accent/68"],
+	["output", "output", "bg-accent"],
 ];
 
-/** Tokens, with a small bar of their kinds, and the share the cache served under them. */
+/** Tokens, with a compact bar of their kinds, and the share the cache served under them. */
 function TokenMeter({ tokens }: { tokens: Tokens }) {
 	const total = totalTokens(tokens);
 	const breakdown = TOKEN_PARTS.map(([key, label]) => `${tokens[key].toLocaleString("en-US")} ${label}`).join(" · ");
@@ -108,15 +108,15 @@ function TokenMeter({ tokens }: { tokens: Tokens }) {
 	return (
 		<span className={cx("flex min-w-0 flex-col items-end gap-0.5", WIDE)}>
 			<span className="flex items-center gap-1.5" title={breakdown}>
-				<span className="tnum whitespace-nowrap">{formatCount(total)} tokens</span>
+				<span className="tnum text-[12.5px] whitespace-nowrap text-ink">{formatCount(total)} tokens</span>
 				{total > 0 && (
-					<span className="flex h-[5px] w-8 overflow-hidden bg-hover" aria-hidden="true">
+					<span className="flex h-[4px] w-8 overflow-hidden rounded-full bg-soft" aria-hidden="true">
 						{TOKEN_PARTS.map(([key, , color]) => (tokens[key] ? <span key={key} className={color} style={{ width: `${(tokens[key] / total) * 100}%` }} /> : null))}
 					</span>
 				)}
 			</span>
 			{cached !== undefined && (
-				<span className="tnum text-[11.5px] whitespace-nowrap text-muted" title="The share of the prompt tokens the prompt cache served">
+				<span className="tnum text-[11px] whitespace-nowrap text-subtle" title="The share of the prompt tokens the prompt cache served">
 					{Math.round(cached * 100)}% cached
 				</span>
 			)}
@@ -155,15 +155,15 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 	const card = (
 		<Link
 			to={`/s/${encodeURIComponent(session.id)}`}
-			className={cx(COLUMNS, "min-w-0 flex-1 items-start py-1.5 pr-2 pl-1.5 text-[13px] leading-5 hover:bg-hover")}
+			className={cx(COLUMNS, "min-w-0 flex-1 items-start rounded-sm py-2 pr-2 pl-1.5 text-[13px] leading-5 transition-colors duration-100 hover:bg-hover")}
 			title={session.title && session.title !== title ? session.title : undefined}
 			data-session-row={nested ? undefined : session.id}
 		>
-			<span className="flex min-w-0 flex-col">
+			<span className="flex min-w-0 flex-col gap-0.5">
 				<span className="flex min-w-0 items-center gap-2">
 					{tree && <KindIcon kind={kind} />}
 					<span className="min-w-0 text-[13.5px] font-medium text-ink max-md:line-clamp-2 max-md:[overflow-wrap:anywhere] md:truncate">{title}</span>
-					<span className="mono shrink-0 text-[11.5px] leading-5 text-muted max-md:hidden">{session.id.slice(0, 8)}</span>
+					<span className="mono shrink-0 text-[11.5px] leading-5 text-subtle max-md:hidden">{session.id.slice(0, 8)}</span>
 					{isLive(session.lastAt) && (
 						<span className="flex shrink-0" data-live="">
 							<Pill tone="green">Live</Pill>
@@ -195,29 +195,28 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 						</Tag>
 					)}
 				</span>
-				<span className={cx("flex min-w-0 items-center gap-x-3 text-[12px] text-muted", tree && "pl-6")}>
+				<span className={cx("flex min-w-0 items-center gap-x-2.5 text-[12px] text-muted", tree && "pl-6")}>
 					{/* Below the top, a row leaves out where it ran when that is where its parent ran. */}
-					{/* The project sits in a box with the Project filter's folder, so it reads apart from the device and models;
-					    phones keep the box alone and give the folder's room to the name. */}
+					{/* The project sits on a soft borderless chip with the Project filter's folder icon; phones prioritize project + primary model. */}
 					{showProject && (
 						<span
-							className="flex h-[18px] min-w-0 shrink items-center gap-1 rounded-sm border border-ink/20 px-1.5 text-ink/80"
+							className="flex h-[18px] max-w-[140px] min-w-0 shrink-0 items-center gap-1 rounded-sm bg-soft px-1.5 text-ink/85 sm:max-w-[180px]"
 							title={session.cwd}
 							data-project-label={session.project}
 						>
-							<Icon name="folder" size={11} className="shrink-0 opacity-70 max-sm:hidden" />
+							<Icon name="folder" size={11} className="shrink-0 text-muted max-sm:hidden" />
 							<span className="min-w-0 truncate">{session.project || "—"}</span>
 						</span>
 					)}
 					{showDevice && (
-						<Context title={session.device}>
+						<Context title={session.device} className="max-sm:max-w-[88px]">
 							<span data-device-label={session.device}>{deviceLabel(session)}</span>
 						</Context>
 					)}
-					{session.models.slice(0, 2).map((model) => (
-						<ModelName key={model} model={model} className="mono text-[11.5px]" />
+					{session.models.slice(0, 2).map((model, index) => (
+						<ModelName key={model} model={model} className={cx("mono text-[11.5px]", index > 0 && "max-sm:hidden")} />
 					))}
-					{session.models.length > 2 && <Context title={session.models.slice(2).join(", ")}>+{session.models.length - 2}</Context>}
+					{session.models.length > 2 && <Context title={session.models.slice(2).join(", ")} className="max-sm:hidden">+{session.models.length - 2}</Context>}
 					{session.childCount > 0 && (
 						<span className="shrink-0" title="Child sessions">
 							{plural(session.childCount, "subagent")}
@@ -233,12 +232,12 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 			<TokenMeter tokens={session.tokens} />
 			<span className="flex items-center justify-end gap-1.5" title="Cost">
 				<CostDot cost={session.cost} scale="session" />
-				<span className="tnum font-medium">{formatCost(session.cost)}</span>
+				<span className="tnum font-medium text-ink">{formatCost(session.cost)}</span>
 			</span>
 			<span className={cx("tnum text-right text-muted", WIDE)} title="Duration">
 				{formatDuration(session.durationMs)}
 			</span>
-			<span className="tnum truncate text-right text-muted" title={formatDateTime(session.startedAt)}>
+			<span className="tnum truncate text-right text-subtle" title={formatDateTime(session.startedAt)}>
 				{formatRelative(session.startedAt)}
 			</span>
 		</Link>
@@ -248,9 +247,9 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 		<div className="flex min-w-0">
 			{lines && tones && <TreeLines continues={lines} elbow={CARD_ELBOW} reach={toggle ? CARET_REACH : LEAF_REACH} tones={tones} />}
 			{/* The caret sits in line with the title; an open row's line runs from it down to its first child. */}
-			<span className="relative flex w-[18px] shrink-0 justify-center self-stretch pt-[7px]">
+			<span className="relative flex w-[18px] shrink-0 justify-center self-stretch pt-[9px]">
 				{toggle && <Caret open={toggle.open} onClick={toggle.onToggle} label={title} focusable />}
-				{toggle?.open && <TreeStub from={CARD_ELBOW + 7} tone={toggle.stub} />}
+				{toggle?.open && <TreeStub from={CARD_ELBOW + 9} tone={toggle.stub} />}
 			</span>
 			{card}
 		</div>
@@ -284,7 +283,7 @@ function FamilyCards({ root, expanded, onExpand, full, onFull }: FamilyProps) {
 			) : tree.isError ? (
 				<div className={note}>
 					The subagents could not be loaded.
-					<button type="button" onClick={() => void tree.refetch()} className="rounded-sm px-1 text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink">
+					<button type="button" onClick={() => void tree.refetch()} className="rounded-sm px-1 text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent">
 						Try again
 					</button>
 				</div>
@@ -315,7 +314,7 @@ function FamilyCards({ root, expanded, onExpand, full, onFull }: FamilyProps) {
 	const top = family.byId.get(family.rootId);
 	const rows = visibleRows(family, open).filter((node) => node.depth > 0);
 	const shown = full ? rows : rows.slice(0, FAMILY_ROWS);
-	const button = "rounded-sm px-1 text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink";
+	const button = "rounded-sm px-1 text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent";
 	return (
 		<>
 			<SessionCard session={root} tree toggle={caret(top)} subtree={subtree(top)} />
@@ -367,15 +366,20 @@ function BrowseSection({ title, items, param }: { title: string; items: FilterOp
 	if (items.length === 0) return null;
 	return (
 		<section className="min-w-0">
-			<h2 className="border-b border-ink pb-1 text-[13px] font-semibold">{title}</h2>
-			<ul className="mt-0.5">
+			<h2 className="border-b border-line pb-1.5 px-2 text-[11.5px] font-semibold tracking-[0.04em] text-muted uppercase">{title}</h2>
+			<ul className="mt-1 space-y-0.5">
 				{items.slice(0, BROWSE_ITEMS).map((item) => {
 					const current = params.get(param) === item.value;
 					return (
 						<li key={item.value}>
 							<Link
 								to={`/?${param}=${encodeURIComponent(item.value)}`}
-								className={cx("flex h-7 min-w-0 items-center rounded-sm px-1.5 text-[13px] text-ink hover:bg-hover", current && "bg-hover font-medium")}
+								className={cx(
+									"relative flex h-7 min-w-0 items-center rounded-sm px-2 text-[13px] transition-colors duration-100",
+									current
+										? "bg-accent-soft font-medium text-ink before:absolute before:inset-y-1 before:left-0 before:w-[2px] before:rounded-full before:bg-accent"
+										: "text-ink/85 hover:bg-hover hover:text-ink",
+								)}
 								title={item.label}
 								aria-current={current ? "true" : undefined}
 							>
@@ -389,12 +393,16 @@ function BrowseSection({ title, items, param }: { title: string; items: FilterOp
 	);
 }
 
-/** The owner's index of projects and devices: a column left of the list on wide screens, above it on narrow ones. */
+/** The owner's index of projects and devices: a recessed rail left of the list on wide screens, above it on narrow ones. */
 function BrowseIndex() {
 	const api = useApi();
 	const facets = useQuery({ queryKey: ["facets"], queryFn: () => api.facets(), staleTime: 60_000 });
 	return (
-		<nav aria-label="Browse" className="grid grid-cols-2 max-md:hidden gap-x-8 gap-y-5 max-[1099px]:mb-6 min-[1100px]:grid-cols-1 min-[1100px]:content-start" data-browse="">
+		<nav
+			aria-label="Browse"
+			className="grid grid-cols-2 gap-x-6 gap-y-4 rounded-md border border-line bg-sidebar p-3 max-md:hidden max-[1099px]:mb-6 min-[1100px]:grid-cols-1 min-[1100px]:content-start"
+			data-browse=""
+		>
 			<BrowseSection title="Projects" items={plainOptions(facets.data?.projects ?? [])} param="project" />
 			<BrowseSection title="Devices" items={deviceOptions(facets.data?.devices ?? [])} param="device" />
 		</nav>
@@ -479,7 +487,7 @@ function Filters() {
 								value={from}
 								max={to || undefined}
 								onChange={(event) => set("from", event.target.value || undefined)}
-								className="h-7 rounded-sm border border-line bg-page px-1.5 focus:border-ink focus:outline-none"
+								className="h-7 rounded-sm border border-line-strong bg-page px-1.5 focus:border-accent focus:outline-none"
 							/>
 						</label>
 						<label className="flex items-center justify-between gap-3">
@@ -489,7 +497,7 @@ function Filters() {
 								value={to}
 								min={from || undefined}
 								onChange={(event) => set("to", event.target.value || undefined)}
-								className="h-7 rounded-sm border border-line bg-page px-1.5 focus:border-ink focus:outline-none"
+								className="h-7 rounded-sm border border-line-strong bg-page px-1.5 focus:border-accent focus:outline-none"
 							/>
 						</label>
 					</div>
@@ -500,7 +508,7 @@ function Filters() {
 					type="checkbox"
 					checked={includeChildren}
 					onChange={(event) => set("children", event.target.checked ? "1" : undefined)}
-					className="accent-ink"
+					className="accent-accent"
 				/>
 				Show subagents and steps
 			</label>
@@ -512,7 +520,7 @@ function Filters() {
 						if (includeChildren) next.set("children", "1");
 						setParams(next, { replace: true });
 					}}
-					className="h-7 rounded-sm px-1.5 text-[13px] text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
+					className="h-7 rounded-sm px-1.5 text-[13px] text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent"
 				>
 					Clear filters
 				</button>
@@ -614,11 +622,11 @@ export function SessionListPage() {
 			<div className="mt-5">
 				<Filters />
 			</div>
-			<div className={cx("mt-6", !api.publicView && "min-[1100px]:grid min-[1100px]:grid-cols-[184px_minmax(0,1fr)] min-[1100px]:gap-x-10")}>
+			<div className={cx("mt-5", !api.publicView && "min-[1100px]:grid min-[1100px]:grid-cols-[196px_minmax(0,1fr)] min-[1100px]:gap-x-8")}>
 				{!api.publicView && <BrowseIndex />}
 				<div className="min-w-0">
 					{/* The columns' names over the header rule; the rows below share their widths. */}
-					<div className={cx(COLUMNS, "h-7 items-end border-b border-ink pr-2 pb-1 pl-1.5 text-[12px] font-medium text-muted", showFamilies && "ml-[18px]")} aria-hidden="true">
+					<div className={cx(COLUMNS, "h-7 items-end border-b border-line-strong pr-2 pb-1.5 pl-1.5 text-[12px] font-medium text-subtle", showFamilies && "ml-[18px]")} aria-hidden="true">
 						<span>Session</span>
 						<span className={cx("text-right", WIDE)}>Tokens</span>
 						<span className="text-right">Cost</span>

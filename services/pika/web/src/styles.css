@@ -6,9 +6,8 @@
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 /*
- * pika's type: Aileron (CC0, see assets/fonts/LICENSE-Aileron.txt), a neo-grotesque after Helvetica, served from the
- * app's own files so it works offline and under any base path. Its semibold also answers weight 500, so `font-medium`
- * gets the heavier voice the system uses for labels and titles.
+ * pika's brand wordmark type: Aileron (CC0, see assets/fonts/LICENSE-Aileron.txt), served from the app's own files so
+ * it works offline and under any base path. Weight 600 answers only 600 so `font-medium` (500) stays true medium.
  */
 @font-face {
 	font-family: "Aileron";
@@ -27,7 +26,7 @@
 @font-face {
 	font-family: "Aileron";
 	font-style: normal;
-	font-weight: 500 600;
+	font-weight: 600;
 	font-display: swap;
 	src: url("./assets/fonts/aileron-latin-600-normal.woff2") format("woff2");
 }
@@ -55,59 +54,79 @@
 }
 
 @theme {
-	--font-sans: "Aileron", "Helvetica Neue", Helvetica, Arial, sans-serif;
+	--font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+	--font-brand: "Aileron", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 	--font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 
-	/* Ground, ink, and hairlines. */
-	--color-page: #ffffff;
-	--color-sidebar: #f6f6f6;
-	--color-ink: #0b0b0b;
-	--color-muted: #5e5e5e;
-	--color-line: #e1e1e1;
-	--color-hover: #f1f1f1;
-	--color-soft: #f7f7f7;
-	--color-code: #f1f1f1;
-	--color-chip: #0b0b0b;
-	--color-skeleton: #ebebeb;
+	/* Cool-slate grounds, elevated sheets, ink, and structural hairlines (1:1 with Deck). */
+	--color-page: #fcfcfd;
+	--color-sidebar: #f1f3f5;
+	--color-soft: #eceff2;
+	--color-hover: #e6eaef;
+	--color-code: #eceff2;
+	--color-raised: #ffffff;
+	--color-ink: #161a1f;
+	--color-muted: #4f5863;
+	--color-subtle: #626a74;
+	--color-line: #dde1e6;
+	--color-line-strong: #c3c9d0;
+	--color-menu-line: rgb(22 26 31 / 0.16);
+	--color-menu-hi: rgb(90 70 200 / 0.13);
+	--color-tip: #23282e;
+	--color-tip-ink: #f1f3f5;
+	--color-chip: #161a1f;
+	--color-skeleton: #dde1e6;
 
-	/* The sign band: navigation lives on black, with the manual's thin white stripe. */
-	--color-band: #0b0b0b;
-	--color-band-ink: #ffffff;
-	--color-band-muted: rgba(255, 255, 255, 0.7);
-	--color-band-hover: rgba(255, 255, 255, 0.12);
+	/* The app masthead band: cool-slate chrome aligned with sidebars and Deck's app bar. */
+	--color-band: #f1f3f5;
+	--color-band-ink: #161a1f;
+	--color-band-muted: #4f5863;
+	--color-band-hover: #e4e8ee;
 
-	/* Actions and selection are black and white; colour is reserved for record kinds, errors, and model makers' marks. */
-	--color-accent: #0b0b0b;
-	--color-accent-soft: rgba(11, 11, 11, 0.06);
-	--color-red: #d52b1e;
-	--color-red-soft: rgba(213, 43, 30, 0.08);
-	--color-green: #0b0b0b;
-	--color-green-soft: #ededed;
-	--color-yellow: #0b0b0b;
-	--color-yellow-soft: #f4f4f4;
+	/* Indigo-violet primary accent for selection, focus, and primary controls; 4 reserved status hues. */
+	--color-accent: #5a46c8;
+	--color-on-accent: #ffffff;
+	--color-accent-soft: rgb(90 70 200 / 0.11);
+
+	--color-blue: #22609e;
+	--color-blue-glyph: #2b71b8;
+	--color-blue-soft: rgb(43 113 184 / 0.12);
+
+	--color-green: #16703b;
+	--color-green-glyph: #1d8a4a;
+	--color-green-soft: rgb(29 138 74 / 0.12);
+
+	--color-yellow: #8f4b00;
+	--color-yellow-glyph: #b25e00;
+	--color-yellow-soft: rgb(178 94 0 / 0.13);
+
+	--color-red: #b02a19;
+	--color-red-glyph: #c4321f;
+	--color-on-red: #ffffff;
+	--color-red-soft: rgb(196 50 31 / 0.11);
 
 	/*
-	 * The line colours: one per kind of record, and nothing else uses them. Each kind's bullet sets its letter in
-	 * `--color-k-<kind>-ink`, chosen for at least 4.5:1 against the fill.
+	 * Record-kind colours: one per kind of record, harmonized with cool-slate surfaces. Write uses crisp teal so
+	 * normal file edits never read as error red. Each `-ink` token keeps at least 4.5:1 contrast against the fill.
 	 */
-	--color-k-user: #3a78ac;
+	--color-k-user: #336fa3;
 	--color-k-user-ink: #ffffff;
-	--color-k-llm: #b933ad;
+	--color-k-llm: #9d3b96;
 	--color-k-llm-ink: #ffffff;
-	--color-k-thinking: #dcadd7;
-	--color-k-shell: #fcc64d;
-	--color-k-shell-ink: #0b0b0b;
-	--color-k-read: #00853b;
+	--color-k-thinking: #d4b2d3;
+	--color-k-shell: #eab336;
+	--color-k-shell-ink: #161a1f;
+	--color-k-read: #158046;
 	--color-k-read-ink: #ffffff;
-	--color-k-write: #f9856d;
+	--color-k-write: #0d9488;
 	--color-k-write-ink: #0b0b0b;
-	--color-k-other: #6d6e71;
+	--color-k-other: #626a74;
 	--color-k-other-ink: #ffffff;
-	--color-k-agent: #ff6319;
-	--color-k-agent-ink: #0b0b0b;
-	--color-k-compaction: #996633;
+	--color-k-agent: #e86420;
+	--color-k-agent-ink: #111417;
+	--color-k-compaction: #8b5e34;
 	--color-k-compaction-ink: #ffffff;
-	--color-k-error: #d52b1e;
+	--color-k-error: #c4321f;
 	--color-k-error-ink: #ffffff;
 
 	/*
@@ -117,11 +136,6 @@
 	--color-model-claude: #ad4e2c;
 	--color-model-gemini: #1a66d9;
 	--color-model-deepseek: #3a57e8;
-	/*
-	 * Colours for makers whose names stay ink, used only to fill their models' layers in the usage chart, where at least
-	 * 3:1 against the page suffices: OpenAI's green and the blue of Kimi's mark; for the rest, Artificial Analysis's
-	 * creator colours (Qwen's darkened to reach 3:1), except a teal for Z AI, whose blue is Kimi's.
-	 */
 	--color-model-openai: #10a37f;
 	--color-model-kimi: #1783ff;
 	--color-model-grok: #736cd3;
@@ -130,52 +144,77 @@
 	--color-model-mistral: #f32e02;
 	--color-model-zai: #0e9aa7;
 
-	--radius-sm: 2px;
-	--radius-md: 3px;
+	--radius-sm: 4px;
+	--radius-md: 6px;
+	--radius-lg: 8px;
+	--shadow-float: 0 12px 32px -8px rgb(16 20 24 / 0.22), 0 3px 8px -2px rgb(16 20 24 / 0.1);
 }
 
 [data-theme="dark"] {
-	--color-page: #121212;
-	--color-sidebar: #1a1a1a;
-	--color-ink: #ededed;
-	--color-muted: #a3a3a3;
-	--color-line: #2b2b2b;
-	--color-hover: #222222;
-	--color-soft: #181818;
-	--color-code: #232323;
-	--color-chip: #ededed;
-	--color-skeleton: #262626;
-	--color-band: #000000;
-	--color-band-ink: #ffffff;
-	--color-band-muted: rgba(255, 255, 255, 0.66);
-	--color-band-hover: rgba(255, 255, 255, 0.12);
-	--color-accent: #ededed;
-	--color-accent-soft: rgba(237, 237, 237, 0.08);
-	--color-red: #ff6b5e;
-	--color-red-soft: rgba(255, 107, 94, 0.12);
-	--color-green: #ededed;
-	--color-green-soft: #2b2b2b;
-	--color-yellow: #ededed;
-	--color-yellow-soft: #1e1e1e;
-	--color-k-user: #6aa9dd;
-	--color-k-user-ink: #0b0b0b;
-	--color-k-llm: #d06bc6;
-	--color-k-llm-ink: #0b0b0b;
-	--color-k-thinking: #7a4a76;
-	--color-k-shell: #fcc64d;
-	--color-k-shell-ink: #0b0b0b;
-	--color-k-read: #34b76a;
-	--color-k-read-ink: #0b0b0b;
-	--color-k-write: #f9856d;
-	--color-k-write-ink: #0b0b0b;
-	--color-k-other: #9c9da1;
-	--color-k-other-ink: #0b0b0b;
-	--color-k-agent: #ff7a3a;
-	--color-k-agent-ink: #0b0b0b;
-	--color-k-compaction: #c08a4e;
-	--color-k-compaction-ink: #0b0b0b;
-	--color-k-error: #ff6b5e;
-	--color-k-error-ink: #0b0b0b;
+	--color-page: #111417;
+	--color-sidebar: #171a1e;
+	--color-soft: #1d2126;
+	--color-hover: #22272e;
+	--color-code: #1d2126;
+	--color-raised: #1f2328;
+	--color-ink: #e4e7eb;
+	--color-muted: #a6aeb8;
+	--color-subtle: #8a929c;
+	--color-line: #262b31;
+	--color-line-strong: #383f47;
+	--color-menu-line: #383f47;
+	--color-menu-hi: rgb(165 150 255 / 0.2);
+	--color-tip: #e4e7eb;
+	--color-tip-ink: #111417;
+	--color-chip: #e4e7eb;
+	--color-skeleton: #262b31;
+
+	--color-band: #171a1e;
+	--color-band-ink: #e4e7eb;
+	--color-band-muted: #a6aeb8;
+	--color-band-hover: #22272e;
+
+	--color-accent: #a596ff;
+	--color-on-accent: #111417;
+	--color-accent-soft: rgb(165 150 255 / 0.16);
+
+	--color-blue: #6cb0ea;
+	--color-blue-glyph: #6cb0ea;
+	--color-blue-soft: rgb(108 176 234 / 0.15);
+
+	--color-green: #4fc47f;
+	--color-green-glyph: #4fc47f;
+	--color-green-soft: rgb(79 196 127 / 0.15);
+
+	--color-yellow: #f2a33a;
+	--color-yellow-glyph: #f2a33a;
+	--color-yellow-soft: rgb(242 163 58 / 0.16);
+
+	--color-red: #ff7a6b;
+	--color-red-glyph: #ff7a6b;
+	--color-on-red: #111417;
+	--color-red-soft: rgb(255 122 107 / 0.15);
+
+	--color-k-user: #6cb0ea;
+	--color-k-user-ink: #111417;
+	--color-k-llm: #c776bf;
+	--color-k-llm-ink: #111417;
+	--color-k-thinking: #6e486b;
+	--color-k-shell: #f2be49;
+	--color-k-shell-ink: #111417;
+	--color-k-read: #4fc47f;
+	--color-k-read-ink: #111417;
+	--color-k-write: #2dd4bf;
+	--color-k-write-ink: #111417;
+	--color-k-other: #969fa9;
+	--color-k-other-ink: #111417;
+	--color-k-agent: #f48449;
+	--color-k-agent-ink: #111417;
+	--color-k-compaction: #bf8b54;
+	--color-k-compaction-ink: #111417;
+	--color-k-error: #ff7a6b;
+	--color-k-error-ink: #111417;
+
 	--color-model-claude: #d97757;
 	--color-model-gemini: #3186ff;
 	--color-model-deepseek: #8c9dff;
@@ -186,6 +225,8 @@
 	--color-model-minimax: #f25c86;
 	--color-model-mistral: #ff5a33;
 	--color-model-zai: #2cc3cf;
+
+	--shadow-float: 0 14px 36px -8px rgb(0 0 0 / 0.55), 0 3px 10px -2px rgb(0 0 0 / 0.35);
 	color-scheme: dark;
 }
 
@@ -199,9 +240,10 @@
 	body {
 		background: var(--color-page);
 		color: var(--color-ink);
-		caret-color: var(--color-ink);
+		caret-color: var(--color-accent);
+		accent-color: var(--color-accent);
 		font-family: var(--font-sans);
-		font-size: 14px;
+		font-size: 13.5px;
 		line-height: 1.5;
 		font-variant-numeric: tabular-nums;
 		-webkit-font-smoothing: antialiased;
@@ -209,13 +251,13 @@
 	}
 
 	::selection {
-		background: var(--color-ink);
-		color: var(--color-page);
+		background: var(--color-accent-soft);
+		color: var(--color-ink);
 	}
 
 	* {
 		scrollbar-width: thin;
-		scrollbar-color: color-mix(in srgb, var(--color-ink) 28%, transparent) transparent;
+		scrollbar-color: color-mix(in srgb, var(--color-ink) 22%, transparent) transparent;
 	}
 
 	a {
@@ -227,7 +269,7 @@
 	}
 
 	:focus-visible {
-		outline: 2px solid var(--color-ink);
+		outline: 2px solid var(--color-accent);
 		outline-offset: 2px;
 		border-radius: var(--radius-sm);
 	}
@@ -249,11 +291,10 @@
 		background-color: var(--color-ink);
 	}
 
-	/* On the black sign band an ink ring would vanish, so it is white there, and inside the control, because the
-	   band's scrolling navigation clips anything drawn outside it. */
+	/* Inside the scrolling navigation band, keep focus rings inset so overflow-x does not clip them. */
 	[data-sign-band] :focus-visible {
-		outline-color: var(--color-band-ink);
-		outline-offset: -3px;
+		outline-color: var(--color-accent);
+		outline-offset: -2px;
 	}
 }
 
@@ -317,7 +358,7 @@
 		text-decoration-color: var(--color-ink);
 	}
 	.prose-pika blockquote {
-		border-left: 1px solid var(--color-ink);
+		border-left: 2px solid var(--color-line-strong);
 		padding-left: 0.9em;
 		color: var(--color-muted);
 	}
@@ -344,7 +385,7 @@
 	}
 	.prose-pika input[type="checkbox"] {
 		margin-right: 0.4em;
-		accent-color: var(--color-ink);
+		accent-color: var(--color-accent);
 	}
 
 	.code-block {

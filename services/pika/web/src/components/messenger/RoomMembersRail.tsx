@@ -126,18 +126,18 @@ export function RoomMembersRail({
 			onKeyDown={(event) => {
 				if (event.key === "Escape") onClose();
 			}}
-			className="flex h-full min-h-0 flex-col bg-page max-xl:fixed max-xl:inset-y-12 max-xl:right-0 max-xl:z-30 max-xl:w-full max-xl:max-w-[420px] max-xl:border-l max-xl:border-ink xl:w-[420px] xl:shrink-0 xl:border-l xl:border-ink"
+			className="flex h-full min-h-0 flex-col bg-sidebar max-xl:fixed max-xl:inset-y-11 max-xl:right-0 max-xl:z-30 max-xl:w-full max-xl:max-w-[420px] max-xl:border-l max-xl:border-line-strong max-xl:shadow-float xl:w-[420px] xl:shrink-0 xl:border-l xl:border-line"
 		>
-			<div className="flex items-center justify-between gap-2 border-b border-ink px-4 py-2.5">
+			<div className="flex items-center justify-between gap-2 border-b border-line px-4 py-2.5">
 				<div className="flex min-w-0 items-baseline gap-2">
 					<h2 className="text-[14px] font-semibold">Members</h2>
-					<span className="tnum text-[12px] text-muted">{room.members.length}</span>
+					<span className="tnum text-[12px] text-subtle">{room.members.length}</span>
 				</div>
 				<button
 					type="button"
 					onClick={onClose}
 					aria-label="Close members"
-					className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sm border border-line bg-page text-muted hover:border-ink hover:bg-hover hover:text-ink"
+					className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sm border border-line bg-raised text-muted hover:border-line-strong hover:bg-hover hover:text-ink"
 				>
 					<Icon name="close" size={14} className="shrink-0" />
 				</button>
@@ -215,10 +215,10 @@ export function RoomMembersRail({
 												onClick={() => void handleRepresentativeToggle(m.sessionId, isRep)}
 												data-imessage-represent-member={m.sessionId}
 												className={cx(
-													"rounded-sm border bg-page px-2.5 py-1 text-[12.5px] whitespace-nowrap disabled:cursor-default disabled:opacity-45",
+													"rounded-sm border px-2.5 py-1 text-[12.5px] whitespace-nowrap transition-colors duration-100 disabled:cursor-default disabled:opacity-45",
 													isRep
-														? "border-ink font-semibold text-ink hover:bg-hover"
-														: "border-line font-medium text-ink hover:border-ink hover:bg-hover",
+														? "border-accent/45 bg-accent-soft font-semibold text-accent hover:bg-accent-soft/80"
+														: "border-line-strong bg-raised font-medium text-ink hover:bg-hover",
 												)}
 											>
 												{isRep ? "Clear rep" : "Make rep"}
@@ -228,7 +228,7 @@ export function RoomMembersRail({
 												disabled={memberBusyId === m.sessionId}
 												onClick={() => void handleMemberToggle(m.sessionId, true)}
 												data-imessage-toggle-member={m.sessionId}
-												className="rounded-sm border border-line bg-page px-2.5 py-1 text-[12.5px] whitespace-nowrap text-muted hover:border-red hover:bg-hover hover:text-red disabled:cursor-default disabled:opacity-45"
+												className="rounded-sm border border-line bg-raised px-2.5 py-1 text-[12.5px] whitespace-nowrap text-muted transition-colors duration-100 hover:border-red/40 hover:bg-red-soft hover:text-red disabled:cursor-default disabled:opacity-45"
 											>
 												Remove
 											</button>
@@ -240,10 +240,10 @@ export function RoomMembersRail({
 					)}
 				</section>
 
-				<section aria-label="Add member" className="border-t border-ink" data-imessage-add-members="">
-					<h3 className="border-b border-line bg-soft px-4 py-2 text-[12px] font-semibold text-ink">Add member</h3>
+				<section aria-label="Add member" className="border-t border-line" data-imessage-add-members="">
+					<h3 className="border-b border-line bg-soft/70 px-4 py-2 text-[11.5px] font-semibold tracking-[0.04em] text-muted uppercase">Add member</h3>
 					<div className="px-4 py-3">
-						<div className="flex h-8 items-center gap-1.5 rounded-sm border border-line bg-page px-2 text-muted focus-within:border-ink">
+						<div className="flex h-8 items-center gap-1.5 rounded-[5px] border border-line bg-raised px-2.5 text-muted focus-within:border-accent">
 							<Icon name="search" size={13} className="shrink-0" />
 							<input
 								type="search"
@@ -251,7 +251,7 @@ export function RoomMembersRail({
 								onChange={(e) => setFilter(e.target.value)}
 								placeholder="Filter online or recorded sessions"
 								aria-label="Filter sessions to add"
-								className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-muted"
+								className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-subtle"
 							/>
 						</div>
 
@@ -292,7 +292,7 @@ export function RoomMembersRail({
 											disabled={memberBusyId === c.id}
 											onClick={() => void handleMemberToggle(c.id, false)}
 											data-imessage-toggle-member={c.id}
-											className="shrink-0 rounded-sm border border-ink bg-page px-2.5 py-1 text-[12.5px] font-medium text-ink hover:bg-hover disabled:cursor-default disabled:opacity-45"
+											className="shrink-0 rounded-sm border border-line-strong bg-raised px-2.5 py-1 text-[12.5px] font-medium text-ink hover:bg-hover disabled:cursor-default disabled:opacity-45"
 										>
 											Add
 										</button>
@@ -303,8 +303,8 @@ export function RoomMembersRail({
 					</div>
 				</section>
 
-				<section aria-label="Add by session ID" className="border-t border-ink">
-					<h3 className="border-b border-line bg-soft px-4 py-2 text-[12px] font-semibold text-ink">Add by session ID</h3>
+				<section aria-label="Add by session ID" className="border-t border-line">
+					<h3 className="border-b border-line bg-soft/70 px-4 py-2 text-[11.5px] font-semibold tracking-[0.04em] text-muted uppercase">Add by session ID</h3>
 					<form
 						className="px-4 py-3"
 						data-imessage-add-by-id=""
@@ -323,7 +323,7 @@ export function RoomMembersRail({
 								}}
 								placeholder="00000000-0000-4000-8000-000000000000"
 								aria-label="Session ID to add"
-								className="mono h-8 min-w-0 flex-1 rounded-sm border border-line bg-page !text-[12px] px-2 text-ink outline-none placeholder:font-sans placeholder:text-muted focus:border-ink"
+								className="mono h-8 min-w-0 flex-1 rounded-[5px] border border-line-strong bg-raised !text-[12px] px-2.5 text-ink outline-none placeholder:font-sans placeholder:text-subtle focus:border-accent"
 							/>
 							<button
 								type="submit"

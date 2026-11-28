@@ -21,8 +21,12 @@ describe("chatrooms page", () => {
 
 		const first = renderApp("/chatrooms", server.fetch);
 		const nav = await screen.findByRole("navigation", { name: "Main" });
-		const item = await within(nav).findByRole("link", { name: "Chatrooms" });
+		const more = within(nav).getByRole("button", { name: "More" });
+		expect(more.getAttribute("aria-current")).toBe("true");
+		fireEvent.click(more);
+		const item = await screen.findByRole("menuitem", { name: "Chatrooms" });
 		expect(item.getAttribute("aria-current")).toBe("page");
+		fireEvent.keyDown(item, { key: "Escape" });
 
 		await waitFor(() => expect(document.querySelector("[data-imessage-active-title]")?.textContent).toBe("#ops"));
 		const initialSessionCalls = server.calls.filter((c) => c === "/api/v1/relay/sessions").length;
@@ -35,7 +39,10 @@ describe("chatrooms page", () => {
 
 		renderApp("/chatrooms/ops", server.fetch);
 		const nav2 = await screen.findByRole("navigation", { name: "Main" });
-		const item2 = await within(nav2).findByRole("link", { name: "Chatrooms" });
+		const more2 = within(nav2).getByRole("button", { name: "More" });
+		expect(more2.getAttribute("aria-current")).toBe("true");
+		fireEvent.click(more2);
+		const item2 = await screen.findByRole("menuitem", { name: "Chatrooms" });
 		expect(item2.getAttribute("aria-current")).toBe("true");
 	});
 

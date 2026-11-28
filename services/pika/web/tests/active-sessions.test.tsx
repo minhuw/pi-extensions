@@ -554,7 +554,15 @@ describe("recent messages", () => {
 });
 
 describe("active sessions in the band", () => {
-	it("sits above Devices with a count of online sessions, refreshed on other pages", async () => {
+	async function moreItems(main: HTMLElement): Promise<string[]> {
+		const more = within(main).getByRole("button", { name: "More" });
+		fireEvent.click(more);
+		const items = (await screen.findAllByRole("menuitem")).map((el) => el.textContent ?? "");
+		fireEvent.keyDown(screen.getAllByRole("menuitem")[0]!, { key: "Escape" });
+		return items;
+	}
+
+	it("sits in the primary tabs with a count of online sessions, refreshed on other pages", async () => {
 		vi.useFakeTimers({ shouldAdvanceTime: true });
 		const server = createFakeServer({ online: [onlineSession("s-a"), onlineSession("s-b", { device: "laptop" })] });
 		renderApp("/", server.fetch);
@@ -564,7 +572,7 @@ describe("active sessions in the band", () => {
 		const links = within(main)
 			.getAllByRole("link")
 			.map((link) => link.getAttribute("href"));
-		expect(links.slice(0, 9)).toEqual(["/", "/statistics", "/extensions", "/runs", "/active", "/chatrooms", "/devices", "/memory", "/search"]);
+		expect(links).toEqual(["/", "/runs", "/active", "/statistics", "/search"]);
 
 		server.state.online.push(onlineSession("s-c"));
 		await advance(RELAY_BADGE_POLL_MS);
@@ -598,11 +606,11 @@ describe("active sessions in the band", () => {
 		await advance(1_000 + 2_000);
 		await waitFor(() => expect(count(down, "/api/health")).toBe(3));
 		expect(within(main).queryByRole("link", { name: /Active sessions/ })).toBeNull();
-		expect(within(main).queryByRole("link", { name: "Chatrooms" })).toBeNull();
+		expect(await moreItems(main)).not.toContain("Chatrooms");
 		// Back up: the slow retry brings the item and its badge back without a reload.
 		await advance(HEALTH_RETRY_MS);
 		const item = await within(main).findByRole("link", { name: /^Active sessions/ });
-		expect(within(main).getByRole("link", { name: "Chatrooms" })).toBeTruthy();
+		expect(await moreItems(main)).toContain("Chatrooms");
 		await waitFor(() => expect(item.querySelector("[data-online-count]")?.textContent).toBe("1 online"));
 		// Once health answers, it stops asking.
 		const asked = count(down, "/api/health");
@@ -628,8 +636,9 @@ describe("active sessions in the band", () => {
 		const callout = await screen.findByText("Relay is turned off on this server");
 		expect(callout.closest("[data-callout]")?.textContent).toContain("PIKA_RELAY=off");
 		expect(within(await nav()).queryByRole("link", { name: /Active sessions/ })).toBeNull();
-		expect(within(await nav()).queryByRole("link", { name: "Chatrooms" })).toBeNull();
-		expect(within(await nav()).getByRole("link", { name: "Devices" })).toBeTruthy();
+		const items = await moreItems(await nav());
+		expect(items).not.toContain("Chatrooms");
+		expect(items).toContain("Devices");
 		expect(relayCalls(server)).toEqual([]);
 	});
 
@@ -639,7 +648,7 @@ describe("active sessions in the band", () => {
 		const callout = await screen.findByText("This pika server has no relay");
 		expect(callout.closest("[data-callout]")?.textContent).toContain("too old");
 		expect(within(await nav()).queryByRole("link", { name: /Active sessions/ })).toBeNull();
-		expect(within(await nav()).queryByRole("link", { name: "Chatrooms" })).toBeNull();
+		expect(await moreItems(await nav())).not.toContain("Chatrooms");
 		expect(relayCalls(server)).toEqual([]);
 	});
 
@@ -649,13 +658,13 @@ describe("active sessions in the band", () => {
 		renderApp("/active", server.fetch);
 		await waitFor(() => expect(rowIds()).toEqual(["s-a"]));
 		expect(within(await nav()).getByRole("link", { name: /^Active sessions/ })).toBeTruthy();
-		expect(within(await nav()).getByRole("link", { name: "Chatrooms" })).toBeTruthy();
+		expect(await moreItems(await nav())).toContain("Chatrooms");
 
 		server.state.relay = false;
 		await advance(RELAY_POLL_MS);
 		expect(await screen.findByText("Relay is turned off on this server")).toBeTruthy();
 		expect(within(await nav()).queryByRole("link", { name: /Active sessions/ })).toBeNull();
-		expect(within(await nav()).queryByRole("link", { name: "Chatrooms" })).toBeNull();
+		expect(await moreItems(await nav())).not.toContain("Chatrooms");
 		expect(document.querySelector("[data-online-session]")).toBeNull();
 		const before = relayCalls(server).length;
 		await advance(RELAY_POLL_MS * 3);

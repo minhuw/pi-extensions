@@ -65,7 +65,7 @@ function readPalette(): Palette {
 	return palette;
 }
 
-const CANVAS_FONT = `"Aileron", "Helvetica Neue", Helvetica, Arial, sans-serif`;
+const CANVAS_FONT = `system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif`;
 
 let measurer: CanvasRenderingContext2D | null | undefined;
 
@@ -472,20 +472,22 @@ function drawBase(
 	const tools = items.filter((item) => item.lane === "tools");
 	const marks = items.filter((item) => item.record?.kind === "compaction" || item.record?.kind === "branch-summary");
 
-	// Stations: each turn opens a station, numbered where the number fits clear of the last one. Turns too close to
-	// number join the station before them, so on a dense session a station stands for a run of turns.
+	// Stations: each turn opens a station, spaced by at least 48px on dense runs so turn numbers read as calm milestones
+	// rather than a wall of jammed numbers. Turns too close join the station before them.
 	ctx.font = `600 10.5px ${CANVAS_FONT}`;
 	ctx.textBaseline = "middle";
 	const stations: { x0: number; x1: number; text: string; error: boolean; labelled: boolean; cut: boolean }[] = [];
 	const windowStart = scale.axis.segments[0].start;
+	const minStationGap = turns.length > 16 ? 48 : 16;
 	let labelEnd = Number.NEGATIVE_INFINITY;
 	for (const item of turns) {
 		const text = String((item.turnIndex ?? 0) + 1);
 		const w = ctx.measureText(text).width;
 		const last = stations[stations.length - 1];
-		const opens = !last || item.x0 + 3 > labelEnd + 6;
+		const opens = !last || (item.x0 - last.x0 >= minStationGap && item.x0 + 3 > labelEnd + 12);
 		if (!opens) {
 			last.x1 = Math.max(last.x1, item.x1);
+			if (item.error) last.error = true;
 			continue;
 		}
 		const labelled = item.x0 + 3 + w <= scale.width;
@@ -496,48 +498,53 @@ function drawBase(
 	// Every other station is tinted behind all the rows, so where one turn ends and the next begins reads at a glance.
 	const bandBottom = lane.agents.y1 + 2;
 	ctx.fillStyle = palette.ink;
-	ctx.globalAlpha = 0.055;
+	ctx.globalAlpha = 0.04;
 	stations.forEach((station, i) => {
 		if (i % 2 === 1) ctx.fillRect(station.x0, 0, Math.max(1, station.x1 - station.x0), bandBottom);
 	});
 	ctx.globalAlpha = 1;
 
 	// Each turn's extent in the prompt colour, a pixel short of the next so adjacent turns stay apart.
-	const barTop = lane.turns.y1 - 6;
-	ctx.fillStyle = palette.user;
+	const barTop = lane.turns.y1 - 5;
 	for (const item of turns) {
 		const w = item.x1 - item.x0;
-		ctx.fillRect(item.x0, barTop, Math.max(1, w >= 4 ? w - 1 : w), lane.turns.y1 - barTop);
+		const drawW = Math.max(1, w >= 4 ? w - 1 : w);
+		ctx.fillStyle = item.error && turns.length > 32 ? palette.error : palette.user;
+		ctx.fillRect(item.x0, barTop, drawW, lane.turns.y1 - barTop);
 	}
 	// A turn that began before a zoomed window has no station rule at its edge, only its number.
-	ctx.fillStyle = palette.ink;
-	for (const station of stations) if (!station.cut) ctx.fillRect(Math.round(station.x0) - 0.5, lane.turns.y0, 1.5, lane.turns.y1 - lane.turns.y0);
+	ctx.fillStyle = palette.muted;
+	ctx.globalAlpha = 0.7;
+	for (const station of stations) if (!station.cut) ctx.fillRect(Math.round(station.x0) - 0.5, lane.turns.y0 + 1, 1, lane.turns.y1 - lane.turns.y0 - 1);
+	ctx.globalAlpha = 1;
 
 	// The trunk: a thin line through the model-call row, broken where idle time is folded. A break too narrow for its
-	// "//" mark, or too close to the last one, is left unmarked; the clock row still names the gap.
+	// "//" mark, or too close to the last one, is left unmarked; the clock row still names major gaps.
 	ctx.fillStyle = palette.ink;
+	ctx.globalAlpha = 0.75;
 	ctx.fillRect(0, trunk - 0.5, scale.width, 1);
+	ctx.globalAlpha = 1;
 	let lastBreak = Number.NEGATIVE_INFINITY;
 	for (const { x0, x1 } of scale.breaks()) {
-		if (x1 - x0 < 10 || x0 - lastBreak < 24) continue;
+		if (x1 - x0 < 10 || x0 - lastBreak < 28) continue;
 		lastBreak = x1;
 		ctx.fillStyle = palette.page;
 		ctx.fillRect(x0 + 1, 0, Math.max(0, x1 - x0 - 2), bandBottom);
-		ctx.strokeStyle = palette.ink;
-		ctx.lineWidth = 1.5;
+		ctx.strokeStyle = palette.muted;
+		ctx.lineWidth = 1.3;
 		const mid = (x0 + x1) / 2;
 		for (const dx of [-2.5, 2.5]) {
 			ctx.beginPath();
-			ctx.moveTo(mid + dx - 3, trunk + 6);
-			ctx.lineTo(mid + dx + 3, trunk - 6);
+			ctx.moveTo(mid + dx - 2.5, trunk + 5);
+			ctx.lineTo(mid + dx + 2.5, trunk - 5);
 			ctx.stroke();
 		}
 	}
 
-	// Station numbers go on after the breaks, so a folded gap never cuts one.
+	// Station numbers go on after the breaks, set calmly in muted/ink (red only on sparse sessions).
 	for (const station of stations) {
 		if (!station.labelled) continue;
-		ctx.fillStyle = station.error ? palette.error : palette.ink;
+		ctx.fillStyle = station.error && turns.length <= 32 ? palette.error : palette.ink;
 		ctx.fillText(station.text, station.x0 + 3, (lane.turns.y0 + barTop) / 2 + 0.5);
 	}
 
@@ -572,77 +579,80 @@ function drawBase(
 
 	drawProvider(ctx, items, lanes, palette, scale);
 
-	// Tool calls: bars on their overlap rows, in their kind's colour. Where there are more calls than about one per two
-	// pixels the rows would only show whichever call was drawn last, so the row becomes a column per two pixels, stacked
-	// by each kind's share of the time there instead.
-	const dense = tools.length > scale.width / 2;
+	// Tool calls: bars on their overlap rows, in their kind's colour. On dense runs, 4px columns with 1px breathing gaps
+	// stack each kind's share calmly instead of shimmering 2px confetti.
+	const dense = tools.length > scale.width / 3;
 	if (!dense) {
 		for (const item of [...tools].sort((a, b) => Number(a.error) - Number(b.error))) {
 			ctx.fillStyle = item.error ? palette.error : palette[item.family as Family];
 			ctx.fillRect(item.x0, item.y0, item.x1 - item.x0, item.y1 - item.y0);
 		}
 	} else {
-		const bucket = 2;
+		const step = 5;
+		const barWidth = 4;
 		const columns = new Map<number, Map<Family | "error", number>>();
 		for (const item of tools) {
 			const key = item.error ? "error" : (item.family as Family);
-			for (let b = Math.floor(item.x0 / bucket); b * bucket < item.x1; b++) {
-				const cover = Math.min(item.x1, (b + 1) * bucket) - Math.max(item.x0, b * bucket);
+			for (let b = Math.floor(item.x0 / step); b * step < item.x1; b++) {
+				const cover = Math.min(item.x1, (b + 1) * step) - Math.max(item.x0, b * step);
 				const column = columns.get(b) ?? new Map<Family | "error", number>();
 				column.set(key, (column.get(key) ?? 0) + Math.max(0.25, cover));
 				columns.set(b, column);
 			}
 		}
 		// A column with a failure in it is capped in red, whatever the failure's share of the time.
-		const cap = 3;
+		const cap = 2.5;
 		const top = lane.tools.y0;
+		ctx.globalAlpha = 0.88;
 		for (const [b, column] of columns) {
 			const failed = column.has("error");
 			const span = lane.tools.y1 - top - (failed ? cap : 0);
 			let total = 0;
 			for (const [family, weight] of column) if (family !== "error") total += weight;
 			let y = lane.tools.y1;
+			const bx = b * step;
+			const bw = Math.min(barWidth, Math.max(1, scale.width - bx));
 			for (const family of STACK) {
 				const weight = column.get(family);
 				if (!weight) continue;
 				const h = (weight / total) * span;
 				ctx.fillStyle = palette[family];
-				ctx.fillRect(b * bucket, y - h, bucket, h);
+				ctx.fillRect(bx, y - h, bw, h);
 				y -= h;
 			}
 			if (failed) {
+				ctx.globalAlpha = 1;
 				ctx.fillStyle = palette.error;
-				ctx.fillRect(b * bucket, top, bucket, total ? cap : lane.tools.y1 - top);
+				ctx.fillRect(bx, top, bw, total ? cap : lane.tools.y1 - top);
+				ctx.globalAlpha = 0.88;
 			}
 		}
+		ctx.globalAlpha = 1;
 	}
 
-	// Failures: the bar is red, and a small marker above it, one at most every few pixels. Dense tool columns carry
-	// their red cap instead, so a session with hundreds of failures does not grow a row of markers.
+	// Failures: clustered at >=16px intervals so dense runs never grow a jagged 6px red sawtooth roof.
 	let lastMark = Number.NEGATIVE_INFINITY;
 	const failed = [...llms, ...(dense ? [] : tools)].filter((item) => item.error).sort((a, b) => a.x0 - b.x0);
 	for (const item of failed) {
 		const x = (item.x0 + Math.min(item.x1, item.x0 + 6)) / 2;
-		if (x - lastMark < 6) continue;
+		if (x - lastMark < 16) continue;
 		lastMark = x;
 		errorMarker(ctx, x, item.lane === "tools" ? lane.tools.y0 - 1 : trunk - llmThickness(item) / 2 - 1, palette.error);
 	}
 
-	// Compactions sit on the trunk as their own bullet where there is room for one, and as a tall bar through the
-	// model-call row where they crowd, cut out by a page-coloured edge so each still reads as its own mark.
+	// Compactions: landmark bullets when <=12 and uncrowded; subtle ticks beneath the trunk when >12 so the model line is never shredded.
 	const cr = 6.5;
-	const crowded = llms.length > scale.width / 4;
-	let lastBullet = Number.NEGATIVE_INFINITY;
+	const crowded = marks.length > 12 || llms.length > scale.width / 4;
+	let lastCompaction = Number.NEGATIVE_INFINITY;
 	for (const item of marks) {
 		const x = item.x0 + 1;
-		if (!crowded && x - lastBullet >= 24) {
+		if (!crowded && x - lastCompaction >= 24) {
 			bullet(ctx, x, trunk, cr, palette.compaction, palette.compactionInk, "compaction", palette.page);
-			lastBullet = x;
-		} else {
-			ctx.fillStyle = palette.page;
-			ctx.fillRect(Math.round(x) - 2.5, lane.llm.y0, 5, lane.llm.y1 - lane.llm.y0);
+			lastCompaction = x;
+		} else if (x - lastCompaction >= 4) {
 			ctx.fillStyle = palette.compaction;
-			ctx.fillRect(Math.round(x) - 1.5, lane.llm.y0 + 1, 3, lane.llm.y1 - lane.llm.y0 - 2);
+			ctx.fillRect(Math.round(x) - 0.75, trunk + 2.5, 1.5, 5.5);
+			lastCompaction = x;
 		}
 	}
 
@@ -842,24 +852,11 @@ export function Overview({
 	// A provider bar shares its model call's key; the key means the model-call bar.
 	const byKey = useMemo(() => new Map(items.filter((item) => item.lane !== "provider").map((item) => [item.key, item])), [items]);
 	const breaks = useMemo(() => scale.breaks(), [scale]);
-	// Gap labels that fit, measured: each keeps clear of the previous one and inside the row.
-	const gapLabels = useMemo(() => {
-		const shown: ((typeof breaks)[number] & { center: number; half: number })[] = [];
-		let end = Number.NEGATIVE_INFINITY;
-		for (const item of breaks) {
-			const center = (item.x0 + item.x1) / 2;
-			const half = labelWidth(formatGap(item.gap.end - item.gap.start), 10, true) / 2 + 4;
-			if (center - half < Math.max(0, end + 10) || center + half > width) continue;
-			shown.push({ ...item, center, half });
-			end = center + half;
-		}
-		return shown;
-	}, [breaks, width]);
-	// Clock ticks, measured: gap labels take precedence, and a tick that would touch one or leave the row is dropped.
-	// Zoomed, ticks may be tenths of a second apart, and a longer label that would touch the one before it is dropped.
+	// Elapsed clock ticks take precedence so the session's time scale always stays legible; up to 4 major folded idle
+	// gaps fit quietly in the remaining clear spaces.
 	const ticks = useMemo(() => {
 		if (width <= 0) return [];
-		const spacing = 72;
+		const spacing = 84;
 		const minStep = zoomed ? 100 : 1_000;
 		const step = tickStep(scale, spacing, minStep);
 		let right = Number.NEGATIVE_INFINITY;
@@ -868,13 +865,29 @@ export function Overview({
 			const w = labelWidth(text, 10.5);
 			const left = i === 0 && tick.x <= 0 ? tick.x : tick.x - w / 2;
 			if (left < 0 || left + w > width) return [];
-			if (zoomed && left < right + 8) return [];
-			const clear = gapLabels.every(({ center, half }) => left + w + 8 < center - half || left - 8 > center + half);
-			if (!clear) return [];
+			if (left < right + 10) return [];
 			right = left + w;
-			return [{ left, text }];
+			return [{ left, right: left + w, text }];
 		});
-	}, [scale, gapLabels, width, zoomed]);
+	}, [scale, width, zoomed]);
+	const gapLabels = useMemo(() => {
+		if (width <= 0 || breaks.length === 0) return [];
+		const maxLabels = Math.min(4, Math.max(1, Math.floor(width / 240)));
+		const ranked = [...breaks].sort((a, b) => (b.gap.end - b.gap.start) - (a.gap.end - a.gap.start));
+		const chosen: ((typeof breaks)[number] & { center: number; half: number })[] = [];
+		for (const item of ranked) {
+			if (chosen.length >= maxLabels) break;
+			const center = (item.x0 + item.x1) / 2;
+			const half = labelWidth(formatGap(item.gap.end - item.gap.start), 10, true) / 2 + 4;
+			if (center - half < 0 || center + half > width) continue;
+			const clearOfTicks = ticks.every((tick) => tick.right + 8 < center - half || tick.left - 8 > center + half);
+			if (!clearOfTicks) continue;
+			const clearOfGaps = chosen.every((other) => Math.abs(other.center - center) >= 110 && (other.center + other.half + 12 < center - half || other.center - other.half - 12 > center + half));
+			if (!clearOfGaps) continue;
+			chosen.push({ ...item, center, half });
+		}
+		return chosen.sort((a, b) => a.center - b.center);
+	}, [breaks, ticks, width]);
 	const hoverStore = useMemo(() => createHoverStore(), []);
 	const [brush, setBrush] = useState<{ x0: number; x1: number } | undefined>();
 	const drag = useRef<{ x0: number; moved: boolean; scrub: boolean } | null>(null);
@@ -1355,7 +1368,7 @@ function OverviewTooltip({ item, x, y, width, origin, trace }: { item: OverviewI
 	return (
 		<div
 			role="tooltip"
-			className="pointer-events-none absolute z-20 w-[268px] rounded-sm border border-ink bg-page px-3 py-2 text-[12px] leading-[1.45] shadow-[0_8px_24px_rgba(0,0,0,0.14)]"
+			className="pointer-events-none absolute z-20 w-[268px] rounded-md border border-line-strong bg-raised px-3 py-2 text-[12px] leading-[1.45] text-ink shadow-float"
 			style={{ left, top: y + 14 }}
 			data-overview-tooltip=""
 		>

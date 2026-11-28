@@ -6,6 +6,7 @@ import { DECK_ROOT } from "./nodes/deck/tokens";
 import { Layout } from "./components/Layout";
 import { PublicLayout } from "./components/PublicLayout";
 import { Skeleton, SkeletonLines } from "./components/ui";
+import { PortalContainer } from "./components/ui-shadcn/portal";
 import { ApiContext, ApiError, PikaApi } from "./lib/api";
 import { ActiveSessionsPage } from "./pages/ActiveSessions";
 import { ChatroomsPage } from "./pages/Chatrooms";
@@ -115,9 +116,12 @@ export function AppRoutes() {
 }
 
 export function AppProviders({ api, queryClient, children }: { api: PikaApi; queryClient: QueryClient; children: ReactNode }) {
+	const defaultPortal = typeof document !== "undefined" ? document.body : null;
 	return (
 		<ApiContext.Provider value={api}>
-			<QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+			<QueryClientProvider client={queryClient}>
+				<PortalContainer.Provider value={defaultPortal}>{children}</PortalContainer.Provider>
+			</QueryClientProvider>
 		</ApiContext.Provider>
 	);
 }

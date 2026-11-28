@@ -41,7 +41,7 @@ export function formatError(cause: unknown): string {
 export const STATE_WORD: Record<PeerState, string> = { busy: "Busy", idle: "Idle", offline: "Offline" };
 
 export const FIELD =
-	"mt-1 block w-full rounded-sm border border-line bg-page px-2.5 py-1.5 text-[13px] text-ink outline-none placeholder:text-muted focus:border-ink";
+	"mt-1 block w-full rounded-[5px] border border-line-strong bg-page px-2.5 py-1.5 text-[13px] text-ink outline-none placeholder:text-subtle focus:border-accent";
 
 export function senderName(sender: RelaySender): string {
 	return sender.kind === "web" ? "You" : sessionLabel(sender);

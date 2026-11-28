@@ -9,7 +9,6 @@ import { editPairs } from "../session/tools/files";
 import { argString } from "../session/tools/shared";
 import type { Interval } from "./axis";
 import {
-	extensionColor,
 	FAMILY_CLASSES,
 	FAMILY_GLYPHS,
 	FAMILY_LABELS,
@@ -24,9 +23,8 @@ import {
 } from "./kinds";
 
 /**
- * A family's round bullet with its glyph, as on a subway route sign: the family's own glyph, or a more specific one
- * such as the tool's. Red when the record failed. A model call whose `model` pika knows shows its maker's own logo, in
- * the maker's colours, in place of the bullet; failed, it keeps the red bullet with the logo in it.
+ * A family's round bullet with its glyph, used on landmarks (turn headers, inspector header, subagent spawns, legends).
+ * Red when the record failed. When an explicit `model` is passed, shows its maker's mark.
  */
 export function KindBullet({
 	family,
@@ -75,7 +73,10 @@ export function KindBullet({
 	);
 }
 
-/** The kind of a record: its bullet and a short type label such as `BASH`, `READ`, or `LLM`. */
+/**
+ * The kind of a record: `variant="bullet"` renders the landmark icon badge; `variant="dot"` (used in repeating Ledger
+ * rows) renders a crisp 6px rounded dot in `--color-k-<kind>` + `11.5px` mono kind label without corporate logo clutter.
+ */
 export function KindBadge({
 	record,
 	family,
@@ -83,6 +84,7 @@ export function KindBadge({
 	model,
 	label,
 	error,
+	variant = "bullet",
 	className,
 }: {
 	record?: TraceRecord;
@@ -91,16 +93,32 @@ export function KindBadge({
 	model?: string;
 	label?: string;
 	error?: boolean;
+	variant?: "bullet" | "dot";
 	className?: string;
 }) {
 	const kind = family ?? (record ? recordFamily(record) : "other");
 	const text = label ?? (record ? recordBadge(record) : "");
 	const failed = error ?? (record ? recordIsError(record) : false);
+	const resolvedGlyph = glyph ?? (record ? recordGlyph(record) : undefined);
+	if (variant === "dot") {
+		return (
+			<span className={cx("inline-flex w-[64px] shrink-0 items-center gap-2", className)} title={FAMILY_LABELS[kind]}>
+				<span
+					aria-hidden="true"
+					className={cx("size-[6px] shrink-0 rounded-full", failed ? "bg-k-error" : FAMILY_CLASSES[kind].dot)}
+					data-kind-dot={kind}
+				/>
+				<span className={cx("mono min-w-0 truncate text-[11.5px] leading-none lowercase", failed ? "font-medium text-red" : "text-muted")} data-badge={kind}>
+					{text}
+				</span>
+			</span>
+		);
+	}
 	return (
 		<span className={cx("inline-flex w-[64px] shrink-0 items-center gap-1.5", className)}>
 			<KindBullet
 				family={kind}
-				glyph={glyph ?? (record ? recordGlyph(record) : undefined)}
+				glyph={resolvedGlyph}
 				model={model ?? (record?.kind === "llm" ? record.model : undefined)}
 				error={failed}
 			/>
@@ -112,19 +130,15 @@ export function KindBadge({
 	);
 }
 
-/** A file path with a small dot in its extension's color. */
+/** A file path set cleanly in monospace: muted directory prefix + crisp ink filename (no rainbow extension dots). */
 export function PathChip({ path, className }: { path: string; className?: string }) {
-	const color = extensionColor(path);
 	const slash = path.lastIndexOf("/");
 	const dir = slash >= 0 ? path.slice(0, slash + 1) : "";
 	const file = slash >= 0 ? path.slice(slash + 1) : path;
 	return (
-		<span className={cx("inline-flex min-w-0 items-center gap-1.5", className)} title={path}>
-			<span aria-hidden="true" className="size-1.5 shrink-0 rounded-full" style={{ background: color ?? "var(--color-muted)" }} />
-			<span className="mono min-w-0 truncate text-[12px]">
-				<span className="text-muted">{dir}</span>
-				<span className="text-ink">{file}</span>
-			</span>
+		<span className={cx("mono inline-flex min-w-0 items-center truncate text-[12px]", className)} title={path}>
+			<span className="text-muted">{dir}</span>
+			<span className="text-ink">{file}</span>
 		</span>
 	);
 }
@@ -161,18 +175,18 @@ export function diffStatOf(call: ToolCall): DiffStatValue | undefined {
 	return value;
 }
 
-/** `+12 −3 ▮▮▮▯▯`, GitHub style. */
+/** `+12 −3 ▮▮▮▯▯`, semantic green additions and red deletions. */
 export function DiffStat({ value }: { value: DiffStatValue }) {
 	const total = value.added + value.removed;
 	const green = total ? Math.round((value.added / total) * 5) : 0;
 	const red = total ? Math.min(5 - green, Math.round((value.removed / total) * 5)) : 0;
 	return (
 		<span className="mono tnum inline-flex items-center gap-1 text-[11px]" data-diffstat={`+${value.added} -${value.removed}`}>
-			<span className="text-green">+{value.added}</span>
-			<span className="text-red">−{value.removed}</span>
+			<span className="font-medium text-green">+{value.added}</span>
+			<span className="font-medium text-red">−{value.removed}</span>
 			<span aria-hidden="true" className="ml-0.5 inline-flex gap-px">
 				{Array.from({ length: 5 }, (_, i) => (
-					<span key={i} className={cx("size-[6px] rounded-[1px]", i < green ? "bg-green" : i < green + red ? "bg-red" : "bg-ink/15")} />
+					<span key={i} className={cx("size-[6px] rounded-[1.5px]", i < green ? "bg-green-glyph" : i < green + red ? "bg-red-glyph" : "bg-line-strong/60")} />
 				))}
 			</span>
 		</span>
@@ -184,11 +198,11 @@ export function Chip({ tone = "neutral", children, title }: { tone?: "neutral" |
 		<span
 			title={title}
 			className={cx(
-				"mono tnum inline-flex h-[18px] items-center rounded-[3px] px-1.5 text-[11px] leading-none whitespace-nowrap",
+				"mono tnum inline-flex h-[18px] items-center rounded-sm px-1.5 text-[11px] leading-none whitespace-nowrap",
 				tone === "red" && "bg-red-soft text-red",
 				tone === "green" && "bg-green-soft text-green",
 				tone === "accent" && "bg-accent-soft text-accent",
-				tone === "neutral" && "bg-hover text-ink",
+				tone === "neutral" && "bg-soft text-ink",
 				tone === "muted" && "text-muted",
 			)}
 		>
@@ -198,8 +212,8 @@ export function Chip({ tone = "neutral", children, title }: { tone?: "neutral" |
 }
 
 /**
- * A capsule tag for one fact about a record. Neutral by default; `tone` tints it in a kind's line colour, which names
- * the record's kind, or in red for a failure. `lead` is its icon, swatch, or gauge.
+ * A crisp 4px (`rounded-sm`) metadata chip for one fact about a record. Neutral by default; `tone` tints it softly in a
+ * kind's colour, or in red for a failure. `lead` is its icon, swatch, or gauge.
  */
 export function Tag({
 	tone = "neutral",
@@ -220,14 +234,21 @@ export function Tag({
 		<span
 			title={title}
 			className={cx(
-				"tnum inline-flex h-6 max-w-full min-w-0 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[12px] leading-none whitespace-nowrap",
-				tone === "neutral" && "border-line bg-soft text-ink/80",
-				tone === "error" && "border-red bg-red-soft font-medium text-red",
-				tinted && "border-[1.5px] font-medium text-ink",
+				"tnum inline-flex h-[22px] max-w-full min-w-0 shrink-0 items-center gap-1.5 rounded-sm border px-2 text-[11.5px] leading-none whitespace-nowrap",
+				tone === "neutral" && "border-line bg-soft text-ink/85",
+				tone === "error" && "border-red/35 bg-red-soft font-medium text-red",
+				tinted && "font-medium text-ink",
 				lead !== undefined && "pl-1.5",
 				className,
 			)}
-			style={tinted ? { borderColor: familyColor(tone), background: familyTint(tone, 16) } : undefined}
+			style={
+				tinted
+					? {
+							borderColor: `color-mix(in srgb, ${familyColor(tone)} 38%, var(--color-line))`,
+							background: familyTint(tone, 11),
+						}
+					: undefined
+			}
 			{...data}
 		>
 			{lead !== undefined && <span className="flex shrink-0 items-center text-muted">{lead}</span>}

@@ -16,7 +16,7 @@ import type {
 	MemoryTier,
 } from "../lib/types";
 
-const LINK = "text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink";
+const LINK = "text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent";
 const DEFAULT_LIMIT_BYTES = 8192;
 const DEFAULT_LIMIT_LINES = 200;
 
@@ -31,14 +31,14 @@ const TIER_OPTIONS: readonly (readonly [TierFilter, string])[] = [
 type BudgetState = "ok" | "warn" | "over";
 
 const BUDGET_BAR: Record<BudgetState, string> = {
-	ok: "bg-ink/45",
-	warn: "bg-amber-500",
-	over: "bg-red",
+	ok: "bg-accent/65",
+	warn: "bg-yellow-glyph",
+	over: "bg-red-glyph",
 };
 
 const BUDGET_TEXT: Record<BudgetState, string> = {
 	ok: "text-muted",
-	warn: "text-amber-700 dark:text-amber-400",
+	warn: "text-yellow",
 	over: "text-red",
 };
 
@@ -164,7 +164,12 @@ function ScopeRow({ scope, selected }: { scope: MemoryScopeSummary; selected: bo
 			to={{ search: `?${new URLSearchParams({ scope: scope.key })}` }}
 			aria-current={selected ? "true" : undefined}
 			title={scope.key}
-			className={cx("block border-b border-line px-1.5 py-1.5 text-[13px] leading-5 hover:bg-hover", selected && "bg-hover")}
+			className={cx(
+				"relative block rounded-sm px-2.5 py-2 text-[13px] leading-5 transition-colors duration-100",
+				selected
+					? "bg-accent-soft text-ink before:absolute before:inset-y-1.5 before:left-0 before:w-[2px] before:rounded-full before:bg-accent"
+					: "text-ink hover:bg-hover",
+			)}
 			data-memory-scope={scope.key}
 		>
 			<span className="flex min-w-0 items-center gap-2">
@@ -173,17 +178,17 @@ function ScopeRow({ scope, selected }: { scope: MemoryScopeSummary; selected: bo
 			</span>
 			<span className="flex min-w-0 items-center gap-x-3 text-[12px] text-muted">
 				<span className="tnum">{scopeCountLabel(scope)}</span>
-				<span className="ml-auto">{scope.updatedAt ? <When at={scope.updatedAt} /> : "never updated"}</span>
+				<span className="ml-auto text-subtle">{scope.updatedAt ? <When at={scope.updatedAt} /> : "never updated"}</span>
 			</span>
 			{budget && (
 				<span
-					className="mt-1 flex items-center gap-2 text-[11px]"
+					className="mt-1.5 flex items-center gap-2 text-[11px]"
 					data-scope-budget=""
 					data-budget-state={budget.state}
 					title={`Pinned index: ${budget.summary}`}
 				>
-					<span className="h-[2px] flex-1 overflow-hidden bg-line" aria-hidden="true">
-						<span className={cx("block h-full", BUDGET_BAR[budget.state])} style={{ width: `${budget.percent}%` }} />
+					<span className="h-[3px] flex-1 overflow-hidden rounded-full bg-line" aria-hidden="true">
+						<span className={cx("block h-full rounded-full", BUDGET_BAR[budget.state])} style={{ width: `${budget.percent}%` }} />
 					</span>
 					<span className={cx("tnum shrink-0", BUDGET_TEXT[budget.state])}>{budget.rowLabel}</span>
 				</span>
@@ -407,7 +412,7 @@ function ScopeDreams({ scope }: { scope: MemoryScopeSummary }) {
 	const notes = undoing ? new Set(undoing.changes.map((change) => change.noteId)).size : 0;
 	return (
 		<section aria-labelledby="memory-dreams-title" className="mt-10" data-memory-dreams={scope.key}>
-			<div className="flex min-h-7 items-center border-b border-ink pb-1">
+			<div className="flex min-h-7 items-center border-b border-line-strong pb-1.5">
 				<h3 id="memory-dreams-title" className="text-[14.5px] font-semibold">
 					Dreams
 				</h3>
@@ -469,12 +474,12 @@ function ScopeNotes({ scope }: { scope: MemoryScopeSummary | undefined }) {
 	const displayArchivalCount = notes.data ? loadedArchivalCount : (scope.archivalCount ?? 0);
 	return (
 		<section aria-labelledby="memory-scope-title" data-memory-notes={scope.key}>
-			<div className="flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1 border-b border-ink pb-1">
+			<div className="flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line-strong pb-1.5">
 				<h2 id="memory-scope-title" className="text-[16px] font-semibold">
 					{scope.label}
 				</h2>
 				<Pill>{scope.kind}</Pill>
-				<span className="mono min-w-0 truncate text-[12px] text-muted">{scope.key}</span>
+				<span className="mono min-w-0 truncate text-[12px] text-subtle">{scope.key}</span>
 				{budget && (
 					<span
 						className="ml-auto flex shrink-0 items-center gap-2 text-[12px]"
@@ -482,8 +487,8 @@ function ScopeNotes({ scope }: { scope: MemoryScopeSummary | undefined }) {
 						data-budget-state={budget.state}
 						title={`Pinned index: ${budget.summary}`}
 					>
-						<span className="h-[2px] w-16 overflow-hidden bg-line" aria-hidden="true">
-							<span className={cx("block h-full", BUDGET_BAR[budget.state])} style={{ width: `${budget.percent}%` }} />
+						<span className="h-[3px] w-16 overflow-hidden rounded-full bg-line" aria-hidden="true">
+							<span className={cx("block h-full rounded-full", BUDGET_BAR[budget.state])} style={{ width: `${budget.percent}%` }} />
 						</span>
 						<span className={cx("tnum", BUDGET_TEXT[budget.state])}>{budget.summary}</span>
 					</span>
@@ -550,12 +555,14 @@ export function MemoryPage() {
 						Scopes appear here once an agent saves its first note.
 					</EmptyState>
 				) : (
-					<div className="mt-6 gap-10 lg:grid lg:grid-cols-[280px_minmax(0,1fr)]">
-						<nav aria-label="Memory scopes" className="max-lg:mb-8">
-							<div className="h-7 border-b border-ink px-1.5 pb-1 text-[12px] font-medium text-muted">Scopes</div>
-							{items.map((scope) => (
-								<ScopeRow key={scope.key} scope={scope} selected={scope.key === selectedKey} />
-							))}
+					<div className="mt-6 gap-8 lg:grid lg:grid-cols-[276px_minmax(0,1fr)]">
+						<nav aria-label="Memory scopes" className="self-start rounded-md border border-line bg-sidebar p-2 max-lg:mb-8">
+							<div className="border-b border-line px-2.5 pb-1.5 text-[11.5px] font-semibold tracking-[0.04em] text-muted uppercase">Scopes</div>
+							<div className="mt-1 space-y-0.5">
+								{items.map((scope) => (
+									<ScopeRow key={scope.key} scope={scope} selected={scope.key === selectedKey} />
+								))}
+							</div>
 						</nav>
 						<ScopeNotes key={selectedKey} scope={selected} />
 					</div>

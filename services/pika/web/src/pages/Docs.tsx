@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import docsData from "virtual:pi-docs";
-import { Icon } from "../components/icons";
+import { Icon, PikaLogo } from "../components/icons";
+import { inGuestView } from "../lib/guestView";
 import { useTheme } from "../lib/theme";
 import { DocCode, DocMarkdown } from "../docs/DocMarkdown";
 import { sourceHref } from "../docs/links";
@@ -254,7 +255,14 @@ export function DocsPage() {
 	return <div className="docs-app">
 		<a className="docs-skip" href="#docs-main">Skip to documentation</a>
 		<header className="docs-masthead">
-			<Link className="docs-wordmark" to="/docs">Pi <span>extensions</span></Link>
+			<div className="docs-brand">
+				<Link className="docs-home" to={inGuestView() ? "/public" : "/"} aria-label="Back to pika" title="Back to pika">
+					<PikaLogo size={18} />
+					<span className="docs-home-label">← pika</span>
+				</Link>
+				<span className="docs-brand-sep" aria-hidden="true" />
+				<Link className="docs-wordmark" to="/docs">Pi <span>extensions</span></Link>
+			</div>
 			<nav className="docs-tabs" aria-label="Documentation sections">
 				<Link to="/docs" aria-current={slug !== "pika" && slug !== "commands" && !slug.startsWith("guides") ? "page" : undefined}>Reference</Link>
 				<Link to="/docs/guides" aria-current={slug.startsWith("guides") ? "page" : undefined}>Guides</Link>

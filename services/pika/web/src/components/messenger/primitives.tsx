@@ -10,7 +10,7 @@ export function StateDot({ state }: { state: PeerState }) {
 			aria-hidden="true"
 			className={cx(
 				"inline-block h-2 w-2 shrink-0 rounded-full",
-				state === "busy" && "running-dot bg-current",
+				state === "busy" && "running-dot bg-green-glyph",
 				state === "idle" && "border border-current",
 				state === "offline" && "border border-dashed border-current opacity-55",
 			)}
@@ -18,7 +18,7 @@ export function StateDot({ state }: { state: PeerState }) {
 	);
 }
 
-/** Marks a room's representative; outlined in the text colour, or softened on inverted surfaces. */
+/** Marks a room's representative; outlined in a subtle badge, or softened on inverted surfaces. */
 export function RepBadge({ inverted = false }: { inverted?: boolean }) {
 	return (
 		<span
@@ -26,7 +26,7 @@ export function RepBadge({ inverted = false }: { inverted?: boolean }) {
 			data-imessage-representative=""
 			className={cx(
 				"inline-flex h-4 shrink-0 items-center rounded-sm border px-1 text-[11px] leading-none font-medium",
-				inverted ? "border-page/60 text-page" : "border-current",
+				inverted ? "border-page/60 text-page" : "border-line-strong bg-soft text-muted",
 			)}
 		>
 			rep

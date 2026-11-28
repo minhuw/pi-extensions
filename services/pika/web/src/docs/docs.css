@@ -235,17 +235,46 @@
 	font-family: "Aileron", "Docs Public Sans", sans-serif;
 }
 
-.docs-app .docs-wordmark {
+.docs-brand {
 	width: 220px;
 	height: 100%;
 	flex-shrink: 0;
 	display: flex;
 	align-items: center;
-	gap: 5px;
-	padding: 0 24px;
+	gap: 8px;
+	padding: 0 14px 0 18px;
 	border-right: 1px solid var(--docs-rule);
+	white-space: nowrap;
+}
+
+.docs-app .docs-home {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	color: var(--docs-muted);
+	font-size: 12px;
+	font-weight: 600;
+	letter-spacing: -0.01em;
+}
+
+.docs-app .docs-home:hover {
+	color: var(--docs-accent);
+	text-decoration: none;
+}
+
+.docs-brand-sep {
+	width: 1px;
+	height: 14px;
+	background: var(--docs-rule);
+	flex-shrink: 0;
+}
+
+.docs-app .docs-wordmark {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
 	color: var(--docs-ink);
-	font-size: 16px;
+	font-size: 15px;
 	font-weight: 700;
 	letter-spacing: -0.025em;
 	white-space: nowrap;
@@ -1260,13 +1289,15 @@
 		flex-wrap: wrap;
 		align-content: start;
 	}
-	.docs-app .docs-wordmark {
+	.docs-brand {
 		width: auto;
 		height: 50px;
 		padding: 0;
 		border-right: 0;
-		font-size: 17px;
 		margin-right: auto;
+	}
+	.docs-app .docs-wordmark {
+		font-size: 16px;
 	}
 	.docs-tabs {
 		order: 5;

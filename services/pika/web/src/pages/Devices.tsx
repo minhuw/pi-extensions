@@ -4,7 +4,7 @@ import { useNavigate, useSearchParams } from "react-router";
 import { ME_KEY, SIGNED_OUT, useMe } from "../components/AuthGate";
 import { Icon } from "../components/icons";
 import { useSigningOut } from "../components/Layout";
-import { BUTTON, Callout, ConfirmDialog, cx, Dialog, EmptyState, ErrorState, Page, PageTitle, Pill, SkeletonLines } from "../components/ui";
+import { BUTTON, Callout, ConfirmDialog, cx, Dialog, EmptyState, ErrorState, Page, PageTitle, Pill, SkeletonLines, Switch } from "../components/ui";
 import { ApiError, apiErrorCode, authModeOf, useApi } from "../lib/api";
 import {
 	DEVICE_NAME_RULE,
@@ -52,11 +52,11 @@ function Code({ children }: { children: ReactNode }) {
 	return <code className="code-chip">{children}</code>;
 }
 
-const TH = "h-7 px-2 pb-1 text-left align-bottom text-[12px] font-medium whitespace-nowrap text-muted";
-const TD = "px-2 py-1.5 align-middle";
+const TH = "h-7 px-2 pb-1.5 text-left align-bottom text-[12px] font-medium whitespace-nowrap text-subtle";
+const TD = "px-2 py-2 align-middle";
 
-const INPUT = "mt-1 h-8 w-full max-w-[320px] rounded-sm border border-line bg-page px-2.5 text-[14px] outline-none focus:border-ink";
-const SELECT = "mt-1 h-8 w-full max-w-[320px] rounded-sm border border-line bg-page px-2 text-[14px] outline-none focus:border-ink";
+const INPUT = "mt-1 h-8 w-full max-w-[320px] rounded-[5px] border border-line-strong bg-page px-2.5 text-[13.5px] outline-none focus:border-accent";
+const SELECT = "mt-1 h-8 w-full max-w-[320px] rounded-[5px] border border-line-strong bg-page px-2 text-[13.5px] outline-none focus:border-accent";
 
 function PairingCard({
 	pairing,
@@ -163,7 +163,10 @@ function PairingCard({
 			data-pairing={pairing.code}
 			data-pairing-match={match?.id}
 			data-highlighted={highlighted ? "" : undefined}
-			className={cx("rounded-sm border px-4 py-3", highlighted ? "border-ink bg-accent-soft shadow-[inset_0_0_0_1px_var(--color-ink)]" : "border-line")}
+			className={cx(
+				"rounded-md border bg-raised px-4 py-3.5",
+				highlighted ? "border-accent bg-accent-soft/40 ring-1 ring-inset ring-accent/35" : "border-line",
+			)}
 		>
 			<div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
 				<span className="font-mono text-[28px] leading-tight font-semibold tracking-[0.08em]" data-pairing-code="">
@@ -205,7 +208,7 @@ function PairingCard({
 								name={choiceName}
 								checked={continues === match.id}
 								onChange={() => choose(match.id)}
-								className="mt-1 accent-ink"
+								className="mt-1 accent-accent"
 							/>
 							<span className="min-w-0 break-words">
 								Continue {match.name}
@@ -215,7 +218,7 @@ function PairingCard({
 							</span>
 						</label>
 						<label className="mt-1 flex items-start gap-2 text-[14px]">
-							<input type="radio" name={choiceName} checked={continues === null} onChange={() => choose(null)} className="mt-1 accent-ink" />
+							<input type="radio" name={choiceName} checked={continues === null} onChange={() => choose(null)} className="mt-1 accent-accent" />
 							<span>Add as a new device</span>
 						</label>
 					</fieldset>
@@ -474,19 +477,16 @@ function ReadAccessSwitch({ device, saving, onChange }: { device: Device; saving
 	// While a change is saving, the switch shows the value asked for.
 	const checked = saving ?? device.readAccess === true;
 	return (
-		<label className="flex items-center gap-2 whitespace-nowrap" data-read-access={checked ? "on" : "off"}>
-			<input
-				type="checkbox"
-				role="switch"
+		<label className="inline-flex cursor-pointer items-center gap-2 whitespace-nowrap select-none" data-read-access={checked ? "on" : "off"}>
+			<Switch
 				checked={checked}
 				disabled={saving !== undefined}
 				aria-label={`Agents can read on ${device.name}`}
 				aria-busy={saving !== undefined}
 				aria-describedby={READ_ACCESS_DESCRIPTION_ID}
-				onChange={(event) => onChange(event.target.checked)}
-				className="size-3.5 accent-ink"
+				onCheckedChange={(next) => onChange(next)}
 			/>
-			<span className={checked ? undefined : "text-muted"}>Agents can read</span>
+			<span className={checked ? "text-ink" : "text-muted"}>Agents can read</span>
 		</label>
 	);
 }
@@ -600,7 +600,7 @@ function DeviceSection({ devices, onNotice }: { devices: UseQueryResult<{ items:
 					<div className="overflow-x-auto">
 						<table className="w-full border-collapse text-[13px]" data-device-list="">
 							<thead>
-								<tr className="border-b border-ink">
+								<tr className="border-b border-line-strong">
 									<th className={TH}>Name</th>
 									<th className={TH}>Added</th>
 									<th className={TH}>Last seen</th>
@@ -753,7 +753,7 @@ function BrowserSessionSection({ onNotice }: { onNotice: (notice: Notice) => voi
 				<div className="overflow-x-auto">
 					<table className="w-full border-collapse text-[13px]" data-browser-sessions="">
 						<thead>
-							<tr className="border-b border-ink">
+							<tr className="border-b border-line-strong">
 								<th className={TH}>Browser</th>
 								<th className={TH}>IP</th>
 								<th className={TH}>Signed in</th>

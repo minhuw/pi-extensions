@@ -435,9 +435,10 @@ describe("band search", () => {
 		expect(document.querySelector("[data-band-search]")).toBeNull();
 		const nav = screen.getByRole("navigation", { name: "Main" });
 		expect(within(nav).getByRole("link", { name: "Search" }).getAttribute("aria-current")).toBe("page");
-		// Settings sits with search at the band's right, after it.
+		// Search sits at the band's right end; secondary destinations live in More.
 		const links = within(nav).getAllByRole("link").map((link) => link.getAttribute("href"));
-		expect(links.slice(-2)).toEqual(["/search", "/settings"]);
+		expect(links.at(-1)).toBe("/search");
+		expect(within(nav).getByRole("button", { name: "More" })).toBeTruthy();
 	});
 
 	it("opens the search page itself for an empty query", async () => {

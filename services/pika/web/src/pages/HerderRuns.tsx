@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useMemo, type ReactNode } from "react";
 import { Link, useParams } from "react-router";
-import { PikaLogo } from "../components/icons";
+import { Icon, PikaLogo } from "../components/icons";
 import { Markdown } from "../components/Markdown";
 import { BUTTON, cx, EmptyState, ErrorState, Page, PageTitle, Pill, Properties, Skeleton, SkeletonLines, Toggle, type Property } from "../components/ui";
 import {
@@ -30,13 +30,13 @@ function runDuration(run: RunSummary): number | undefined {
 /** The runs list's columns: the name plate, the status, the steps, and the start. */
 const RUN_COLUMNS = "grid grid-cols-[minmax(0,1fr)_96px] gap-x-4 md:grid-cols-[minmax(0,1fr)_minmax(140px,auto)_64px_104px]";
 const WIDE = "max-md:hidden";
-const LINK = "text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink";
+const LINK = "text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent";
 
 function RunRow({ run }: { run: RunSummary }) {
 	return (
 		<Link
 			to={`/runs/${encodeURIComponent(run.runId)}`}
-			className={cx(RUN_COLUMNS, "items-start border-b border-line px-1.5 py-1.5 text-[13px] leading-5 hover:bg-hover")}
+			className={cx(RUN_COLUMNS, "items-start border-b border-line px-1.5 py-2 text-[13px] leading-5 transition-colors duration-100 hover:bg-hover")}
 			data-run-row={run.runId}
 		>
 			<span className="flex min-w-0 flex-col">
@@ -73,7 +73,7 @@ export function HerderRunsPage() {
 	return (
 		<Page className="pb-24">
 			<PageTitle>Herder runs</PageTitle>
-			<div className={cx(RUN_COLUMNS, "mt-6 h-7 items-end border-b border-ink px-1.5 pb-1 text-[12px] font-medium text-muted")} aria-hidden="true">
+			<div className={cx(RUN_COLUMNS, "mt-5 h-7 items-end border-b border-line-strong px-1.5 pb-1.5 text-[12px] font-medium text-subtle")} aria-hidden="true">
 				<span>Run</span>
 				<span className={WIDE}>Status</span>
 				<span className={cx("text-right", WIDE)}>Steps</span>
@@ -122,7 +122,8 @@ function H2({ children }: { children: ReactNode }) {
 function CheckPill({ check }: { check: CheckRun }) {
 	return (
 		<Pill tone={check.passed ? "green" : "red"} title={check.timedOut ? "timed out" : `exit ${check.exitCode ?? "?"}`}>
-			{check.passed ? "✓" : "✗"} {check.id}
+			<Icon name={check.passed ? "check" : "close"} size={11} className="shrink-0" />
+			<span>{check.id}</span>
 		</Pill>
 	);
 }
@@ -196,7 +197,7 @@ function LaunchBlock({ group }: { group: LaunchGroup }) {
 	].filter(Boolean);
 	return (
 		<div className="mt-5 first:mt-0" data-launch={group.launch ?? "none"}>
-			<div className="flex min-h-7 flex-wrap items-center gap-2 border-b border-ink pb-1 text-[13px]">
+			<div className="flex min-h-7 flex-wrap items-center gap-2 border-b border-line-strong pb-1.5 text-[13px]">
 				<span className="font-medium">{group.launch === null ? "Other steps" : `Launch ${group.launch}`}</span>
 				{group.status && <Pill tone={runStatusTone(group.status)}>{label(group.status)}</Pill>}
 				{counts.length > 0 && <span className="tnum text-muted">{counts.join(" · ")}</span>}
@@ -337,7 +338,7 @@ export function HerderRunPage() {
 									<span className="tnum text-[13px] text-muted">{formatDateTime(view.verification.at)}</span>
 								</div>
 								{view.verification.criteria.length > 0 && (
-									<div className="mt-3 border-t border-ink">
+									<div className="mt-3 border-t border-line-strong">
 										{view.verification.criteria.map((criterion) => (
 											<div key={criterion.id} className="flex gap-3 border-b border-line py-1.5 text-[13px] last:border-b-0" data-criterion={criterion.id}>
 												<span className="mono w-16 shrink-0 pt-px text-[12px]">{criterion.id}</span>

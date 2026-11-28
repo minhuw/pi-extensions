@@ -24,7 +24,7 @@ export function LedgerHelp() {
 		<div className="group relative" data-ledger-help="">
 			<button
 				type="button"
-				className="inline-flex size-6 items-center justify-center rounded-full border border-line text-[12px] leading-none font-medium text-muted transition-colors duration-150 hover:border-ink hover:text-ink focus-visible:border-ink focus-visible:text-ink"
+				className="inline-flex size-6 items-center justify-center rounded-sm border border-line bg-raised text-[12px] leading-none font-medium text-muted transition-colors duration-150 hover:border-line-strong hover:bg-hover hover:text-ink focus-visible:border-accent focus-visible:text-ink"
 				aria-label="Keyboard shortcuts and colors"
 				aria-describedby="ledger-help"
 			>
@@ -36,7 +36,7 @@ export function LedgerHelp() {
 				role="tooltip"
 				className="invisible absolute top-full right-0 z-30 pt-1.5 opacity-0 transition-opacity duration-150 group-focus-within:visible group-focus-within:opacity-100 group-hover:visible group-hover:opacity-100"
 			>
-				<div className="w-[330px] rounded-sm border border-ink bg-page px-3.5 py-3 text-[13px] shadow-[0_8px_24px_rgba(0,0,0,0.14)]">
+				<div className="w-[330px] rounded-md border border-line-strong bg-raised px-3.5 py-3 text-[12.5px] text-ink shadow-float">
 					<dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1">
 						{KEYS.map(([key, what]) => (
 							<div key={key} className="contents">

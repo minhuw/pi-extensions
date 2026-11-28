@@ -58,9 +58,9 @@ function StateIndicator({ state, since }: { state: RelaySessionState; since: str
 		>
 			<span
 				aria-hidden="true"
-				className={cx("h-2 w-2 shrink-0 rounded-full", busy ? "animate-pulse bg-ink motion-reduce:animate-none" : "border border-ink/45")}
+				className={cx("h-2 w-2 shrink-0 rounded-full", busy ? "running-dot bg-green-glyph" : "border border-line-strong")}
 			/>
-			<span className={busy ? "font-medium text-ink" : "text-muted"}>{busy ? "Busy" : "Idle"}</span>
+			<span className={busy ? "font-medium text-green" : "text-muted"}>{busy ? "Busy" : "Idle"}</span>
 		</span>
 	);
 }
@@ -144,13 +144,13 @@ function DeviceGroup({ device, name, sessions, children }: { device: string; nam
 	const hosts = [...new Set(sessions.map((session) => session.host).filter((host) => host && host !== name && host !== device))];
 	return (
 		<section aria-label={`Sessions on ${name}`} data-relay-device={device} data-device-name={name} className="mt-5 first:mt-2">
-			<h3 className="flex min-h-7 min-w-0 items-center gap-2 border-b border-ink px-1.5 pb-1 text-[13px] font-semibold">
+			<h3 className="flex min-h-7 min-w-0 items-center gap-2 border-b border-line-strong px-1.5 pb-1 text-[13px] font-semibold">
 				<Icon name="device" className="shrink-0 text-muted" />
 				<span className="break-words" title={device}>
 					{name}
 				</span>
 				{hosts.length > 0 && <span className="min-w-0 truncate font-normal text-muted">{hosts.join(", ")}</span>}
-				<span className="tnum ml-auto shrink-0 text-[12px] font-normal text-muted">{plural(sessions.length, "session")}</span>
+				<span className="tnum ml-auto shrink-0 text-[12px] font-normal text-subtle">{plural(sessions.length, "session")}</span>
 			</h3>
 			<ul className="border-b border-line">{children}</ul>
 		</section>
@@ -228,7 +228,7 @@ function EventItem({
 				{roomName ? (
 					<Link
 						to={`/chatrooms/${encodeURIComponent(roomName)}`}
-						className="mono max-w-full min-w-0 truncate font-medium underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
+						className="mono max-w-full min-w-0 truncate font-medium text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent"
 						data-target=""
 						title={`#${roomName}`}
 					>
@@ -378,7 +378,7 @@ export function ActiveSessionsPage() {
 						No messages yet. Messages between sessions, and the ones you send from here, show up here; pika keeps the last 500.
 					</p>
 				) : (
-					<ul className="border-t border-ink border-b border-b-line" data-relay-events="">
+					<ul className="border-t border-line-strong border-b border-b-line" data-relay-events="">
 						{eventItems.map((event) => (
 							<EventItem
 								key={event.id}

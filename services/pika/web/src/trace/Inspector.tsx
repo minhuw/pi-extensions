@@ -73,9 +73,12 @@ function accentOf(target: InspectorTarget): Family | "error" {
 	return target.kind === "child" ? "agent" : "user";
 }
 
-/** A tint that a capsule's hover reads from its `--tint`; Tailwind cannot name a colour that changes per row. */
+/** A subtle family-tinted border and hover fill for Inspector chips and call links. */
 function tinted(family: Family | "error"): CSSProperties {
-	return { borderColor: familyColor(family), "--tint": familyTint(family, 14) } as CSSProperties;
+	return {
+		borderColor: `color-mix(in srgb, ${familyColor(family)} 36%, var(--color-line))`,
+		"--tint": familyTint(family, 10),
+	} as CSSProperties;
 }
 
 function Section({ title, children, right }: { title: string; children: ReactNode; right?: ReactNode }) {
@@ -102,15 +105,15 @@ function UsageTable({ record }: { record: Extract<TraceRecord, { kind: "llm" }> 
 	const total = record.input + record.cacheRead + record.cacheWrite + record.output;
 	return (
 		<div data-usage="">
-			<div className="flex h-2.5 gap-[2px] overflow-hidden rounded-full bg-hover" aria-hidden="true">
+			<div className="flex h-2 gap-[2px] overflow-hidden rounded-sm bg-soft" aria-hidden="true">
 				{USAGE.map(({ label, key, shade }) =>
 					record[key] > 0 ? <span key={label} style={{ flexGrow: record[key], flexBasis: 0, background: familyTint("llm", shade) }} /> : null,
 				)}
 			</div>
-			<ul className="mt-2.5 flex flex-wrap gap-1.5" aria-label="Tokens and cost">
+			<ul className="mt-2 flex flex-wrap gap-1.5" aria-label="Tokens and cost">
 				{USAGE.map(({ label, key, shade }) => (
 					<li key={label}>
-						<Tag lead={<span className="size-2.5 rounded-full" style={{ background: familyTint("llm", shade) }} />} data-usage-part={key}>
+						<Tag lead={<span className="size-2 rounded-[2px]" style={{ background: familyTint("llm", shade) }} />} data-usage-part={key}>
 							{label}
 							<span className="font-semibold text-ink">{record[key].toLocaleString("en-US")}</span>
 							<span className="text-muted">{total ? `${Math.round((record[key] / total) * 100)}%` : ""}</span>
@@ -155,23 +158,19 @@ function LlmRendered({ record, entry, onSelectCall }: { record: Extract<TraceRec
 			)}
 			{calls.length > 0 && (
 				<Section title={plural(calls.length, "tool call")}>
-					{/* The calls branch off the model call: stations on a line in its colour, through their bullets. */}
-					<ul className="relative space-y-1.5" data-inspector-calls="">
-						{calls.length > 1 && (
-							<span aria-hidden="true" className="absolute top-3.5 bottom-3.5 left-[12.5px] w-[2px]" style={{ background: familyColor("llm") }} />
-						)}
+					<ul className="relative space-y-1" data-inspector-calls="">
 						{calls.map((call) =>
 							call.type === "toolCall" ? (
 								<li key={call.id} className="relative">
 									<button
 										type="button"
 										onClick={() => onSelectCall?.(call.id)}
-										className="group flex h-7 w-full min-w-0 items-center gap-2 rounded-full border-[1.5px] bg-page pr-3 pl-[3px] text-left text-[12.5px] hover:bg-(--tint)"
+										className="group flex h-7 w-full min-w-0 items-center gap-2 rounded-sm border bg-raised px-2 text-left text-[12.5px] transition-colors duration-150 hover:bg-(--tint)"
 										style={tinted(toolFamily(call.name))}
 										title="Inspect this call"
 									>
-										<KindBullet family={toolFamily(call.name)} glyph={toolGlyph(call.name)} size={18} />
-										<span className="shrink-0 font-medium">{call.name}</span>
+										<KindBullet family={toolFamily(call.name)} glyph={toolGlyph(call.name)} size={15} />
+										<span className="shrink-0 font-medium text-ink">{call.name}</span>
 										<span className="mono min-w-0 truncate text-[12px] text-muted">{findToolRenderer(call.name).summary?.(call) ?? firstStringArg(call.arguments) ?? ""}</span>
 										<Icon name="external" size={12} className="ml-auto shrink-0 text-muted group-hover:text-ink" />
 									</button>
@@ -233,11 +232,11 @@ function ChildList({ items }: { items: TraceChild[] }) {
 				<li key={child.sessionId}>
 					<Link
 						to={`/s/${encodeURIComponent(child.sessionId)}`}
-						className="group flex h-8 min-w-0 items-center gap-2 rounded-full border-[1.5px] bg-page pr-3 pl-1 text-[13px] hover:bg-(--tint)"
+						className="group flex h-8 min-w-0 items-center gap-2 rounded-sm border bg-raised px-2.5 text-[13px] transition-colors duration-150 hover:bg-(--tint)"
 						style={tinted("agent")}
 					>
-						<KindBullet family="agent" size={20} />
-						<span className="shrink-0 font-medium">{child.agentType ?? "subagent"}</span>
+						<KindBullet family="agent" size={16} />
+						<span className="shrink-0 font-medium text-ink">{child.agentType ?? "subagent"}</span>
 						{child.kind === "herder-step" && <span className="shrink-0 text-[12px] text-muted">Herder step</span>}
 						<span className="min-w-0 truncate text-muted">{child.description ?? child.title}</span>
 						<span className="tnum ml-auto shrink-0 text-[12px] text-muted">{formatSpan(spanBetween(child.startedAt, child.lastAt))}</span>
@@ -310,8 +309,28 @@ function useExitLabel(target: InspectorTarget): string | undefined {
 	return code !== undefined ? `exit ${code}` : "failed";
 }
 
-function Header({ target, live, stat, onClose }: { target: InspectorTarget; live: boolean; stat?: ReturnType<typeof diffStatOf>; onClose?: () => void }) {
-	const exitLabel = useExitLabel(target);
+interface HeaderParts {
+	bar: ReactNode;
+	meta: ReactNode;
+}
+
+function buildHeaderParts({
+	target,
+	live,
+	stat,
+	hideTextSummary,
+	exitLabel,
+	accent,
+	onClose,
+}: {
+	target: InspectorTarget;
+	live: boolean;
+	stat?: ReturnType<typeof diffStatOf>;
+	hideTextSummary: boolean;
+	exitLabel?: string;
+	accent?: Family | "error";
+	onClose?: () => void;
+}): HeaderParts {
 	let bullet: ReactNode;
 	let name: ReactNode;
 	let summary: ReactNode = null;
@@ -321,45 +340,44 @@ function Header({ target, live, stat, onClose }: { target: InspectorTarget; live
 		const { record } = target;
 		const family = recordFamily(record);
 		const error = recordIsError(record);
-		bullet = <KindBullet family={family} glyph={recordGlyph(record)} model={record.kind === "llm" ? record.model : undefined} error={error} size={20} />;
+		// Landmark icon badge in the family's own colour (no corporate logo swap).
+		bullet = <KindBullet family={family} glyph={recordGlyph(record)} error={error} size={18} />;
 		const text = recordSummary(record);
 		if (record.kind === "tool" && text) {
-			// A tool's title is what it worked on: the path, command, pattern, or URL.
 			name = /^(read|write|edit|ls)$/i.test(toolName(record)) ? (
 				<PathChip path={text} className="text-[13px]" />
 			) : (
-				<span className={cx("truncate font-medium", family === "agent" ? "text-[14px]" : "mono text-[13px]")} title={text}>
+				<span className={cx("truncate font-medium", family === "agent" ? "text-[13.5px]" : "mono text-[12.5px]")} title={text}>
 					{text}
 				</span>
 			);
 		} else {
-			// A model call is titled by its model, in its maker's colour.
 			name = record.kind === "llm" && record.model ? <span className={cx("truncate", modelTextClass(record.model))}>{record.model}</span> : recordName(record);
-			summary = text ? (
-				<div className={cx("line-clamp-3 text-[13px] [overflow-wrap:anywhere]", record.kind === "llm" && record.error ? "text-red" : "text-ink/80")}>{text}</div>
-			) : null;
+			summary =
+				text && !hideTextSummary ? (
+					<div className={cx("line-clamp-3 text-[13px] [overflow-wrap:anywhere]", record.kind === "llm" && record.error ? "text-red" : "text-ink/80")}>{text}</div>
+				) : null;
 		}
 		const { start } = recordSpan(record);
 		const running = live && record.kind === "tool" && record.resultSeq === undefined && record.end === undefined;
 		const hit = cacheHit(record);
 		const duration = recordDuration(record);
 		status = running ? (
-			<span className="inline-flex shrink-0 items-center gap-1.5 text-[13px] text-muted">
+			<span className="inline-flex shrink-0 items-center gap-1.5 text-[12.5px] text-muted">
 				<RunningDot /> running
 			</span>
 		) : (
 			duration !== undefined && (
-				<span className="tnum shrink-0 text-[13px] font-medium text-muted" title="Duration">
+				<span className="tnum shrink-0 text-[12.5px] font-medium text-muted" title="Duration">
 					{formatSpan(duration)}
 				</span>
 			)
 		);
 		tags = (
 			<Tags>
-				{/* The kind, in its line colour; a tool's name beside it. */}
 				<Tag tone={family} data-kind-tag={family}>
 					{FAMILY_LABELS[family]}
-					{record.kind === "tool" && <span className="mono min-w-0 truncate text-[11.5px] font-normal">{recordName(record)}</span>}
+					{record.kind === "tool" && <span className="mono min-w-0 truncate text-[11px] font-normal">{recordName(record)}</span>}
 				</Tag>
 				{error && <Tag tone="error">{exitLabel ?? "error"}</Tag>}
 				<Tag lead={<Icon name="clock" size={12} />} title={formatInstant(start)}>
@@ -392,7 +410,7 @@ function Header({ target, live, stat, onClose }: { target: InspectorTarget; live
 				{record.kind === "compaction" && record.tokensBefore !== undefined && (
 					<Tag lead={<Icon name="compress" size={12} />}>{formatCount(record.tokensBefore)} tokens before</Tag>
 				)}
-				<span className="mono px-1 text-[11px] text-muted" title="Entry">
+				<span className="mono px-1 text-[11px] text-subtle" title="Entry">
 					#{record.seq}
 				</span>
 			</Tags>
@@ -400,7 +418,7 @@ function Header({ target, live, stat, onClose }: { target: InspectorTarget; live
 	} else if (target.kind === "child") {
 		const { child } = target;
 		const ticket = traceTicket(child);
-		bullet = <KindBullet family="agent" size={20} />;
+		bullet = <KindBullet family="agent" size={18} />;
 		name = ticket ? (
 			<>
 				<TicketBadge ticket={ticket} className="mr-1.5" />
@@ -411,7 +429,7 @@ function Header({ target, live, stat, onClose }: { target: InspectorTarget; live
 		);
 		summary = <div className="text-[13px] text-ink/80">{ticket?.title ?? child.description ?? child.title}</div>;
 		status = (
-			<span className="tnum shrink-0 text-[13px] font-medium text-muted" title="Duration">
+			<span className="tnum shrink-0 text-[12.5px] font-medium text-muted" title="Duration">
 				{formatSpan(spanBetween(child.startedAt, child.lastAt))}
 			</span>
 		);
@@ -438,11 +456,11 @@ function Header({ target, live, stat, onClose }: { target: InspectorTarget; live
 		const { turn } = target;
 		const start = turnStart(turn);
 		const reports = turnReports(turn);
-		bullet = <KindBullet family="user" glyph={start.glyph} size={20} />;
+		bullet = <KindBullet family="user" glyph={start.glyph} size={18} />;
 		name = start.label;
 		if (reports.length) summary = <ReportList reports={reports} />;
 		status = (
-			<span className="tnum shrink-0 text-[13px] font-medium text-muted" title="Duration">
+			<span className="tnum shrink-0 text-[12.5px] font-medium text-muted" title="Duration">
 				{formatSpan(turn.durationMs)}
 			</span>
 		);
@@ -464,31 +482,51 @@ function Header({ target, live, stat, onClose }: { target: InspectorTarget; live
 			</Tags>
 		);
 	}
-	return (
-		<div className="relative shrink-0 px-5 pt-3.5 pb-1">
-			<div className="flex min-w-0 items-center gap-2">
-				{bullet}
-				<h2 className="flex min-w-0 items-center truncate text-[15px] font-semibold">{name}</h2>
-				{status}
-				{onClose && (
-					<button
-						type="button"
-						onClick={onClose}
-						className="ml-auto inline-flex h-7 shrink-0 items-center rounded-sm px-2 text-[13px] font-medium text-muted hover:bg-hover hover:text-ink min-[1200px]:hidden"
-						aria-label="Close the inspector"
-					>
-						Close
-					</button>
-				)}
-			</div>
-			{summary && <div className="mt-1.5 min-w-0">{summary}</div>}
-			<div className="mt-2.5">{tags}</div>
+	const bar = (
+		<div
+			className="relative flex min-h-10 shrink-0 items-center gap-2 border-b border-line bg-page px-4 py-1"
+			data-inspector-accent={accent}
+		>
+			{accent && <span aria-hidden="true" className="absolute inset-y-0 left-0 w-[3px]" style={{ background: familyColor(accent) }} />}
+			{bullet}
+			<h2 className="flex min-w-0 flex-1 items-center truncate text-[14px] font-semibold text-ink">{name}</h2>
+			{status}
+			{onClose && (
+				<button
+					type="button"
+					onClick={onClose}
+					className="ml-1 inline-flex h-7 shrink-0 items-center rounded-sm px-2 text-[12.5px] font-medium text-muted hover:bg-hover hover:text-ink min-[1200px]:hidden"
+					aria-label="Close the inspector"
+				>
+					Close
+				</button>
+			)}
 		</div>
 	);
+	const meta =
+		summary || tags ? (
+			<div className="space-y-1.5">
+				{summary && <div className="min-w-0">{summary}</div>}
+				{tags}
+			</div>
+		) : null;
+	return { bar, meta };
 }
 
-/** Shown only in the narrow slide-over, and only for a moment; on wide screens the pane is hidden while empty. */
-function EmptyInspector({ trace }: { trace?: SessionTrace }) {
+/** Shown in the narrow slide-over or when an active filter matches zero records. */
+function EmptyInspector({ trace, filterEmpty = false }: { trace?: SessionTrace; filterEmpty?: boolean }) {
+	if (filterEmpty) {
+		return (
+			<div className="flex h-full flex-col">
+				<div className="flex min-h-10 shrink-0 items-center border-b border-line bg-page px-4 text-[13px] font-medium text-muted">
+					Inspector
+				</div>
+				<p className="px-5 py-10 text-center text-[13px] text-muted" data-inspector-empty="filtered">
+					No records match the current filter.
+				</p>
+			</div>
+		);
+	}
 	return (
 		<p className="px-5 py-6 text-[13px] text-muted" data-inspector-empty="">
 			{trace && trace.records.length === 0 ? "This session has no model calls yet." : "Select a record to inspect it."}
@@ -504,11 +542,12 @@ export interface InspectorProps {
 	/** During replay the inspector previews the record without loading its entries. */
 	preview: boolean;
 	live: boolean;
+	filterEmpty?: boolean;
 	onClose?: () => void;
 	onSelectCall?: (callId: string) => void;
 }
 
-export const Inspector = forwardRef<HTMLDivElement, InspectorProps>(function Inspector({ target, trace, tab, onTab, preview, live, onClose, onSelectCall }, ref) {
+export const Inspector = forwardRef<HTMLDivElement, InspectorProps>(function Inspector({ target, trace, tab, onTab, preview, live, filterEmpty = false, onClose, onSelectCall }, ref) {
 	const [pane, setPane] = useState<HTMLDivElement | null>(null);
 	const api = useApi();
 	const tabs = tabsFor(target).filter((tab) => !api.publicView || tab !== "context");
@@ -523,9 +562,14 @@ export const Inspector = forwardRef<HTMLDivElement, InspectorProps>(function Ins
 	const result = resultEntry.data?.raw.message as ToolResultMessage | undefined;
 	const stat = call ? diffStatOf(call) : undefined;
 	const accent = target ? accentOf(target) : undefined;
+	const exitLabel = useExitLabel(target ?? { kind: "turn", turn: { index: 0, startSeq: 0, endSeq: 0, durationMs: 0, userText: "", modelCalls: 0, toolCalls: 0, toolErrors: 0, cost: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }, records: [] });
+	const hideTextSummary = Boolean(target?.kind === "record" && current === "rendered" && !preview);
+	const headerParts = target
+		? buildHeaderParts({ target, live, stat, hideTextSummary, exitLabel: target.kind === "record" ? exitLabel : undefined, accent, onClose })
+		: undefined;
 
 	let body: ReactNode;
-	if (!target) body = <EmptyInspector trace={trace} />;
+	if (!target) body = <EmptyInspector trace={trace} filterEmpty={filterEmpty} />;
 	else if (target.kind === "child") {
 		body = (
 			<div className="space-y-4 px-5 py-4">
@@ -608,15 +652,14 @@ export const Inspector = forwardRef<HTMLDivElement, InspectorProps>(function Ins
 		body = <div className="px-5 py-4">{content}</div>;
 	}
 
+	const hasSubMeta = Boolean(headerParts?.meta || record?.kind === "llm");
+
 	return (
 		<div ref={ref} tabIndex={-1} className="flex h-full min-h-0 flex-col outline-none" data-inspector="" data-tab={target?.kind === "record" ? current : undefined}>
-			{/* The inspected record's line colour across the top, as a route sign carries its line's. */}
-			{accent && <div aria-hidden="true" className="h-[3px] shrink-0" style={{ background: familyColor(accent) }} data-inspector-accent={accent} />}
-			{target && <Header target={target} live={live} stat={stat} onClose={onClose} />}
-			{record?.kind === "llm" && <Ladder record={record} />}
-			{target && (tabs.length === 0 || preview) && <div aria-hidden="true" className="mt-2 shrink-0 border-b border-line" />}
+			{/* Shared 40px top header bar + 28px tab bar aligned with Ledger's FilterBar and ColumnHeader. */}
+			{headerParts?.bar}
 			{tabs.length > 0 && !preview && (
-				<div role="tablist" aria-label="Record details" className="mt-2 flex shrink-0 items-center gap-5 border-b border-line px-5">
+				<div role="tablist" aria-label="Record details" className="flex h-7 shrink-0 items-center gap-4 border-b border-line bg-sidebar/60 px-4">
 					{tabs.map((name) => (
 						<button
 							key={name}
@@ -625,17 +668,23 @@ export const Inspector = forwardRef<HTMLDivElement, InspectorProps>(function Ins
 							aria-selected={name === current}
 							onClick={() => onTab(name)}
 							className={cx(
-								"relative h-9 text-[13px] font-medium transition-colors duration-150",
+								"relative h-full text-[12px] font-medium transition-colors duration-150",
 								name === current ? "text-ink" : "text-muted hover:text-ink",
 							)}
 							data-tab-button={name}
 						>
 							{TAB_LABELS[name]}
 							{name === current && (
-								<span aria-hidden="true" className="absolute inset-x-0 bottom-[-1px] h-[3px] rounded-t-[1px]" style={{ background: accent ? familyColor(accent) : undefined }} />
+								<span aria-hidden="true" className="absolute inset-x-0 bottom-[-1px] h-[2px] rounded-t-[1px]" style={{ background: accent ? familyColor(accent) : "var(--color-accent)" }} />
 							)}
 						</button>
 					))}
+				</div>
+			)}
+			{target && hasSubMeta && (
+				<div className="shrink-0 space-y-1.5 border-b border-line/75 bg-page px-4 py-2">
+					{headerParts?.meta}
+					{record?.kind === "llm" && <Ladder record={record} />}
 				</div>
 			)}
 			<div ref={setPane} role={tabs.length ? "tabpanel" : undefined} className="min-h-0 flex-1 overflow-y-auto overscroll-contain" data-scroll-pane="">

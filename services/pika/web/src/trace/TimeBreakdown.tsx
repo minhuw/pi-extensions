@@ -98,16 +98,16 @@ export const TimeBreakdown = memo(function TimeBreakdown({
 	const pending = split ? descendants.wanted - descendants.traces.size - descendants.failed : 0;
 
 	return (
-		<div className="mt-2.5 border-t border-line pt-2" data-breakdown="" data-mode={split ? "split" : "one"} data-range={range ? "" : undefined}>
-			{/* One line where it fits; on phones the controls wrap under the title and the bar takes a line of its own. */}
+		<div className="mt-1.5 border-t border-line/75 pt-1.5" data-breakdown="" data-mode={split ? "split" : "one"} data-range={range ? "" : undefined}>
+			{/* One compact bar by default; expanding shows the per-kind bullet row and per-model/tool breakdown. */}
 			<div className="flex min-h-7 min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 whitespace-nowrap">
-				<h3 className="text-[13px] font-semibold">Time by kind</h3>
+				<h3 className="text-[12.5px] font-medium text-muted">Time by kind</h3>
 				{range && (
 					// The range it counts, as the ledger's toolbar shows it; clearing it here clears it everywhere.
 					<button
 						type="button"
 						onClick={onClearRange}
-						className="-mx-1 inline-flex h-7 shrink-0 items-center gap-1 rounded-sm border border-ink px-1.5 text-[12px] text-ink hover:bg-hover"
+						className="-mx-1 inline-flex h-6 shrink-0 items-center gap-1 rounded-sm border border-line-strong bg-raised px-1.5 text-[12px] text-ink hover:bg-hover"
 						title="Only the selected time range counts. Clear it (Esc)"
 						data-breakdown-range=""
 					>
@@ -132,11 +132,11 @@ export const TimeBreakdown = memo(function TimeBreakdown({
 					<BreakdownBar breakdown={breakdown} />
 				)}
 				{split && <SplitStatus pending={pending} wanted={descendants.wanted} failed={descendants.failed} capped={descendants.capped} />}
-				<div className="ml-auto flex shrink-0 items-center gap-3">
+				<div className="ml-auto flex shrink-0 items-center gap-2.5">
 					{hasSubagents && (
 						<div className="flex items-center gap-1.5 text-[12px] text-muted">
 							<span aria-hidden="true">Subagents</span>
-							<div className="flex h-7 items-center gap-px rounded-sm border border-line p-0.5" role="group" aria-label="Subagents">
+							<div className="flex h-6 items-center gap-0.5 rounded-[5px] border border-line bg-soft p-0.5" role="group" aria-label="Subagents">
 								{MODES.map((option) => (
 									<button
 										key={option.mode}
@@ -145,8 +145,8 @@ export const TimeBreakdown = memo(function TimeBreakdown({
 										aria-pressed={mode === option.mode}
 										title={option.title}
 										className={cx(
-											"h-full rounded-sm px-2 text-[12px] font-medium transition-colors duration-150",
-											mode === option.mode ? "bg-ink text-page" : "text-muted hover:bg-hover hover:text-ink",
+											"h-full rounded-[4px] px-2 text-[11.5px] font-medium transition-colors duration-150",
+											mode === option.mode ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
 										)}
 										data-breakdown-mode={option.mode}
 									>
@@ -161,41 +161,54 @@ export const TimeBreakdown = memo(function TimeBreakdown({
 						onClick={toggle}
 						aria-expanded={open}
 						aria-controls={detailsId}
-						className="inline-flex h-7 items-center gap-1 rounded-sm px-1.5 text-[12px] text-muted hover:bg-hover hover:text-ink"
+						className="inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-[12px] text-muted hover:bg-hover hover:text-ink"
 						data-breakdown-details-toggle=""
 					>
-						<span aria-hidden="true" className="w-2.5 text-[10px]">
-							{open ? "▾" : "▸"}
-						</span>
+						<svg
+							width="11"
+							height="11"
+							viewBox="0 0 16 16"
+							fill="none"
+							stroke="currentColor"
+							strokeWidth={1.4}
+							strokeLinecap="round"
+							strokeLinejoin="round"
+							aria-hidden="true"
+							className={cx("shrink-0 transition-transform duration-150", open && "rotate-90")}
+						>
+							<path d="M6 4.25 9.75 8 6 11.75" />
+						</svg>
 						By model and tool
 					</button>
 				</div>
 			</div>
-			{!empty && (
-				<ul className="mt-1 flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-[12px]" aria-label="Time by kind" data-breakdown-kinds="">
-					{breakdown.families.map((family) => (
-						<li key={family.family} className="flex shrink-0 items-center gap-1.5" data-breakdown-family={family.family} title={`${plural(family.count, "call")}`}>
-							<KindBullet family={family.family} size={13} />
-							<span>{FAMILY_LABELS[family.family]}</span>
-							<span className="tnum font-medium" data-breakdown-time="">
-								{formatSpan(family.ms)}
-							</span>
-							<span className="tnum text-muted">{percent(share(family.ms, breakdown.ms))}</span>
-						</li>
-					))}
-					{breakdown.between > 0 && (
-						<li className="flex shrink-0 items-center gap-1.5" title={betweenTitle(breakdown)} data-breakdown-family="between">
-							<span aria-hidden="true" className="size-[13px] shrink-0 rounded-full" style={BETWEEN_STYLE} />
-							<span>Between calls</span>
-							<span className="tnum font-medium" data-breakdown-time="">
-								{formatSpan(breakdown.between)}
-							</span>
-							<span className="tnum text-muted">{percent(share(breakdown.between, breakdown.ms))}</span>
-						</li>
-					)}
-				</ul>
+			{open && !empty && (
+				<div id={detailsId} className="mt-2 space-y-2">
+					<ul className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-[12px]" aria-label="Time by kind" data-breakdown-kinds="">
+						{breakdown.families.map((family) => (
+							<li key={family.family} className="flex shrink-0 items-center gap-1.5" data-breakdown-family={family.family} title={`${plural(family.count, "call")}`}>
+								<KindBullet family={family.family} size={13} />
+								<span>{FAMILY_LABELS[family.family]}</span>
+								<span className="tnum font-medium" data-breakdown-time="">
+									{formatSpan(family.ms)}
+								</span>
+								<span className="tnum text-muted">{percent(share(family.ms, breakdown.ms))}</span>
+							</li>
+						))}
+						{breakdown.between > 0 && (
+							<li className="flex shrink-0 items-center gap-1.5" title={betweenTitle(breakdown)} data-breakdown-family="between">
+								<span aria-hidden="true" className="size-[13px] shrink-0 rounded-full" style={BETWEEN_STYLE} />
+								<span>Between calls</span>
+								<span className="tnum font-medium" data-breakdown-time="">
+									{formatSpan(breakdown.between)}
+								</span>
+								<span className="tnum text-muted">{percent(share(breakdown.between, breakdown.ms))}</span>
+							</li>
+						)}
+					</ul>
+					<BreakdownDetails breakdown={breakdown} />
+				</div>
 			)}
-			{open && !empty && <BreakdownDetails id={detailsId} breakdown={breakdown} />}
 		</div>
 	);
 });
@@ -203,7 +216,7 @@ export const TimeBreakdown = memo(function TimeBreakdown({
 /** The kinds' shares as one bar, in their line colours. */
 function BreakdownBar({ breakdown }: { breakdown: Breakdown }) {
 	return (
-		<span className="flex h-[10px] min-w-[96px] flex-1 gap-[2px] max-md:order-last max-md:basis-full" aria-hidden="true" data-breakdown-bar="">
+		<span className="flex h-[7px] min-w-[96px] flex-1 gap-[2px] max-md:order-last max-md:basis-full" aria-hidden="true" data-breakdown-bar="">
 			{breakdown.families.map((family) =>
 				family.ms > 0 ? (
 					<span
@@ -255,11 +268,10 @@ function SplitStatus({ pending, wanted, failed, capped }: { pending: number; wan
 }
 
 /** Each kind's models, tools, or agent types, longest first. */
-function BreakdownDetails({ id, breakdown }: { id: string; breakdown: Breakdown }) {
+function BreakdownDetails({ breakdown }: { breakdown: Breakdown }) {
 	return (
 		<div
-			id={id}
-			className="mt-2 grid max-h-[280px] grid-cols-[repeat(auto-fill,minmax(232px,1fr))] gap-x-8 gap-y-3 overflow-y-auto pb-1"
+			className="grid max-h-[280px] grid-cols-[repeat(auto-fill,minmax(232px,1fr))] gap-x-8 gap-y-3 overflow-y-auto pb-1"
 			data-breakdown-details=""
 		>
 			{breakdown.families.map((family) => (
@@ -274,7 +286,7 @@ function FamilyDetails({ family, total }: { family: BreakdownFamily; total: numb
 	const rest = family.items.slice(ITEMS_SHOWN);
 	return (
 		<section aria-label={FAMILY_LABELS[family.family]} data-breakdown-group={family.family}>
-			<div className="flex h-6 items-center gap-1.5 border-b border-ink text-[12px] font-semibold">
+			<div className="flex h-6 items-center gap-1.5 border-b border-line-strong text-[12px] font-semibold">
 				<KindBullet family={family.family} size={13} />
 				<span className="min-w-0 truncate">{FAMILY_LABELS[family.family]}</span>
 				<span className="tnum ml-auto">{formatSpan(family.ms)}</span>

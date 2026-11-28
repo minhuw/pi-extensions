@@ -134,9 +134,9 @@ describe("keyboard scope", () => {
 		const replay = document.querySelector<HTMLElement>("[data-replay]")!;
 		const speed = within(replay).getByRole("button", { name: "60×" });
 		const view = screen.getByRole("radio", { name: "Trajectory" });
-		const exportLink = screen.getByRole("link", { name: /Export JSONL/ });
+		const projectLink = within(document.querySelector<HTMLElement>("[data-session-header]")!).getByRole("link", { name: "pika" });
 		// `fireEvent` answers false when a handler prevented the default.
-		for (const target of [speed, view, exportLink]) {
+		for (const target of [speed, view, projectLink]) {
 			for (const name of ["ArrowDown", "ArrowUp", "j", "k", "Enter", "[", "]", "ArrowRight"]) {
 				expect(fireEvent.keyDown(target, { key: name }), `${name} on ${target.textContent}`).toBe(true);
 			}

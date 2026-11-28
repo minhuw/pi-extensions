@@ -44,7 +44,7 @@ export function Snippet({ text }: { text: string }) {
 		<span className="[overflow-wrap:anywhere] whitespace-pre-wrap" data-snippet="">
 			{parts.map((part, index) =>
 				part.mark ? (
-					<mark key={index} className="rounded-sm bg-ink px-0.5 text-page">
+					<mark key={index} className="rounded-[2px] bg-yellow-soft px-0.5 font-medium text-ink">
 						{part.text}
 					</mark>
 				) : (
@@ -242,7 +242,7 @@ export function SearchPage() {
 	return (
 		<Page className="pb-24">
 			<PageTitle>Search</PageTitle>
-			<label className="mt-6 flex h-10 items-center gap-2 rounded-sm border border-line px-3 focus-within:border-ink">
+			<label className="mt-5 flex h-10 items-center gap-2.5 rounded-md border border-line-strong bg-raised px-3.5 transition-colors duration-150 focus-within:border-accent">
 				<Icon name="search" className="shrink-0 text-muted" />
 				<input
 					ref={inputRef}
@@ -252,14 +252,14 @@ export function SearchPage() {
 					onChange={(event) => setInput(event.target.value)}
 					placeholder="Search prompts, answers, and tool calls"
 					aria-label="Search"
-					className="min-w-0 flex-1 bg-transparent text-[14px] outline-none placeholder:text-muted"
+					className="min-w-0 flex-1 bg-transparent text-[13.5px] text-ink outline-none placeholder:text-subtle"
 				/>
-				<kbd className="rounded-sm border border-line px-1 font-sans text-[11px] text-muted">/</kbd>
+				<kbd className="rounded-[3px] border border-line bg-soft px-1.5 py-0.5 font-sans text-[11px] leading-none text-subtle">/</kbd>
 			</label>
 			<div className="mt-3">
 				<SearchFilters />
 			</div>
-			<hr className="mt-5 mb-1 border-0 border-t border-ink" />
+			<hr className="mt-5 mb-1 border-0 border-t border-line-strong" />
 			{!hasQuery ? (
 				<EmptyState title={api.publicView ? "Search published trajectories" : "Search every session"}>
 					Type to search prompts, answers, tool calls, results, and titles.
@@ -333,7 +333,7 @@ export function SearchPage() {
 										<button
 											type="button"
 											onClick={() => setGroup("entry")}
-											className="underline decoration-ink/30 underline-offset-2 hover:text-ink hover:decoration-ink"
+											className="font-medium text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent"
 										>
 											view all matches
 										</button>

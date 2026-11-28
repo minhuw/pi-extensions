@@ -4,7 +4,7 @@ import { PikaLink as Link } from "../components/PikaLink";
 import { CodeBlock } from "../components/code";
 import { Icon } from "../components/icons";
 import { Markdown } from "../components/Markdown";
-import { Pill, Toggle } from "../components/ui";
+import { cx, Pill, Toggle } from "../components/ui";
 import { useApi } from "../lib/api";
 import { formatDuration, plural } from "../lib/format";
 import { childLabel } from "../lib/labels";
@@ -92,11 +92,22 @@ function InlineToggle({ child, label }: { child: ChildSession; label: ReactNode 
 				type="button"
 				aria-expanded={open}
 				onClick={() => setOpen(!open)}
-				className="-mx-1 flex w-[calc(100%+0.5rem)] min-w-0 items-center gap-2 rounded-sm px-1 py-0.5 text-left text-[13px] text-muted hover:bg-hover"
+				className="-mx-1 flex w-[calc(100%+0.5rem)] min-w-0 items-center gap-1.5 rounded-sm px-1 py-0.5 text-left text-[13px] text-muted hover:bg-hover hover:text-ink"
 			>
-				<span aria-hidden="true" className="w-3 shrink-0 text-[11px]">
-					{open ? "▾" : "▸"}
-				</span>
+				<svg
+					width={14}
+					height={14}
+					viewBox="0 0 16 16"
+					fill="none"
+					stroke="currentColor"
+					strokeWidth="1.4"
+					strokeLinecap="round"
+					strokeLinejoin="round"
+					aria-hidden="true"
+					className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
+				>
+					<path d="M6 4.25 9.75 8 6 11.75" />
+				</svg>
 				{label}
 			</button>
 			{open && <InlineSession child={child} />}

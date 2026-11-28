@@ -7,7 +7,7 @@ import { Icon } from "../components/icons";
 import { ReportTag, TicketBadge } from "../components/Ticket";
 import { cx, Skeleton } from "../components/ui";
 import { backgroundLabel, reportKindLabel, TICKET_CREATE_TOOL, traceTicket, turnReports } from "../lib/tickets";
-import { formatCount, formatCost, plural } from "../lib/format";
+import { costStep, formatCount, formatCost, plural } from "../lib/format";
 import type { TraceChild, TraceRecord, TraceTurn } from "../lib/types";
 import type { Interval } from "./axis";
 import { useLoadedEntry } from "./data";
@@ -37,13 +37,13 @@ import { filterActive, type LedgerFilter, type LedgerRow } from "./rows";
 import { callPerformance, formatTokenRate } from "./performance";
 import { callIn, Chip, CostDot, diffStatOf, DiffStat, KindBadge, KindBullet, PathChip, RunningDot, WaterfallBar } from "./parts";
 
-export const ROW_HEIGHT = 28;
+export const ROW_HEIGHT = 30;
 
 /** A row's element id, for `aria-activedescendant`; keys hold `:` and `>`, which ids allow. */
 export function ledgerRowId(key: string): string {
 	return `ledger-${key}`;
 }
-export const TURN_ROW_HEIGHT = 30;
+export const TURN_ROW_HEIGHT = 32;
 const COLUMN_HEADER = 28;
 const INDENT = 14;
 /** The Time and Kind columns together, where a turn's label sits. */
@@ -65,7 +65,7 @@ function columnsFor(width: number): Columns {
 	const waterfall = width >= 1100;
 	const tokens = width >= 520;
 	const cost = width >= 580;
-	const performance = width >= 820;
+	const performance = width >= 980;
 	const parts = ["64px", "64px", "minmax(0,1fr)"];
 	if (waterfall) parts.push("140px");
 	// Room for a turn's `24m 59s`.
@@ -218,13 +218,13 @@ interface RowState {
 	fresh: boolean;
 }
 
-const rowBase = "group relative grid h-full items-center gap-x-2 border-b border-line/60 pr-4 text-[12.5px] leading-none";
+const rowBase = "group relative grid h-full items-center gap-x-2 border-b border-line/50 pr-4 text-[12.5px] leading-none";
 
 function rowTone(state: RowState): string {
 	if (state.highlighted) return "bg-yellow-soft";
-	// The replay's current record looks selected without being the selection: a grey row, set heavier, with a hairline.
-	if (state.selected || state.replaying) return "bg-hover font-medium shadow-[inset_1px_0_0_var(--color-ink)]";
-	return "hover:bg-hover";
+	// Selected and replaying rows share a soft tint and crisp left accent bar.
+	if (state.selected || state.replaying) return "bg-hover font-medium shadow-[inset_2px_0_0_var(--color-accent)]";
+	return "hover:bg-hover/70";
 }
 
 const RecordRow = memo(function RecordRow({
@@ -264,6 +264,7 @@ const RecordRow = memo(function RecordRow({
 		}
 	}
 	const agentSummary = subagent && record.kind === "tool" && toolName(record).toLowerCase() !== TICKET_CREATE_TOOL && record.summary?.includes(":");
+	const recordCostStep = record.kind === "llm" ? costStep(record.cost, "record") : 0;
 	return (
 		<div
 			className={cx(rowBase, rowTone(state), state.fresh && "row-in")}
@@ -284,11 +285,11 @@ const RecordRow = memo(function RecordRow({
 			aria-selected={state.selected}
 			id={ledgerRowId(row.key)}
 		>
-			<Num className="pl-4 text-left font-normal text-muted">{window && start !== undefined ? formatElapsed(start - window.start) : ""}</Num>
-			<KindBadge record={record} family={family} error={error} />
+			<Num className="pl-4 text-left font-normal text-subtle">{window && start !== undefined ? formatElapsed(start - window.start) : ""}</Num>
+			<KindBadge variant="dot" record={record} family={family} error={error} />
 			<span className="relative flex h-full min-w-0 items-center gap-1.5" style={{ paddingLeft: depth * INDENT }}>
 				<Rails depth={depth} />
-				{/* The bullet's glyph tells a read from a grep or an ls, so only subagents, which expand, lead with a mark. */}
+				{/* Only subagents, which expand inline, lead with a chevron. */}
 				{subagent && <Chevron open={row.expanded} onClick={() => onToggle(row.key)} label={row.expanded ? "Collapse subagent" : "Expand subagent"} />}
 				{ticket && <TicketBadge ticket={ticket} />}
 				{agentSummary && record.kind === "tool" && record.summary ? (
@@ -300,7 +301,7 @@ const RecordRow = memo(function RecordRow({
 					<>
 						{showsToolName(record) && <span className="max-w-[40%] shrink-0 truncate font-medium">{recordName(record)}</span>}
 						{record.kind === "llm" && record.thinking && (
-							<span title="Thought before answering" className="-mx-0.5 shrink-0 text-[11px] font-normal text-muted italic">
+							<span title="Thought before answering" className="-mx-0.5 shrink-0 text-[11px] font-normal text-subtle italic">
 								thinking
 							</span>
 						)}
@@ -347,12 +348,12 @@ const RecordRow = memo(function RecordRow({
 						<>
 							<Num className="text-ink" title={`${formatCount(record.input)} input · ${formatCount(record.cacheRead)} cache read · ${formatCount(record.cacheWrite)} cache write → ${formatCount(record.output)} output${hit !== undefined ? ` · ${Math.round(hit * 100)}% cached` : ""}`}>
 								{formatCount(record.input + record.cacheRead + record.cacheWrite)}
-								<span className="text-muted">→</span>
+								<span className="text-subtle">→</span>
 								{formatCount(record.output)}
 							</Num>
 						</>
 					) : record.kind === "tool" && record.outputSize !== undefined ? (
-						<Num className="font-normal text-muted">{formatBytes(record.outputSize)}</Num>
+						<Num className="font-normal text-subtle">{formatBytes(record.outputSize)}</Num>
 					) : null}
 				</span>
 			)}
@@ -360,10 +361,10 @@ const RecordRow = memo(function RecordRow({
 				<span className="flex min-w-0 items-center justify-end gap-1.5">
 					{record.kind === "llm" && (
 						<>
-							<Num className="text-ink" title={formatCost(record.cost)}>
+							<Num className={recordCostStep > 0 ? "text-ink" : "text-subtle"} title={formatCost(record.cost)}>
 								{formatFineCost(record.cost)}
 							</Num>
-							<CostDot cost={record.cost} scale="record" />
+							{recordCostStep > 0 && <CostDot cost={record.cost} scale="record" />}
 						</>
 					)}
 				</span>
@@ -385,6 +386,7 @@ const ChildRow = memo(function ChildRow({
 	const { child, depth } = row;
 	const tokens = child.tokens.input + child.tokens.output + child.tokens.cacheRead + child.tokens.cacheWrite;
 	const ticket = traceTicket(child);
+	const childCostStep = costStep(child.cost, "session");
 	return (
 		<div
 			className={cx(rowBase, rowTone(state))}
@@ -399,10 +401,10 @@ const ChildRow = memo(function ChildRow({
 			aria-selected={state.selected}
 			id={ledgerRowId(row.key)}
 		>
-			<Num className="pl-4 text-left font-normal text-muted" title={formatInstant(child.startedAt)}>
+			<Num className="pl-4 text-left font-normal text-subtle" title={formatInstant(child.startedAt)}>
 				{formatClockTime(child.startedAt, false)}
 			</Num>
-			<KindBadge family="agent" label={child.kind === "herder-step" ? "STEP" : "AGENT"} />
+			<KindBadge variant="dot" family="agent" label={child.kind === "herder-step" ? "STEP" : "AGENT"} />
 			<span className="relative flex h-full min-w-0 items-center gap-1.5" style={{ paddingLeft: depth * INDENT }}>
 				<Rails depth={depth} />
 				<Chevron open={row.expanded} onClick={() => onToggle(row.key)} label={row.expanded ? "Collapse subagent" : "Expand subagent"} />
@@ -432,8 +434,8 @@ const ChildRow = memo(function ChildRow({
 			{columns.tokens && <Num className="text-ink">{tokens ? formatCount(tokens) : ""}</Num>}
 			{columns.cost && (
 				<span className="flex min-w-0 items-center justify-end gap-1.5">
-					<Num className="text-ink">{formatFineCost(child.cost)}</Num>
-					{child.cost > 0 && <CostDot cost={child.cost} scale="session" />}
+					<Num className={childCostStep > 0 ? "text-ink" : "text-subtle"}>{formatFineCost(child.cost)}</Num>
+					{childCostStep > 0 && <CostDot cost={child.cost} scale="session" />}
 				</span>
 			)}
 		</div>
@@ -444,11 +446,13 @@ const TurnRow = memo(function TurnRow({
 	row,
 	columns,
 	selected,
+	sticky = false,
 	onToggle,
 }: {
 	row: Extract<LedgerRow, { type: "turn" }>;
 	columns: Columns;
 	selected: boolean;
+	sticky?: boolean;
 	onToggle: (turn: TraceTurn) => void;
 }) {
 	const { turn } = row;
@@ -460,8 +464,9 @@ const TurnRow = memo(function TurnRow({
 	return (
 		<div
 			className={cx(
-				"relative grid h-full cursor-default items-center gap-x-2 border-b border-line bg-page pr-4 text-[12.5px] leading-none",
-				selected && "bg-hover shadow-[inset_1px_0_0_var(--color-ink)]",
+				"relative grid h-full cursor-default items-center gap-x-2 border-b border-line pr-4 text-[12.5px] leading-none",
+				selected ? "bg-hover shadow-[inset_2px_0_0_var(--color-accent)]" : "bg-sidebar",
+				sticky && "shadow-[0_2px_6px_-2px_rgb(0_0_0/0.12)] dark:shadow-[0_4px_10px_-2px_rgb(0_0_0/0.4)]",
 			)}
 			style={{ gridTemplateColumns: columns.template }}
 			data-turn={turn.index}
@@ -700,11 +705,11 @@ function FilterBar({
 }) {
 	const active = filterActive(filter) || range !== undefined;
 	return (
-		// One line where it fits; on a phone the counts and controls wrap under the filters rather than leave the screen.
-		<div className="flex min-h-11 shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-line px-4 py-1.5" data-ledger-filter="">
+		// Shared 40px top bar aligned with the Inspector's header rule across the split.
+		<div className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-line bg-page px-4 py-1" data-ledger-filter="">
 			<label
 				className={cx(
-					"flex h-8 shrink-0 items-center gap-1.5 rounded-sm border border-line px-2 text-muted focus-within:border-ink",
+					"flex h-7 shrink-0 items-center gap-1.5 rounded-sm border border-line-strong bg-raised px-2 text-muted focus-within:border-accent",
 					narrow ? "w-[150px]" : "w-[200px]",
 				)}
 			>
@@ -725,9 +730,9 @@ function FilterBar({
 					}}
 					placeholder="Filter records"
 					aria-label="Filter records"
-					className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-muted"
+					className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-subtle"
 				/>
-				<kbd className="mono rounded-sm border border-line px-1 text-[10.5px] leading-4 text-muted">/</kbd>
+				<kbd className="mono rounded-[3px] border border-line px-1 text-[10.5px] leading-4 text-subtle">/</kbd>
 			</label>
 			<div className="ml-1 flex shrink-0 items-center gap-1">
 				{/* One menu for the kinds, so each gets a full row with its name and count instead of a squeezed chip. */}
@@ -740,14 +745,16 @@ function FilterBar({
 					aria-pressed={filter.errorsOnly}
 					className={cx(
 						"inline-flex h-7 items-center gap-1.5 rounded-sm border px-2 text-[13px] transition-colors duration-150",
-						filter.errorsOnly ? "border-ink bg-ink text-page hover:bg-ink/82" : "border-line text-ink hover:border-ink hover:bg-hover",
+						filter.errorsOnly
+							? "border-red/40 bg-red-soft font-medium text-red hover:border-red/60"
+							: "border-line-strong bg-raised text-ink hover:bg-hover",
 					)}
 					data-errors-filter=""
 				>
-					<Icon name="alert" size={12} className={filter.errorsOnly ? undefined : "text-red"} />
+					<Icon name="alert" size={12} className="text-red" />
 					{narrow ? <span className="sr-only">Errors only</span> : "Errors"}
 					{errorCount !== undefined && (
-						<span className={cx("tnum text-[12px]", filter.errorsOnly ? "text-page/70" : "text-muted")}>{formatCount(errorCount)}</span>
+						<span className={cx("tnum text-[12px]", filter.errorsOnly ? "text-red/80" : "text-muted")}>{formatCount(errorCount)}</span>
 					)}
 				</button>
 			</div>
@@ -756,7 +763,7 @@ function FilterBar({
 					<button
 						type="button"
 						onClick={onClearRange}
-						className="inline-flex h-7 items-center gap-1 rounded-sm border border-ink px-1.5 text-ink hover:bg-hover"
+						className="inline-flex h-7 items-center gap-1 rounded-sm border border-line-strong bg-raised px-1.5 text-ink hover:bg-hover"
 						title="Clear the time range (Esc)"
 						data-clear-range=""
 					>
@@ -783,10 +790,10 @@ function FilterBar({
 }
 
 function ColumnHeader({ columns }: { columns: Columns }) {
-	const cell = "truncate text-[12px] font-medium text-muted";
+	const cell = "truncate text-[11.5px] font-medium text-muted";
 	return (
 		<div
-			className="sticky top-0 z-[3] grid h-7 items-center gap-x-2 border-b border-ink bg-page pr-4"
+			className="sticky top-0 z-[3] grid h-7 items-center gap-x-2 border-b border-line bg-sidebar/60 pr-4 backdrop-blur-[2px]"
 			style={{ gridTemplateColumns: columns.template }}
 			aria-hidden="true"
 		>
@@ -1014,6 +1021,7 @@ export const Ledger = memo(forwardRef<LedgerHandle, LedgerProps>(function Ledger
 											row={row}
 											columns={columns}
 											selected={selectedTurn === row.turn.index}
+											sticky={sticky}
 											onToggle={onToggleTurn}
 										/>
 									) : row.type === "record" ? (

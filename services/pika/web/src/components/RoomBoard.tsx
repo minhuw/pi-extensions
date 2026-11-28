@@ -21,7 +21,7 @@ function BoardCard({ card, now }: { card: SwarmCard; now: number }) {
 		<li
 			data-board-card={card.id}
 			data-board-status={card.status}
-			className="rounded-sm border border-line bg-page px-2.5 py-2"
+			className="rounded-sm border border-line bg-raised px-2.5 py-2 shadow-2xs"
 		>
 			<div className="flex items-start gap-1.5">
 				<p className="min-w-0 flex-1 text-[13px] leading-5 font-medium break-words text-ink">{card.title}</p>
@@ -29,7 +29,7 @@ function BoardCard({ card, now }: { card: SwarmCard; now: number }) {
 				{card.status === "dropped" && <Tag>Dropped</Tag>}
 			</div>
 			{card.note && <p className="mt-1 line-clamp-3 text-[12.5px] leading-[18px] break-words text-muted">{card.note}</p>}
-			<div className="mt-1.5 flex min-w-0 items-center gap-2 text-[11.5px] text-muted">
+			<div className="mt-1.5 flex min-w-0 items-center gap-2 text-[11.5px] text-subtle">
 				{(card.agent || card.agentId) && (
 					<span className="mono min-w-0 truncate !text-[11px]" title={card.agentId}>
 						{card.agent ?? card.agentId}
@@ -47,21 +47,21 @@ function Board({ board, now }: { board: SwarmBoard; now: number }) {
 	const meta = [board.project, deviceLabel(board)].filter(Boolean).join(" · ");
 	return (
 		<section aria-label={`Board of ${sessionLabel(board)}`} data-board={board.sessionId} className="border-b border-line last:border-b-0">
-			<div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 border-b border-line bg-soft px-5 py-2 max-sm:px-4">
+			<div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 border-b border-line bg-sidebar/70 px-5 py-2 max-sm:px-4">
 				<h3 className="min-w-0 truncate text-[13.5px] font-semibold text-ink">{sessionLabel(board)}</h3>
 				{meta && <span className="min-w-0 truncate text-[12px] text-muted">{meta}</span>}
-				<span className="ml-auto shrink-0 text-[12px] text-muted tnum" title={formatDateTime(board.updatedAt)}>
+				<span className="ml-auto shrink-0 text-[12px] text-subtle tnum" title={formatDateTime(board.updatedAt)}>
 					Updated {formatRelative(board.updatedAt, now)}
 				</span>
 			</div>
-			<div className="grid gap-3 px-5 py-3 max-sm:px-4 sm:grid-cols-2 lg:grid-cols-4">
+			<div className="grid gap-3 px-5 py-3.5 max-sm:px-4 sm:grid-cols-2 lg:grid-cols-4">
 				{COLUMNS.map((column) => {
 					const cards = board.cards.filter((card) => column.statuses.includes(card.status));
 					return (
-						<div key={column.key} data-board-column={column.key} className="min-w-0">
-							<div className="mb-1.5 flex items-baseline justify-between text-[11.5px] font-bold tracking-[0.05em] text-muted uppercase">
+						<div key={column.key} data-board-column={column.key} className="min-w-0 rounded-md border border-line bg-sidebar p-2.5">
+							<div className="mb-2 flex items-baseline justify-between px-0.5 text-[11px] font-semibold tracking-[0.05em] text-muted uppercase">
 								<span>{column.title}</span>
-								<span className="tnum font-medium">{cards.length}</span>
+								<span className="tnum font-medium text-subtle">{cards.length}</span>
 							</div>
 							{cards.length > 0 ? (
 								<ul className="space-y-1.5">
@@ -70,7 +70,7 @@ function Board({ board, now }: { board: SwarmBoard; now: number }) {
 									))}
 								</ul>
 							) : (
-								<p className="rounded-sm border border-dashed border-line px-2.5 py-2 text-[12px] text-muted">None</p>
+								<p className="rounded-sm border border-dashed border-line-strong/60 px-2.5 py-2 text-[12px] text-subtle">None</p>
 							)}
 						</div>
 					);

@@ -49,9 +49,9 @@ export function MessageReader({
 			onKeyDown={(event) => {
 				if (event.key === "Escape") onClose();
 			}}
-			className="flex h-full min-h-0 flex-col bg-page max-xl:fixed max-xl:inset-y-12 max-xl:right-0 max-xl:z-30 max-xl:w-full max-xl:max-w-[420px] max-xl:border-l max-xl:border-ink xl:w-[420px] xl:shrink-0 xl:border-l xl:border-ink"
+			className="flex h-full min-h-0 flex-col bg-sidebar max-xl:fixed max-xl:inset-y-11 max-xl:right-0 max-xl:z-30 max-xl:w-full max-xl:max-w-[420px] max-xl:border-l max-xl:border-line-strong max-xl:shadow-float xl:w-[420px] xl:shrink-0 xl:border-l xl:border-line"
 		>
-			<div className="flex items-start gap-2 border-b border-ink px-4 py-2.5">
+			<div className="flex items-start gap-2 border-b border-line px-4 py-2.5">
 				<div className="min-w-0 flex-1">
 					<div className="text-[14px] leading-5 font-semibold break-words">
 						{senderName(message.from)}
@@ -62,7 +62,7 @@ export function MessageReader({
 							</>
 						)}
 					</div>
-					<div className="tnum text-[12px] text-muted">
+					<div className="tnum text-[12px] text-subtle">
 						{formatDateTime(message.at)} · {plural(shape.lines, "line")} · {formatBytes(shape.bytes)}
 					</div>
 				</div>
@@ -70,7 +70,7 @@ export function MessageReader({
 					type="button"
 					onClick={onClose}
 					aria-label="Close reader"
-					className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sm border border-line bg-page text-muted hover:border-ink hover:bg-hover hover:text-ink"
+					className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sm border border-line bg-raised text-muted hover:border-line-strong hover:bg-hover hover:text-ink"
 				>
 					<Icon name="close" size={14} className="shrink-0" />
 				</button>
@@ -90,21 +90,21 @@ export function MessageReader({
 					type="button"
 					onClick={() => void copyText(message.text).then(setCopied, () => setCopied(false))}
 					data-imessage-copy=""
-					className="ml-auto inline-flex h-7 items-center gap-1.5 rounded-sm border border-ink bg-page px-2.5 text-[12.5px] font-medium whitespace-nowrap text-ink hover:bg-hover"
+					className="ml-auto inline-flex h-7 items-center gap-1.5 rounded-sm border border-line-strong bg-raised px-2.5 text-[12.5px] font-medium whitespace-nowrap text-ink hover:bg-hover"
 				>
 					<Icon name={copied ? "check" : "copy"} size={14} />
 					{copied ? "Copied" : copied === false ? "Copy failed" : "Copy text"}
 				</button>
 			</div>
 			{headings.length > 1 && (
-				<nav aria-label="Sections" className="max-h-28 overflow-y-auto border-b border-line bg-soft px-4 py-2">
+				<nav aria-label="Sections" className="max-h-28 overflow-y-auto border-b border-line bg-soft/70 px-4 py-2">
 					<ol className="flex flex-wrap gap-1.5">
 						{headings.map((heading, index) => (
 							<li key={index}>
 								<button
 									type="button"
 									onClick={() => jump(index)}
-									className="rounded-sm border border-line bg-page px-2 py-0.5 text-[12px] font-medium text-ink hover:border-ink hover:bg-hover"
+									className="rounded-sm border border-line bg-raised px-2 py-0.5 text-[12px] font-medium text-ink hover:border-line-strong hover:bg-hover"
 								>
 									{heading}
 								</button>
@@ -118,11 +118,11 @@ export function MessageReader({
 				tabIndex={0}
 				aria-label="Message text"
 				data-imessage-reader-body=""
-				className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-3 text-[14.5px] leading-[1.6]"
+				className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto bg-page px-4 py-3 text-[14px] leading-[1.6]"
 			>
 				{view === "rendered" ? <Markdown text={message.text} highlightMentions /> : <pre className="code-block wrap">{message.text}</pre>}
 			</div>
-			<dl className="divide-y divide-line border-t border-ink bg-soft/50 text-[12.5px]">
+			<dl className="divide-y divide-line border-t border-line bg-sidebar text-[12.5px]">
 				<div className="flex items-baseline gap-3 px-4 py-2">
 					<dt className="w-24 shrink-0 text-muted">From</dt>
 					<dd className="min-w-0 flex-1 truncate text-ink">{senderLabel(message.from)}</dd>

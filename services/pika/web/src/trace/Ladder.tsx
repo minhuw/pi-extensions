@@ -18,9 +18,9 @@ export const LADDER_OPEN_KEY = "pika-ladder";
 
 function storedOpen(): boolean {
 	try {
-		return localStorage.getItem(LADDER_OPEN_KEY) !== "closed";
+		return localStorage.getItem(LADDER_OPEN_KEY) === "open";
 	} catch {
-		return true;
+		return false;
 	}
 }
 
@@ -89,7 +89,7 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 		ttft,
 	)}; done after ${formatPhase(end - request)}.`;
 	return (
-		<div className="shrink-0 px-5 pt-1.5" data-ladder="" data-open={open ? "true" : "false"}>
+		<div className="shrink-0" data-ladder="" data-open={open ? "true" : "false"}>
 			<button
 				type="button"
 				onClick={toggle}
@@ -98,9 +98,20 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 				className="-mx-1.5 inline-flex h-6 max-w-[calc(100%+0.75rem)] min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-[12px] text-muted hover:bg-hover hover:text-ink"
 				data-ladder-toggle=""
 			>
-				<span aria-hidden="true" className="w-2.5 shrink-0 text-[10px]">
-					{open ? "▾" : "▸"}
-				</span>
+				<svg
+					width="11"
+					height="11"
+					viewBox="0 0 16 16"
+					fill="none"
+					stroke="currentColor"
+					strokeWidth={1.4}
+					strokeLinecap="round"
+					strokeLinejoin="round"
+					aria-hidden="true"
+					className={`shrink-0 transition-transform duration-150${open ? " rotate-90" : ""}`}
+				>
+					<path d="M6 4.25 9.75 8 6 11.75" />
+				</svg>
 				<span className="shrink-0 font-medium">Timing</span>
 				{!open && (
 					<span className="tnum min-w-0 truncate" data-ladder-summary="">

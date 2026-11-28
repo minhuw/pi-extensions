@@ -98,6 +98,7 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 	return (
 		<Dialog
 			title={`Message ${label}`}
+			initialFocus={textRef}
 			onCancel={() => {
 				// The backdrop closes only an empty composer; Escape is handled above, in the capture phase, and stops there.
 				if (textValue.current === "" && !busyRef.current) close.current();
@@ -119,7 +120,7 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 					<Link
 						to={`/chatrooms?dm=${encodeURIComponent(session.id)}`}
 						onClick={onClose}
-						className="ml-auto inline-flex items-center gap-1 text-[12.5px] font-medium text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink"
+						className="ml-auto inline-flex items-center gap-1 text-[12.5px] font-medium text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent"
 					>
 						<Icon name="message" size={13} />
 						Open in Chatrooms
@@ -141,13 +142,13 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 					rows={5}
 					placeholder="Write a message. The session gets it as a new turn, marked as coming from you in the web UI."
 					aria-invalid={tooLong}
-					className="mt-3 block w-full resize-y rounded-sm border border-line bg-page px-2.5 py-2 text-[14px] leading-relaxed outline-none placeholder:text-muted focus-visible:border-ink"
+					className="mt-3 block w-full resize-y rounded-[5px] border border-line-strong bg-page px-3 py-2 text-[13.5px] leading-relaxed outline-none placeholder:text-subtle focus-visible:border-accent"
 				/>
 				<div className="mt-3 flex flex-wrap items-center gap-2">
-					<label className="flex items-center gap-2 text-[14px]">
-						<input type="checkbox" className="accent-ink" checked={urgent} onChange={(event) => setUrgent(event.target.checked)} />
+					<label className="flex items-center gap-2 text-[13.5px]">
+						<input type="checkbox" checked={urgent} onChange={(event) => setUrgent(event.target.checked)} className="accent-accent" />
 						Urgent
-						<span className="text-[13px] text-muted">(interrupts a busy session)</span>
+						<span className="text-[12.5px] text-muted">(interrupts a busy session)</span>
 					</label>
 					<span className="ml-auto text-[12px] text-muted">
 						<kbd className="mono !text-[12px]">⌘/Ctrl+Enter</kbd> to send

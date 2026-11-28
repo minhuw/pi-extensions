@@ -58,15 +58,26 @@ const COLUMNS: { sort: Sort | "share"; label: string; width: string; hide?: stri
 
 function SortArrow({ ascending }: { ascending: boolean }) {
 	return (
-		<svg width="8" height="8" viewBox="0 0 8 8" className={cx("shrink-0", ascending && "rotate-180")} aria-hidden="true">
-			<path d="M1 2.5h6L4 6.5z" fill="currentColor" />
+		<svg
+			width="10"
+			height="10"
+			viewBox="0 0 10 10"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.4"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			className={cx("shrink-0 text-accent transition-transform duration-150", ascending && "rotate-180")}
+			aria-hidden="true"
+		>
+			<path d="M5 2v6M2.5 5.5 5 8l2.5-2.5" />
 		</svg>
 	);
 }
 
 function Chevron({ open }: { open: boolean }) {
 	return (
-		<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")} aria-hidden="true">
+		<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")} aria-hidden="true">
 			<path d="M3.5 2 6.5 5 3.5 8" />
 		</svg>
 	);
@@ -75,12 +86,12 @@ function Chevron({ open }: { open: boolean }) {
 function DetailGroup({ title, items }: { title: string; items: [string, string][] }) {
 	return (
 		<div className="min-w-0">
-			<h3 className="text-[12px] font-semibold">{title}</h3>
-			<dl className="mt-1">
+			<h3 className="text-[11.5px] font-semibold tracking-[0.03em] text-muted uppercase">{title}</h3>
+			<dl className="mt-1.5">
 				{items.map(([label, value]) => (
-					<div key={label} className="flex h-7 items-center justify-between gap-4 border-b border-line text-[12.5px] last:border-b-0">
+					<div key={label} className="flex h-7 items-center justify-between gap-4 border-b border-line/70 text-[12.5px] last:border-b-0">
 						<dt className="text-muted">{label}</dt>
-						<dd className="tnum">{value}</dd>
+						<dd className="tnum text-ink">{value}</dd>
 					</div>
 				))}
 			</dl>
@@ -92,7 +103,7 @@ function DetailGroup({ title, items }: { title: string; items: [string, string][
 function GroupDetails({ row }: { row: UsageBreakdown }) {
 	const m = row.metrics;
 	return (
-		<div className="py-4 pr-2 pl-[18px] text-left">
+		<div className="my-2 mr-1 ml-[18px] rounded-md border border-line bg-soft px-4 py-3.5 text-left">
 			<div className="grid gap-x-10 gap-y-5 md:grid-cols-3">
 				<DetailGroup
 					title="Tokens"
@@ -188,7 +199,7 @@ export function UsageBreakdowns({
 				<h2 id="usage-breakdown-title" className="text-[16px] font-semibold">Breakdown by {noun.toLowerCase()}</h2>
 				<div className="flex items-center gap-3 max-sm:w-full sm:ml-auto">
 					<span className="tnum shrink-0 text-[12.5px] text-muted max-sm:order-last">{rows.length === source.length ? `${source.length} ${dimension}` : `${rows.length} of ${source.length}`}</span>
-					<label className="flex h-8 min-w-0 items-center gap-1.5 rounded-sm border border-line px-2 text-muted focus-within:border-ink max-sm:flex-1 sm:w-[220px]">
+					<label className="flex h-8 min-w-0 items-center gap-1.5 rounded-[5px] border border-line bg-raised px-2.5 text-muted transition-colors duration-150 hover:border-line-strong focus-within:border-accent max-sm:flex-1 sm:w-[220px]">
 						<Icon name="search" size={13} />
 						<input
 							type="search"
@@ -199,7 +210,7 @@ export function UsageBreakdowns({
 								setSearch(event.target.value);
 								setPage(0);
 							}}
-							className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-muted"
+							className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-subtle"
 						/>
 					</label>
 				</div>
@@ -207,8 +218,8 @@ export function UsageBreakdowns({
 			<div className="mt-3 overflow-x-auto">
 				<table className="tnum w-full text-right text-[13px]">
 					<caption className="sr-only">Usage by {dimension.slice(0, -1)} in this period; shares are of all tokens in the period. Select a name for its exact values.</caption>
-					<thead className="text-[12px] text-muted">
-						<tr className="border-b border-ink">
+					<thead className="text-[12px] text-subtle">
+						<tr className="border-b border-line-strong">
 							<th scope="col" className="h-8 w-full pr-4 text-left font-medium">{noun}</th>
 							{COLUMNS.map((column) => {
 								const current = column.sort === sort;
@@ -223,7 +234,7 @@ export function UsageBreakdowns({
 										{column.sort === "share" ? (
 											column.label
 										) : (
-											<button type="button" onClick={() => sortBy(column.sort as Sort)} className={cx("-mx-1 inline-flex h-6 items-center gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink", current && "text-ink")}>
+											<button type="button" onClick={() => sortBy(column.sort as Sort)} className={cx("-mx-1 inline-flex h-6 items-center gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink", current && "font-semibold text-ink")}>
 												{current && <SortArrow ascending={ascending} />}
 												{column.label}
 											</button>
@@ -247,9 +258,10 @@ export function UsageBreakdowns({
 								const sentinel = row.name === null;
 								// A faint edge on the swatch keeps the lightest shades visible on the page.
 								const fill = swatch?.(row);
+								const zeroIssues = row.metrics.failed === 0 && row.metrics.aborted === 0;
 								return (
 									<Fragment key={key}>
-										<tr className={cx("border-b border-line", open ? "bg-soft" : "hover:bg-hover")} data-usage-group={name}>
+										<tr className={cx("border-b border-line transition-colors duration-100", open ? "bg-soft/55 border-b-transparent" : "hover:bg-hover")} data-usage-group={name}>
 											<th scope="row" className="max-w-0 pr-4 text-left font-normal">
 												<button
 													type="button"
@@ -260,35 +272,35 @@ export function UsageBreakdowns({
 													title={row.kind === "unpublished" ? "Activity outside published projects, in one row so its project names stay private" : name}
 												>
 													<Chevron open={open} />
-													{fill && <span className="size-2.5 shrink-0 [box-shadow:inset_0_0_0_1px_color-mix(in_srgb,var(--color-ink)_16%,transparent)]" style={{ background: fill }} aria-hidden="true" data-usage-swatch="" />}
+													{fill && <span className="size-2.5 shrink-0 rounded-[2px] [box-shadow:inset_0_0_0_1px_color-mix(in_srgb,var(--color-ink)_16%,transparent)]" style={{ background: fill }} aria-hidden="true" data-usage-swatch="" />}
 													{row.kind === "model" && !sentinel ? (
 														<ModelName model={name} keepName className="mono text-[12.5px] font-medium" />
 													) : (
-														<span className={cx("min-w-0 truncate", sentinel ? "text-muted" : "font-medium")}>{name}</span>
+														<span className={cx("min-w-0 truncate", sentinel ? "text-muted" : "font-medium text-ink")}>{name}</span>
 													)}
 												</button>
 											</th>
 											<td className="pl-5" title={`${exact(tokens)} tokens`}>{formatCount(tokens)}</td>
 											<td className="pl-5 max-sm:hidden">
 												<span className="flex items-center justify-end gap-2">
-													<span className="h-[5px] w-14 shrink-0 bg-hover" aria-hidden="true">
-														<span className="block h-full bg-ink" style={{ width: `${share * 100}%` }} />
+													<span className="h-[5px] w-14 shrink-0 overflow-hidden rounded-full bg-soft" aria-hidden="true">
+														<span className="block h-full rounded-full bg-accent/75" style={{ width: `${share * 100}%` }} />
 													</span>
 													<span className="w-12 text-muted">{percent(share)}</span>
 												</span>
 											</td>
 											<td className="pl-5 max-md:hidden">{formatCount(row.requests)}</td>
-											<td className="pl-5">{formatCost(row.cost)}</td>
+											<td className="pl-5 font-medium">{formatCost(row.cost)}</td>
 											<td className="pl-5 max-lg:hidden">{percent(cacheReadShare(row.tokens))}</td>
-											<td className="pl-5 max-md:hidden" title={`${exact(row.metrics.failed)} failed, ${exact(row.metrics.aborted)} aborted`}>
-												<span className={row.metrics.failed > 0 ? "text-red" : undefined}>{formatCount(row.metrics.failed)}</span>
-												<span className="text-muted"> / {formatCount(row.metrics.aborted)}</span>
+											<td className={cx("pl-5 max-md:hidden", zeroIssues && "text-subtle/60")} title={`${exact(row.metrics.failed)} failed, ${exact(row.metrics.aborted)} aborted`}>
+												<span className={row.metrics.failed > 0 ? "font-medium text-red" : undefined}>{formatCount(row.metrics.failed)}</span>
+												<span className={zeroIssues ? undefined : "text-muted"}> / {formatCount(row.metrics.aborted)}</span>
 											</td>
 											<td className="pl-5 max-lg:hidden" title={`${exact(row.metrics.ttftCalls)} requests timed`}>{formatSpan(row.metrics.ttftMs ?? undefined)}</td>
 											<td className="pl-5 max-lg:hidden" title={`Over ${exact(row.metrics.rateCalls)} calls, from request to last token`}>{formatTokenRate(row.metrics.tokensPerSecond ?? undefined)}</td>
 										</tr>
 										{open && (
-											<tr id={detailId} className="border-b border-line bg-soft">
+											<tr id={detailId} className="border-b border-line">
 												<td colSpan={COLUMNS.length + 1}>
 													<GroupDetails row={row} />
 												</td>

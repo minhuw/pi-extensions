@@ -97,12 +97,34 @@ function RepositoryLink({ url }: { url?: string }) {
 	);
 }
 
-/** The line of chips under the title: where, when, how long, which models, and the session's parents. */
+export function Breadcrumb({ session }: { session?: SessionDetail }) {
+	return (
+		<nav className="inline-flex h-6 items-center gap-1 text-[12.5px] text-muted" aria-label="Breadcrumb">
+			<Link to="/" className="rounded-sm px-1 hover:bg-hover hover:text-ink">
+				Sessions
+			</Link>
+			{session && (
+				<>
+					<span className="text-subtle/70">/</span>
+					<Link to={`/?project=${encodeURIComponent(session.project)}`} className="rounded-sm px-1 font-medium text-ink/85 hover:bg-hover hover:text-ink">
+						{session.project}
+					</Link>
+				</>
+			)}
+		</nav>
+	);
+}
+
+/** The line of chips under the title: breadcrumb, where, when, how long, which models, and the session's parents. */
 export function SessionChips({ session }: { session: SessionDetail }) {
 	const link = session.link;
 	const what = link?.kind === "herder-step" ? "Herder step" : link?.agentType ? `${link.agentType} subagent` : "Child session";
 	return (
-		<div className="mt-1.5 -ml-1.5 flex min-w-0 flex-wrap items-center gap-x-0.5 gap-y-0.5" data-session-chips="">
+		<div className="mt-1 -ml-1 flex min-w-0 flex-wrap items-center gap-x-0.5 gap-y-0.5" data-session-chips="">
+			<Breadcrumb session={session} />
+			<span aria-hidden="true" className="px-0.5 text-[12px] text-subtle/60 select-none">
+				·
+			</span>
 			<Chip icon="device" title={session.device}>
 				<span className="truncate" data-device-chip="">
 					{deviceLabel(session)}
@@ -116,7 +138,7 @@ export function SessionChips({ session }: { session: SessionDetail }) {
 				<span className="tnum">{formatDuration(session.durationMs)}</span>
 			</Chip>
 			{session.models.map((model) => (
-				<span key={model} className="mono mx-0.5 inline-flex h-5 items-center gap-1 rounded-[3px] bg-hover px-1.5 text-[11.5px] text-ink/80" title="Model">
+				<span key={model} className="mono mx-0.5 inline-flex h-5 items-center gap-1 rounded-sm bg-soft px-1.5 text-[11.5px] text-ink/85" title="Model">
 					{model}
 					<ModelMark model={model} size={12} />
 				</span>
@@ -153,9 +175,8 @@ export function SessionChips({ session }: { session: SessionDetail }) {
 }
 
 /**
- * One figure of the totals row: the number over its label, set in tabular figures. `detail` is a labelled breakdown on
- * the label's line; `visual` is a small graphic beside the number, which must carry its own labels. Nothing is clipped:
- * where a tile is too narrow, the pieces wrap onto the next line and the row grows.
+ * One figure of the compact telemetry bar: primary metrics (Cost, Tokens, Turns) lead at stronger scale, followed by
+ * secondary operational counts, keeping every figure, breakdown, and hover popover accessible without boxy cell cages.
  */
 function Tile({
 	kpi,
@@ -165,6 +186,7 @@ function Tile({
 	visual,
 	detail,
 	title,
+	primary = false,
 }: {
 	kpi: string;
 	label: string;
@@ -173,24 +195,31 @@ function Tile({
 	visual?: ReactNode;
 	detail?: ReactNode;
 	title?: string;
+	primary?: boolean;
 }) {
 	return (
-		<div className="group relative flex min-h-[62px] min-w-0 flex-col justify-center gap-1.5 px-4 py-2.5 first:pl-6" data-kpi={kpi} title={title}>
-			<div className="flex min-w-0 flex-wrap items-end gap-x-2 gap-y-1.5">
-				<span className="tnum shrink-0 text-[21px] leading-none font-semibold tracking-[-0.02em]" data-kpi-value="">
-					{value}
-				</span>
-				{sub && <span className="tnum shrink-0 text-[12px] leading-none whitespace-nowrap text-muted">{sub}</span>}
-				{visual && <span className="ml-auto flex max-w-full min-w-0 items-end justify-end">{visual}</span>}
-			</div>
-			<div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-				<span className="shrink-0 text-[12px] leading-none text-muted">{label}</span>
-				{detail && (
-					<span className="tnum ml-auto flex flex-wrap items-center justify-end gap-x-2 gap-y-1 text-[11.5px] leading-none whitespace-nowrap text-muted">
-						{detail}
-					</span>
+		<div
+			className={cx("group relative inline-flex min-w-0 items-baseline gap-x-1.5 py-0.5", primary && "pr-1")}
+			data-kpi={kpi}
+			title={title}
+		>
+			<span className="shrink-0 text-[12px] text-muted">{label}</span>
+			<span
+				className={cx(
+					"tnum shrink-0 leading-none font-semibold tracking-[-0.015em] text-ink",
+					primary ? "text-[15.5px]" : "text-[13.5px]",
 				)}
-			</div>
+				data-kpi-value=""
+			>
+				{value}
+			</span>
+			{sub && <span className="tnum shrink-0 text-[11.5px] leading-none whitespace-nowrap text-subtle">{sub}</span>}
+			{detail && (
+				<span className="tnum inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] leading-none whitespace-nowrap text-subtle">
+					{detail}
+				</span>
+			)}
+			{visual && <span className="inline-flex min-w-0 items-center self-center">{visual}</span>}
 		</div>
 	);
 }
@@ -210,14 +239,14 @@ function largest(values: number[], from = 0, to = values.length): number {
 function ContextBar({ latest, peak, compactions }: { latest: number; peak: number; compactions: TraceCompactionRecord[] }) {
 	const at = (tokens: number) => `${Math.max(0, Math.min(1, tokens / peak)) * 100}%`;
 	return (
-		<span className="flex w-[76px] shrink-0 flex-col gap-[3px]" aria-hidden="true">
-			<span className="relative h-[6px] bg-hover">
-				<span className="absolute inset-y-0 left-0 bg-ink" style={{ width: at(latest) }} />
+		<span className="ml-0.5 flex w-[64px] shrink-0 flex-col gap-[2px]" aria-hidden="true">
+			<span className="relative h-[5px] rounded-[2px] bg-line">
+				<span className="absolute inset-y-0 left-0 rounded-[2px] bg-ink/75" style={{ width: at(latest) }} />
 				{compactions.map((record) =>
-					record.tokensBefore ? <span key={record.seq} className="absolute -inset-y-[3px] w-[2px] -translate-x-1/2 bg-k-compaction" style={{ left: at(record.tokensBefore) }} /> : null,
+					record.tokensBefore ? <span key={record.seq} className="absolute -inset-y-[2px] w-[2px] -translate-x-1/2 bg-k-compaction" style={{ left: at(record.tokensBefore) }} /> : null,
 				)}
 			</span>
-			<span className="tnum flex justify-between text-[9.5px] leading-none text-muted">
+			<span className="tnum flex justify-between text-[9px] leading-none text-subtle">
 				<span>0</span>
 				<span>{formatCount(peak)}</span>
 			</span>
@@ -245,17 +274,17 @@ function TokenDetail({ tokens }: { tokens: Tokens }) {
 	const share = cachedShare(tokens);
 	return (
 		<>
-			{share !== undefined ? `${Math.round(share * 100)}% cached` : `${formatCount(tokens.output)} out`}
+			<span>({share !== undefined ? `${Math.round(share * 100)}% cached` : `${formatCount(tokens.output)} out`})</span>
 			<span
 				role="tooltip"
-				className="pointer-events-none absolute top-full left-2 z-30 mt-1 hidden w-[210px] rounded-sm border border-ink bg-page px-3 py-2 text-[12px] shadow-[0_8px_24px_rgba(0,0,0,0.14)] group-hover:block"
+				className="pointer-events-none absolute top-full left-0 z-30 mt-1.5 hidden w-[216px] rounded-md border border-line-strong bg-raised px-3 py-2 text-[12px] text-ink shadow-float group-hover:block"
 				data-token-legend=""
 			>
 				{TOKEN_PARTS.map(([key, label, color]) => (
-					<span key={key} className="flex items-center gap-2 py-px">
-						<span className={cx("size-2", color)} />
+					<span key={key} className="flex items-center gap-2 py-0.5">
+						<span className={cx("size-2 rounded-[2px]", color)} />
 						<span className="text-muted">{label}</span>
-						<span className="mono tnum ml-auto text-[11.5px]">{tokens[key].toLocaleString("en-US")}</span>
+						<span className="mono tnum ml-auto text-[11.5px] text-ink">{tokens[key].toLocaleString("en-US")}</span>
 					</span>
 				))}
 			</span>
@@ -263,16 +292,16 @@ function TokenDetail({ tokens }: { tokens: Tokens }) {
 	);
 }
 
-/** The tool calls tile's breakdown: the three largest kinds, each as its bullet and count; all of them on hover. */
+/** The tool calls tile's breakdown: the three largest kinds, each as its dot and count; all of them on hover. */
 function FamilyCounts({ counts }: { counts: Map<Family, number> }) {
 	const shown = FAMILIES.filter((f) => counts.get(f));
 	if (!shown.length) return null;
 	const top = [...shown].sort((a, b) => (counts.get(b) ?? 0) - (counts.get(a) ?? 0)).slice(0, 3);
 	return (
-		<span className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1" title={shown.map((f) => `${FAMILY_LABELS[f]}: ${counts.get(f)}`).join("\n")}>
+		<span className="inline-flex items-center gap-1.5" title={shown.map((f) => `${FAMILY_LABELS[f]}: ${counts.get(f)}`).join("\n")}>
 			{top.map((family) => (
-				<span key={family} className="flex shrink-0 items-center gap-1">
-					<KindBullet family={family} size={13} />
+				<span key={family} className="inline-flex shrink-0 items-center gap-1">
+					<KindBullet family={family} size={12} />
 					{formatCount(counts.get(family) ?? 0)}
 				</span>
 			))}
@@ -284,17 +313,17 @@ function SubagentLinks({ items }: { items: ChildSession[] }) {
 	const [open, setOpen] = useState(false);
 	const shown = items.slice(0, 1);
 	return (
-		<span className="flex min-w-0 items-center gap-1" data-subagents="">
+		<span className="inline-flex min-w-0 items-center gap-1" data-subagents="">
 			{shown.map((child) => {
 				const { type, description } = childLabel(child);
 				return (
 					<Link
 						key={child.id}
 						to={`/s/${encodeURIComponent(child.id)}`}
-						className="inline-flex h-[20px] max-w-[104px] min-w-0 items-center gap-1 rounded-sm pr-1 text-[12px] font-medium text-ink hover:bg-hover"
+						className="inline-flex h-[20px] max-w-[104px] min-w-0 items-center gap-1 rounded-sm px-1 text-[12px] font-medium text-ink hover:bg-hover"
 						title={`${type} · ${description}`}
 					>
-						{child.link?.kind !== "herder-step" && <KindBullet family="agent" size={14} />}
+						{child.link?.kind !== "herder-step" && <KindBullet family="agent" size={13} />}
 						<span className="min-w-0 truncate">{type}</span>
 					</Link>
 				);
@@ -304,13 +333,13 @@ function SubagentLinks({ items }: { items: ChildSession[] }) {
 					type="button"
 					onClick={() => setOpen(!open)}
 					aria-expanded={open}
-					className="inline-flex h-[18px] items-center rounded-[3px] px-1 text-[11px] text-muted hover:bg-hover hover:text-ink"
+					className="inline-flex h-[18px] items-center rounded-sm px-1 text-[11px] text-muted hover:bg-hover hover:text-ink"
 				>
 					+{items.length - shown.length}
 				</button>
 			)}
 			{open && (
-				<span className="absolute top-full right-0 z-30 mt-1 flex max-h-[320px] w-[300px] flex-col overflow-y-auto rounded-sm border border-ink bg-page p-1 shadow-[0_8px_24px_rgba(0,0,0,0.14)]">
+				<span className="absolute top-full right-0 z-30 mt-1.5 flex max-h-[320px] w-[300px] flex-col overflow-y-auto rounded-md border border-line-strong bg-raised p-1 shadow-float">
 					{items.map((child) => {
 						const { type, description } = childLabel(child);
 						return (
@@ -321,7 +350,7 @@ function SubagentLinks({ items }: { items: ChildSession[] }) {
 								title={child.title}
 							>
 								{child.link?.kind !== "herder-step" && <KindBullet family="agent" size={14} />}
-								<span className="shrink-0 font-medium">{type}</span>
+								<span className="shrink-0 font-medium text-ink">{type}</span>
 								<span className="min-w-0 truncate text-muted">{description}</span>
 							</Link>
 						);
@@ -332,7 +361,7 @@ function SubagentLinks({ items }: { items: ChildSession[] }) {
 	);
 }
 
-/** Dense key numbers, each with a tiny graphic. */
+/** Compact ~44px telemetry ribbon: primary cost/token/turn figures lead, followed by model, tool, rate, subagent, and context telemetry. */
 export function KpiStrip({ session, trace, onOpenTree }: { session: SessionDetail; trace?: SessionTrace; onOpenTree?: () => void }) {
 	const records = trace?.records ?? [];
 	const llm = records.filter((record) => record.kind === "llm");
@@ -353,21 +382,22 @@ export function KpiStrip({ session, trace, onOpenTree }: { session: SessionDetai
 	const children = session.children;
 	return (
 		<div
-			className="mt-4 -mx-6 grid grid-cols-2 divide-line overflow-visible border-y border-line sm:grid-cols-4 sm:divide-x xl:grid-cols-8"
+			className="mt-2.5 -mx-6 flex min-h-[44px] flex-wrap items-center gap-x-4 gap-y-1.5 overflow-visible border-y border-line bg-sidebar/55 px-6 py-1.5"
 			data-kpi-strip=""
 		>
-			<Tile kpi="turns" label="Turns" value={trace ? formatCount(turns.length) : "—"} detail={turns.length > 1 && longest ? `longest ${formatSpan(longest)}` : undefined} />
+			<Tile kpi="cost" primary label="Cost" value={formatCost(session.cost)} sub={turns.length > 1 && session.cost > 0 ? `${formatCost(session.cost / turns.length)}/turn` : undefined} />
+			<Tile kpi="tokens" primary label="Tokens" value={formatCount(total)} detail={<TokenDetail tokens={session.tokens} />} />
+			<Tile kpi="turns" primary label="Turns" value={trace ? formatCount(turns.length) : "—"} detail={turns.length > 1 && longest ? `max ${formatSpan(longest)}` : undefined} />
+			<span aria-hidden="true" className="hidden h-4 w-px bg-line-strong/60 sm:inline-block" />
 			<Tile kpi="llm" label="Model calls" value={trace ? formatCount(llm.length) : "—"} sub={average !== undefined ? `avg ${formatSpan(average)}` : undefined} />
 			<Tile
 				kpi="tools"
 				label="Tool calls"
 				value={trace ? formatCount(tools.length) : "—"}
-				sub={errors > 0 ? <span className="text-red" data-kpi-errors="">{plural(errors, "error")}</span> : undefined}
+				sub={errors > 0 ? <span className="font-medium text-red" data-kpi-errors="">{plural(errors, "error")}</span> : undefined}
 				detail={<FamilyCounts counts={families} />}
 			/>
-			<Tile kpi="tokens" label="Tokens" value={formatCount(total)} detail={<TokenDetail tokens={session.tokens} />} />
 			<Tile kpi="performance" label="Performance" value={performance.tokensPerSecond === undefined ? "—" : `${formatTokenRate(performance.tokensPerSecond)} tok/s`} sub={performance.ttftMs === undefined ? "TTFT unavailable" : `avg TTFT ${formatSpan(performance.ttftMs)}`} detail={performance.ttftCalls > 0 ? `${performance.ttftCalls}/${llm.length} timed` : undefined} title="Average request-to-first-token time (including thinking); calls without captured timing are omitted. Output tok/s is total output over the calls' whole time, from each request to its last token, since many responses arrive in one burst; tool and idle time are excluded." />
-			<Tile kpi="cost" label="Cost" value={formatCost(session.cost)} sub={turns.length > 1 && session.cost > 0 ? `${formatCost(session.cost / turns.length)} / turn` : undefined} />
 			<Tile
 				kpi="subagents"
 				label="Subagents"
@@ -398,8 +428,8 @@ export function KpiStrip({ session, trace, onOpenTree }: { session: SessionDetai
 						<>
 							{latest > 0 && latest < peak && <span>now {formatCount(latest)}</span>}
 							{compactions.length > 0 && (
-								<span className="flex items-center gap-1">
-									<KindBullet family="compaction" size={13} />
+								<span className="inline-flex items-center gap-1">
+									<KindBullet family="compaction" size={12} />
 									{plural(compactions.length, "compaction")}
 								</span>
 							)}
@@ -420,7 +450,12 @@ export function ViewSwitch({ view, onChange, agents = false }: { view: SessionVi
 		...(agents ? [["agents", "Agents"] as [SessionViewMode, string]] : []),
 	];
 	return (
-		<div className="flex h-8 items-stretch overflow-hidden rounded-sm border border-ink" role="radiogroup" aria-label="View" data-view-switch={view}>
+		<div
+			className="inline-flex h-8 shrink-0 items-stretch gap-0.5 rounded-[5px] border border-line bg-soft p-0.5"
+			role="radiogroup"
+			aria-label="View"
+			data-view-switch={view}
+		>
 			{options.map(([value, label]) => (
 				<button
 					key={value}
@@ -429,9 +464,8 @@ export function ViewSwitch({ view, onChange, agents = false }: { view: SessionVi
 					aria-checked={view === value}
 					onClick={() => onChange(value)}
 					className={cx(
-						// The group clips its corners, so the focus ring sits inside each segment, in the segment's own text colour.
-						"px-3 text-[13px] font-medium transition-colors duration-150 not-first:border-l not-first:border-ink focus-visible:outline-current focus-visible:outline-offset-[-4px]",
-						view === value ? "bg-ink text-page" : "text-ink hover:bg-hover",
+						"inline-flex items-center justify-center rounded-[4px] px-3 text-[13px] font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent",
+						view === value ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
 					)}
 					data-view={value}
 				>

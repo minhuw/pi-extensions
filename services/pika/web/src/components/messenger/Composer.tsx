@@ -34,23 +34,23 @@ export function Composer({
 	}, [composer.text, composer.inputRef]);
 
 	return (
-		<div className="shrink-0 border-t border-ink bg-soft px-5 py-3 max-sm:px-4">
+		<div className="shrink-0 border-t border-line bg-sidebar/75 px-5 py-3 max-sm:px-4">
 			{replyTo && (
 				<div
 					data-imessage-reply-banner={replyTo.id}
-					className="mb-2 flex items-center gap-2 rounded-sm border border-line border-l border-l-ink bg-page px-3 py-1.5 text-[12.5px]"
+					className="mb-2 flex items-center gap-2 rounded-sm border border-line border-l-2 border-l-accent bg-raised px-3 py-1.5 text-[12.5px]"
 				>
-					<Icon name="reply" size={13} className="shrink-0 text-ink" />
+					<Icon name="reply" size={13} className="shrink-0 text-accent" />
 					<span className="shrink-0 text-muted">Replying to</span>
 					<span className="shrink-0 font-semibold text-ink">{replyTo.sender}</span>
-					<span className="mono shrink-0 !text-[11.5px] text-muted">{shortId(replyTo.id)}</span>
+					<span className="mono shrink-0 !text-[11.5px] text-subtle">{shortId(replyTo.id)}</span>
 					<span className="min-w-0 flex-1 truncate text-muted">{replyTo.preview}</span>
 					<button
 						type="button"
 						onClick={onClearReply}
 						aria-label="Cancel reply"
 						data-imessage-cancel-reply=""
-						className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm border border-line bg-page text-muted hover:border-ink hover:bg-hover hover:text-ink"
+						className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm border border-line bg-page text-muted hover:border-line-strong hover:bg-hover hover:text-ink"
 					>
 						<Icon name="close" size={12} />
 					</button>
@@ -71,10 +71,10 @@ export function Composer({
 							aria-pressed={composer.selectedMentions.has("all")}
 							title="Every member of the room"
 							className={cx(
-								"inline-flex h-6 items-center gap-1 rounded-sm border px-2 font-medium",
+								"inline-flex h-6 items-center gap-1 rounded-sm border px-2 font-medium transition-colors duration-100",
 								composer.selectedMentions.has("all")
-									? "border-ink bg-ink text-page"
-									: "border-line bg-page text-ink hover:border-ink hover:bg-hover",
+									? "border-accent/45 bg-accent-soft text-accent"
+									: "border-line-strong bg-raised text-ink hover:bg-hover",
 							)}
 						>
 							<span>All</span>
@@ -91,10 +91,10 @@ export function Composer({
 								}
 								title="Notify the room's representative"
 								className={cx(
-									"inline-flex h-6 items-center gap-1 rounded-sm border px-2 font-medium",
+									"inline-flex h-6 items-center gap-1 rounded-sm border px-2 font-medium transition-colors duration-100",
 									composer.selectedMentions.has("all") || composer.selectedMentions.has(activeRoom.representative)
-										? "border-ink bg-ink text-page"
-										: "border-line bg-page text-ink hover:border-ink hover:bg-hover",
+										? "border-accent/45 bg-accent-soft text-accent"
+										: "border-line-strong bg-raised text-ink hover:bg-hover",
 								)}
 							>
 								Rep
@@ -114,19 +114,19 @@ export function Composer({
 									aria-pressed={active}
 									title={[m.project, memberDevice(m)].filter(Boolean).join(" · ") || m.sessionId}
 									className={cx(
-										"inline-flex h-6 max-w-[22ch] items-center gap-1 rounded-sm border px-2 font-medium",
+										"inline-flex h-6 max-w-[22ch] items-center gap-1 rounded-sm border px-2 font-medium transition-colors duration-100",
 										active
-											? "border-ink bg-ink text-page"
-											: "border-line bg-page text-ink hover:border-ink hover:bg-hover",
+											? "border-accent/45 bg-accent-soft text-accent"
+											: "border-line-strong bg-raised text-ink hover:bg-hover",
 									)}
 								>
 									<span className="truncate">{sessionLabel(m)}</span>
-									{isRep && <RepBadge inverted={active} />}
+									{isRep && <RepBadge />}
 								</button>
 							);
 						})}
 					</div>
-					<span className="ml-auto text-muted">{composer.mentionHint}</span>
+					<span className="ml-auto text-subtle">{composer.mentionHint}</span>
 				</div>
 			)}
 
@@ -136,7 +136,7 @@ export function Composer({
 						role="listbox"
 						aria-label="Mention a room member"
 						data-imessage-mention-menu=""
-						className="menu-in absolute right-0 bottom-full left-0 z-20 mb-1 max-h-48 overflow-y-auto rounded-sm border border-ink bg-page py-1"
+						className="menu-in absolute right-0 bottom-full left-0 z-20 mb-1 max-h-48 overflow-y-auto rounded-md border border-line-strong bg-raised py-1 shadow-float"
 					>
 						{composer.mentionCandidates.map((candidate, index) => {
 							const active = index === composer.activeMentionIndex;
@@ -149,14 +149,14 @@ export function Composer({
 										data-imessage-mention-option={candidate.token}
 										className={cx(
 											"flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12.5px]",
-											active ? "bg-ink text-page" : "text-ink hover:bg-hover",
+											active ? "bg-menu-hi text-ink" : "text-ink hover:bg-hover",
 										)}
 									>
-										<span className="mono shrink-0 !text-[12px] font-medium">@{candidate.token}</span>
+										<span className="mono shrink-0 !text-[12px] font-medium text-accent">@{candidate.token}</span>
 										<span className="truncate">{candidate.label}</span>
-										{candidate.representative && <RepBadge inverted={active} />}
+										{candidate.representative && <RepBadge />}
 										{candidate.detail && (
-											<span className={cx("ml-auto shrink-0 truncate text-[11.5px]", active ? "text-page/75" : "text-muted")}>
+											<span className="ml-auto shrink-0 truncate text-[11.5px] text-muted">
 												{candidate.detail}
 											</span>
 										)}
@@ -167,7 +167,7 @@ export function Composer({
 					</ul>
 				)}
 
-				<div className="rounded-sm border border-line bg-page focus-within:border-ink">
+				<div className="overflow-hidden rounded-md border border-line-strong bg-raised transition-colors duration-150 focus-within:border-accent">
 					<label htmlFor={composerId} className="sr-only">
 						Message
 					</label>
@@ -188,9 +188,9 @@ export function Composer({
 								: `Message ${activeDm?.label ?? "this session"}`
 						}
 						data-imessage-input=""
-						className="block max-h-60 w-full resize-none bg-transparent px-3 py-2 text-[13.5px] leading-5 outline-none placeholder:text-muted"
+						className="block max-h-60 w-full resize-none bg-transparent px-3 py-2 text-[13.5px] leading-5 outline-none placeholder:text-subtle"
 					/>
-					<div className="flex flex-wrap items-center gap-2 border-t border-line bg-soft/50 px-2.5 py-1.5">
+					<div className="flex flex-wrap items-center gap-2 border-t border-line bg-soft/45 px-2.5 py-1.5">
 						<button
 							type="button"
 							onClick={composer.onToggleUrgent}
@@ -198,10 +198,10 @@ export function Composer({
 							data-imessage-urgent=""
 							title="Steer into a busy session's current turn instead of waiting for it to finish"
 							className={cx(
-								"inline-flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-[12.5px] font-medium whitespace-nowrap",
+								"inline-flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-[12.5px] font-medium whitespace-nowrap transition-colors duration-150",
 								composer.urgent
-									? "border-red bg-red-soft text-red"
-									: "border-line bg-page text-muted hover:border-ink hover:bg-hover hover:text-ink",
+									? "border-red/40 bg-red-soft text-red"
+									: "border-line-strong bg-raised text-muted hover:bg-hover hover:text-ink",
 							)}
 						>
 							<Icon name="alert" size={13} />

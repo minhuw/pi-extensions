@@ -377,7 +377,7 @@ export function Messenger({
 			{/* Right Unified Inspector Rail (slide-over backdrop on <xl, docked 3rd column on xl+) */}
 			{inspectorOpen && (
 				<div
-					className="fixed inset-0 z-20 bg-ink/15 dark:bg-page/75 xl:hidden"
+					className="fixed inset-0 z-20 bg-black/25 dark:bg-black/50 xl:hidden"
 					onClick={closeInspector}
 					aria-hidden="true"
 				/>

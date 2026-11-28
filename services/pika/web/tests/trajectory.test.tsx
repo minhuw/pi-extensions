@@ -241,38 +241,41 @@ describe("trajectory ledger", () => {
 			if (!node) throw new Error("no ladder");
 			return node;
 		});
+		// Folded by default, keeping its summary figures on one line until opened.
+		const toggle = within(ladder).getByRole("button", { name: /Timing/ });
+		expect(toggle.getAttribute("aria-expanded")).toBe("false");
+		expect(ladder.dataset.open).toBe("false");
+		expect(within(ladder).queryByRole("img")).toBeNull();
+		expect(ladder.querySelector("[data-ladder-summary]")?.textContent).toContain("TTFT 880 ms · streamed");
+
+		fireEvent.click(toggle);
+		expect(toggle.getAttribute("aria-expanded")).toBe("true");
+		expect(ladder.dataset.open).toBe("true");
 		expect(ladder.querySelector("[data-ladder-ttft]")?.textContent).toBe("880 ms");
 		expect([...ladder.querySelectorAll("[data-ladder-arrow]")].map((node) => node.getAttribute("data-ladder-arrow"))).toEqual(["request", "headers", "first token", "done"]);
 		expect(ladder.textContent).toContain("+310 ms");
 		expect(ladder.textContent).toContain("+880 ms");
 		expect(within(ladder).getByRole("img").getAttribute("aria-label")).toContain("first token after 880 ms");
-
-		// Folded, it keeps its figures on one line and leaves the rest of the pane to the tabs.
-		const toggle = within(ladder).getByRole("button", { name: /Timing/ });
-		expect(toggle.getAttribute("aria-expanded")).toBe("true");
-		fireEvent.click(toggle);
-		expect(toggle.getAttribute("aria-expanded")).toBe("false");
-		expect(ladder.dataset.open).toBe("false");
-		expect(ladder.querySelector("svg")).toBeNull();
-		expect(ladder.querySelector("[data-ladder-summary]")?.textContent).toContain("TTFT 880 ms · streamed");
-		expect(localStorage.getItem(LADDER_OPEN_KEY)).toBe("closed");
+		expect(localStorage.getItem(LADDER_OPEN_KEY)).toBe("open");
 
 		// A call without timing shows nothing new.
 		fireEvent.click(row("[data-seq='9']"));
 		await waitFor(() => expect(inspector().textContent).toContain("Fixed the retry count."));
 		expect(inspector().querySelector("[data-ladder]")).toBeNull();
 
-		// Back on the timed call, the ladder is still folded, and opens again.
+		// Back on the timed call, the ladder remembers it was opened, and folds again on click.
 		fireEvent.click(row("[data-seq='2'][data-kind='llm']"));
-		const folded = await waitFor(() => {
+		const reopened = await waitFor(() => {
 			const node = inspector().querySelector<HTMLElement>("[data-ladder]");
 			if (!node) throw new Error("no ladder");
 			return node;
 		});
-		expect(folded.dataset.open).toBe("false");
-		fireEvent.click(within(folded).getByRole("button", { name: /Timing/ }));
-		expect(folded.querySelector("[data-ladder-ttft]")?.textContent).toBe("880 ms");
-		expect(localStorage.getItem(LADDER_OPEN_KEY)).toBe("open");
+		expect(reopened.dataset.open).toBe("true");
+		expect(reopened.querySelector("[data-ladder-ttft]")?.textContent).toBe("880 ms");
+		fireEvent.click(within(reopened).getByRole("button", { name: /Timing/ }));
+		expect(reopened.dataset.open).toBe("false");
+		expect(within(reopened).queryByRole("img")).toBeNull();
+		expect(localStorage.getItem(LADDER_OPEN_KEY)).toBe("closed");
 	});
 
 	it("keeps the timeline as it was for a session without timing", async () => {
@@ -692,6 +695,7 @@ describe("live trajectory", () => {
 		}, firstRender);
 		const kinds = () => [...strip.querySelectorAll<HTMLElement>("[data-breakdown-family]")].map((item) => item.dataset.breakdownFamily);
 		vi.spyOn(Date, "now").mockReturnValue(Date.now());
+		fireEvent.click(within(strip).getByRole("button", { name: /By model and tool/ }));
 		fireEvent.click(within(strip).getByRole("button", { name: "Split" }));
 		await waitFor(() => expect(strip.querySelector("[data-breakdown-total]")?.textContent).toContain("2 sessions"));
 		expect(kinds()).not.toContain("read");
@@ -759,6 +763,12 @@ describe("time breakdown", () => {
 		const strip = await breakdown();
 		expect(screen.getByRole("region", { name: "Timeline" }).contains(strip)).toBe(true);
 		expect(strip.dataset.mode).toBe("one");
+		// Default-collapsed: the stacked bar and total show, while the second kind-chip row and detail table stay folded.
+		const toggle = within(strip).getByRole("button", { name: /By model and tool/ });
+		expect(toggle.getAttribute("aria-expanded")).toBe("false");
+		expect(kinds(strip)).toEqual([]);
+		fireEvent.click(toggle);
+		expect(toggle.getAttribute("aria-expanded")).toBe("true");
 		expect(kinds(strip)).toEqual(["llm", "agent", "between"]);
 		// Grouped, the subagents' traces are not needed.
 		expect(traces(server.calls)).toEqual(["/api/v1/sessions/p1/trace"]);
@@ -774,9 +784,6 @@ describe("time breakdown", () => {
 		expect(strip.querySelector("[data-breakdown-loading]")).toBeNull();
 
 		// The details name each kind's models and tools.
-		const toggle = within(strip).getByRole("button", { name: /By model and tool/ });
-		fireEvent.click(toggle);
-		expect(toggle.getAttribute("aria-expanded")).toBe("true");
 		const read = within(strip).getByRole("region", { name: "Read & search" });
 		expect([...read.querySelectorAll<HTMLElement>("[data-breakdown-item]")].map((item) => item.dataset.breakdownItem)).toEqual(["read"]);
 		unmount();
@@ -784,6 +791,7 @@ describe("time breakdown", () => {
 		renderApp("/s/p1", server.fetch);
 		const again = await breakdown();
 		expect(again.dataset.mode).toBe("split");
+		expect(again.querySelector("[data-breakdown-kinds]")).not.toBeNull();
 		expect(again.querySelector("[data-breakdown-details]")).not.toBeNull();
 	});
 
@@ -791,6 +799,7 @@ describe("time breakdown", () => {
 		const fixture = session();
 		renderApp("/s/t1", createFakeServer({ sessions: [fixture] }).fetch);
 		const strip = await breakdown();
+		fireEvent.click(within(strip).getByRole("button", { name: /By model and tool/ }));
 		const total = () => strip.querySelector("[data-breakdown-total]")?.textContent;
 		await waitFor(() => expect(rows()).toHaveLength(9), firstRender);
 		const whole = total();
@@ -827,8 +836,31 @@ describe("time breakdown", () => {
 	it("has no subagent switch for a session without subagents", async () => {
 		renderApp("/s/t1", createFakeServer({ sessions: [session()] }).fetch);
 		const strip = await breakdown();
+		fireEvent.click(within(strip).getByRole("button", { name: /By model and tool/ }));
 		expect(kinds(strip)).toEqual(expect.arrayContaining(["llm", "shell", "read", "write"]));
 		expect(within(strip).queryByRole("group", { name: "Subagents" })).toBeNull();
+	});
+
+	it("resizes the ledger/inspector split and clears stale inspector content when filters match 0 rows", async () => {
+		renderApp("/s/t1", createFakeServer({ sessions: [session()] }).fetch);
+		await waitFor(() => expect(rows()).toHaveLength(9), firstRender);
+		expect(screen.queryByRole("separator", { name: "Resize ledger and inspector" })).toBeNull();
+
+		fireEvent.click(row("[data-seq='2'][data-kind='llm']"));
+		await waitFor(() => expect(inspector().querySelector("[data-usage]")).not.toBeNull());
+		const splitter = screen.getByRole("separator", { name: "Resize ledger and inspector" });
+		expect(splitter.getAttribute("aria-valuenow")).toBe("56");
+		fireEvent.keyDown(splitter, { key: "ArrowLeft" });
+		expect(splitter.getAttribute("aria-valuenow")).toBe("54");
+		fireEvent.keyDown(splitter, { key: "End" });
+		expect(splitter.getAttribute("aria-valuenow")).toBe("72");
+		fireEvent.keyDown(splitter, { key: "Home" });
+		expect(splitter.getAttribute("aria-valuenow")).toBe("38");
+
+		fireEvent.change(screen.getByRole("searchbox", { name: "Filter records" }), { target: { value: "zzzz-no-match" } });
+		await waitFor(() => expect(rows()).toHaveLength(0));
+		expect(inspector().querySelector("[data-usage]")).toBeNull();
+		expect(inspector().querySelector("[data-inspector-empty='filtered']")?.textContent).toContain("No records match the current filter.");
 	});
 });
 

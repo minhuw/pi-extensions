@@ -8,9 +8,8 @@ import { MessageDialog } from "../components/MessageDialog";
 import { BUTTON, Callout, cx, ErrorState, Pill, Skeleton, SkeletonLines } from "../components/ui";
 import { ContextButton, ContextDrawerProvider } from "../context/ContextDrawer";
 import { ApiError, useApi } from "../lib/api";
-import { formatCount } from "../lib/format";
 import { useOnlineSessions } from "../lib/relay";
-import type { OnlineSession, SessionDetail, SessionTrace } from "../lib/types";
+import type { OnlineSession, SessionTrace } from "../lib/types";
 import { ViewStateProvider } from "../lib/viewState";
 import { SessionSlotsContext, SessionViewContext, type SessionSlots } from "../session/context";
 import { isLive, useLiveUpdates } from "../session/live";
@@ -19,7 +18,7 @@ import { InlineAgentChild, sessionContextFor } from "../session/subagents";
 import { TurnList } from "../session/TurnList";
 import type { OverviewItem } from "../trace/axis";
 import { useTrace } from "../trace/data";
-import { KpiStrip, SessionChips, ViewSwitch, type SessionViewMode } from "../trace/Header";
+import { Breadcrumb, KpiStrip, SessionChips, ViewSwitch, type SessionViewMode } from "../trace/Header";
 import { AgentTreeSkeleton } from "../tree/Skeleton";
 import { NotFoundPage } from "./NotFound";
 
@@ -53,10 +52,10 @@ function parseView(value: string | null): SessionViewMode | undefined {
 function HeaderSkeleton() {
 	return (
 		<div aria-busy="true" aria-label="Loading session">
-			<Skeleton className="h-7 w-2/3" />
-			<Skeleton className="mt-3 h-5 w-1/2" />
-			<Skeleton className="mt-4 h-[58px] w-full" />
-			<div className="mt-8">
+			<Skeleton className="h-6 w-2/3" />
+			<Skeleton className="mt-2.5 h-4 w-1/2" />
+			<Skeleton className="mt-3 h-[44px] w-full" />
+			<div className="mt-6">
 				<SkeletonLines lines={4} />
 			</div>
 		</div>
@@ -70,11 +69,19 @@ const publicSlots: SessionSlots = { AgentChild: InlineAgentChild };
 const Trajectory = lazy(() => import("../trace/Trajectory").then((module) => ({ default: module.Trajectory })));
 const Overview = lazy(() => import("../trace/Overview").then((module) => ({ default: module.Overview })));
 
-/** The trajectory page's timeline, full width, above the transcript and the agent tree. */
-function SessionTimeline({ trace, onSelect }: { trace: SessionTrace; onSelect: (item: OverviewItem) => void }) {
+/** The session's timeline above the transcript (aligned to its reading frame) and the agent tree. */
+function SessionTimeline({
+	trace,
+	onSelect,
+	framed = false,
+}: {
+	trace: SessionTrace;
+	onSelect: (item: OverviewItem) => void;
+	framed?: boolean;
+}) {
 	return (
-		<div className={cx(TRAJECTORY_COLUMN, "mt-4")} data-transcript-overview="">
-			<div className="-mx-6 min-h-[84px] border-y border-line px-6 pt-2 pb-1.5">
+		<div className={cx(framed ? TRANSCRIPT_COLUMN : TRAJECTORY_COLUMN, "mt-3")} data-transcript-overview="">
+			<div className={cx("min-h-[84px] pt-2 pb-1.5", framed ? "rounded-md border border-line bg-raised px-4" : "-mx-6 border-y border-line px-6")}>
 				<ErrorBoundary
 					label="the transcript's timeline"
 					resetKey={trace}
@@ -135,8 +142,8 @@ function AgentTreeError({ reset }: { reset: () => void }) {
 
 function TrajectorySkeleton() {
 	return (
-		<div className="space-y-3 px-6 pt-4" aria-busy="true" aria-label="Loading the trajectory">
-			<Skeleton className="h-[110px] w-full" />
+		<div className="space-y-3 px-6 pt-3" aria-busy="true" aria-label="Loading the trajectory">
+			<Skeleton className="h-[96px] w-full" />
 			<SkeletonLines lines={6} />
 		</div>
 	);
@@ -153,24 +160,6 @@ export function SessionViewPage() {
 				</SessionSlotsContext.Provider>
 			</ContextDrawerProvider>
 		</ViewStateProvider>
-	);
-}
-
-function Breadcrumb({ session }: { session?: SessionDetail }) {
-	return (
-		<nav className="flex h-6 items-center gap-1 text-[12.5px] text-muted" aria-label="Breadcrumb">
-			<Link to="/" className="rounded-sm px-1 hover:bg-hover hover:text-ink">
-				Sessions
-			</Link>
-			{session && (
-				<>
-					<span className="opacity-60">/</span>
-					<Link to={`/?project=${encodeURIComponent(session.project)}`} className="rounded-sm px-1 hover:bg-hover hover:text-ink">
-						{session.project}
-					</Link>
-				</>
-			)}
-		</nav>
 	);
 }
 
@@ -256,23 +245,22 @@ function SessionPage({ id }: { id: string }) {
 
 	const live = session.data ? isLive(session.data.lastAt) : false;
 	const header = session.data && (
-		<header className={cx(TRAJECTORY_COLUMN, "pt-4")} data-session-header="">
-			<Breadcrumb session={session.data} />
-			<div className="mt-1.5 flex items-start gap-4 max-md:flex-col">
+		<header className={cx(TRAJECTORY_COLUMN, "pt-3")} data-session-header="">
+			<div className="flex items-start gap-4 max-md:flex-col">
 				<div className="min-w-0 flex-1">
-					<div className="flex min-w-0 items-start gap-3">
+					<div className="flex min-w-0 items-start gap-2.5">
 						<h1
-							className="line-clamp-2 text-[28px] leading-[1.15] font-semibold tracking-[-0.02em] text-balance break-words max-sm:text-[22px]"
+							className="line-clamp-2 text-[22px] leading-[1.2] font-semibold tracking-[-0.02em] text-balance break-words max-sm:text-[19px]"
 							title={session.data.title || "Untitled session"}
 						>
 							{session.data.title || "Untitled session"}
 						</h1>
 						{(live || online || session.data.hidden) && (
-							<span className="mt-[7px] inline-flex shrink-0 gap-1.5 text-[12px] leading-5" data-title-badges="">
+							<span className="mt-[3px] inline-flex shrink-0 gap-1.5 text-[12px] leading-5" data-title-badges="">
 								{live && (
 									<span data-live="">
 										<Pill tone="green">
-											<span aria-hidden="true" className="running-dot mr-1.5 size-1.5 rounded-full bg-page" />
+											<span aria-hidden="true" className="running-dot size-1.5 rounded-full bg-green-glyph" />
 											live
 										</Pill>
 									</span>
@@ -287,36 +275,27 @@ function SessionPage({ id }: { id: string }) {
 						)}
 					</div>
 				</div>
-				<div className="flex shrink-0 flex-wrap items-center gap-2 pt-1">
+				<div className="flex shrink-0 flex-wrap items-center gap-1.5">
 					{shown === "transcript" && (
 						<label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-sm px-2 text-[13px] text-muted hover:bg-hover hover:text-ink">
-							<input type="checkbox" checked={showHidden} onChange={(event) => setShowHidden(event.target.checked)} className="accent-ink" />
+							<input type="checkbox" checked={showHidden} onChange={(event) => setShowHidden(event.target.checked)} className="accent-accent" />
 							<Icon name="eye" size={13} />
 							Show hidden entries
 						</label>
 					)}
-					{!api.publicView && <a
-						href={api.exportUrl(id)}
-						className={BUTTON.secondary}
-						download
-						title={`Export all ${formatCount(session.data.entryCount)} entries as JSONL`}
-					>
-						<Icon name="download" size={13} />
-						Export JSONL
-					</a>}
-					<SessionManageActions session={session.data} />
 					{online && (
 						<ActionButton onClick={() => setMessaging(online)} aria-label="Message this session">
 							<Icon name="message" size={13} />
 							Message
 						</ActionButton>
 					)}
-					<div className="ml-1">
+					<SessionManageActions session={session.data} exportUrl={!api.publicView ? api.exportUrl(id) : undefined} />
+					<div className="ml-0.5">
 						<ViewSwitch view={shown} onChange={setView} agents={family} />
 					</div>
 				</div>
 			</div>
-			{/* Under the title and the controls, so a long chip row is not squeezed into the column beside the view switch. */}
+			{/* Breadcrumb + metadata chips on one compact row beneath the title, followed by the ~44px telemetry bar. */}
 			<SessionChips session={session.data} />
 			<KpiStrip session={session.data} trace={trace.data} onOpenTree={family ? () => setView("agents") : undefined} />
 		</header>
@@ -325,14 +304,14 @@ function SessionPage({ id }: { id: string }) {
 	return (
 		<SessionViewContext.Provider value={context}>
 			{session.isPending ? (
-				<div className={cx(TRAJECTORY_COLUMN, "pt-6")}>
+				<div className={cx(TRAJECTORY_COLUMN, "pt-5")}>
 					<Breadcrumb />
-					<div className="mt-3">
+					<div className="mt-2.5">
 						<HeaderSkeleton />
 					</div>
 				</div>
 			) : session.isError ? (
-				<div className={cx(TRANSCRIPT_COLUMN, "pt-6")}>
+				<div className={cx(TRANSCRIPT_COLUMN, "pt-5")}>
 					<Breadcrumb />
 					{session.error instanceof ApiError && session.error.status === 401 ? (
 						<Callout tone="yellow" title="Sign in required">
@@ -345,7 +324,7 @@ function SessionPage({ id }: { id: string }) {
 			) : shown === "trajectory" ? (
 				<div className="flex h-full min-h-[660px] flex-col" data-session-page="trajectory">
 					{header}
-					<div className="mt-3 flex min-h-0 flex-1 flex-col border-t border-line">
+					<div className="flex min-h-0 flex-1 flex-col">
 						{trace.data ? (
 							<ErrorBoundary label="the trajectory view" resetKey={trace.data} fallback={({ reset }) => <TrajectoryError id={id} reset={reset} />}>
 								<Suspense fallback={<TrajectorySkeleton />}>
@@ -365,7 +344,7 @@ function SessionPage({ id }: { id: string }) {
 				<div className="pb-32" data-session-page="agents">
 					{header}
 					{trace.data && trace.data.records.length > 0 && <SessionTimeline trace={trace.data} onSelect={selectOverview} />}
-					<div className="mt-3 border-t border-line">
+					<div className="mt-2 border-t border-line">
 						<ErrorBoundary label="the agent tree" resetKey={id} fallback={({ reset }) => <AgentTreeError reset={reset} />}>
 							<Suspense fallback={<AgentTreeSkeleton />}>
 								<AgentTree key={id} sessionId={id} />
@@ -376,7 +355,7 @@ function SessionPage({ id }: { id: string }) {
 			) : (
 				<div className="pb-32" data-session-page="transcript">
 					{header}
-					{trace.data && trace.data.records.length > 0 && <SessionTimeline trace={trace.data} onSelect={selectOverview} />}
+					{trace.data && trace.data.records.length > 0 && <SessionTimeline trace={trace.data} onSelect={selectOverview} framed />}
 					<div className={cx(TRANSCRIPT_COLUMN, "mt-4")} data-transcript-body="">
 						{traceMissing && wanted === "trajectory" && (
 							<div className="mb-4">

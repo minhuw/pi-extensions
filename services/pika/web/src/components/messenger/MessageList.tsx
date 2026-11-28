@@ -73,11 +73,11 @@ function MessageRecord({
 			className={cx(
 				"min-w-0 border-b border-line px-5 py-4 last:border-b-0 max-sm:px-4",
 				selected && "bg-accent-soft",
-				highlighted && "bg-hover ring-1 ring-inset ring-ink",
+				highlighted && "bg-accent-soft/60 ring-1 ring-inset ring-accent/45",
 			)}
 		>
 			<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[13px] leading-5">
-				<span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm border border-line bg-soft text-ink">
+				<span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm border border-line bg-soft text-muted">
 					<Icon name={message.from.kind === "web" ? "user" : "terminal"} size={13} />
 				</span>
 				{message.from.kind === "session" && canLinkSender ? (
@@ -86,7 +86,7 @@ function MessageRecord({
 						data-sender=""
 						title={message.from.sessionId}
 						className={cx(
-							"text-[14px] font-bold text-ink underline decoration-line underline-offset-[3px] hover:decoration-ink",
+							"text-[14px] font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent",
 							bareSender && "mono",
 						)}
 					>
@@ -94,7 +94,7 @@ function MessageRecord({
 					</Link>
 				) : (
 					<span
-						className={cx("text-[14px] font-bold text-ink", bareSender && "mono")}
+						className={cx("text-[14px] font-semibold text-ink", bareSender && "mono")}
 						data-sender=""
 						title={message.from.kind === "session" ? message.from.sessionId : undefined}
 					>
@@ -113,7 +113,7 @@ function MessageRecord({
 								to={`/s/${encodeURIComponent(message.to.sessionId)}`}
 								title={message.to.sessionId}
 								className={cx(
-									"text-[13.5px] font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-ink",
+									"text-[13.5px] font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent",
 									bareRecipient && "mono",
 								)}
 							>
@@ -128,10 +128,10 @@ function MessageRecord({
 				)}
 				{message.urgent && <Pill tone="red">Urgent</Pill>}
 				<span className="ml-auto flex shrink-0 items-center gap-2.5">
-					<time className="tnum text-[12.5px] text-muted" dateTime={message.at} title={formatDateTime(message.at)}>
+					<time className="tnum text-[12px] text-subtle" dateTime={message.at} title={formatDateTime(message.at)}>
 						{formatRelative(message.at, now)}
 					</time>
-					<span className="inline-flex items-stretch divide-x divide-line overflow-hidden rounded-sm border border-line bg-page text-[12.5px]">
+					<span className="inline-flex items-stretch divide-x divide-line overflow-hidden rounded-sm border border-line bg-raised text-[12.5px]">
 						<button
 							type="button"
 							onClick={() => onReply(message)}
@@ -160,7 +160,7 @@ function MessageRecord({
 								title={selected ? "Close inspector" : "Open in message reader"}
 								className={cx(
 									"inline-flex items-center justify-center px-2 py-1 focus-visible:outline-offset-[-2px]",
-									selected ? "bg-ink text-page hover:bg-ink/85 hover:text-page" : "text-muted hover:bg-hover hover:text-ink",
+									selected ? "bg-accent-soft text-accent hover:bg-accent-soft/80" : "text-muted hover:bg-hover hover:text-ink",
 								)}
 							>
 								<Icon name="sidebar" size={12} />
@@ -176,17 +176,17 @@ function MessageRecord({
 						<button
 							type="button"
 							onClick={() => onJumpToMessage(parentMessage.id)}
-							className="flex w-full items-center gap-2 rounded-sm border border-line border-l border-l-ink bg-soft px-3 py-1.5 text-left text-[12.5px] text-muted hover:border-ink hover:bg-hover hover:text-ink"
+							className="flex w-full items-center gap-2 rounded-sm border border-line border-l-2 border-l-accent bg-soft px-3 py-1.5 text-left text-[12.5px] text-muted transition-colors duration-100 hover:border-line-strong hover:bg-hover hover:text-ink"
 						>
-							<Icon name="reply" size={13} className="shrink-0 text-ink" />
+							<Icon name="reply" size={13} className="shrink-0 text-accent" />
 							<span className="sr-only">replying to </span>
-							<span className="shrink-0 font-bold text-ink">{senderName(parentMessage.from)}</span>
-							<span className="mono shrink-0 !text-[11.5px] text-muted">{shortId(message.replyTo)}</span>
+							<span className="shrink-0 font-semibold text-ink">{senderName(parentMessage.from)}</span>
+							<span className="mono shrink-0 !text-[11.5px] text-subtle">{shortId(message.replyTo)}</span>
 							<span className="min-w-0 flex-1 truncate">{plainLine(parentMessage.text)}</span>
 						</button>
 					) : (
-						<div className="flex w-full items-center gap-2 rounded-sm border border-line border-l border-l-ink bg-soft px-3 py-1.5 text-[12.5px] text-muted">
-							<Icon name="reply" size={13} className="shrink-0 text-ink" />
+						<div className="flex w-full items-center gap-2 rounded-sm border border-line border-l-2 border-l-accent bg-soft px-3 py-1.5 text-[12.5px] text-muted">
+							<Icon name="reply" size={13} className="shrink-0 text-accent" />
 							<span>replying to</span>
 							<span className="mono shrink-0 !text-[11.5px]">{shortId(message.replyTo)}</span>
 						</div>
@@ -198,7 +198,7 @@ function MessageRecord({
 				id={bodyId}
 				data-message-body=""
 				className={cx(
-					"mt-2.5 max-w-[78ch] min-w-0 text-[14.5px] leading-[1.6]",
+					"mt-2.5 max-w-[78ch] min-w-0 text-[14px] leading-[1.6]",
 					!whole && "max-h-[12.5rem] overflow-hidden [mask-image:linear-gradient(to_bottom,#000_64%,transparent)]",
 				)}
 			>
@@ -215,11 +215,11 @@ function MessageRecord({
 						? { "aria-pressed": selected }
 						: { "aria-expanded": expanded, "aria-controls": bodyId })}
 					className={cx(
-						"mt-2.5 flex w-full flex-wrap items-center gap-x-2.5 gap-y-1 rounded-sm border border-line bg-soft px-3 py-1.5 text-left text-[12.5px] text-muted hover:border-ink hover:bg-hover",
-						!readerMode && expanded && "sticky bottom-2 z-10 border-ink bg-page",
+						"mt-2.5 flex w-full flex-wrap items-center gap-x-2.5 gap-y-1 rounded-sm border border-line bg-soft px-3 py-1.5 text-left text-[12.5px] text-muted transition-colors duration-100 hover:border-line-strong hover:bg-hover",
+						!readerMode && expanded && "sticky bottom-2 z-10 border-line-strong bg-raised shadow-xs",
 					)}
 				>
-					<span id={readLabelId} className="font-bold text-ink">
+					<span id={readLabelId} className="font-semibold text-accent">
 						{readLabel}
 					</span>
 					<span className="tnum">
@@ -394,7 +394,7 @@ export function MessageList({
 					type="button"
 					data-imessage-jump-latest=""
 					onClick={onJumpLatest}
-					className="absolute bottom-3 left-1/2 z-10 inline-flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-sm border border-ink bg-page px-2.5 text-[12px] font-medium whitespace-nowrap text-ink hover:bg-hover"
+					className="absolute bottom-3 left-1/2 z-10 inline-flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-strong bg-raised px-3 text-[12px] font-medium whitespace-nowrap text-ink shadow-float hover:bg-hover"
 				>
 					<Icon name="arrowDown" size={12} />
 					Jump to latest

@@ -37,7 +37,8 @@ describe("Extensions", () => {
 		const api = server();
 		renderApp("/", api.fetch);
 		const nav = await screen.findByRole("navigation", { name: "Main" });
-		fireEvent.click(within(nav).getByRole("link", { name: "Extensions" }));
+		fireEvent.click(within(nav).getByRole("button", { name: "More" }));
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Extensions" }));
 		expect(await screen.findByRole("heading", { name: "Extensions", level: 1 })).toBeTruthy();
 		const tools = within(await screen.findByRole("region", { name: "Tools" })).getAllByRole<HTMLTableRowElement>("row");
 		expect(tools.map((row) => [...row.cells].map((cell) => cell.textContent))).toEqual([

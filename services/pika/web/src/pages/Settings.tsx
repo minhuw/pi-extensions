@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router";
-import { BUTTON, Callout, cx, Dialog, EmptyState, ErrorState, Page, PageTitle, Pill, SkeletonLines } from "../components/ui";
+import { BUTTON, Callout, cx, Dialog, EmptyState, ErrorState, Page, PageTitle, Pill, SkeletonLines, Switch } from "../components/ui";
 import { VisitorOriginsSection } from "../components/VisitorOrigins";
 import { useApi } from "../lib/api";
 import { formatCount, plural } from "../lib/format";
@@ -9,7 +9,7 @@ import { formatCount, plural } from "../lib/format";
 const PUBLISHING_KEY = ["settings", "publishing"] as const;
 /** The published projects table's columns: the project, its trajectories, its status, and its switch. */
 const ROW = "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 px-1.5 sm:grid-cols-[minmax(0,1fr)_132px_minmax(0,220px)_auto]";
-const INPUT = "mt-1 h-8 w-full rounded-sm border border-line bg-page px-2.5 text-[14px] outline-none focus:border-ink";
+const INPUT = "mt-1 h-8 w-full rounded-[5px] border border-line-strong bg-page px-2.5 text-[13.5px] outline-none focus:border-accent";
 
 /** Deleting a project: says what goes, and asks for its name to be typed before it can go. */
 function DeleteProjectDialog({ project, onDone, onCancel }: { project: string; onDone: (text: string) => void; onCancel: () => void }) {
@@ -40,7 +40,7 @@ function DeleteProjectDialog({ project, onDone, onCancel }: { project: string; o
 	};
 
 	return (
-		<Dialog title={`Delete ${project}?`} onCancel={onCancel} label="delete-project" locked={busy}>
+		<Dialog title={`Delete ${project}?`} onCancel={onCancel} label="delete-project" locked={busy} initialFocus={inputRef}>
 			<form
 				onSubmit={(event) => {
 					event.preventDefault();
@@ -101,7 +101,7 @@ export function SettingsPage() {
 			<section className="mt-9" aria-labelledby="publishing-title">
 				<div className="flex flex-wrap items-center justify-between gap-3">
 					<h2 id="publishing-title" className="text-[16px] font-semibold">Published projects</h2>
-					<Link to="/public" target="_blank" rel="noreferrer" className="text-[13px] text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink">Open public gallery ↗</Link>
+					<Link to="/public" target="_blank" rel="noreferrer" className="text-[13px] text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent">Open public gallery ↗</Link>
 				</div>
 				<p className="mt-1 max-w-[72ch] text-[14px] text-muted">Choose which projects anyone can browse without signing in. Projects are private until you publish them.</p>
 				<div className="mt-4 max-w-[860px]">
@@ -118,7 +118,7 @@ export function SettingsPage() {
 					<EmptyState title="No projects yet">Projects appear here after their first session is uploaded.</EmptyState>
 				) : (
 					<div className="mt-6">
-						<div className={cx(ROW, "hidden h-7 items-end border-b border-ink pb-1 text-[12px] font-medium text-muted sm:grid")} aria-hidden="true">
+						<div className={cx(ROW, "hidden h-7 items-end border-b border-line-strong pb-1 text-[12px] font-medium text-subtle sm:grid")} aria-hidden="true">
 							<span>Project</span>
 							<span className="text-right">Trajectories</span>
 							<span>Status</span>
@@ -126,7 +126,7 @@ export function SettingsPage() {
 						</div>
 						<ul>
 							{settings.data.projects.map(({ project, sessionCount, hiddenCount = 0, published }) => (
-								<li key={project} className={cx(ROW, "min-h-9 gap-y-2 border-b border-line py-2 text-[13px] hover:bg-hover sm:py-1")} data-publishing-project={project}>
+								<li key={project} className={cx(ROW, "min-h-9 gap-y-2 border-b border-line py-2 text-[13px] hover:bg-hover sm:py-1.5")} data-publishing-project={project}>
 									<span className="min-w-0 font-medium break-all">{project}</span>
 									<span className="tnum text-right text-muted">
 										{formatCount(sessionCount)} {sessionCount === 1 ? "trajectory" : "trajectories"}
@@ -139,23 +139,23 @@ export function SettingsPage() {
 									<span className="flex min-w-0 items-center gap-3">
 										<Pill tone={published ? "green" : "neutral"}>{published ? "Public" : "Private"}</Pill>
 										{published && (
-											<Link to={`/public?project=${encodeURIComponent(project)}`} target="_blank" rel="noreferrer" className="text-[13px] text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink truncate">
+											<Link to={`/public?project=${encodeURIComponent(project)}`} target="_blank" rel="noreferrer" className="truncate text-[13px] text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent">
 												View public project ↗
 											</Link>
 										)}
 									</span>
-									<span className="flex justify-end gap-1">
-										<button
-											type="button"
-											role="switch"
-											aria-checked={published}
-											aria-label={`Publish ${project}`}
-											disabled={update.isPending}
-											onClick={() => update.mutate({ project, published: !published })}
-											className={cx(published ? BUTTON.quiet : BUTTON.secondary, "h-7 min-w-[96px] justify-center")}
-										>
-											{update.isPending && update.variables.project === project ? "Saving…" : published ? "Unpublish" : "Publish"}
-										</button>
+									<span className="flex items-center justify-end gap-2.5">
+										<label className="inline-flex cursor-pointer items-center gap-2 text-[12.5px] text-muted select-none">
+											<Switch
+												checked={published}
+												disabled={update.isPending}
+												aria-label={`Publish ${project}`}
+												onCheckedChange={(next) => update.mutate({ project, published: next })}
+											/>
+											<span className={cx("min-w-[44px]", published && "text-ink")}>
+												{update.isPending && update.variables?.project === project ? "Saving…" : "Public"}
+											</span>
+										</label>
 										<button
 											type="button"
 											onClick={() => {

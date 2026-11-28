@@ -6,7 +6,7 @@ import { TicketBadge } from "../components/Ticket";
 import { Callout, cx, ErrorState, Pill } from "../components/ui";
 import { linkTicket } from "../lib/tickets";
 import { ApiError, useApi } from "../lib/api";
-import { formatCost, formatCount, formatDateTime, formatDuration, plural, totalTokens } from "../lib/format";
+import { costStep, formatCost, formatCount, formatDateTime, formatDuration, plural, totalTokens } from "../lib/format";
 import { useViewState } from "../lib/viewState";
 import { useFamily } from "./data";
 import { continuesAt, defaultExpanded, expandAll, familyTotals, visibleRows, type FamilyNode, type FamilyTree } from "./model";
@@ -84,7 +84,7 @@ function TreeRow({ node, lines, family, current, open, focused, register, onTogg
 			onFocus={() => onFocus(node.id)}
 			className={cx(
 				GRID,
-				"group h-8 border-b border-line px-2 text-[13px] outline-none focus-visible:ring-1 focus-visible:ring-ink",
+				"group h-8 border-b border-line px-2 text-[13px] outline-none focus-visible:ring-1 focus-visible:ring-accent",
 				current ? "bg-hover font-medium" : "hover:bg-hover",
 			)}
 			data-tree-node={node.id}
@@ -149,8 +149,8 @@ function TreeRow({ node, lines, family, current, open, focused, register, onTogg
 				{formatCount(tokens)}
 			</Num>
 			<span className="flex min-w-0 items-center justify-end gap-1.5">
-				<CostDot cost={node.session.cost} scale="session" />
-				<Num>{formatCost(node.session.cost)}</Num>
+				{costStep(node.session.cost, "session") > 0 && <CostDot cost={node.session.cost} scale="session" />}
+				<Num className={costStep(node.session.cost, "session") === 0 ? "text-subtle" : undefined}>{formatCost(node.session.cost)}</Num>
 			</span>
 			<span className={cx("tnum truncate text-right text-[12.5px] text-muted", WIDE)} data-tree-subtree="">
 				{expandable ? formatCost(node.subtreeCost) : ""}
@@ -281,7 +281,7 @@ function TreeView({ sessionId, family }: { sessionId: string; family: FamilyTree
 			)}
 			{/* The header scrolls with the rows when even the narrowest grid does not fit. */}
 			<div className="mt-2 overflow-x-auto">
-				<div className={cx(GRID, "h-7 border-b border-ink px-2 text-[12px] font-medium text-muted")} aria-hidden="true">
+				<div className={cx(GRID, "h-7 border-b border-line bg-sidebar/60 px-2 text-[12px] font-medium text-muted")} aria-hidden="true">
 					<span>Session</span>
 					<span className={WIDE}>Timeline</span>
 					<span className="text-right">Duration</span>

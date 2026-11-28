@@ -135,7 +135,8 @@ describe("session view", () => {
 		expect(kpi("cost")).toBe("$0.31");
 		expect(kpi("subagents")).toBe("1");
 		expect(kpi("context")).toBe("9.2k");
-		expect(screen.getByRole("link", { name: "Export JSONL" }).getAttribute("href")).toBe("/api/v1/sessions/s1/export");
+		fireEvent.click(screen.getByRole("button", { name: "Session actions" }));
+		expect((await screen.findByRole("menuitem", { name: "Export JSONL" })).getAttribute("href")).toBe("/api/v1/sessions/s1/export");
 	});
 
 	it("shows a prompt card with its work strip and final answer in the transcript", async () => {

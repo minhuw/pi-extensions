@@ -54,18 +54,24 @@ afterEach(() => {
 });
 
 describe("devices page", () => {
-	it("is linked from the band between Chatrooms and Search", async () => {
+	it("is linked from the band's More menu alongside the primary tabs", async () => {
 		renderApp("/", createFakeServer({}).fetch);
 		const nav = await screen.findByRole("navigation", { name: "Main" });
 		await within(nav).findByRole("link", { name: "Active sessions" });
 		// By accessible name: the Search link also shows its `/` shortcut, hidden from assistive technology.
 		const links = within(nav).getAllByRole("link");
-		const order = ["Sessions", "Statistics", "Extensions", "Herder runs", "Active sessions", "Chatrooms", "Devices", "Memory", "Search"].map((name) =>
+		const order = ["Sessions", "Herder runs", "Active sessions", "Statistics", "Search"].map((name) =>
 			links.indexOf(within(nav).getByRole("link", { name })),
 		);
-		expect(order).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
-		fireEvent.click(within(nav).getByRole("link", { name: "Devices" }));
+		expect(order).toEqual([0, 1, 2, 3, 4]);
+		const more = within(nav).getByRole("button", { name: "More" });
+		expect(more.getAttribute("aria-current")).toBeNull();
+		fireEvent.click(more);
+		const items = (await screen.findAllByRole("menuitem")).map((el) => el.textContent);
+		expect(items).toEqual(["Chatrooms", "Memory", "Extensions", "Devices", "Documentation", "Settings"]);
+		fireEvent.click(screen.getByRole("menuitem", { name: "Devices" }));
 		expect(await screen.findByRole("heading", { name: "Devices", level: 1 })).toBeTruthy();
+		expect(within(nav).getByRole("button", { name: "More" }).getAttribute("aria-current")).toBe("true");
 	});
 
 	it("lists devices and pending pairing requests", async () => {
@@ -686,10 +692,18 @@ describe("devices page", () => {
 		if (succeeds) await waitFor(() => expect(document.querySelector('[data-device="mini"]')?.getAttribute("data-device-name")).toBe("mini 2"));
 	});
 
-	function readSwitch(id: string, name = id): HTMLInputElement {
+	function readSwitch(id: string, name = id): HTMLElement {
 		const row = document.querySelector<HTMLElement>(`[data-device="${id}"]`);
 		if (!row) throw new Error(`no row for ${id}`);
-		return within(row).getByRole("switch", { name: `Agents can read on ${name}` }) as HTMLInputElement;
+		return within(row).getByRole("switch", { name: `Agents can read on ${name}` });
+	}
+
+	function switchChecked(control: HTMLElement): boolean {
+		return control.getAttribute("aria-checked") === "true";
+	}
+
+	function switchDisabled(control: HTMLElement): boolean {
+		return (control as HTMLButtonElement).disabled === true || control.getAttribute("aria-disabled") === "true" || control.hasAttribute("data-disabled");
 	}
 
 	it("shows an Agents can read switch per device, described and keyboard reachable", async () => {
@@ -698,12 +712,12 @@ describe("devices page", () => {
 		await screen.findByRole("button", { name: "Rename mini" });
 		const mini = readSwitch("mini");
 		const laptop = readSwitch("laptop");
-		expect(mini.checked).toBe(true);
-		expect(laptop.checked).toBe(false);
-		// A real checkbox, so Tab reaches it and Space toggles it.
-		expect(mini.tagName).toBe("INPUT");
-		expect(mini.type).toBe("checkbox");
-		expect(mini.disabled).toBe(false);
+		expect(switchChecked(mini)).toBe(true);
+		expect(switchChecked(laptop)).toBe(false);
+		// Base UI switch control: keyboard reachable via Tab and toggled with Space/Enter.
+		expect(mini.getAttribute("role")).toBe("switch");
+		expect(mini.getAttribute("data-slot")).toBe("switch");
+		expect(switchDisabled(mini)).toBe(false);
 		expect(mini.tabIndex).toBe(0);
 		const description = document.getElementById(mini.getAttribute("aria-describedby") ?? "");
 		expect(description?.textContent).toContain("Lets pi agents on this device search and read every trajectory, with credentials scrubbed.");
@@ -717,19 +731,19 @@ describe("devices page", () => {
 		const server = signedIn({ devices: [device(STUDIO_ID, { name: "Studio Mac" }), device("mini")] });
 		renderApp("/devices", server.fetch);
 		await screen.findByRole("button", { name: "Rename Studio Mac" });
-		expect(readSwitch(STUDIO_ID, "Studio Mac").checked).toBe(true);
+		expect(switchChecked(readSwitch(STUDIO_ID, "Studio Mac"))).toBe(true);
 		fireEvent.click(readSwitch(STUDIO_ID, "Studio Mac"));
 		expect(await screen.findByText("Agents on Studio Mac can no longer read trajectories.")).toBeTruthy();
 		expect(server.mutations).toEqual([{ method: "PATCH", path: `/api/v1/devices/${STUDIO_ID}`, body: { readAccess: false }, json: true }]);
-		expect(readSwitch(STUDIO_ID, "Studio Mac").checked).toBe(false);
-		expect(readSwitch("mini").checked).toBe(true);
+		expect(switchChecked(readSwitch(STUDIO_ID, "Studio Mac"))).toBe(false);
+		expect(switchChecked(readSwitch("mini"))).toBe(true);
 		expect(server.state.devices.find((d) => d.id === STUDIO_ID)?.readAccess).toBe(false);
 		expect(document.querySelector(`[data-device="${STUDIO_ID}"] [data-read-access]`)?.getAttribute("data-read-access")).toBe("off");
 
 		fireEvent.click(readSwitch(STUDIO_ID, "Studio Mac"));
 		expect(await screen.findByText("Agents on Studio Mac can now read trajectories.")).toBeTruthy();
 		expect(server.mutations[1]).toEqual({ method: "PATCH", path: `/api/v1/devices/${STUDIO_ID}`, body: { readAccess: true }, json: true });
-		expect(readSwitch(STUDIO_ID, "Studio Mac").checked).toBe(true);
+		expect(switchChecked(readSwitch(STUDIO_ID, "Studio Mac"))).toBe(true);
 		expect(server.state.devices.find((d) => d.id === STUDIO_ID)?.readAccess).toBe(true);
 	});
 
@@ -746,15 +760,15 @@ describe("devices page", () => {
 		renderApp("/devices", fetchImpl);
 		await screen.findByRole("button", { name: "Rename mini" });
 		fireEvent.click(readSwitch("mini"));
-		await waitFor(() => expect(readSwitch("mini").disabled).toBe(true));
-		expect(readSwitch("mini").checked).toBe(true);
+		await waitFor(() => expect(switchDisabled(readSwitch("mini"))).toBe(true));
+		expect(switchChecked(readSwitch("mini"))).toBe(true);
 		await act(async () => {
 			release();
 			await held;
 		});
 		expect(await screen.findByText("Agents on mini can now read trajectories.")).toBeTruthy();
-		expect(readSwitch("mini").disabled).toBe(false);
-		expect(readSwitch("mini").checked).toBe(true);
+		expect(switchDisabled(readSwitch("mini"))).toBe(false);
+		expect(switchChecked(readSwitch("mini"))).toBe(true);
 	});
 
 	it("says so when the device is gone, and refreshes the list", async () => {
@@ -766,7 +780,7 @@ describe("devices page", () => {
 		const notice = await screen.findByText("Could not change read access for mini: it no longer exists.");
 		expect(notice.closest("[data-notice]")?.getAttribute("data-notice")).toBe("red");
 		await waitFor(() => expect(document.querySelector('[data-device="mini"]')).toBeNull());
-		expect(readSwitch("laptop").checked).toBe(true);
+		expect(switchChecked(readSwitch("laptop"))).toBe(true);
 	});
 
 	it.each([
@@ -783,8 +797,8 @@ describe("devices page", () => {
 		fireEvent.click(readSwitch("mini"));
 		const notice = await screen.findByText(text);
 		expect(notice.closest("[data-notice]")?.getAttribute("data-notice")).toBe("red");
-		expect(readSwitch("mini").checked).toBe(true);
-		expect(readSwitch("mini").disabled).toBe(false);
+		expect(switchChecked(readSwitch("mini"))).toBe(true);
+		expect(switchDisabled(readSwitch("mini"))).toBe(false);
 	});
 
 	it("validates PATCH bodies in the fake like the server", async () => {

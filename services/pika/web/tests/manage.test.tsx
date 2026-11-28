@@ -22,6 +22,15 @@ beforeEach(() => {
 });
 afterEach(() => restore());
 
+async function openSessionActions() {
+	fireEvent.click(await screen.findByRole("button", { name: "Session actions" }, firstRender));
+}
+
+async function openDeleteSessionDialog() {
+	await openSessionActions();
+	fireEvent.click(await screen.findByRole("menuitem", { name: "Delete…" }));
+}
+
 describe("hiding a session from the public", () => {
 	it("hides and shows a session from its header, with a badge while hidden", async () => {
 		const server = createFakeServer({ sessions: family() });
@@ -32,10 +41,11 @@ describe("hiding a session from the public", () => {
 			return element as HTMLElement;
 		}, firstRender);
 		expect(header.querySelector("[data-hidden-badge]")).toBeNull();
-		fireEvent.click(within(header).getByRole("button", { name: /Hide from public/ }));
+		fireEvent.click(within(header).getByRole("button", { name: "Session actions" }));
+		fireEvent.click(await screen.findByRole("menuitem", { name: /Hide from public/ }));
 		await waitFor(() => expect(header.querySelector("[data-hidden-badge]")?.textContent).toBe("Hidden from public"));
-		const toggle = within(header).getByRole("button", { name: /Show in public/ });
-		expect(toggle.getAttribute("aria-pressed")).toBe("true");
+		fireEvent.click(within(header).getByRole("button", { name: "Session actions" }));
+		const toggle = await screen.findByRole("menuitem", { name: /Show in public/ });
 		fireEvent.click(toggle);
 		await waitFor(() => expect(header.querySelector("[data-hidden-badge]")).toBeNull());
 		expect(server.mutations.map((m) => [m.method, m.path, m.body, m.json])).toEqual([
@@ -50,9 +60,10 @@ describe("hiding a session from the public", () => {
 		renderApp("/s/g1", createFakeServer({ sessions }).fetch);
 		const badge = await screen.findByText("Hidden from public", {}, firstRender);
 		expect(badge.closest("[data-hidden-badge]")?.getAttribute("title")).toMatch(/with the session that started it/);
-		expect(screen.queryByRole("button", { name: /Hide from public|Show in public/ })).toBeNull();
 		const link = screen.getByRole("link", { name: "the session that started it" });
 		expect(link.getAttribute("href")).toBe("/s/c1");
+		await openSessionActions();
+		expect(screen.queryByRole("menuitem", { name: /Hide from public|Show in public/ })).toBeNull();
 	});
 
 	it("marks hidden sessions in the session list", async () => {
@@ -73,7 +84,7 @@ describe("deleting a session", () => {
 	it("confirms with the number of sessions it deletes, then goes to its parent", async () => {
 		const server = createFakeServer({ sessions: family() });
 		renderApp("/s/c1", server.fetch);
-		fireEvent.click(await screen.findByRole("button", { name: "Delete…" }, firstRender));
+		await openDeleteSessionDialog();
 		const dialog = await screen.findByRole("dialog");
 		await waitFor(() => expect(dialog.textContent).toMatch(/This deletes 2 sessions: this one and the 1 session it started/));
 		expect(dialog.textContent).toMatch(/It cannot be undone/);
@@ -89,11 +100,11 @@ describe("deleting a session", () => {
 	it("cancels without deleting, and a root session goes to the session list", async () => {
 		const server = createFakeServer({ sessions: family() });
 		renderApp("/s/t1", server.fetch);
-		fireEvent.click(await screen.findByRole("button", { name: "Delete…" }, firstRender));
+		await openDeleteSessionDialog();
 		fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Cancel" }));
 		expect(screen.queryByRole("dialog")).toBeNull();
 		expect(server.mutations).toEqual([]);
-		fireEvent.click(screen.getByRole("button", { name: "Delete…" }));
+		await openDeleteSessionDialog();
 		const dialog = await screen.findByRole("dialog");
 		const confirm = await within(dialog).findByRole("button", { name: "Delete 3 sessions" });
 		fireEvent.click(confirm);
@@ -126,7 +137,7 @@ describe("after deleting a session", () => {
 		const orphan: FakeSession = { detail: summary("o1", { parentSessionId: "never-uploaded", title: "Orphan" }), entries: [], turns: [] };
 		const server = createFakeServer({ sessions: [...family(), orphan] });
 		renderApp("/s/o1", server.fetch);
-		fireEvent.click(await screen.findByRole("button", { name: "Delete…" }, firstRender));
+		await openDeleteSessionDialog();
 		fireEvent.click(await within(await screen.findByRole("dialog")).findByRole("button", { name: "Delete 1 session" }));
 		await onSessionList(server);
 		expect(server.mutations.map((m) => [m.method, m.path])).toEqual([["DELETE", "/api/v1/sessions/o1"]]);
@@ -138,7 +149,7 @@ describe("after deleting a session", () => {
 		const b: FakeSession = { detail: summary("b1", { parentSessionId: "a1", title: "Cycle B", childCount: 1 }), entries: [], turns: [] };
 		const server = createFakeServer({ sessions: [...family(), a, b] });
 		renderApp("/s/a1", server.fetch);
-		fireEvent.click(await screen.findByRole("button", { name: "Delete…" }, firstRender));
+		await openDeleteSessionDialog();
 		fireEvent.click(await within(await screen.findByRole("dialog")).findByRole("button", { name: "Delete 2 sessions" }));
 		await onSessionList(server);
 		expect(screen.queryByRole("heading", { name: "Cycle B", level: 1 })).toBeNull();
@@ -148,7 +159,7 @@ describe("after deleting a session", () => {
 		const server = createFakeServer({ sessions: family() });
 		const holding = holdingDeletes(server.fetch);
 		renderApp("/s/c1", holding.fetch);
-		fireEvent.click(await screen.findByRole("button", { name: "Delete…" }, firstRender));
+		await openDeleteSessionDialog();
 		const dialog = await screen.findByRole("dialog");
 		fireEvent.click(await within(dialog).findByRole("button", { name: "Delete 2 sessions" }));
 		const cancel = within(dialog).getByRole("button", { name: "Cancel" }) as HTMLButtonElement;
@@ -166,7 +177,7 @@ describe("after deleting a session", () => {
 	it("still cancels on the backdrop while it only counts", async () => {
 		const server = createFakeServer({ sessions: family() });
 		renderApp("/s/c1", server.fetch);
-		fireEvent.click(await screen.findByRole("button", { name: "Delete…" }, firstRender));
+		await openDeleteSessionDialog();
 		const dialog = await screen.findByRole("dialog");
 		fireEvent.click(dialog.parentElement!);
 		expect(screen.queryByRole("dialog")).toBeNull();
@@ -186,6 +197,7 @@ describe("public pages", () => {
 		};
 		renderApp("/public/s/t1", fetchImpl);
 		expect(await screen.findByRole("heading", { name: "Fix the flaky test", level: 1 }, firstRender)).toBeTruthy();
+		expect(screen.queryByRole("button", { name: "Session actions" })).toBeNull();
 		expect(screen.queryByRole("button", { name: /Hide from public|Show in public|Delete/ })).toBeNull();
 		expect(document.querySelector("[data-hidden-badge]")).toBeNull();
 		expect(screen.queryByText("Hidden from public")).toBeNull();

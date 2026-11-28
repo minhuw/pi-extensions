@@ -56,6 +56,25 @@ function estimateRow(row: Row | undefined): number {
 	}
 }
 
+function Chevron({ open }: { open: boolean }) {
+	return (
+		<svg
+			width={14}
+			height={14}
+			viewBox="0 0 16 16"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.4"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
+		>
+			<path d="M6 4.25 9.75 8 6 11.75" />
+		</svg>
+	);
+}
+
 function WorkStrip({ turn, expanded, onToggle }: { turn: Turn; expanded: boolean; onToggle: () => void }) {
 	const parts = [
 		plural(turn.modelCalls, "model call"),
@@ -68,12 +87,10 @@ function WorkStrip({ turn, expanded, onToggle }: { turn: Turn; expanded: boolean
 			type="button"
 			aria-expanded={expanded}
 			onClick={onToggle}
-			className="tnum -mx-2 mt-2 flex w-[calc(100%+1rem)] items-center gap-2 rounded-sm px-2 py-0.5 text-left text-[13px] text-muted hover:bg-hover"
+			className="tnum -mx-2 mt-2 flex w-[calc(100%+1rem)] items-center gap-1.5 rounded-sm px-2 py-1 text-left text-[13px] text-muted hover:bg-hover hover:text-ink"
 			data-work-strip={turn.index}
 		>
-			<span aria-hidden="true" className="w-3 text-[11px]">
-				{expanded ? "▾" : "▸"}
-			</span>
+			<Chevron open={expanded} />
 			<span className="truncate">{parts.join(" · ")}</span>
 			{turn.toolErrors > 0 && <Pill tone="red">{plural(turn.toolErrors, "error")}</Pill>}
 		</button>
@@ -97,15 +114,15 @@ function TurnHead({
 	return (
 		<div
 			className={cx(
-				"border-t px-5 pt-3.5 pb-1.5 transition-colors duration-700",
-				active ? "border-ink" : "border-line",
+				"border-t px-5 pt-4 pb-2 transition-colors duration-700",
+				active ? "border-accent shadow-[inset_2px_0_0_var(--color-accent)]" : "border-line",
 				highlighted && "bg-accent-soft",
 			)}
 			data-turn={turn.index}
 			data-active={active || undefined}
 			data-highlighted={highlighted || undefined}
 		>
-			<div className="mb-1.5 flex items-center gap-2 text-[12px] text-muted">
+			<div className="mb-2 flex items-center gap-2 text-[12px] text-muted">
 				<KindBullet family="user" glyph={start.glyph} />
 				<span className="tnum font-semibold text-ink">#{turn.index + 1}</span>
 				<span title={turn.customType} data-turn-start={turn.customType ?? "prompt"}>
@@ -115,14 +132,14 @@ function TurnHead({
 			</div>
 			{reports.length ? (
 				<>
-					<ReportList reports={reports} className="my-1" />
+					<ReportList reports={reports} className="my-1 max-w-[760px]" />
 					{/* The reports' own text, which says what each ticket needs; open for one report, closed for a batch. */}
 					<Toggle className="mt-1 text-[14px]" defaultOpen={reports.length === 1} label={<span className="text-muted">{reports.length === 1 ? "Report" : "Reports"}</span>}>
-						<Markdown text={turn.userText} className="text-[14px]" />
+						<Markdown text={turn.userText} className="max-w-[760px] text-[14px]" />
 					</Toggle>
 				</>
 			) : turn.userText ? (
-				<Markdown text={turn.userText} className="text-[15px]" />
+				<Markdown text={turn.userText} className="max-w-[760px] text-[15px]" />
 			) : (
 				<div className="text-muted italic">(empty prompt)</div>
 			)}
@@ -137,11 +154,11 @@ function TurnFoot({ turn }: { turn: Turn }) {
 			<div className={cx("px-5 pb-3.5", turn.finalText ? "pt-2" : "pt-1")}>
 				{turn.finalText && (
 					<div className="border-t border-line pt-3" data-final-answer={turn.index}>
-						<div className="mb-1 flex items-center gap-2 text-[12px] text-muted">
+						<div className="mb-1.5 flex items-center gap-2 text-[12px] text-muted">
 							<KindBullet family="llm" size={14} />
 							Answer
 						</div>
-						<Markdown text={turn.finalText} className="text-[15px]" />
+						<Markdown text={turn.finalText} className="max-w-[760px] text-[15px]" />
 					</div>
 				)}
 			</div>
@@ -162,7 +179,7 @@ function ItemShell({
 }) {
 	return (
 		<div
-			className={cx("px-5 transition-colors duration-700", active && "shadow-[inset_1px_0_0_var(--color-ink)]", highlighted && "bg-accent-soft")}
+			className={cx("px-5 transition-colors duration-700", active && "shadow-[inset_2px_0_0_var(--color-accent)]", highlighted && "bg-accent-soft")}
 			data-entry-seq={seq}
 			data-highlighted={highlighted || undefined}
 		>

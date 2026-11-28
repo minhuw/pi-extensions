@@ -91,9 +91,13 @@ describe("Memory page", () => {
 	it("is linked from the owner's band", async () => {
 		renderApp("/", createFakeServer({ memory: memory() }).fetch);
 		const nav = await screen.findByRole("navigation", { name: "Main" });
-		fireEvent.click(within(nav).getByRole("link", { name: "Memory" }));
+		fireEvent.click(within(nav).getByRole("button", { name: "More" }));
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Memory" }));
 		expect(await screen.findByRole("heading", { name: "Memory", level: 1 })).toBeTruthy();
-		expect(within(nav).getByRole("link", { name: "Memory" }).getAttribute("aria-current")).toBe("page");
+		const more = within(nav).getByRole("button", { name: "More" });
+		expect(more.getAttribute("aria-current")).toBe("true");
+		fireEvent.click(more);
+		expect((await screen.findByRole("menuitem", { name: "Memory" })).getAttribute("aria-current")).toBe("page");
 	});
 
 	it("lists scopes, user first, with their kinds, note counts, and update times", async () => {

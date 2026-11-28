@@ -234,12 +234,13 @@ const nextDay = (date: string) => new Date(utcDay(date).getTime() + 86_400_000).
 
 const NO_LAYERS: Series[] = [];
 
-/** The Total chart's token layers, bottom to top: the session list's ink steps, darkest to lightest. */
+/** The Total chart's token layers, bottom to top: calm accent-slate steps matching SessionList's TokenMeter. */
+const ACCENT = "var(--color-accent)";
 export const TOKEN_SERIES: Series[] = [
-	{ id: "output", label: "Output", fill: INK },
-	{ id: "input", label: "Input", fill: tint(INK, 70) },
-	{ id: "cacheWrite", label: "Cache write", fill: tint(INK, 45) },
-	{ id: "cacheRead", label: "Cache read", fill: tint(INK, 20) },
+	{ id: "output", label: "Output", fill: ACCENT },
+	{ id: "input", label: "Input", fill: `color-mix(in oklab, ${ACCENT} 68%, ${PAGE})` },
+	{ id: "cacheWrite", label: "Cache write", fill: `color-mix(in oklab, ${ACCENT} 42%, var(--color-soft))` },
+	{ id: "cacheRead", label: "Cache read", fill: `color-mix(in oklab, ${ACCENT} 20%, var(--color-soft))` },
 ];
 
 /** Each bar's tokens by type, in `TOKEN_SERIES` order, from the daily totals. */
@@ -349,21 +350,21 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 						</span>
 					))}
 				</div>
-				<div className="relative h-44 border-b border-ink sm:h-52 lg:h-60">
+				<div className="relative h-44 border-b border-line-strong sm:h-52 lg:h-60">
 					{ticks.slice(1).map((tick) => (
 						<span key={tick} className="pointer-events-none absolute inset-x-0 border-t border-line" style={{ bottom: `${height(tick)}%` }} aria-hidden="true" />
 					))}
 					{active && (
 						<>
-							<span className="pointer-events-none absolute -top-2 z-[2] w-px -translate-x-1/2 bg-ink" style={{ left: `${at(selected)}%`, bottom: `${height(active.value)}%` }} aria-hidden="true" />
+							<span className="pointer-events-none absolute -top-2 z-[2] w-px -translate-x-1/2 bg-accent/55" style={{ left: `${at(selected)}%`, bottom: `${height(active.value)}%` }} aria-hidden="true" />
 							<span
-								className="pointer-events-none absolute bottom-[calc(100%+8px)] z-[2] flex items-baseline gap-2 rounded-sm bg-ink px-2 py-1 text-[12px] leading-4 whitespace-nowrap text-page"
+								className="pointer-events-none absolute bottom-[calc(100%+8px)] z-[2] flex items-baseline gap-2 rounded-sm border border-line-strong bg-raised px-2 py-1 text-[12px] leading-4 whitespace-nowrap text-ink shadow-xs"
 								style={hang(at(selected), 12)}
 								aria-live="polite"
 								aria-atomic="true"
 								data-chart-selection=""
 							>
-								<span>{label(active)}</span>
+								<span className="text-muted">{label(active)}</span>
 								<span className="tnum font-semibold">{metricText(active.value, metric)}</span>
 							</span>
 						</>
@@ -372,7 +373,7 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 						<div
 							id={cardId}
 							role="tooltip"
-							className="pointer-events-none absolute top-2 z-[3] max-w-full rounded-sm border border-ink bg-page px-3 py-2 text-[12px] leading-[1.45] shadow-[0_8px_24px_rgba(0,0,0,0.14)]"
+							className="pointer-events-none absolute top-2 z-[3] max-w-full rounded-md border border-line-strong bg-raised px-3 py-2 text-[12px] leading-[1.45] shadow-float"
 							// Beside the pin, toward the wider side of the plot, and never past its edges.
 							style={{
 								width: CARD_WIDTH,
@@ -425,11 +426,11 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 									const stack = parts[i];
 									const sum = stack?.reduce((total, value) => total + value, 0) ?? 0;
 									const barHeight = bucket.value > 0 ? `max(1px, ${height(bucket.value)}%)` : 0;
-									// Unsplit, or without a breakdown (an older server, or still loading), the bar is one ink column.
+									// Unsplit, or without a breakdown (an older server, or still loading), the bar is one calm accent column.
 									if (!stack || sum <= 0)
-										return <span className="w-full max-w-10 bg-ink group-hover/bar:bg-ink/75" style={{ height: barHeight }} />;
+										return <span className="w-full max-w-10 rounded-t-[2px] bg-accent/78 transition-colors duration-100 group-hover/bar:bg-accent" style={{ height: barHeight }} />;
 									return (
-										<span className="flex w-full max-w-10 flex-col-reverse overflow-hidden" style={{ height: barHeight }} data-usage-stack="">
+										<span className="flex w-full max-w-10 flex-col-reverse gap-px overflow-hidden rounded-t-[2px]" style={{ height: barHeight }} data-usage-stack="">
 											{stack.map((value, k) =>
 												value > 0 ? <span key={layers[k].id} className="w-full shrink-0" style={{ height: `${(value / sum) * 100}%`, background: layers[k].fill }} data-usage-part={layers[k].label} /> : null,
 											)}
@@ -441,10 +442,10 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 					</div>
 				</div>
 				<span />
-				<div className="relative h-6 text-[11px] text-muted" aria-hidden="true">
+				<div className="relative h-6 text-[11px] text-subtle" aria-hidden="true">
 					{dates.map((tick, n) => (
 						<span key={tick.index} className={cx("absolute top-0 flex flex-col", (dates.length - 1 - n) % 2 === 1 && dates.length > 5 && "max-sm:hidden")} style={hang(at(tick.index), 4)}>
-							<span className={cx("h-1 w-px bg-ink", at(tick.index) < 4 ? "self-start ml-[6px]" : at(tick.index) > 96 ? "self-end mr-[6px]" : "self-center")} />
+							<span className={cx("h-1.5 w-px bg-line-strong", at(tick.index) < 4 ? "self-start ml-[6px]" : at(tick.index) > 96 ? "self-end mr-[6px]" : "self-center")} />
 							<span className="mt-1 leading-none whitespace-nowrap">{tick.text}</span>
 						</span>
 					))}
@@ -466,25 +467,24 @@ function UsageChart({ daily, split, onSplit, report, series }: { daily: UsageDay
 }
 
 /**
- * One figure of the totals row, after the session header's: the number first, then what it counts, then a qualifier.
- * The label stays first in the markup, so each figure reads as a term and its value; the grid only places it.
+ * One figure of the totals strip: muted label above, tabular figure below, and a secondary qualifier.
  */
 function Figure({ kpi, label, value, sub, detail, title }: { kpi: string; label: string; value: ReactNode; sub?: ReactNode; detail?: ReactNode; title?: string }) {
 	return (
-		<div className="grid min-w-0 content-start border-line px-4 py-4" data-kpi={kpi} title={title}>
-			<dt className="row-start-2 mt-2 text-[12.5px] leading-none font-medium">{label}</dt>
-			<dd className="row-start-1 flex min-w-0 flex-wrap items-end gap-x-2 gap-y-1">
-				<span className="tnum text-[24px] leading-none font-semibold tracking-[-0.02em]" data-kpi-value="">{value}</span>
+		<div className="grid min-w-0 content-start border-line px-5 py-4" data-kpi={kpi} title={title}>
+			<dt className="row-start-1 text-[12px] leading-none font-medium text-muted">{label}</dt>
+			<dd className="row-start-2 mt-2 flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+				<span className="tnum text-[24px] leading-none font-semibold tracking-[-0.02em] text-ink" data-kpi-value="">{value}</span>
 				{sub && <span className="tnum text-[12px] leading-none whitespace-nowrap">{sub}</span>}
 			</dd>
-			<dd className="tnum row-start-3 mt-1.5 min-h-[1em] text-[12px] leading-none text-muted" aria-hidden={detail ? undefined : true}>{detail}</dd>
+			<dd className="tnum row-start-3 mt-1.5 min-h-[1em] text-[12px] leading-none text-subtle" aria-hidden={detail ? undefined : true}>{detail}</dd>
 		</div>
 	);
 }
 
-/** Hairlines between figures: a 2- or 4-up grid, each row starting flush left. */
+/** Symmetric 2- or 4-up raised KPI strip with internal hairlines and even cell padding. */
 const FIGURE_GRID =
-	"grid-cols-2 lg:grid-cols-4 [&>*]:max-lg:odd:pl-0 [&>*]:max-lg:even:border-l [&>*]:max-lg:nth-[n+3]:border-t [&>*]:lg:first:pl-0 [&>*]:lg:not-first:border-l";
+	"grid-cols-2 lg:grid-cols-4 [&>*]:max-lg:even:border-l [&>*]:max-lg:nth-[n+3]:border-t [&>*]:lg:not-first:border-l";
 
 function Figures({ data }: { data: UsageStatistics }) {
 	const { totals, daily } = data;
@@ -501,7 +501,7 @@ function Figures({ data }: { data: UsageStatistics }) {
 	].join("");
 	const costDetail = estimated > 0 ? `incl. ${formatCost(estimated)} estimated` : totals.activeDays > 0 && totals.cost > 0 ? `${formatCost(totals.cost / totals.activeDays)} / active day` : undefined;
 	return (
-		<dl className={cx("mt-7 grid border-y border-line", FIGURE_GRID)} data-usage-totals="">
+		<dl className={cx("mt-6 grid overflow-hidden rounded-md border border-line bg-raised", FIGURE_GRID)} data-usage-totals="">
 			<Figure kpi="tokens" label="Tokens" value={formatCount(tokens)} detail={cached !== undefined && tokens > 0 ? `${Math.round(cached * 100)}% cache reads` : undefined} title={`${exact(tokens)} tokens: input, output, cache read, and cache write. Cache reads are a share of recorded prompt tokens.`} />
 			<Figure kpi="cost" label={estimated > 0 ? "Cost" : "Recorded cost"} value={formatCost(totals.cost)} detail={costDetail} title={costTitle} />
 			<Figure
@@ -645,7 +645,7 @@ export function StatisticsPage() {
 							scope={
 								<div className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line pt-3 text-[13px]" data-usage-scope="">
 									<label className="flex cursor-pointer items-center gap-2 font-medium">
-										<input type="checkbox" checked={exclude} onChange={(event) => change("excludeUnpublished", event.target.checked ? "true" : undefined)} className="size-3.5 accent-ink" />
+										<input type="checkbox" checked={exclude} onChange={(event) => change("excludeUnpublished", event.target.checked ? "true" : undefined)} className="size-3.5 accent-accent" />
 										Exclude unpublished trajectories
 									</label>
 									<span className="text-[12.5px] text-muted">

@@ -6,12 +6,12 @@ import { ReportList } from "../components/Ticket";
 import { Callout, cx, Pill, Toggle } from "../components/ui";
 import { useApi } from "../lib/api";
 import { messageReports, REPORT_TYPE, reportsLabel } from "../lib/tickets";
-import { formatCount, formatTime } from "../lib/format";
+import { costStep, formatCount, formatTime } from "../lib/format";
 import { bareModelOf } from "../lib/model";
 import { classifyImageContent } from "../lib/safe-image";
 import { useViewState } from "../lib/viewState";
 import { formatFineCost, formatSpan } from "../trace/format";
-import { firstStringArg, recordBadge, showsToolName, toolFamily, toolGlyph } from "../trace/kinds";
+import { firstStringArg, recordBadge, showsToolName } from "../trace/kinds";
 import { CostDot, KindBadge } from "../trace/parts";
 import type { Entry, ToolCall, ToolResultMessage } from "../lib/types";
 import { useSessionSlots, useSessionView } from "./context";
@@ -55,7 +55,6 @@ export function ToolView({
 		if (reveal) setOpen(true);
 	}, [reveal, setOpen]);
 	const Component = renderer.Component;
-	const family = toolFamily(call.name);
 	const error = result?.isError === true;
 	const duration = toolDuration(result, resultEntry, callEntry);
 	const record = { kind: "tool" as const, seq: 0, callId: call.id, name: call.name, isError: error };
@@ -69,20 +68,31 @@ export function ToolView({
 				onClick={() => setOpen(!open)}
 				className="-mx-1.5 flex h-7 w-[calc(100%+0.75rem)] min-w-0 items-center gap-2 rounded-sm px-1.5 text-left text-[13px] hover:bg-hover"
 			>
-				<KindBadge family={family} glyph={toolGlyph(call.name)} label={badge} error={error} />
+				<KindBadge variant="dot" record={record} label={badge} error={error} />
 				{showsToolName(record) && <span className="shrink-0 font-medium">{call.name}</span>}
 				{summary && <span className="mono min-w-0 flex-1 truncate text-[12px] text-ink/75">{summary}</span>}
 				<span className="ml-auto flex shrink-0 items-center gap-2">
 					{duration !== undefined && <span className="tnum text-[12px] text-muted">{formatSpan(duration)}</span>}
 					{error && <Pill tone="red">error</Pill>}
 					{!result && <Pill>no result</Pill>}
-					<span aria-hidden="true" className={cx("w-3 text-center text-[10px] text-muted transition-transform duration-150", open && "rotate-90")}>
-						▸
-					</span>
+					<svg
+						width={14}
+						height={14}
+						viewBox="0 0 16 16"
+						fill="none"
+						stroke="currentColor"
+						strokeWidth="1.4"
+						strokeLinecap="round"
+						strokeLinejoin="round"
+						aria-hidden="true"
+						className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
+					>
+						<path d="M6 4.25 9.75 8 6 11.75" />
+					</svg>
 				</span>
 			</button>
 			{open && (
-				<div className="mt-1 mb-2 pl-[72px]">
+				<div className="mt-1.5 mb-2.5 ml-2 border-l-2 border-line pl-3.5">
 					<Component call={call} result={result} resultEntry={resultEntry} />
 					{result?.isError && !renderer.handlesErrors && (
 						<div className="mt-2">
@@ -113,9 +123,11 @@ function ModelCall({ item }: { item: Extract<TimelineItem, { kind: "model-call" 
 	const prompt = usage ? usage.input + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0) : 0;
 	const hit = usage && prompt > 0 ? (usage.cacheRead ?? 0) / prompt : undefined;
 	const error = message.stopReason === "error" || message.stopReason === "aborted" || Boolean(message.errorMessage);
+	const callCost = usage?.cost?.total;
+	const callCostStep = callCost ? costStep(callCost, "record") : 0;
 	return (
 		<div className="flex h-7 items-center gap-2 text-[12px] text-muted" data-model-call="">
-			<KindBadge family="llm" model={model} label="LLM" error={error} />
+			<KindBadge variant="dot" family="llm" label="LLM" error={error} />
 			<span className="min-w-0 truncate text-ink/80">{model}</span>
 			{message.thinkingLevel && message.thinkingLevel !== "off" && <span className="shrink-0">thinking {message.thinkingLevel}</span>}
 			<span className="ml-auto flex shrink-0 items-center gap-2.5">
@@ -125,10 +137,10 @@ function ModelCall({ item }: { item: Extract<TimelineItem, { kind: "model-call" 
 					</span>
 				)}
 				{hit !== undefined && <span className="tnum text-[12px] text-muted">{Math.round(hit * 100)}% cached</span>}
-				{usage?.cost?.total ? (
+				{callCost ? (
 					<span className="flex items-center gap-1.5">
-						<span className="tnum text-[12px]">{formatFineCost(usage.cost.total)}</span>
-						<CostDot cost={usage.cost.total} scale="record" />
+						<span className={cx("tnum text-[12px]", callCostStep === 0 && "text-subtle")}>{formatFineCost(callCost)}</span>
+						{callCostStep > 0 && <CostDot cost={callCost} scale="record" />}
 					</span>
 				) : null}
 				<span className="tnum text-[12px]">{formatTime(message.timestamp ?? item.entry.timestamp)}</span>
@@ -230,14 +242,14 @@ export function TimelineItemView({ item, highlighted = false }: { item: Timeline
 		case "text":
 			return (
 				<>
-					<Markdown text={item.text} />
+					<Markdown text={item.text} className="max-w-[760px]" />
 					<TruncatedNote entry={item.entry} />
 				</>
 			);
 		case "thinking":
 			return (
 				<Toggle className="text-[14px] text-muted" label={<span className="italic">{item.redacted ? "Thinking (redacted)" : "Thinking"}</span>}>
-					{item.text ? <Markdown text={item.text} className="text-[14px] text-muted" /> : <span className="italic">No visible text</span>}
+					{item.text ? <Markdown text={item.text} className="max-w-[760px] text-[14px] text-muted" /> : <span className="italic">No visible text</span>}
 				</Toggle>
 			);
 		case "tool":
@@ -265,7 +277,7 @@ export function TimelineItemView({ item, highlighted = false }: { item: Timeline
 			);
 		case "user":
 			return (
-				<div className="rounded-sm bg-soft px-3 py-2">
+				<div className="max-w-[760px] rounded-sm bg-soft px-3 py-2">
 					<div className="mb-1 flex items-center gap-1.5 text-[12px] text-muted">
 						<Icon name="user" size={13} /> User
 					</div>
@@ -301,7 +313,7 @@ export function TimelineItemView({ item, highlighted = false }: { item: Timeline
 						<div className="text-[13px] text-muted">{formatCount(item.tokensBefore)} tokens summarized</div>
 					)}
 					<Toggle className="mt-1 text-[14px]" label={<span className="text-muted">Summary</span>}>
-						<Markdown text={item.summary} className="text-[14px]" />
+						<Markdown text={item.summary} className="max-w-[760px] text-[14px]" />
 					</Toggle>
 				</Callout>
 			);
@@ -309,7 +321,7 @@ export function TimelineItemView({ item, highlighted = false }: { item: Timeline
 			return (
 				<Callout icon="branch" title="Branch summary">
 					<Toggle className="text-[14px]" label={<span className="text-muted">Summary</span>}>
-						<Markdown text={item.summary} className="text-[14px]" />
+						<Markdown text={item.summary} className="max-w-[760px] text-[14px]" />
 					</Toggle>
 				</Callout>
 			);
@@ -319,25 +331,25 @@ export function TimelineItemView({ item, highlighted = false }: { item: Timeline
 				const reports = messageReports(item.details, text);
 				// A ticket's report steered into a running turn: one entry for the whole batch.
 				return (
-					<div className={cx("border-l border-k-agent py-0.5 pl-3", item.hidden && "opacity-80")} data-report-message={reports.length}>
+					<div className={cx("max-w-[760px] border-l border-k-agent py-0.5 pl-3", item.hidden && "opacity-80")} data-report-message={reports.length}>
 						<div className="mb-1 text-[12px] text-muted">
 							<span className="font-medium text-ink">{reportsLabel(reports)}</span> · <span className="mono">{item.customType}</span>
 						</div>
 						<ReportList reports={reports} detail />
 						{text && (
 							<Toggle className="mt-1 text-[14px]" label={<span className="text-muted">{reports.length > 1 ? "Reports" : "Report"}</span>}>
-								<Markdown text={text} className="text-[14px]" />
+								<Markdown text={text} className="max-w-[760px] text-[14px]" />
 							</Toggle>
 						)}
 					</div>
 				);
 			}
 			return (
-				<div className={cx("border-l border-line py-0.5 pl-3", item.hidden && "opacity-80")}>
+				<div className={cx("max-w-[760px] border-l border-line py-0.5 pl-3", item.hidden && "opacity-80")}>
 					<div className="mb-1 text-[12px] text-muted">
 						Extension message · <span className="mono">{item.customType}</span>
 					</div>
-					<Markdown text={contentText(item.content)} className="text-[14px]" />
+					<Markdown text={contentText(item.content)} className="max-w-[760px] text-[14px]" />
 				</div>
 			);
 		}

@@ -134,7 +134,7 @@ export function NewRoomDialog({
 				<fieldset className="mt-3">
 					<legend className="text-[12.5px] font-medium text-ink">Initial members (optional)</legend>
 					{(sessions.length > 0 || (recentQuery.data?.items.length ?? 0) > 0) && (
-						<div className="mt-1 flex h-7 items-center gap-1.5 rounded-sm border border-line bg-page px-2 text-muted focus-within:border-ink">
+						<div className="mt-1 flex h-7 items-center gap-1.5 rounded-[5px] border border-line-strong bg-page px-2 text-muted focus-within:border-accent">
 							<Icon name="search" size={12} className="shrink-0" />
 							<input
 								type="search"
@@ -142,7 +142,7 @@ export function NewRoomDialog({
 								onChange={(e) => setFilter(e.target.value)}
 								placeholder="Filter sessions"
 								aria-label="Filter sessions for room"
-								className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-muted"
+								className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-subtle"
 							/>
 						</div>
 					)}
@@ -180,7 +180,7 @@ export function NewRoomDialog({
 													return next;
 												})
 											}
-											className="accent-ink"
+											className="accent-accent"
 										/>
 										<StateDot state={s.state} />
 										<span className={cx("min-w-0 truncate font-medium", !s.named && "mono")}>{s.label}</span>

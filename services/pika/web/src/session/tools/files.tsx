@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { CodeBlock, OutputBlock } from "../../components/code";
-import { Toggle } from "../../components/ui";
+import { cx, Toggle } from "../../components/ui";
 import { unifiedDiff, type DiffLine } from "../../lib/diff";
 import { languageForPath } from "../../lib/highlight";
 import { args, argNumber, argString, okResult, PendingResult, ResultImages, resultText, type ToolRenderProps } from "./shared";
@@ -62,21 +62,50 @@ export function editPairs(call: ToolRenderProps["call"]): EditPair[] {
 	return oldText !== undefined || newText !== undefined ? [{ oldText: oldText ?? "", newText: newText ?? "" }] : [];
 }
 
-const DIFF_STYLE: Record<DiffLine["kind"], { sign: string; className: string }> = {
-	add: { sign: "+", className: "bg-ink/[0.07] text-ink" },
-	del: { sign: "-", className: "bg-red-soft text-red" },
-	context: { sign: " ", className: "" },
+const DIFF_STYLE: Record<DiffLine["kind"], { sign: string; row: string; gutter: string; code: string }> = {
+	add: { sign: "+", row: "bg-green-soft", gutter: "border-green/20 text-green/75", code: "text-green" },
+	del: { sign: "-", row: "bg-red-soft", gutter: "border-red/20 text-red/75", code: "text-red" },
+	context: { sign: " ", row: "", gutter: "border-line/60 text-subtle", code: "text-ink" },
 };
 
+const SKIPPED_LINES_RE = /^⋯ (\d+) unchanged line/;
+
 export function DiffView({ lines }: { lines: DiffLine[] }) {
+	let oldLine = 1;
+	let newLine = 1;
 	return (
-		<pre className="code-block !px-0" style={{ maxHeight: "28rem" }} data-diff="">
+		<pre className="code-block !p-0" style={{ maxHeight: "28rem" }} data-diff="">
 			{lines.map((line, index) => {
+				const skipped = line.kind === "context" ? SKIPPED_LINES_RE.exec(line.text) : null;
+				let oldLabel = "";
+				let newLabel = "";
+				if (skipped) {
+					const count = Number(skipped[1]);
+					oldLine += count;
+					newLine += count;
+					oldLabel = "⋯";
+					newLabel = "⋯";
+				} else if (line.kind === "context") {
+					oldLabel = String(oldLine++);
+					newLabel = String(newLine++);
+				} else if (line.kind === "del") {
+					oldLabel = String(oldLine++);
+				} else {
+					newLabel = String(newLine++);
+				}
 				const style = DIFF_STYLE[line.kind];
 				return (
-					<div key={index} className={`px-3 ${style.className}`} data-diff-line={line.kind}>
-						<span className="mr-2 inline-block w-3 select-none opacity-70">{style.sign}</span>
-						{line.text}
+					<div key={index} className={cx("flex w-max min-w-full items-baseline", skipped ? "bg-sidebar/60 py-0.5" : style.row)}>
+						<span aria-hidden="true" className={cx("tnum w-8 shrink-0 border-r px-1.5 text-right text-[11px] select-none", style.gutter)}>
+							{oldLabel}
+						</span>
+						<span aria-hidden="true" className={cx("tnum w-8 shrink-0 border-r px-1.5 text-right text-[11px] select-none", style.gutter)}>
+							{newLabel}
+						</span>
+						<span className={cx("min-w-0 flex-1 px-2.5", skipped ? "text-muted italic" : style.code)} data-diff-line={line.kind}>
+							<span className="mr-2 inline-block w-3 select-none opacity-75">{style.sign}</span>
+							{line.text}
+						</span>
 					</div>
 				);
 			})}

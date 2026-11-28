@@ -1,11 +1,18 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { PikaLink as Link } from "../components/PikaLink";
 import { Icon } from "../components/icons";
-import { BUTTON, ConfirmDialog, Pill } from "../components/ui";
+import { BUTTON, ConfirmDialog, cx, Pill } from "../components/ui";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuIcon,
+	DropdownMenuItem,
+	DropdownMenuSeparator,
+} from "../components/ui-shadcn/dropdown-menu";
 import { useApi } from "../lib/api";
-import { plural } from "../lib/format";
+import { formatCount, plural } from "../lib/format";
 import type { SessionSummary } from "../lib/types";
 
 /** Whether the session is hidden through a recorded ancestor rather than by its own flag. */
@@ -27,13 +34,15 @@ export function HiddenBadge({ session }: { session: SessionSummary }) {
 	);
 }
 
-/** The owner's actions in a session's header: hide or show it in public, and delete it. None on public pages. */
-export function SessionManageActions({ session }: { session: SessionSummary }) {
+/** Secondary session management actions (export, public visibility, deletion) tucked into a Base UI `⋯` overflow menu. */
+export function SessionManageActions({ session, exportUrl }: { session: SessionSummary; exportUrl?: string }) {
 	const api = useApi();
 	const queryClient = useQueryClient();
+	const [menuOpen, setMenuOpen] = useState(false);
 	const [deleting, setDeleting] = useState(false);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const triggerRef = useRef<HTMLButtonElement>(null);
 	if (api.publicView) return null;
 
 	const toggle = async () => {
@@ -51,32 +60,111 @@ export function SessionManageActions({ session }: { session: SessionSummary }) {
 		}
 	};
 
+	const ancestorHidden = hiddenByAncestor(session);
+
 	return (
 		<>
-			{hiddenByAncestor(session) ? (
-				<span className="inline-flex h-8 items-center text-[13px] text-muted" data-hidden-by={session.hiddenBy}>
+			{ancestorHidden && (
+				<span className="inline-flex h-8 items-center px-1 text-[12.5px] text-muted" data-hidden-by={session.hiddenBy}>
 					Hidden with&nbsp;
 					<Link to={`/s/${encodeURIComponent(session.hiddenBy!)}`} className="text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink">
 						the session that started it
 					</Link>
 				</span>
-			) : (
-				<button
-					type="button"
-					onClick={() => void toggle()}
-					disabled={busy}
-					aria-pressed={Boolean(session.hidden)}
-					className={BUTTON.secondary}
-					data-action="toggle-hidden"
-					title={session.hidden ? "Visitors can see it again when its project is published" : "Visitors cannot see it, or the sessions it started, even when its project is published"}
-				>
-					<Icon name="eye" size={13} />
-					{session.hidden ? "Show in public" : "Hide from public"}
-				</button>
 			)}
-			<button type="button" onClick={() => setDeleting(true)} className={BUTTON.secondary} data-action="delete-session">
-				Delete…
-			</button>
+			<div className="relative" data-filter-menu={menuOpen ? "" : undefined}>
+				<button
+					ref={triggerRef}
+					type="button"
+					aria-label="Session actions"
+					aria-haspopup="menu"
+					aria-expanded={menuOpen}
+					onClick={() => setMenuOpen((current) => !current)}
+					className={cx(BUTTON.secondary, "w-8 justify-center px-0")}
+					title="Session actions"
+					data-session-actions=""
+				>
+					<svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+						<circle cx="3.25" cy="8" r="1.25" />
+						<circle cx="8" cy="8" r="1.25" />
+						<circle cx="12.75" cy="8" r="1.25" />
+					</svg>
+				</button>
+				{menuOpen && (
+					<DropdownMenu
+						open
+						modal={false}
+						onOpenChange={(next, details) => {
+							if (next) return;
+							if (details.reason === "outside-press" && triggerRef.current?.contains(details.event.target as Node)) return;
+							setMenuOpen(false);
+						}}
+					>
+						<DropdownMenuContent
+							anchor={triggerRef.current}
+							align="end"
+							sideOffset={4}
+							finalFocus={false}
+							aria-label="Session actions"
+							data-filter-menu=""
+							className="min-w-[200px]"
+						>
+							{exportUrl && (
+								<DropdownMenuItem
+									render={
+										<a
+											href={exportUrl}
+											download
+											title={`Export all ${formatCount(session.entryCount)} entries as JSONL`}
+										/>
+									}
+									onClick={() => setMenuOpen(false)}
+								>
+									<DropdownMenuIcon>
+										<Icon name="download" size={13} />
+									</DropdownMenuIcon>
+									Export JSONL
+								</DropdownMenuItem>
+							)}
+							{!ancestorHidden && (
+								<DropdownMenuItem
+									disabled={busy}
+									aria-pressed={Boolean(session.hidden)}
+									onClick={() => {
+										setMenuOpen(false);
+										void toggle();
+									}}
+									data-action="toggle-hidden"
+									title={
+										session.hidden
+											? "Visitors can see it again when its project is published"
+											: "Visitors cannot see it, or the sessions it started, even when its project is published"
+									}
+								>
+									<DropdownMenuIcon>
+										<Icon name="eye" size={13} />
+									</DropdownMenuIcon>
+									{session.hidden ? "Show in public" : "Hide from public"}
+								</DropdownMenuItem>
+							)}
+							{(exportUrl || !ancestorHidden) && <DropdownMenuSeparator />}
+							<DropdownMenuItem
+								variant="destructive"
+								onClick={() => {
+									setMenuOpen(false);
+									setDeleting(true);
+								}}
+								data-action="delete-session"
+							>
+								<DropdownMenuIcon>
+									<Icon name="trash" size={13} />
+								</DropdownMenuIcon>
+								Delete…
+							</DropdownMenuItem>
+						</DropdownMenuContent>
+					</DropdownMenu>
+				)}
+			</div>
 			{error && (
 				<span role="alert" className="text-[13px] text-red">
 					{error}

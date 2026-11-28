@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { fireEvent, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { SessionTrace, TraceRecord } from "../src/lib/types";
 import { BREAKDOWN_OPEN_KEY, TimeBreakdown } from "../src/trace/TimeBreakdown";
@@ -42,5 +42,16 @@ describe("time breakdown details", () => {
 		const rest = tools.querySelector<HTMLElement>("[data-breakdown-rest]")!;
 		expect(rest.textContent).toContain("6 more");
 		expect(rest.textContent).toContain("2.1s");
+	});
+
+	it("starts folded to a single summary bar and reveals kind chips + details on click", () => {
+		localStorage.removeItem(BREAKDOWN_OPEN_KEY);
+		const { container } = renderWithApi(<TimeBreakdown trace={trace()} live={false} />, (async () => new Response("{}")) as typeof fetch);
+		expect(container.querySelector("[data-breakdown-bar]")).not.toBeNull();
+		expect(container.querySelector("[data-breakdown-kinds]")).toBeNull();
+		expect(container.querySelector("[data-breakdown-details]")).toBeNull();
+		fireEvent.click(screen.getByRole("button", { name: /By model and tool/ }));
+		expect(container.querySelector("[data-breakdown-kinds]")).not.toBeNull();
+		expect(container.querySelector("[data-breakdown-details]")).not.toBeNull();
 	});
 });
