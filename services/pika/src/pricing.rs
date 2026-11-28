@@ -10,8 +10,10 @@
 //! Catalog prices are read as Magpie Provider reads them (`extensions/magpie-provider/catalog-pricing.ts`): a catalog
 //! model's name is its id's last `/` segment, every model with the same display name pools its published rates, and
 //! the rates most of them publish win, paid rates over a plan's zeros. A tie, or no valid rates, leaves the name
-//! unpriced. A call is looked up by the bare name pika stores, without an `@` parameter (`crate::util::bare_model`), so
-//! `grok-4.7@500k` takes `grok-4.7`'s price where Magpie Provider would have none.
+//! unpriced. A call is looked up by the bare name pika stores, without an `@` parameter (`crate::util::bare_model`).
+//! Magpie Provider drops that same `@` parameter for its own price lookup, so `grok-4.7@500k` takes `grok-4.7`'s
+//! price. pika's stored bare name still drops `@`, and a catalog row whose name contains `@` still does not match a
+//! pika call.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

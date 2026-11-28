@@ -4,7 +4,7 @@ import { expect, it, vi } from "vitest";
 
 vi.mock("../catalog-pricing.ts", async importOriginal => ({ ...await importOriginal<object>(), loadModelsDevPricing: async () => undefined }));
 import { parseModels } from "../index.ts";
-import { magpieModelName } from "../model-identity.ts";
+import { magpieModelName, magpiePricingNames } from "../model-identity.ts";
 import { createMagpiePricingResolver, withMagpiePricing } from "../pricing.ts";
 import { usageFromResponse } from "../native-compaction/native-compaction.ts";
 
@@ -54,8 +54,35 @@ it("normalizes canonical catalog IDs with the same exact final-segment rule", ()
 	}
 });
 
-it.each(["gpt-fixture-new", "gpt-fixture@500k", "gpt-fixture-build-fast", "GPT-fixture", "gpt",
-	"unknown/claude-fixture-v2", "group/grok-fixture@500k"])("leaves exact unmatched name %s unpriced", id => {
+it("prices one @ parameter from the base model, while an exact @ key and its tiers win", () => {
+	const resolve = createMagpiePricingResolver([
+		catalog("openai", "gpt-fixture"), catalog("xai", "grok-fixture"), catalog("anthropic", "model"),
+		catalog("deepseek", "model@a", { ...rates, input: 8 }),
+	]);
+	expect(resolve("gpt-fixture@500k")).toEqual({ ...rates, magpiePricing: "estimate" });
+	expect(resolve("group/grok-fixture@500k")).toEqual({ ...rates, magpiePricing: "estimate" });
+	expect(resolve("model@a@b")).toEqual({ ...rates, magpiePricing: "estimate" });
+	expect(resolve("model@a")).toEqual({ ...rates, input: 8, magpiePricing: "estimate" });
+	expect(resolve("@500k")).toEqual(unavailable);
+	const exact = { ...rates, input: 9 };
+	const both = createMagpiePricingResolver([
+		catalog("openai", "gpt-fixture"), catalog("anthropic", "nested/gpt-fixture@500k", exact),
+	]);
+	const cost = both("gpt-fixture@500k");
+	expect(cost).toEqual({ ...exact, magpiePricing: "estimate" });
+	cost.tiers![0].input = 999;
+	expect(both("group/gpt-fixture@500k").tiers![0].input).toBe(exact.tiers![0].input);
+	expect(both("gpt-fixture")).toEqual({ ...rates, magpiePricing: "estimate" });
+	const ambiguous = createMagpiePricingResolver([
+		catalog("openai", "gpt-fixture@500k"), catalog("anthropic", "gpt-fixture@500k", { ...rates, output: 99 }),
+		catalog("xai", "gpt-fixture"),
+	]);
+	expect(ambiguous("vendor/gpt-fixture@500k")).toEqual(unavailable);
+	expect(ambiguous("gpt-fixture")).toEqual({ ...rates, magpiePricing: "estimate" });
+});
+
+it.each(["gpt-fixture-new", "gpt-fixture-build-fast", "GPT-fixture", "gpt",
+	"unknown/claude-fixture-v2"])("leaves exact unmatched name %s unpriced", id => {
 	const resolve = createMagpiePricingResolver([
 		catalog("openai", "gpt-fixture"), catalog("xai", "grok-fixture"), catalog("anthropic", "claude-fixture"),
 	]);
@@ -68,6 +95,15 @@ const invalidIds = ["", "/gpt-fixture", "gateway/", "gateway//gpt-fixture", "//g
 	"gateway/\u00a0gpt-fixture", "gate*/gpt-fixture", "gate?/gpt-fixture", "gate[ab]/gpt-fixture",
 	"gate{a,b}/gpt-fixture", "gateway/gpt-fixture*", "gateway/gpt-fixture?", "gateway/gpt-fixture[",
 	"gateway/gpt-fixture]", "gateway/gpt-fixture{", "gateway/gpt-fixture}"];
+it("lists the exact final segment, then the base before one @ parameter", () => {
+	expect(magpiePricingNames("grok/grok-4.7@500k")).toEqual(["grok-4.7@500k", "grok-4.7"]);
+	expect(magpiePricingNames("model@a@b")).toEqual(["model@a@b", "model"]);
+	expect(magpiePricingNames("grok-4.7")).toEqual(["grok-4.7"]);
+	expect(magpiePricingNames("@500k")).toEqual(["@500k"]);
+	expect(magpiePricingNames("gateway/@500k")).toEqual(["@500k"]);
+	for (const id of ["", "a/", "/a", "a//b", "a b", "a*b"]) expect(magpiePricingNames(id)).toEqual([]);
+});
+
 it.each(invalidIds)("rejects malformed query ID %j", id => {
 	const resolve = createMagpiePricingResolver([catalog("openai", "gpt-fixture")]);
 	expect(magpieModelName(id)).toBeUndefined();

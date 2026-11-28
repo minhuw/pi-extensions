@@ -20,15 +20,39 @@ async function cache(stale = false) {
 it("matches model names and display-name aliases regardless of route prefixes or provider metadata", () => {
 	const resolve = createModelsDevPricingResolver(priceCatalog());
 	for (const prefix of ["", "anthropic/", "codex/", "unknown/nested/group/"]) {
-		for (const name of ["kimi-k3.1-pro", "k3.1-pro"]) expect(resolve(prefix + name)).toEqual(regular);
+		for (const name of ["kimi-k3.1-pro", "k3.1-pro", "k3.1-pro@500k"]) expect(resolve(prefix + name)).toEqual(regular);
 		for (const name of ["kimi-k3.1-pro-highspeed", "k3.1-pro-highspeed"]) {
 			expect(resolve(prefix + name)).toEqual({ ...regular, input: 4, output: 20, cacheWrite: 4 });
 		}
 	}
 	expect(resolve("unfamiliar")).toMatchObject({ input: 7, output: 9, cacheRead: 0, cacheWrite: 0 });
-	for (const name of ["Kimi-k3.1-pro", "k3.1", "k3.1-pro@500k", "k3.1-pro-fast", "k3.1-pro-20260101", "k3.1-pro "]) expect(resolve(name)).toBeUndefined();
+	for (const name of ["Kimi-k3.1-pro", "k3.1", "k3.1-pro-fast", "k3.1-pro-20260101", "k3.1-pro "]) expect(resolve(name)).toBeUndefined();
 	const cost = resolve("k3.1-pro")!; cost.input = 99;
 	expect(resolve("k3.1-pro")).toEqual(regular);
+});
+it("prefers an exact @ catalog price over its base and copies context tiers", () => {
+	const tiered = { input: 2, output: 10, cache_read: 0.2, cache_write: 2,
+		tiers: [{ input: 4, output: 20, cache_read: 0.4, cache_write: 5, tier: { type: "context", size: 200000 } }] };
+	const resolve = createModelsDevPricingResolver({
+		lab: { models: {
+			"grok-4.7": { id: "grok-4.7", name: "Grok 4.7", cost: tiered },
+			priced: { id: "priced", name: "Priced base", cost: { input: 1, output: 1 } },
+			"priced@500k": { id: "priced@500k", name: "Priced parameter", cost: { input: 9, output: 9, cache_read: 1, cache_write: 1 } },
+		} },
+		tieA: { models: { "tied@500k": { id: "tied@500k", name: "Tied parameter", cost: { input: 1, output: 1 } } } },
+		tieB: { models: { "tied@500k": { id: "tied@500k", name: "Tied parameter", cost: { input: 2, output: 2 } } } },
+		base: { models: { tied: { id: "tied", name: "Tied base", cost: { input: 3, output: 3 } } } },
+	});
+	const tiers = [{ input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5, inputTokensAbove: 200000 }];
+	const fallback = resolve("lab/grok-4.7@500k")!;
+	expect(fallback).toEqual({ input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2, magpiePricing: "estimate", tiers });
+	fallback.tiers![0].input = 999;
+	fallback.tiers!.push({ ...fallback.tiers![0], inputTokensAbove: 900000 });
+	expect(resolve("grok-4.7")!.tiers).toEqual(tiers);
+	expect(resolve("vendor/priced@500k")).toEqual({ input: 9, output: 9, cacheRead: 1, cacheWrite: 1, magpiePricing: "estimate" });
+	expect(resolve("priced")).toEqual({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0, magpiePricing: "estimate" });
+	expect(resolve("tied@500k")).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, magpiePricing: "unavailable" });
+	expect(resolve("tied")).toEqual({ input: 3, output: 3, cacheRead: 0, cacheWrite: 0, magpiePricing: "estimate" });
 });
 it("preserves explicit thresholds, authoritative tiers, and legacy context rates", () => {
 	const value: any = priceCatalog();

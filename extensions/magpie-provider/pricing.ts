@@ -1,6 +1,6 @@
 import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEventStream, type Model, type ModelCost, type Provider, type Usage } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import { magpieModelName } from "./model-identity.ts";
+import { magpieModelName, magpiePricingNames } from "./model-identity.ts";
 import { markMagpieAliasMessage } from "./model-aliases.ts";
 
 export type MagpiePricing = "estimate" | "unavailable";
@@ -27,7 +27,7 @@ function equalCosts(left: ModelCost, right: ModelCost): boolean {
 			&& equalRates(tier, rightTiers[index]));
 }
 
-/** Exact model names across canonical catalogs; conflicting valid prices stay unavailable. */
+/** Canonical prices by exact final segment, then the base before one `@` parameter. Conflicting prices for a name stay unavailable. */
 export function createMagpiePricingResolver(providers: readonly Pick<Provider, "id" | "getModels">[] = builtinProviders()) {
 	const prices = new Map<string, ModelCost>();
 	const ambiguous = new Set<string>();
@@ -43,12 +43,14 @@ export function createMagpiePricingResolver(providers: readonly Pick<Provider, "
 			} else if (!previous) prices.set(name, model.cost);
 		}
 	}
+	const unavailable: MagpieCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, magpiePricing: "unavailable" };
 	return (id: string): MagpieCost => {
-		const name = magpieModelName(id);
-		const cost = name ? prices.get(name) : undefined;
-		return cost
-			? { ...structuredClone(cost), magpiePricing: "estimate" }
-			: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, magpiePricing: "unavailable" };
+		for (const name of magpiePricingNames(id)) {
+			const cost = prices.get(name);
+			if (cost) return { ...structuredClone(cost), magpiePricing: "estimate" };
+			if (ambiguous.has(name)) return { ...unavailable };
+		}
+		return { ...unavailable };
 	};
 }
 

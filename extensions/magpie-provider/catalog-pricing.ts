@@ -3,7 +3,7 @@ import { mkdir, open, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ModelCost } from "@earendil-works/pi-ai";
-import { magpieModelName } from "./model-identity.ts";
+import { magpieModelName, magpiePricingNames } from "./model-identity.ts";
 import type { MagpieCost } from "./pricing.ts";
 
 export const MODELS_DEV_URL = "https://models.dev/api.json";
@@ -89,9 +89,12 @@ export function modelsDevPrices(value: unknown): Prices {
 }
 function resolver(prices: Prices): CatalogPricingResolver {
 	return id => {
-		const name = magpieModelName(id);
-		if (!name || !Object.hasOwn(prices, name)) return undefined;
-		return prices[name] ? { ...structuredClone(prices[name]), magpiePricing: "estimate" } : { ...unavailable };
+		for (const name of magpiePricingNames(id)) {
+			if (!Object.hasOwn(prices, name)) continue;
+			const cost = prices[name];
+			return cost ? { ...structuredClone(cost), magpiePricing: "estimate" } : { ...unavailable };
+		}
+		return undefined;
 	};
 }
 export function createModelsDevPricingResolver(value: unknown): CatalogPricingResolver {
