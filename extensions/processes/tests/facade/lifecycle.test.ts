@@ -3,7 +3,8 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerProcesses } from "../../src/extension.ts";
 import { CHANGED } from "../../src/footer.ts";
-import { sharedState } from "../../src/state.ts";
+import { COALESCE_MS } from "../../src/notify.ts";
+import { MANAGER_KEY, sharedState, withUserStop } from "../../src/state.ts";
 import type { ManagerOptions } from "../../src/types.ts";
 import { createBus, createCtx, createPi, FakeManager, info, resetShared } from "./fakes.ts";
 
@@ -62,6 +63,64 @@ describe("manager lifecycle", () => {
 		expect(created[0]!.shutdowns).toBe(1);
 		expect(sharedState().manager).toBeUndefined();
 		expect(exitHooks).toHaveLength(1);
+	});
+
+	it("reuses the pre-1a875da state and attributes requested exits across reload", async () => {
+		// State left by the old root's session_shutdown("reload"). Its in-flight stop captured this map.
+		const manager = new FakeManager();
+		const user = { by: "user" as const, session: "session-a" };
+		const requested = new Map<string, { by: "user" | "agent"; session: string }>([["p_1", user]]);
+		const waits = new Map([["w_1", "session-a"]]);
+		const reportedReady = new Set(["p_1:3100"]);
+		const legacy = { manager, root: Symbol("old root"), handoff: true, exitHookInstalled: true, requested, waits, reportedReady };
+		(globalThis as Record<symbol, unknown>)[MANAGER_KEY] = legacy;
+
+		vi.useFakeTimers();
+		try {
+			const pi = instance();
+			await pi.fire("session_start", { reason: "reload" }, createCtx("session-a"));
+			const exit = () => manager.emit({ type: "exit", requested: true, tail: [], process: info({ status: "stopped" }) });
+			exit();
+			vi.advanceTimersByTime(COALESCE_MS);
+			expect(pi.sent).toHaveLength(1);
+			expect(pi.sent[0]).toMatchObject({ message: { content: "[process dev] stopped by the user" }, options: { triggerTurn: false } });
+
+			const state = sharedState();
+			expect(state).toBe(legacy);
+			expect(state.manager).toBe(manager);
+			expect(created).toHaveLength(0);
+			expect(exitHooks).toHaveLength(0);
+			expect(state.waits).toBe(waits);
+			expect(waits.get("w_1")).toBe("session-a");
+			expect(state.reportedReady).toBe(reportedReady);
+			expect(reportedReady.has("p_1:3100")).toBe(true);
+
+			// The old finally deletes only its own marker. Neither a later unmarked exit nor an agent stop is news.
+			expect(requested.get("p_1")).toBe(user);
+			requested.delete("p_1");
+			exit();
+			const agent = { by: "agent" as const, session: "session-a" };
+			requested.set("p_1", agent);
+			exit();
+			vi.advanceTimersByTime(COALESCE_MS);
+			expect(pi.sent).toHaveLength(1);
+
+			await withUserStop("p_1", async () => {
+				exit(); // The new notifier recognizes /ps even while the legacy agent stop settles.
+				expect(requested.get("p_1")).toBe(agent);
+				requested.delete("p_1");
+				// A still-loaded old owner uses this lookup to recognize the ongoing /ps stop.
+				expect(legacy.requested.get("p_1")?.by).toBe("user");
+			});
+			vi.advanceTimersByTime(COALESCE_MS);
+			expect(pi.sent).toHaveLength(2);
+			expect(pi.sent[1]!.options.triggerTurn).toBe(false);
+			expect(legacy.requested.get("p_1")).toBeUndefined();
+			await pi.fire("session_shutdown", { reason: "quit" }, createCtx("session-a"));
+			expect(manager.shutdowns).toBe(1);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("a child session's quit neither stops the manager nor the parent's subscription", async () => {

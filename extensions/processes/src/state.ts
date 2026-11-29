@@ -4,6 +4,8 @@ import type { ProcessManager } from "./types.ts";
 
 export const MANAGER_KEY = Symbol.for("pi-extensions.processes.manager");
 
+type LegacyStop = { by: "agent" | "user" };
+
 export interface SharedState {
 	manager: ProcessManager | undefined;
 	/**
@@ -17,6 +19,8 @@ export interface SharedState {
 	exitHookInstalled: boolean;
 	/** In-flight `/ps` stops and restarts, counted per process id so overlapping calls decrement safely. */
 	userStops: Map<string, number>;
+	/** Present when a pre-1a875da instance created the state. Old stop handlers still own their entries. */
+	requested?: Map<string, LegacyStop>;
 	/** Pending process_wait ids and the session that registered each. */
 	waits: Map<string, string>;
 	/** "id:readyAt" of ready states a start or restart result already reported, so no notification repeats them. */
@@ -24,8 +28,9 @@ export interface SharedState {
 }
 
 export function sharedState(): SharedState {
-	const shared = globalThis as Record<symbol, unknown>;
-	return (shared[MANAGER_KEY] ??= {
+	type LegacyState = Omit<SharedState, "userStops" | "requested"> & { requested: Map<string, LegacyStop> };
+	const shared = globalThis as { [MANAGER_KEY]?: SharedState | LegacyState };
+	const state = (shared[MANAGER_KEY] ??= {
 		manager: undefined,
 		root: undefined,
 		handoff: false,
@@ -33,7 +38,15 @@ export function sharedState(): SharedState {
 		userStops: new Map(),
 		waits: new Map(),
 		reportedReady: new Set(),
-	} satisfies SharedState) as SharedState;
+	} satisfies SharedState);
+	if ("userStops" in state) return state;
+
+	const userStops = new Map<string, number>();
+	// Old notifiers read requested.get(id). Let them see new /ps stops without inserting a marker that
+	// could overwrite an old handler's entry or interfere with its identity check in finally.
+	const legacyGet = state.requested.get.bind(state.requested);
+	state.requested.get = (id) => legacyGet(id) ?? (userStops.has(id) ? { by: "user" } : undefined);
+	return Object.assign(state, { userStops });
 }
 
 /** The manager, or a loud error when no session of this process has started one. */
