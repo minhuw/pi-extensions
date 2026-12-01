@@ -655,7 +655,8 @@ async function bind(server, path) {
             return true;
         }
         catch (error) {
-            if (error.code !== "EADDRINUSE")
+            const code = error.code;
+            if (code !== "EADDRINUSE" && code !== "EEXIST")
                 throw error;
         }
         if (await alive(path))
@@ -682,7 +683,8 @@ async function bind(server, path) {
                 return true;
             }
             catch (error) {
-                if (error.code !== "EADDRINUSE")
+                const code = error.code;
+                if (code !== "EADDRINUSE" && code !== "EEXIST")
                     throw error;
             }
         }

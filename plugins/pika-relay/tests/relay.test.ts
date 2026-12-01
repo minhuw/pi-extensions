@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
@@ -63,8 +63,91 @@ describe("broker", () => {
         await promisify(execFile)(process.execPath, [join(DIST, "broker.js")], { env: env.vars() });
         expect(env.brokerPid()).toBe(pid);
         expect(alive(pid)).toBe(true);
-        expect(readFileSync(logPath(env.stateDir), "utf8")).toContain("another broker is running; exiting");
+        const log = readFileSync(logPath(env.stateDir), "utf8");
+        expect(log).toContain("another broker is running; exiting");
+        expect(log).not.toContain("EEXIST");
+        expect(log).not.toContain("broker failed");
         await Promise.all([A, B, C].map((thread) => waitFor(() => relay.online(thread), `${thread} online`)));
+    });
+
+    it("elects a single broker with zero EEXIST failures when 6 brokers race concurrently", async () => {
+        const count = 6;
+        const children = Array.from({ length: count }, () => {
+            const child = spawn(process.execPath, [join(DIST, "broker.js")], { env: env.vars(), stdio: ["ignore", "pipe", "pipe"] });
+            let stdout = "";
+            let stderr = "";
+            child.stdout.setEncoding("utf8");
+            child.stderr.setEncoding("utf8");
+            child.stdout.on("data", (chunk: string) => { stdout += chunk; });
+            child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+            const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+                child.once("exit", (code, signal) => resolve({ code, signal }));
+            });
+            return { child, exited, output: () => stdout + stderr };
+        });
+
+        try {
+            await waitFor(() => {
+                const pid = env.brokerPid();
+                return pid !== undefined && alive(pid) && children.filter((entry) => entry.child.exitCode !== null).length === count - 1;
+            }, "5 losing brokers to exit and 1 winner to stay alive");
+
+            const losers = children.filter((entry) => entry.child.exitCode !== null);
+            const winners = children.filter((entry) => entry.child.exitCode === null);
+            expect(winners).toHaveLength(1);
+            expect(losers).toHaveLength(count - 1);
+
+            const winnerPid = env.brokerPid()!;
+            expect(winners[0]!.child.pid).toBe(winnerPid);
+            expect(alive(winnerPid)).toBe(true);
+
+            for (const loser of losers) {
+                const status = await loser.exited;
+                expect(status.code).toBe(0);
+                expect(loser.output()).toContain("another broker is running; exiting");
+                expect(loser.output()).not.toContain("EEXIST");
+                expect(loser.output()).not.toContain("broker failed");
+            }
+            expect(winners[0]!.output()).toContain(`broker ${winnerPid} listening on ${socketPath(env.stateDir)}`);
+            expect(winners[0]!.output()).not.toContain("EEXIST");
+
+            const client = await env.broker();
+            try {
+                expect(await client.request("ping")).toEqual({ pid: winnerPid });
+            } finally {
+                client.close();
+            }
+        } finally {
+            await env.stopBroker().catch(() => {});
+            for (const entry of children) {
+                if (entry.child.exitCode === null) entry.child.kill("SIGKILL");
+            }
+        }
+    });
+
+    it("elects a single broker across 6 concurrent hooks even with a stale socket file", async () => {
+        await mkdir(env.stateDir, { recursive: true });
+        await writeFile(socketPath(env.stateDir), "stale");
+        const threads = [
+            A,
+            B,
+            C,
+            "dddd4444-0000-7000-8000-00000000000d",
+            "eeee5555-0000-7000-8000-00000000000e",
+            "ffff6666-0000-7000-8000-00000000000f",
+        ];
+        const results = await Promise.all(threads.map((thread) => runHook(env, "SessionStart", { session_id: thread, cwd: env.cwd })));
+        for (const [index, thread] of threads.entries()) {
+            expect(results[index]).toMatchObject({ code: 0 });
+            expect(results[index]!.output?.hookSpecificOutput?.hookEventName).toBe("SessionStart");
+            await waitFor(() => relay.online(thread), `${thread} online`);
+        }
+        const pid = env.brokerPid()!;
+        expect(alive(pid)).toBe(true);
+        expect((await env.inspect()).map((thread) => thread.id).sort()).toEqual([...threads].sort());
+        const log = readFileSync(logPath(env.stateDir), "utf8");
+        expect(log).not.toContain("EEXIST");
+        expect(log).not.toContain("broker failed");
     });
 
     it("replaces a stale socket file nobody answers on", async () => {

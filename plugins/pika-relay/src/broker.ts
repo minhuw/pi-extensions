@@ -655,7 +655,8 @@ async function bind(server: Server, path: string): Promise<boolean> {
     const lock = `${path}.lock`;
     for (let attempt = 0; attempt < 100; attempt++) {
         try { await listen(server, path); return true; } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code !== "EADDRINUSE" && code !== "EEXIST") throw error;
         }
         if (await alive(path)) return false;
         let fd: number;
@@ -668,7 +669,8 @@ async function bind(server: Server, path: string): Promise<boolean> {
             if (await alive(path)) return false;
             rmSync(path, { force: true });
             try { await listen(server, path); return true; } catch (error) {
-                if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
+                const code = (error as NodeJS.ErrnoException).code;
+                if (code !== "EADDRINUSE" && code !== "EEXIST") throw error;
             }
         } finally {
             closeSync(fd);
