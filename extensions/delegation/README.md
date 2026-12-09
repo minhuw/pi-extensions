@@ -8,6 +8,9 @@ The collection loads this extension automatically; use `/reload` after installin
 /swarm [on | off | status]   toggle, set, or show swarm mode for this session
 /swarm board [clear]         show the swarm board, or clear settled cards
 /swarm default [on | off]    show or set the default for new sessions
+/swarm model                 show the model and thinking level this session's agents run on
+/swarm <provider/model> [thinking]   bind the model and thinking level this session's agents run on
+/swarm inherit [thinking]    drop the model binding, optionally keeping a thinking level
 ```
 
 ## Swarm mode
@@ -27,6 +30,12 @@ With swarm mode on, the model:
 Swarm mode overrides the more conservative default guidance of the `Agent` tool. It does not opt in to `SubagentWorkflow`. Each subagent pays for its own context and cache, so the mode trades tokens for responsiveness.
 
 The extension lists each session with swarm mode on in a registry other extensions in the Pi process read (`Symbol.for("pi-extensions.session-modes")`): [relay](../pika/README.md#relay) accepts only such a session as a room's representative, and [Subagents](../subagents/README.md) defaults omitted `run_in_background` spawns and resumes to background while swarm mode is on.
+
+## The model this session's agents run on
+
+`/swarm <provider/model> [<thinking>]` binds every model-visible, non-council agent type of this session to that model and thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`); without a thinking level it clears the thinking binding. `/swarm inherit [<thinking>]` drops the model binding, so agents go back to their persistent, frontmatter, or parent model, and sets or clears the thinking binding the same way. `/swarm model` and `/swarm status` show what Subagents holds for the session, including per-type `/agents model … --session` changes.
+
+Delegation keeps no state: it calls the hook Subagents publishes (`Symbol.for("pi-extensions.subagent-model-overrides")`), which checks the input and that this session can run the model; a refusal shows as a warning and changes nothing. Subagents holds the binding in memory until the session ends and applies it when an agent is spawned, so no prompt text changes and Magpie's cached prefix holds.
 
 ## Coach
 

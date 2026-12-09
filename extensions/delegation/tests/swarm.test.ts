@@ -5,6 +5,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { formatBoard, swarmBoards, type SwarmBoard, type SwarmCard } from "../board.ts";
+// Test-only import of the real publisher, so `/swarm` is pinned against the hook Subagents actually publishes.
+// Extensions never import each other at runtime.
+import { claimSession } from "../../subagents/src/session-override-hook.js";
 import {
 	afterPrompt,
 	captureRequest,
@@ -31,8 +34,11 @@ const OFF_MESSAGE = "Swarm mode is off. Ignore earlier swarm mode instructions: 
 const SECTION = `<swarm>\n${ON_MESSAGE} A later swarm mode message overrides this.\n</swarm>`;
 const ON_NOTE = "Swarm mode 🐝 on: the model runs long tasks in background agents and ends its turns, so it answers you and relay messages meanwhile. Takes effect with the next prompt; usage may increase.";
 const OFF_NOTE = "Swarm mode off. Takes effect with the next prompt.";
-const USAGE = "Usage: /swarm [on | off | status | board [clear] | default [on | off]]";
+const USAGE = "Usage: /swarm [on | off | status | board [clear] | default [on | off] | model | <provider/model> [thinking] | inherit [thinking]]";
 const INELIGIBLE = "/swarm works only in top-level TUI and RPC sessions.";
+const INHERITED = "This session's agents inherit their model and thinking level.";
+const HOOK_ABSENT = "Subagents is not active in this process, so /swarm cannot bind the model this session's agents run on.";
+const HOOK_ABSENT_SHOW = "Subagents is not active in this process, so /swarm cannot show what this session's agents run on.";
 
 /** The session modes registry as Relay reads it, created by whoever reads it first. */
 const sessionModes = () => {
@@ -470,10 +476,13 @@ describe("the command", () => {
 	it("reports the mode with status and writes nothing", async () => {
 		const h = await start();
 		await h.command("/swarm status");
-		expect(h.lastNote).toEqual({ message: "Swarm mode is off.", type: "info" });
+		expect(h.notes.slice(-2)).toEqual([
+			{ message: "Swarm mode is off.", type: "info" },
+			{ message: HOOK_ABSENT_SHOW, type: "warning" },
+		]);
 		await h.command("/swarm on");
 		await h.command("/swarm status");
-		expect(h.lastNote).toEqual({ message: "Swarm mode 🐝 is on.", type: "info" });
+		expect(h.notes.at(-2)).toEqual({ message: "Swarm mode 🐝 is on.", type: "info" });
 		expect(h.entries()).toEqual([{ active: true }]);
 		expect(h.status).toBe(STATUS);
 	});
@@ -972,5 +981,114 @@ describe("/swarm board", () => {
 		const h = await start();
 		await h.command("/swarm board invalid");
 		expect(h.lastNote).toEqual({ message: USAGE, type: "warning" });
+	});
+});
+
+const OVERRIDE_SLOTS = ["", ".hook-state", ".sessions"].map(suffix => Symbol.for(`pi-extensions.subagent-model-overrides${suffix}`));
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** What `/swarm` reports when every agent type carries the same binding. */
+const bound = (model: string | undefined, thinking?: string) =>
+	`This session's agents run on ${["analyst", "recon", "worker"].map(type => `${type}: ${model ?? "inherited model"}${thinking ? `, thinking ${thinking}` : ""}`).join("; ")}.`;
+
+/** What Subagents' `session_start` does: own the session with its agent types and model registry. */
+function ownSession(sessionId: string): void {
+	const types = new Map(["worker", "recon", "analyst", "council-caspar"].map(name => [name, { name, description: name } as any]));
+	const models = [{ provider: "anthropic", id: "claude-test" }, { provider: "openai", id: "gpt-test" }];
+	claimSession(sessionId, {
+		types: () => types,
+		modelRegistry: () => ({
+			find: (provider: string, id: string) => models.find(m => m.provider === provider && m.id === id),
+			getAvailable: () => models,
+		}),
+	});
+}
+
+describe("/swarm <provider/model> [thinking] against the hook Subagents publishes", () => {
+	afterEach(() => {
+		for (const slot of OVERRIDE_SLOTS) delete (globalThis as Record<symbol, unknown>)[slot];
+	});
+
+	it("binds every agent type's model and thinking level, shows it, and drops the level when a model comes without one", async () => {
+		const h = await start();
+		ownSession(h.sessionId);
+		await h.command("/swarm anthropic/claude-test high");
+		expect(h.lastNote).toEqual({ message: `3 agent types changed. ${bound("anthropic/claude-test", "high")}`, type: "info" });
+		await h.command("/swarm model");
+		expect(h.lastNote).toEqual({ message: bound("anthropic/claude-test", "high"), type: "info" });
+		await h.command("/swarm status");
+		expect(h.notes.slice(-2)).toEqual([
+			{ message: "Swarm mode is off.", type: "info" },
+			{ message: bound("anthropic/claude-test", "high"), type: "info" },
+		]);
+
+		await h.command("/swarm openai/gpt-test");
+		expect(h.lastNote).toEqual({ message: `3 agent types changed. ${bound("openai/gpt-test")}`, type: "info" });
+		expect(h.errors).toEqual([]);
+	});
+
+	it("keeps a thinking level with inherit, and clears both fields without one", async () => {
+		const h = await start();
+		ownSession(h.sessionId);
+		await h.command("/swarm anthropic/claude-test high");
+		await h.command("/swarm inherit max");
+		expect(h.lastNote).toEqual({ message: `3 agent types changed. ${bound(undefined, "max")}`, type: "info" });
+		await h.command("/swarm inherit");
+		expect(h.lastNote).toEqual({ message: `3 agent types changed. ${INHERITED}`, type: "info" });
+		await h.command("/swarm model");
+		expect(h.lastNote).toEqual({ message: INHERITED, type: "info" });
+		expect(h.errors).toEqual([]);
+	});
+
+	it("warns with the hook's refusal and changes nothing", async () => {
+		const h = await start();
+		ownSession(h.sessionId);
+		await h.command("/swarm acme/foo");
+		expect(h.lastNote?.type).toBe("warning");
+		expect(h.lastNote?.message).toContain('Session model binding "acme/foo" is not registered');
+		expect(h.lastNote?.message).toContain("anthropic/claude-test");
+		await h.command("/swarm anthropic/claude-test bogus");
+		expect(h.lastNote).toEqual({ message: `Invalid thinking override "bogus": expected one of: ${THINKING_LEVELS.join(", ")}.`, type: "warning" });
+		await h.command("/swarm model");
+		expect(h.lastNote).toEqual({ message: INHERITED, type: "info" });
+
+		const unowned = await start();
+		await unowned.command("/swarm anthropic/claude-test");
+		expect(unowned.lastNote?.type).toBe("warning");
+		expect(unowned.lastNote?.message).toContain(`no live session owns session id "${unowned.sessionId}"`);
+		expect(h.errors).toEqual([]);
+	});
+
+	it("binds one session and leaves another session's agents alone", async () => {
+		const first = await start();
+		const second = await start();
+		ownSession(first.sessionId);
+		ownSession(second.sessionId);
+		await first.command("/swarm anthropic/claude-test high");
+		await second.command("/swarm model");
+		expect(second.lastNote).toEqual({ message: INHERITED, type: "info" });
+	});
+
+	it("still warns with the usage about arguments that are neither a keyword nor a model spec", async () => {
+		const h = await start();
+		ownSession(h.sessionId);
+		for (const args of ["maybe", "on please", "status now", "model high", "anthropic/claude-test high extra"]) {
+			await h.command(`/swarm ${args}`);
+			expect(h.lastNote).toEqual({ message: USAGE, type: "warning" });
+		}
+		await h.command("/swarm model");
+		expect(h.lastNote).toEqual({ message: INHERITED, type: "info" });
+		expect(h.entries()).toEqual([]);
+	});
+
+	it("warns that Subagents is not active when the hook is absent", async () => {
+		const h = await start();
+		await h.command("/swarm anthropic/claude-test high");
+		expect(h.lastNote).toEqual({ message: HOOK_ABSENT, type: "warning" });
+		await h.command("/swarm inherit");
+		expect(h.lastNote).toEqual({ message: HOOK_ABSENT, type: "warning" });
+		await h.command("/swarm model");
+		expect(h.lastNote).toEqual({ message: HOOK_ABSENT_SHOW, type: "warning" });
+		expect(h.errors).toEqual([]);
 	});
 });

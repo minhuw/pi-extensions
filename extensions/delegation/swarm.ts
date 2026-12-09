@@ -12,7 +12,7 @@ import { formatBoard, isConversation, isCoordinator, pruneSettled, sessionModes,
 
 const NAME = "swarm";
 const STATUS = "🐝 swarm";
-const USAGE = "Usage: /swarm [on | off | status | board [clear] | default [on | off]]";
+const USAGE = "Usage: /swarm [on | off | status | board [clear] | default [on | off] | model | <provider/model> [thinking] | inherit [thinking]]";
 const ON_PREFIX = "Swarm mode 🐝 is on";
 const ON_TEXT = `${ON_PREFIX}: the user explicitly opts in to background agents, so this session stays free to answer them and other pi sessions that message it through pika relay, which reach it only between turns. `
 	+ "Work as the coordinator: run each development task that needs more than a few quick tool calls or a long command (implementation, tests, builds, benchmarks, broad research) in background agents (Agent with run_in_background: true; worker for changes and verification, recon for research), "
@@ -36,6 +36,84 @@ const NOTES = {
 
 /** The pin, written once at a branch's first run, or a switch. */
 type SwarmEntry = { base: boolean } | { active: boolean };
+
+/** What a session's agents run on: a `provider/model` and a thinking level, either of which may be left to inherit. */
+interface AgentBinding {
+	model?: string;
+	thinking?: string;
+}
+
+/**
+ * Cross-extension contract with Subagents, published once per process and absent when Subagents is not loaded:
+ *
+ *   globalThis[Symbol.for("pi-extensions.subagent-model-overrides")]: SubagentOverridesHook
+ *
+ * `set` binds the agent types of `sessionId` (every model-visible, non-council type when `agent` is omitted) and
+ * returns the canonical names it changed; an omitted field clears that field's override. `clear` drops the session's
+ * overrides. Invalid input throws an Error naming the valid values.
+ */
+interface SubagentOverridesHook {
+	set(sessionId: string, binding: AgentBinding, agent?: string): string[];
+	clear(sessionId: string, agent?: string): string[];
+	get(sessionId: string): Record<string, AgentBinding>;
+}
+
+const OVERRIDES = Symbol.for("pi-extensions.subagent-model-overrides");
+const HOOK_ABSENT_BIND = "Subagents is not active in this process, so /swarm cannot bind the model this session's agents run on.";
+const HOOK_ABSENT_SHOW = "Subagents is not active in this process, so /swarm cannot show what this session's agents run on.";
+const INHERITED = "This session's agents inherit their model and thinking level.";
+
+/** Subagents' hook, or undefined when Subagents is not loaded in this process. */
+const overridesHook = (): SubagentOverridesHook | undefined =>
+	(globalThis as Record<symbol, unknown>)[OVERRIDES] as SubagentOverridesHook | undefined;
+
+/** What the session's agents run on, per agent type, as Subagents reports it (`/agents model … --session` can change one type). */
+function describeBindings(bindings: Record<string, AgentBinding>): string {
+	const rows = Object.keys(bindings).sort().map(name => {
+		const { model, thinking } = bindings[name];
+		return `${name}: ${model ?? "inherited model"}${thinking ? `, thinking ${thinking}` : ""}`;
+	});
+	return rows.length === 0 ? INHERITED : `This session's agents run on ${rows.join("; ")}.`;
+}
+
+/**
+ * `/swarm <provider/model> [<thinking>]` and `/swarm inherit [<thinking>]`: the user's own command, since Subagents refuses
+ * a model an LLM supplies. The hook validates both fields, and nothing changes when it refuses.
+ */
+function handleBinding(spec: string, thinking: string | undefined, ctx: ExtensionContext): void {
+	const hook = overridesHook();
+	if (!hook) {
+		ctx.ui.notify(HOOK_ABSENT_BIND, "warning");
+		return;
+	}
+	const sessionId = ctx.sessionManager.getSessionId();
+	const inherit = spec.toLowerCase() === "inherit";
+	const binding: AgentBinding = {
+		...(inherit ? {} : { model: spec }),
+		...(thinking === undefined ? {} : { thinking }),
+	};
+	try {
+		// No agent argument: every model-visible, non-council type of the session. `inherit` alone clears both fields.
+		const changed = (inherit && thinking === undefined ? hook.clear(sessionId) : hook.set(sessionId, binding)).length;
+		ctx.ui.notify(`${changed} agent ${changed === 1 ? "type" : "types"} changed. ${describeBindings(hook.get(sessionId))}`, "info");
+	} catch (error) {
+		ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+	}
+}
+
+/** `/swarm model`, and the line `/swarm status` adds after the mode: what Subagents says this session's agents run on. */
+function reportBinding(ctx: ExtensionContext): void {
+	const hook = overridesHook();
+	if (!hook) {
+		ctx.ui.notify(HOOK_ABSENT_SHOW, "warning");
+		return;
+	}
+	try {
+		ctx.ui.notify(describeBindings(hook.get(ctx.sessionManager.getSessionId())), "info");
+	} catch (error) {
+		ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+	}
+}
 
 interface SwarmState {
 	/** The pin: undefined until the session's first run, true when the section carries swarm mode. */
@@ -254,16 +332,18 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 	});
 
 	pi.registerCommand(NAME, {
-		description: "Toggle swarm mode 🐝, background agents so the session keeps answering: /swarm [on | off | status | board [clear] | default [on | off]]",
+		description: "Toggle swarm mode 🐝, background agents so the session keeps answering, or bind the model they run on: /swarm [on | off | status | board [clear] | default [on | off] | model | <provider/model> [thinking] | inherit [thinking]]",
 		handler: async (args, ctx) => {
 			pi.appendEntry("pi-extensions.command", { command: NAME, kind: "extension", extension: "delegation" });
 			if (!isCoordinator(ctx)) {
 				ctx.ui.notify(`/${NAME} works only in top-level TUI and RPC sessions.`, "warning");
 				return;
 			}
-			const action = args.trim().toLowerCase().replace(/\s+/g, " ");
-			if (action === "default" || action.startsWith("default ")) {
-				const value = action.slice("default".length).trim();
+			const tokens = args.trim().split(/\s+/).filter(Boolean);
+			const [first = "", ...rest] = tokens;
+			const keyword = first.toLowerCase();
+			if (keyword === "default") {
+				const value = rest.join(" ").toLowerCase();
 				if (value === "") {
 					const on = await readDefault(ctx);
 					ctx.ui.notify(`Default for new sessions: ${on ? "on" : "off"}.`, "info");
@@ -281,19 +361,30 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 				return;
 			}
 			const { active } = readBranch(ctx);
-			if (action === "status") {
+			if (keyword === "status" && rest.length === 0) {
 				ctx.ui.notify(active ? NOTES.isOn : NOTES.isOff, "info");
+				reportBinding(ctx);
 				return;
 			}
-			if (action === "board" || action.startsWith("board ")) {
-				handleBoard(action.slice("board".length).trim(), ctx, active);
+			if (keyword === "board") {
+				handleBoard(rest.join(" ").toLowerCase(), ctx, active);
 				return;
 			}
-			if (!["", "on", "off"].includes(action)) {
-				ctx.ui.notify(USAGE, "warning");
+			if (keyword === "model" && rest.length === 0) {
+				reportBinding(ctx);
 				return;
 			}
-			const next = action === "" ? !active : action === "on";
+			const toggles = tokens.length === 0 || ((keyword === "on" || keyword === "off") && rest.length === 0);
+			if (!toggles) {
+				// The first token is a model spec: `<provider/model>` or `inherit`, with an optional thinking level.
+				if (tokens.length > 2 || !(first.includes("/") || keyword === "inherit")) {
+					ctx.ui.notify(USAGE, "warning");
+					return;
+				}
+				handleBinding(first, rest[0], ctx);
+				return;
+			}
+			const next = tokens.length === 0 ? !active : keyword === "on";
 			if (next !== active) pi.appendEntry<SwarmEntry>(NAME, { active: next });
 			applyState(ctx, next);
 			if (next === active) ctx.ui.notify(next ? NOTES.alreadyOn : NOTES.alreadyOff, "info");
