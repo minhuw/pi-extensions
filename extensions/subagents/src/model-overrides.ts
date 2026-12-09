@@ -1,9 +1,14 @@
 /**
  * model-overrides.ts — User-level persistent (`subagent-models.json`) and
- * session-scoped model overrides for subagent types.
+ * session-scoped model/thinking overrides for subagent types.
  *
  * Precedence (for non-council agents):
- *   session override > persistent override > custom .md frontmatter > DEFAULT_AGENTS
+ *   model:    session override > persistent override > custom .md frontmatter > DEFAULT_AGENTS
+ *   thinking: session override > custom .md frontmatter > DEFAULT_AGENTS
+ *
+ * Session overrides are keyed by the ROOT session id, so a session's bindings
+ * reach every agent it spawns at any depth and no other session's agents. A
+ * read that names no session id sees persistent overrides only.
  *
  * Built-in council advisors (`council-caspar`, `council-melchior`, `council-balthasar`)
  * have pinned models for multi-model deliberation and can never be overridden.
@@ -12,7 +17,8 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { COUNCIL_AGENT_NAMES, type AgentConfig } from "./types.js";
+import type { ModelPair } from "./model-resolver.js";
+import { COUNCIL_AGENT_NAMES, type AgentConfig, type ThinkingLevel } from "./types.js";
 
 export const SUBAGENT_MODELS_FILENAME = "subagent-models.json";
 
@@ -24,11 +30,32 @@ export interface ActiveModelOverride {
   value: ModelOverrideValue;
 }
 
+/**
+ * One agent type's session binding. An absent half leaves that half to the
+ * persistent override and frontmatter.
+ */
+export interface SessionOverride {
+  /** The pair verified when the binding was written, or `"inherit"` (the parent's model). */
+  model?: ModelPair | "inherit";
+  thinking?: ThinkingLevel;
+}
+
 const COUNCIL_AGENT_SET = new Set<string>(COUNCIL_AGENT_NAMES);
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
-/** In-memory session overrides keyed by normalized lowercase agent name. */
-const sessionOverrides = new Map<string, ModelOverrideValue>();
+/**
+ * Session overrides live on `globalThis`, not in module state: pi loads
+ * extension modules through jiti with `moduleCache: false`, so two SDK sessions
+ * in one process get separate instances of this module and must share one table.
+ */
+const SESSION_OVERRIDES_KEY = Symbol.for("pi-extensions.subagent-model-overrides.sessions");
+
+/** Root session id → normalized agent name → binding. */
+function sessionTable(): Map<string, Map<string, SessionOverride>> {
+  const slot = globalThis as Record<PropertyKey, unknown>;
+  slot[SESSION_OVERRIDES_KEY] ??= new Map<string, Map<string, SessionOverride>>();
+  return slot[SESSION_OVERRIDES_KEY] as Map<string, Map<string, SessionOverride>>;
+}
 
 type PersistentOverridesCache =
   | { path: string; missing: true }
@@ -241,46 +268,158 @@ export function getPersistentModelOverrides(agentDir?: string): Record<string, M
   return cloneOverridesRecord(readPersistentOverrides(agentDir));
 }
 
-/** Get a snapshot of current in-memory session model overrides. */
-export function getSessionModelOverrides(): Record<string, ModelOverrideValue> {
-  const out: Record<string, ModelOverrideValue> = {};
-  for (const [name, val] of sessionOverrides) {
-    out[name] = cloneOverrideValue(val);
+/**
+ * Snapshot of `sessionId`'s overrides, keyed by normalized agent name. A read
+ * that names no session sees none.
+ */
+export function getSessionModelOverrides(sessionId?: string): Record<string, SessionOverride> {
+  const id = sessionId?.trim();
+  const out: Record<string, SessionOverride> = {};
+  for (const [name, entry] of (id ? sessionTable().get(id) : undefined) ?? []) {
+    out[name] = cloneSessionOverride(entry);
   }
   return out;
 }
 
-/**
- * Resolve the active override for `agentName` (`session` beats `persistent`).
- * Always returns `undefined` for empty or council agent names.
- */
-export function getActiveModelOverride(agentName: string, agentDir?: string): ActiveModelOverride | undefined {
-  const name = normalizeAgentKey(agentName);
-  if (!name || isCouncilAgentName(name)) return undefined;
+function cloneSessionOverride(entry: SessionOverride): SessionOverride {
+  const out: SessionOverride = {};
+  if (entry.model !== undefined) out.model = entry.model === "inherit" ? "inherit" : { ...entry.model };
+  if (entry.thinking !== undefined) out.thinking = entry.thinking;
+  return out;
+}
 
-  const sessionVal = sessionOverrides.get(name);
-  if (sessionVal !== undefined) {
-    return { scope: "session", value: cloneOverrideValue(sessionVal) };
+function sessionEntry(name: string, sessionId: string | undefined): SessionOverride | undefined {
+  const id = sessionId?.trim();
+  return id ? sessionTable().get(id)?.get(name) : undefined;
+}
+
+/** The model override that applies (session beats persistent), and the session's thinking pin. */
+function resolveOverrides(
+  name: string,
+  persistent: Record<string, ModelOverrideValue>,
+  sessionId: string | undefined,
+): { model?: ActiveModelOverride; thinking?: ThinkingLevel } {
+  const session = sessionEntry(name, sessionId);
+  const sessionModel = session?.model;
+  const persistentValue = persistent[name];
+  let model: ActiveModelOverride | undefined;
+  if (sessionModel !== undefined) {
+    model = {
+      scope: "session",
+      value: sessionModel === "inherit"
+        ? { mode: "inherit" }
+        : { mode: "model", model: `${sessionModel.provider}/${sessionModel.modelId}` },
+    };
+  } else if (persistentValue !== undefined) {
+    model = { scope: "persistent", value: cloneOverrideValue(persistentValue) };
   }
+  return { model, thinking: session?.thinking };
+}
 
-  const persistent = readPersistentOverrides(agentDir);
-  const persistentVal = persistent[name];
-  if (persistentVal !== undefined) {
-    return { scope: "persistent", value: cloneOverrideValue(persistentVal) };
-  }
-
-  return undefined;
+function applyOverrides(config: AgentConfig, overrides: ReturnType<typeof resolveOverrides>): AgentConfig {
+  const { model, thinking } = overrides;
+  if (model === undefined && thinking === undefined) return config;
+  const next: AgentConfig = { ...config };
+  if (model !== undefined) next.model = model.value.mode === "inherit" ? undefined : model.value.model;
+  if (thinking !== undefined) next.thinking = thinking;
+  return next;
 }
 
 /**
- * Set a persistent or session-scoped model override for `agentName`.
- * Strictly validates the agent name, council pin rule, and model format.
+ * Resolve the active model override for `agentName` (`session` beats `persistent`).
+ * Always returns `undefined` for empty or council agent names. A session that
+ * pins only a thinking level has no model override.
+ */
+export function getActiveModelOverride(
+  agentName: string,
+  agentDir?: string,
+  sessionId?: string,
+): ActiveModelOverride | undefined {
+  const name = normalizeAgentKey(agentName);
+  if (!name || isCouncilAgentName(name)) return undefined;
+  return resolveOverrides(name, readPersistentOverrides(agentDir), sessionId).model;
+}
+
+/** `config` with `agentName`'s active overrides applied. Council advisors come back unchanged. */
+export function applyModelOverrides(agentName: string, config: AgentConfig, sessionId?: string): AgentConfig {
+  const name = normalizeAgentKey(agentName);
+  if (!name || isCouncilAgentName(name)) return config;
+  return applyOverrides(config, resolveOverrides(name, readPersistentOverrides(), sessionId));
+}
+
+/** The pair `sessionId` bound for `agentName`; `undefined` for inherit, a thinking-only pin, or none. */
+export function getSessionModelPair(agentName: string, sessionId?: string): ModelPair | undefined {
+  const name = normalizeAgentKey(agentName);
+  if (!name || isCouncilAgentName(name)) return undefined;
+  const model = sessionEntry(name, sessionId)?.model;
+  return model === undefined || model === "inherit" ? undefined : { ...model };
+}
+
+/** The thinking level `sessionId` pinned for `agentName`, if any. */
+export function getSessionThinking(agentName: string, sessionId?: string): ThinkingLevel | undefined {
+  const name = normalizeAgentKey(agentName);
+  if (!name || isCouncilAgentName(name)) return undefined;
+  return sessionEntry(name, sessionId)?.thinking;
+}
+
+function requireSessionId(sessionId: string | undefined, operation: string): string {
+  const id = sessionId?.trim();
+  if (!id) {
+    throw new Error(
+      `${operation} requires a session id: session-scoped overrides are keyed by the root session id.`,
+    );
+  }
+  return id;
+}
+
+/**
+ * Write one agent's session binding. A half named in `halves` replaces the
+ * stored one (`undefined` clears it); a half left out is kept. Returns `true`
+ * when the stored binding changed.
+ */
+export function writeSessionOverride(sessionId: string | undefined, agentName: string, halves: SessionOverride): boolean {
+  const id = requireSessionId(sessionId, "A session-scoped model override");
+  const name = normalizeAgentKey(agentName);
+  if (!name) {
+    throw new Error("Agent name must not be empty.");
+  }
+  if (isCouncilAgentName(name)) {
+    throw new Error(`Council advisor "${name}" has a pinned model and cannot be overridden.`);
+  }
+
+  const table = sessionTable();
+  const entries = table.get(id) ?? new Map<string, SessionOverride>();
+  const before = entries.get(name) ?? {};
+  const after = cloneSessionOverride({ ...before, ...halves });
+  if (sameModel(before.model, after.model) && before.thinking === after.thinking) return false;
+  if (after.model === undefined && after.thinking === undefined) {
+    entries.delete(name);
+    if (entries.size === 0) table.delete(id);
+  } else {
+    entries.set(name, after);
+    table.set(id, entries);
+  }
+  return true;
+}
+
+function sameModel(a: SessionOverride["model"], b: SessionOverride["model"]): boolean {
+  if (typeof a === "object" && typeof b === "object") return a.provider === b.provider && a.modelId === b.modelId;
+  return a === b;
+}
+
+/**
+ * Set `agentName`'s persistent model override. Strictly validates the agent
+ * name, council pin rule, and model format.
+ *
+ * Also drops `sessionId`'s own session model binding for that agent, so the
+ * choice takes effect at once in the session that made it. Its thinking pin and
+ * every other session's binding stay.
  */
 export function setAgentModelOverride(
   agentName: string,
   value: ModelOverrideValue,
-  scope: ModelOverrideScope = "persistent",
   agentDir?: string,
+  sessionId?: string,
 ): void {
   const name = normalizeAgentKey(agentName);
   if (!name) {
@@ -289,31 +428,25 @@ export function setAgentModelOverride(
   if (isCouncilAgentName(name)) {
     throw new Error(`Council advisor "${name}" has a pinned model and cannot be overridden.`);
   }
-  if (scope !== "persistent" && scope !== "session") {
-    throw new Error(`Invalid model override scope: "${String(scope)}".`);
-  }
-
-  const validated = validateOverrideValue(value);
-  if (scope === "session") {
-    sessionOverrides.set(name, validated);
-    return;
-  }
 
   const persistent = getPersistentModelOverrides(agentDir);
-  persistent[name] = validated;
+  persistent[name] = validateOverrideValue(value);
   writePersistentOverrides(persistent, agentDir);
-  sessionOverrides.delete(name);
+  if (sessionId?.trim()) writeSessionOverride(sessionId, name, { model: undefined });
 }
 
 /**
  * Clear an agent's model override from `"session"`, `"persistent"`, or `"all"` (default).
  * Removes `subagent-models.json` when the persistent map becomes empty.
+ * `"session"` and `"all"` clear only the named session's model binding and keep
+ * its thinking pin; without a session id `"all"` touches no session.
  * Returns `true` if at least one override was removed.
  */
 export function clearAgentModelOverride(
   agentName: string,
   scope: ModelOverrideScope | "all" = "all",
   agentDir?: string,
+  sessionId?: string,
 ): boolean {
   const name = normalizeAgentKey(agentName);
   if (!name) return false;
@@ -321,7 +454,10 @@ export function clearAgentModelOverride(
   let changed = false;
 
   if (scope === "session" || scope === "all") {
-    if (sessionOverrides.delete(name)) {
+    const id = scope === "session"
+      ? requireSessionId(sessionId, "Clearing a session-scoped model override")
+      : sessionId?.trim();
+    if (id && !isCouncilAgentName(name) && writeSessionOverride(id, name, { model: undefined })) {
       changed = true;
     }
   }
@@ -338,29 +474,27 @@ export function clearAgentModelOverride(
   return changed;
 }
 
-/** Clear all in-memory session model overrides (e.g. on `/new` or session reset). */
-export function clearSessionModelOverrides(): void {
-  sessionOverrides.clear();
+/** Clear one session's overrides (its own `session_start` / switch / shutdown). */
+export function clearSessionModelOverrides(sessionId: string): void {
+  sessionTable().delete(requireSessionId(sessionId, "Clearing session model overrides"));
 }
 
 /**
- * Apply active model overrides (`session` > `persistent`) to existing entries in `registry`.
+ * Apply active overrides (`session` > `persistent`) to existing entries in `registry`.
  * Never mutates `AgentConfig` objects in place and never modifies council advisors.
+ * Without a session id only the persistent model overrides apply.
  */
 export function applyModelOverridesToRegistry(
   registry: Map<string, AgentConfig>,
   agentDir?: string,
+  sessionId?: string,
 ): Map<string, AgentConfig> {
   const persistent = readPersistentOverrides(agentDir);
   for (const [key, cfg] of registry) {
     const normalizedKey = normalizeAgentKey(key);
     if (!normalizedKey || isCouncilAgentName(normalizedKey)) continue;
-    const overrideValue = sessionOverrides.get(normalizedKey) ?? persistent[normalizedKey];
-    if (!overrideValue) continue;
-    registry.set(key, {
-      ...cfg,
-      model: overrideValue.mode === "inherit" ? undefined : overrideValue.model,
-    });
+    const next = applyOverrides(cfg, resolveOverrides(normalizedKey, persistent, sessionId));
+    if (next !== cfg) registry.set(key, next);
   }
   return registry;
 }

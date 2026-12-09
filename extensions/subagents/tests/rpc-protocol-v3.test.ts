@@ -216,7 +216,7 @@ describe("model_visible: false", () => {
   it("is not listed or spawnable by nested tools, even under allowed_subagents: all", async () => {
     await boot();
     const [agentTool] = createNestedSubagentTools({
-      manager: {} as any, pi: {} as any, parentAgentId: "p", depth: 1, maxSubagentDepth: 3,
+      manager: { getRecord: () => undefined } as any, pi: {} as any, parentAgentId: "p", depth: 1, maxSubagentDepth: 3,
       allowedSubagents: "all", configCwd: process.cwd(),
     });
     expect(JSON.stringify(agentTool.parameters)).not.toMatch(/\bhidden-helper\b/);

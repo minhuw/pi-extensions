@@ -25,7 +25,8 @@ import {
   resolveAgentInvocationConfig,
   thinkingParam,
 } from "./invocation-config.js";
-import { resolveModel } from "./model-resolver.js";
+import { getSessionModelPair } from "./model-overrides.js";
+import { resolveModel, resolveSessionModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
 import {
   createOutputFilePath,
@@ -167,7 +168,8 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
   // Agents resolve from a registry built for THIS branch's config root (under
   // worktree isolation, the copy). Never via registerAgents — that is
   // process-global state shared with the main session and every other agent.
-  const loadRegistry = () => buildAgentRegistry(loadCustomAgents(context.configCwd));
+  // `sessionId` applies that root session's overrides.
+  const loadRegistry = (sessionId?: string) => buildAgentRegistry(loadCustomAgents(context.configCwd), sessionId);
   const allowedTypesIn = (registry: Map<string, AgentConfig>): Set<string> | undefined =>
     context.allowedSubagents === "all"
       ? undefined
@@ -259,8 +261,12 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         );
       }
 
+      // The whole branch resolves overrides and shares transcripts under the
+      // root session; read it off the owning parent rather than this child
+      // session's own id.
+      const rootSessionId = context.manager.getRecord(context.parentAgentId)?.rootSessionId;
       // Reloaded per call so new agent files are picked up without a restart.
-      const registry = loadRegistry();
+      const registry = loadRegistry(rootSessionId);
       const rawType = params.subagent_type;
       // Strict resolve, never the fallback policy: a project-level
       // `fallbackSubagent` must not hand a nested caller an agent its allowlist
@@ -289,7 +295,14 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         defaultRunInBackground: false,
       });
       let model = ctx.model;
-      if (invocation.modelInput) {
+      const boundPair = getSessionModelPair(resolvedType, rootSessionId);
+      if (boundPair) {
+        try {
+          model = resolveSessionModel(boundPair, ctx.modelRegistry, resolvedType);
+        } catch (err) {
+          return textResult(err instanceof Error ? err.message : String(err), true);
+        }
+      } else if (invocation.modelInput) {
         const resolvedModel = resolveModel(invocation.modelInput, ctx.modelRegistry);
         if (typeof resolvedModel === "string") {
           // Preserve the existing fallback for an unavailable configured model.
@@ -311,9 +324,6 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       });
       if (scopeVerdict.kind === "error") return textResult(scopeVerdict.message, true);
 
-      // The whole branch shares the root session's transcript directory; read it
-      // off the owning parent rather than this child session's own id.
-      const rootSessionId = context.manager.getRecord(context.parentAgentId)?.rootSessionId;
       const childDepth = context.depth + 1;
       const options: NestedSpawnOptions = {
         description: params.description,

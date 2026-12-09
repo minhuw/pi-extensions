@@ -20,6 +20,9 @@ const RESOLVED_DEFAULT_RECON_MODEL = DEFAULT_RECON_MODEL.includes("/")
   ? DEFAULT_RECON_MODEL
   : `magpie/${DEFAULT_RECON_MODEL}`;
 
+/** `ctx()` in boot-extension.ts runs on this session id; `--session` binds it. */
+const SESSION_ID = "s1";
+
 const AVAILABLE_MODELS = [
   { provider: "magpie", id: "deepseek-flash", name: "DeepSeek Flash", api: "openai-completions" },
   { provider: "magpie", id: "codex/gpt-6-luna", name: "GPT-6 Luna", api: "cliproxyapi-codex-responses" },
@@ -60,13 +63,13 @@ describe("/agents model command & interactive Change model UI", () => {
 
   beforeEach(() => {
     initTheme(undefined, false);
-    clearSessionModelOverrides();
+    clearSessionModelOverrides(SESSION_ID);
     hermetic = hermeticDir({ settings: { schedulingEnabled: false } });
     vi.mocked(runAgent).mockReset();
   });
 
   afterEach(() => {
-    clearSessionModelOverrides();
+    clearSessionModelOverrides(SESSION_ID);
     delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
     delete (globalThis as any)[Symbol.for("pi-subagents:host")];
     registerAgents(new Map());
@@ -182,7 +185,7 @@ describe("/agents model command & interactive Change model UI", () => {
     await command.handler("model recon magpie/claude-haiku-4-5 --session", context);
 
     expect(existsSync(join(getAgentDir(), SUBAGENT_MODELS_FILENAME))).toBe(false);
-    expect(getAgentConfig("recon")?.model).toBe("magpie/claude-haiku-4-5");
+    expect(getAgentConfig("recon", SESSION_ID)?.model).toBe("magpie/claude-haiku-4-5");
     expect(notes.at(-1)).toEqual({
       text: "recon model set to magpie/claude-haiku-4-5 (this session)",
       level: "info",
@@ -190,18 +193,18 @@ describe("/agents model command & interactive Change model UI", () => {
 
     // Resets on session_before_switch
     await lifecycle.get("session_before_switch")?.({ reason: "new" }, context);
-    expect(getAgentConfig("recon")?.model).toBe(DEFAULT_RECON_MODEL);
+    expect(getAgentConfig("recon", SESSION_ID)?.model).toBe(DEFAULT_RECON_MODEL);
 
     // Re-apply with -s before agent name and verify session_start also clears session overrides
     // while keeping persistent overrides intact.
     await command.handler("model worker magpie/deepseek-v3.2", context);
     await command.handler("model -s recon magpie/claude-haiku-4-5", context);
-    expect(getAgentConfig("recon")?.model).toBe("magpie/claude-haiku-4-5");
-    expect(getAgentConfig("worker")?.model).toBe("magpie/deepseek-v3.2");
+    expect(getAgentConfig("recon", SESSION_ID)?.model).toBe("magpie/claude-haiku-4-5");
+    expect(getAgentConfig("worker", SESSION_ID)?.model).toBe("magpie/deepseek-v3.2");
 
     await lifecycle.get("session_start")?.({ reason: "new" }, context);
-    expect(getAgentConfig("recon")?.model).toBe(DEFAULT_RECON_MODEL);
-    expect(getAgentConfig("worker")?.model).toBe("magpie/deepseek-v3.2");
+    expect(getAgentConfig("recon", SESSION_ID)?.model).toBe(DEFAULT_RECON_MODEL);
+    expect(getAgentConfig("worker", SESSION_ID)?.model).toBe("magpie/deepseek-v3.2");
 
     await lifecycle.get("session_shutdown")?.({}, context);
   });
@@ -268,10 +271,10 @@ describe("/agents model command & interactive Change model UI", () => {
 
     // 1. Set a session override first, then set a persistent override -> persistent model takes effect immediately
     await command.handler("model recon magpie/claude-haiku-4-5 --session", context);
-    expect(getAgentConfig("recon")?.model).toBe("magpie/claude-haiku-4-5");
+    expect(getAgentConfig("recon", SESSION_ID)?.model).toBe("magpie/claude-haiku-4-5");
 
     await command.handler("model recon magpie/deepseek-v3.2", context);
-    expect(getAgentConfig("recon")?.model).toBe("magpie/deepseek-v3.2");
+    expect(getAgentConfig("recon", SESSION_ID)?.model).toBe("magpie/deepseek-v3.2");
     expect(notes.at(-1)).toEqual({
       text: "recon model set to magpie/deepseek-v3.2",
       level: "info",
@@ -279,10 +282,10 @@ describe("/agents model command & interactive Change model UI", () => {
 
     // 2. Layer a new --session override over the persistent override, then clear only --session
     await command.handler("model recon magpie/claude-haiku-4-5 --session", context);
-    expect(getAgentConfig("recon")?.model).toBe("magpie/claude-haiku-4-5");
+    expect(getAgentConfig("recon", SESSION_ID)?.model).toBe("magpie/claude-haiku-4-5");
 
     await command.handler("model recon default --session", context);
-    expect(getAgentConfig("recon")?.model).toBe("magpie/deepseek-v3.2");
+    expect(getAgentConfig("recon", SESSION_ID)?.model).toBe("magpie/deepseek-v3.2");
     expect(existsSync(join(getAgentDir(), SUBAGENT_MODELS_FILENAME))).toBe(true);
     expect(notes.at(-1)).toEqual({
       text: "recon session model override cleared (now using magpie/deepseek-v3.2)",
@@ -293,7 +296,7 @@ describe("/agents model command & interactive Change model UI", () => {
     await command.handler("model recon default", context);
     await command.handler("model recon magpie/claude-haiku-4-5 --session", context);
     await command.handler("model recon default --session", context);
-    expect(getAgentConfig("recon")?.model).toBe(DEFAULT_RECON_MODEL);
+    expect(getAgentConfig("recon", SESSION_ID)?.model).toBe(DEFAULT_RECON_MODEL);
     expect(notes.at(-1)).toEqual({
       text: `recon model reset to default (${DEFAULT_RECON_MODEL})`,
       level: "info",
@@ -438,7 +441,7 @@ describe("/agents model command & interactive Change model UI", () => {
     expect(seenSelects[0]?.options).toContain(`recon — ${DEFAULT_RECON_MODEL}`);
     expect(seenSelects[0]?.options).toContain("worker — inherit");
     expect(seenSelects[0]?.options.some(o => o.startsWith("council-"))).toBe(false);
-    expect(getAgentConfig("recon")?.model).toBeUndefined();
+    expect(getAgentConfig("recon", SESSION_ID)?.model).toBeUndefined();
     expect(existsSync(join(getAgentDir(), SUBAGENT_MODELS_FILENAME))).toBe(false);
   });
 

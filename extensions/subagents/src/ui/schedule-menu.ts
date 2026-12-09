@@ -39,8 +39,9 @@ function statusIcon(j: ScheduledSubagent): string {
   return "✓";
 }
 
-function invocation(j: ScheduledSubagent): { model: string; thinking: string; tier: string } {
-  const config = getAgentConfig(j.subagent_type);
+function invocation(j: ScheduledSubagent, sessionId?: string): { model: string; thinking: string; tier: string } {
+  // A job fires under the session that scheduled it, with that session's overrides.
+  const config = getAgentConfig(j.subagent_type, sessionId);
   return {
     model: config?.model ?? j.model ?? "inherit",
     thinking: config?.thinking ?? j.thinking ?? "inherit",
@@ -49,9 +50,9 @@ function invocation(j: ScheduledSubagent): { model: string; thinking: string; ti
 }
 
 /** Compact selectable row — name, schedule, agent type, next/last run, count. */
-function formatJob(j: ScheduledSubagent, scheduler: SubagentScheduler): string {
+function formatJob(j: ScheduledSubagent, scheduler: SubagentScheduler, sessionId?: string): string {
   const next = scheduler.getNextRun(j.id);
-  const effective = invocation(j);
+  const effective = invocation(j, sessionId);
   return [
     statusIcon(j),
     j.name.padEnd(18).slice(0, 18),
@@ -65,9 +66,9 @@ function formatJob(j: ScheduledSubagent, scheduler: SubagentScheduler): string {
 }
 
 /** Multi-line details block for the cancel confirm. */
-function formatDetails(j: ScheduledSubagent, scheduler: SubagentScheduler): string {
+function formatDetails(j: ScheduledSubagent, scheduler: SubagentScheduler, sessionId?: string): string {
   const next = scheduler.getNextRun(j.id) ?? "—";
-  const effective = invocation(j);
+  const effective = invocation(j, sessionId);
   return [
     `name:      ${j.name}`,
     `schedule:  ${j.schedule} (${j.scheduleType})`,
@@ -102,6 +103,7 @@ export async function showSchedulesMenu(
     return;
   }
 
+  const sessionId = ctx.sessionManager?.getSessionId?.();
   // Numbered + item-paired: two jobs whose names agree in the first 18
   // characters format identically, and matching the returned string back
   // against a parallel label array cancelled whichever came first.
@@ -109,11 +111,11 @@ export async function showSchedulesMenu(
     ctx.ui,
     `Scheduled jobs (${jobs.length}) — select to cancel`,
     jobs,
-    j => formatJob(j, scheduler),
+    j => formatJob(j, scheduler, sessionId),
   );
   if (!job) return;
 
-  const ok = await ctx.ui.confirm(`Cancel "${job.name}"?`, formatDetails(job, scheduler));
+  const ok = await ctx.ui.confirm(`Cancel "${job.name}"?`, formatDetails(job, scheduler, sessionId));
   if (!ok) return;
 
   scheduler.removeJob(job.id);

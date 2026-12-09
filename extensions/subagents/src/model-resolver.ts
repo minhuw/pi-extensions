@@ -14,6 +14,103 @@ export interface ModelRegistry {
   getAvailable?(): any[];
 }
 
+/** What a session binding is checked against: lookup plus whatever availability signals the registry offers. */
+export interface SessionModelRegistry {
+  find(provider: string, modelId: string): any;
+  getAvailable?(): any[];
+  getAll?(): any[];
+  hasConfiguredAuth?(model: any): boolean;
+}
+
+/** The exact `provider` + `modelId` a session binding was verified as. */
+export interface ModelPair {
+  provider: string;
+  modelId: string;
+}
+
+function availableModelList(registry: SessionModelRegistry): string {
+  const all = (registry.getAvailable?.() ?? registry.getAll?.() ?? []) as ModelEntry[];
+  const pairs = [...new Set(all.filter(m => m?.provider && m?.id).map(m => `${m.provider}/${m.id}`))].sort();
+  return pairs.length > 0
+    ? `\n\nAvailable models:\n${pairs.map(p => `  ${p}`).join("\n")}`
+    : "\n\nNo models are available in this process.";
+}
+
+function isUsable(registry: SessionModelRegistry, available: any[] | undefined, pair: ModelPair, found: any): boolean {
+  if (available && !available.some((m: any) => m?.provider === pair.provider && m?.id === pair.modelId)) return false;
+  return registry.hasConfiguredAuth?.(found) !== false;
+}
+
+function bindingSubject(input: string, label?: string): string {
+  return `Session model binding "${input}"${label ? ` for agent "${label}"` : ""}`;
+}
+
+/**
+ * The one registered, available pair `input` names, or a thrown Error saying why
+ * there is none.
+ *
+ * Unlike `resolveModel`, no fuzzy match and no cross-provider retry: a session
+ * binding is an explicit choice. Provider ids may contain `/` (a gateway such as
+ * `magpie/codex`), so every split of `input` is a candidate, and more than one
+ * usable split is refused rather than guessed.
+ */
+export function verifySessionModel(input: string, registry: SessionModelRegistry | undefined, label?: string): ModelPair {
+  const subject = bindingSubject(input, label);
+  const splits: ModelPair[] = [];
+  for (let i = input.indexOf("/"); i > 0; i = input.indexOf("/", i + 1)) {
+    const provider = input.slice(0, i).trim();
+    const modelId = input.slice(i + 1).trim();
+    if (provider && modelId) splits.push({ provider, modelId });
+  }
+  if (splits.length === 0) throw new Error(`${subject} is not a "provider/model" pair.`);
+  if (!registry || typeof registry.find !== "function") {
+    throw new Error(`${subject} cannot be verified: the model registry is unavailable.`);
+  }
+
+  const available = registry.getAvailable?.();
+  const registered = splits.flatMap(pair => {
+    const found = registry.find(pair.provider, pair.modelId);
+    return found ? [{ pair, found }] : [];
+  });
+  const usable = registered.filter(({ pair, found }) => isUsable(registry, available, pair, found));
+  if (usable.length === 1) return usable[0].pair;
+  if (usable.length > 1) {
+    const named = usable
+      .map(({ pair }) => `provider "${pair.provider}" with model "${pair.modelId}"`)
+      .join(", and ");
+    throw new Error(
+      `${subject} is ambiguous: it matches more than one registered and available pair — ${named}. ` +
+      `Bind a pair whose provider and model id cannot be read two ways.${availableModelList(registry)}`,
+    );
+  }
+  if (registered.length > 0) {
+    throw new Error(`${subject} is not available (missing credentials or unavailable provider).${availableModelList(registry)}`);
+  }
+  throw new Error(`${subject} is not registered.${availableModelList(registry)}`);
+}
+
+/**
+ * The model for a verified pair, and nothing else: a pair whose credentials went
+ * away fails the spawn rather than resolving to another reading of its string.
+ */
+export function resolveSessionModel(pair: ModelPair, registry: SessionModelRegistry | undefined, label?: string): any {
+  const subject = bindingSubject(`${pair.provider}/${pair.modelId}`, label);
+  if (!registry || typeof registry.find !== "function") {
+    throw new Error(`${subject} cannot be verified: the model registry is unavailable.`);
+  }
+  const found = registry.find(pair.provider, pair.modelId);
+  if (!found) {
+    throw new Error(
+      `${subject} is not registered (bound as provider "${pair.provider}" with model "${pair.modelId}").` +
+      availableModelList(registry),
+    );
+  }
+  if (!isUsable(registry, registry.getAvailable?.(), pair, found)) {
+    throw new Error(`${subject} is not available (missing credentials or unavailable provider).${availableModelList(registry)}`);
+  }
+  return found;
+}
+
 /**
  * Both display forms of a model. The short one goes on tight rows (the widget,
  * the Agent tool result), the canonical one where there is room to disambiguate

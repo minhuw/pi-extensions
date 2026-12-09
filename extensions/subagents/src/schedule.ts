@@ -23,7 +23,8 @@ import { getAgentConfig } from "./agent-types.js";
 import { normalizeMaxTurns } from "./agent-runner.js";
 import { resolveSpawnType } from "./agent-types.js";
 import { MODEL_OVERRIDE_ERROR } from "./invocation-config.js";
-import { resolveModel } from "./model-resolver.js";
+import { getSessionModelPair } from "./model-overrides.js";
+import { resolveModel, resolveSessionModel } from "./model-resolver.js";
 import { modelSupportsServiceTier } from "./service-tier.js";
 import type { ScheduleStore } from "./schedule-store.js";
 import type { IsolationMode, ScheduledSubagent, ServiceTierInput, SubagentType, ThinkingLevel } from "./types.js";
@@ -303,10 +304,16 @@ export class SubagentScheduler {
       // Resolve model at fire time — registry contents may have changed since the
       // job was created (auth added/removed). Fall back silently to spawn-default
       // if resolution fails; the spawn path handles undefined model gracefully.
-      const config = getAgentConfig(dispatch.type);
+      // A session binding is the exception: it resolves to its exact pair, or
+      // throws into the catch below and records the job as an error.
+      const sessionId = ctx.sessionManager?.getSessionId?.();
+      const config = getAgentConfig(dispatch.type, sessionId);
       const configuredModel = config?.model;
+      const boundPair = getSessionModelPair(dispatch.type, sessionId);
       let resolvedModel: any | undefined;
-      if (configuredModel) {
+      if (boundPair) {
+        resolvedModel = resolveSessionModel(boundPair, ctx.modelRegistry, dispatch.type);
+      } else if (configuredModel) {
         const r = resolveModel(configuredModel, ctx.modelRegistry);
         if (typeof r !== "string") resolvedModel = r;
       }
@@ -339,6 +346,7 @@ export class SubagentScheduler {
           runInBackground: true,
           isolation: job.isolation,
         },
+        rootSessionId: sessionId,
       });
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);

@@ -7,7 +7,7 @@
 
 import { createCodingTools, createReadOnlyTools } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_AGENTS } from "./default-agents.js";
-import { applyModelOverridesToRegistry, getActiveModelOverride, isCouncilAgentName } from "./model-overrides.js";
+import { applyModelOverrides, applyModelOverridesToRegistry } from "./model-overrides.js";
 import type { AgentConfig } from "./types.js";
 
 /**
@@ -70,10 +70,14 @@ function buildBaseAgentRegistry(userAgents: Map<string, AgentConfig>): Map<strin
  * active model overrides (`session` > `persistent`).
  * Pure over its inputs + current override state — callers that must not disturb
  * the process-wide registry (nested delegation resolving agents from its own
- * config root) build their own map.
+ * config root) build their own map. `sessionId` names the root session whose
+ * overrides apply; without it only persistent overrides do.
  */
-export function buildAgentRegistry(userAgents: Map<string, AgentConfig>): Map<string, AgentConfig> {
-  return applyModelOverridesToRegistry(buildBaseAgentRegistry(userAgents));
+export function buildAgentRegistry(
+  userAgents: Map<string, AgentConfig>,
+  sessionId?: string,
+): Map<string, AgentConfig> {
+  return applyModelOverridesToRegistry(buildBaseAgentRegistry(userAgents), undefined, sessionId);
 }
 
 /**
@@ -284,18 +288,16 @@ export function resolveType(name: string): string | undefined {
   return resolveKey(name);
 }
 
-/** Get the agent config for a type (case-insensitive), with active model overrides applied. */
-export function getAgentConfig(name: string): AgentConfig | undefined {
+/**
+ * Get the agent config for a type (case-insensitive), with active model
+ * overrides applied. `sessionId` is the ROOT session id whose session overrides
+ * apply; without it only persistent overrides do.
+ */
+export function getAgentConfig(name: string, sessionId?: string): AgentConfig | undefined {
   const key = resolveKey(name);
   if (!key) return undefined;
   const base = agents.get(key);
-  if (!base || isCouncilAgentName(key)) return base;
-  const override = getActiveModelOverride(key);
-  if (!override) return base;
-  return {
-    ...base,
-    model: override.value.mode === "inherit" ? undefined : override.value.model,
-  };
+  return base && applyModelOverrides(key, base, sessionId);
 }
 
 /** Enabled, model-visible type names — what a model may name (tool descriptions, mentions). */
@@ -311,6 +313,11 @@ export function getEnabledTypes(): string[] {
 /** Get all type names including disabled (for UI listing). */
 export function getAllTypes(): string[] {
   return [...agents.keys()];
+}
+
+/** The registry without overrides (name → base config); overrides never change names, `enabled`, or visibility. */
+export function getAgentRegistrySnapshot(): Map<string, AgentConfig> {
+  return new Map(agents);
 }
 
 /** Get names of default agents currently in the registry. */

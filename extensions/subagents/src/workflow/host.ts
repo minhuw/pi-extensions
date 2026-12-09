@@ -14,7 +14,8 @@ import { reopenTarget, worktreeLost } from "../agent-record-entry.js";
 import type { ToolActivity } from "../agent-runner.js";
 import { getAgentConfig, resolveSpawnType } from "../agent-types.js";
 import { MODEL_OVERRIDE_ERROR } from "../invocation-config.js";
-import { resolveModel } from "../model-resolver.js";
+import { getSessionModelPair } from "../model-overrides.js";
+import { resolveModel, resolveSessionModel } from "../model-resolver.js";
 import { checkModelScope } from "../model-scope.js";
 import type { AgentRecord, ThinkingLevel } from "../types.js";
 import { getLifetimeTotal } from "../usage.js";
@@ -308,10 +309,18 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       if (!dispatch.ok) return { ok: false, error: dispatch.message };
 
       // The selected agent's configuration is authoritative; otherwise inherit.
+      // A session binding resolves to its exact pair or fails this agent alone.
       let model = ctx.model;
-      const config = getAgentConfig(dispatch.type);
+      const config = getAgentConfig(dispatch.type, deps.rootSessionId);
       const modelInput = config?.model;
-      if (modelInput !== undefined) {
+      const boundPair = getSessionModelPair(dispatch.type, deps.rootSessionId);
+      if (boundPair) {
+        try {
+          model = resolveSessionModel(boundPair, ctx.modelRegistry, dispatch.type);
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      } else if (modelInput !== undefined) {
         const resolved = resolveModel(modelInput, ctx.modelRegistry);
         if (typeof resolved !== "string") model = resolved;
       }

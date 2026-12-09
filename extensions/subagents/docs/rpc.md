@@ -40,11 +40,11 @@ For the channel list, the reply envelope, the per-channel snippets and the event
 |---|---|
 | `metadata`, `owner`, `rootActionId`, `planId` | Host ownership. Only the scoped host sets `metadata`, whose `owner`, `rootActionId` and `planId` land on the record. A forged owner would hide the agent from FleetView and the lifecycle events and make `send` refuse it |
 | `parentAgentId` | Ownership. A forged parent hides your agent under someone else's nested tools |
-| `keepSessionModel` | Internal to `reopen`: keeps a reopened file's saved model. Meaningless without a session file, which a spawn cannot name |
+| `keepSessionModel` | Internal to `reopen`: opens the reopened file in place instead of forking it when another parent owns it. Meaningless without a session file, which a spawn cannot name |
 | `workflowId` | A forged value would hide an RPC-spawned agent inside someone else's workflow — and take it out of the concurrency pool with it |
 | `depth`, `maxSubagentDepth` | The nesting cap is inherited, not declared |
 | `configCwd` | Config-discovery root; only nested launches may set it |
-| `rootSessionId` | Names a transcript directory, so a forged value is a path-traversal primitive |
+| `rootSessionId` | Names a transcript directory, so a forged value is a path-traversal primitive. The spawn gets the **calling session's** id instead, which is also what its session model/thinking overrides resolve against |
 | `resumeSessionFile` | Worse: it names a file to **open and replay** as a conversation. Only the mention dispatcher (from a path this extension recorded) and `subagents:rpc:reopen` (after validating the path, below) set it |
 | `reclaim` | Bypasses handle allocation, so a forged value would duplicate a live agent's name and make `@handle` ambiguous |
 | `blocking` | Every spawn through here is detached. A forged `blocking` would charge it to the foreground pool and defer it behind a queue whose gate nobody is holding |

@@ -33,8 +33,9 @@ const {
     kind: "reopened-session-manager",
     getHeader: () => ({ parentSession: "/sessions/parent.jsonl" }),
     getCwd: () => "/child-cwd",
+    buildSessionContext: () => ({ messages: [] }),
   })),
-  sessionManagerForkFrom: vi.fn(() => ({ kind: "forked-session-manager" })),
+  sessionManagerForkFrom: vi.fn(() => ({ kind: "forked-session-manager", buildSessionContext: () => ({ messages: [] }) })),
   settingsManagerGetSessionDir: vi.fn(() => undefined as string | undefined),
   settingsManagerCreate: vi.fn(() => ({ kind: "settings-manager", getSessionDir: settingsManagerGetSessionDir })),
 }));
@@ -1057,6 +1058,7 @@ describe("agent-runner session persistence", () => {
       kind: "reopened-session-manager",
       getHeader: () => ({ parentSession: "/sessions/original-parent.jsonl" }),
       getCwd: () => "/child-cwd",
+      buildSessionContext: () => ({ messages: [] }),
     });
     createAgentSession.mockResolvedValue({ session: createSession("OK").session });
 
@@ -1069,7 +1071,7 @@ describe("agent-runner session persistence", () => {
       { parentSession: "/sessions/parent.jsonl" },
     );
     expect(createAgentSession).toHaveBeenCalledWith(expect.objectContaining({
-      sessionManager: { kind: "forked-session-manager" },
+      sessionManager: expect.objectContaining({ kind: "forked-session-manager" }),
     }));
   });
 
@@ -1104,6 +1106,7 @@ describe("agent-runner session persistence", () => {
       kind: "reopened-session-manager",
       getHeader: () => ({}),
       getCwd: () => "/child-cwd",
+      buildSessionContext: () => ({ messages: [] }),
     } as any);
     createAgentSession.mockResolvedValue({ session: createSession("OK").session });
 
@@ -1226,7 +1229,7 @@ describe("agent-runner child-session hooks", () => {
 
   it("adds no link entry to a reopened session file", async () => {
     registerHook();
-    const reopened = { kind: "reopened-session-manager", appendCustomEntry: vi.fn() };
+    const reopened = { kind: "reopened-session-manager", appendCustomEntry: vi.fn(), buildSessionContext: () => ({ messages: [] }) };
     sessionManagerOpen.mockReturnValueOnce(reopened as any);
     createAgentSession.mockResolvedValue({ session: createSession("OK").session });
 

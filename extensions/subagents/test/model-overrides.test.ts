@@ -19,8 +19,15 @@ import {
   getSessionModelOverrides,
   SUBAGENT_MODELS_FILENAME,
   setAgentModelOverride,
+  writeSessionOverride,
 } from "../src/model-overrides.js";
 import { COUNCIL_AGENT_NAMES, type AgentConfig } from "../src/types.js";
+
+/** The pair a session write stores; in production it comes from `verifySessionModel`. */
+function pair(spec: string): { provider: string; modelId: string } {
+  const slash = spec.indexOf("/");
+  return { provider: spec.slice(0, slash), modelId: spec.slice(slash + 1) };
+}
 
 function makeCustomAgent(overrides: Partial<AgentConfig> = {}): AgentConfig {
   return {
@@ -40,18 +47,21 @@ describe("model-overrides", () => {
   let extraDirs: string[];
   let prevAgentDir: string | undefined;
 
+  /** Every session id this file binds, so each test starts from a clean slate. */
+  const SESSION_IDS = ["session-a", "session-b"];
+
   beforeEach(() => {
     prevAgentDir = process.env.PI_CODING_AGENT_DIR;
     tempAgentDir = mkdtempSync(join(tmpdir(), "pi-subagent-models-"));
     extraDirs = [];
     process.env.PI_CODING_AGENT_DIR = tempAgentDir;
-    clearSessionModelOverrides();
+    for (const id of SESSION_IDS) clearSessionModelOverrides(id);
     setDefaultsDisabled(false);
     registerAgents(new Map());
   });
 
   afterEach(() => {
-    clearSessionModelOverrides();
+    for (const id of SESSION_IDS) clearSessionModelOverrides(id);
     setDefaultsDisabled(false);
     registerAgents(new Map());
     vi.restoreAllMocks();
@@ -150,45 +160,103 @@ describe("model-overrides", () => {
     it("prioritizes session override over persistent override without touching disk", () => {
       const filePath = join(tempAgentDir, SUBAGENT_MODELS_FILENAME);
 
-      setAgentModelOverride("recon", { mode: "model", model: "magpie/deepseek-v3.2" }, "persistent");
-      setAgentModelOverride("recon", { mode: "inherit" }, "session");
+      setAgentModelOverride("recon", { mode: "model", model: "magpie/deepseek-v3.2" });
+      writeSessionOverride("session-a", "recon", { model: "inherit" });
 
-      expect(getSessionModelOverrides()).toEqual({
-        recon: { mode: "inherit" },
-      });
+      expect(getSessionModelOverrides("session-a")).toEqual({ recon: { model: "inherit" } });
       expect(JSON.parse(readFileSync(filePath, "utf-8"))).toEqual({
         recon: "magpie/deepseek-v3.2",
       });
-      expect(getActiveModelOverride("RECON")).toEqual({
+      expect(getActiveModelOverride("RECON", undefined, "session-a")).toEqual({
         scope: "session",
         value: { mode: "inherit" },
       });
+      // A read that names no session sees persistent overrides only.
+      expect(getActiveModelOverride("RECON")).toEqual({
+        scope: "persistent",
+        value: { mode: "model", model: "magpie/deepseek-v3.2" },
+      });
 
       // Clearing session reveals persistent override
-      expect(clearAgentModelOverride("recon", "session")).toBe(true);
-      expect(getActiveModelOverride("recon")).toEqual({
+      expect(clearAgentModelOverride("recon", "session", undefined, "session-a")).toBe(true);
+      expect(getActiveModelOverride("recon", undefined, "session-a")).toEqual({
         scope: "persistent",
         value: { mode: "model", model: "magpie/deepseek-v3.2" },
       });
     });
 
-    it("setting a persistent override clears any stale session override for that same agent", () => {
-      setAgentModelOverride("recon", { mode: "model", model: "magpie/claude-haiku-4-5" }, "session");
-      setAgentModelOverride("worker", { mode: "model", model: "openai/gpt-5" }, "session");
-      expect(getAgentConfig("recon")?.model).toBe("magpie/claude-haiku-4-5");
+    it("keeps two sessions' overrides isolated from each other", () => {
+      writeSessionOverride("session-a", "recon", { model: pair("magpie/session-a-model") });
+      writeSessionOverride("session-b", "recon", { model: pair("magpie/session-b-model") });
 
-      // User now chooses a persistent override for recon — must take effect immediately
-      setAgentModelOverride("RECON", { mode: "model", model: "magpie/deepseek-v3.2" }, "persistent");
+      expect(getAgentConfig("recon", "session-a")?.model).toBe("magpie/session-a-model");
+      expect(getAgentConfig("recon", "session-b")?.model).toBe("magpie/session-b-model");
+      // No session named → persistent only, i.e. the embedded default.
+      expect(getAgentConfig("recon")?.model).toBe(DEFAULT_AGENTS.get("recon")?.model);
 
-      expect(getSessionModelOverrides()).toEqual({
-        worker: { mode: "model", model: "openai/gpt-5" },
+      // One session's lifecycle clears only its own id.
+      clearSessionModelOverrides("session-b");
+      expect(getAgentConfig("recon", "session-a")?.model).toBe("magpie/session-a-model");
+      expect(getAgentConfig("recon", "session-b")?.model).toBe(DEFAULT_AGENTS.get("recon")?.model);
+    });
+
+    it("refuses a session-scoped write with no session id", () => {
+      expect(() => writeSessionOverride(undefined, "recon", { model: "inherit" })).toThrow(/session id/i);
+      expect(() => writeSessionOverride("  ", "recon", { model: "inherit" })).toThrow(/session id/i);
+      expect(() => clearAgentModelOverride("recon", "session")).toThrow(/session id/i);
+      expect(() => clearSessionModelOverrides("")).toThrow(/session id/i);
+    });
+
+    it("model writes, model resets and a persistent write keep the session's thinking pin", () => {
+      writeSessionOverride("session-a", "recon", { thinking: "low" });
+      // A thinking-only pin is no model override: no badge, nothing to reset.
+      expect(getActiveModelOverride("recon", undefined, "session-a")).toBeUndefined();
+      expect(clearAgentModelOverride("recon", "session", undefined, "session-a")).toBe(false);
+      // The pin beats recon's frontmatter `thinking: max`.
+      expect(getAgentConfig("recon", "session-a")).toMatchObject({
+        model: DEFAULT_AGENTS.get("recon")?.model,
+        thinking: "low",
       });
-      expect(getActiveModelOverride("recon")).toEqual({
+
+      writeSessionOverride("session-a", "recon", { model: pair("magpie/deepseek-v3.2") });
+      expect(getSessionModelOverrides("session-a")).toEqual({
+        recon: { model: pair("magpie/deepseek-v3.2"), thinking: "low" },
+      });
+
+      expect(clearAgentModelOverride("recon", "session", undefined, "session-a")).toBe(true);
+      expect(getSessionModelOverrides("session-a")).toEqual({ recon: { thinking: "low" } });
+
+      writeSessionOverride("session-a", "recon", { model: pair("magpie/deepseek-v3.2") });
+      expect(clearAgentModelOverride("recon", "all", undefined, "session-a")).toBe(true);
+      expect(getSessionModelOverrides("session-a")).toEqual({ recon: { thinking: "low" } });
+
+      writeSessionOverride("session-a", "recon", { model: pair("magpie/deepseek-v3.2") });
+      setAgentModelOverride("recon", { mode: "model", model: "openai/gpt-5" }, undefined, "session-a");
+      expect(getSessionModelOverrides("session-a")).toEqual({ recon: { thinking: "low" } });
+      expect(getAgentConfig("recon", "session-a")).toMatchObject({ model: "openai/gpt-5", thinking: "low" });
+    });
+
+    it("setting a persistent override clears only the writing session's stale override", () => {
+      writeSessionOverride("session-a", "recon", { model: pair("magpie/claude-haiku-4-5") });
+      writeSessionOverride("session-b", "recon", { model: pair("magpie/other-session") });
+      writeSessionOverride("session-a", "worker", { model: pair("openai/gpt-5") });
+      expect(getAgentConfig("recon", "session-a")?.model).toBe("magpie/claude-haiku-4-5");
+
+      // User now chooses a persistent override for recon — must take effect
+      // immediately in the session that made it, and nowhere else.
+      setAgentModelOverride("RECON", { mode: "model", model: "magpie/deepseek-v3.2" }, undefined, "session-a");
+
+      expect(getSessionModelOverrides("session-a")).toEqual({
+        worker: { model: pair("openai/gpt-5") },
+      });
+      expect(getActiveModelOverride("recon", undefined, "session-a")).toEqual({
         scope: "persistent",
         value: { mode: "model", model: "magpie/deepseek-v3.2" },
       });
-      expect(getAgentConfig("recon")?.model).toBe("magpie/deepseek-v3.2");
-      expect(getAgentConfig("worker")?.model).toBe("openai/gpt-5");
+      expect(getAgentConfig("recon", "session-a")?.model).toBe("magpie/deepseek-v3.2");
+      expect(getAgentConfig("worker", "session-a")?.model).toBe("openai/gpt-5");
+      // The other session keeps its own binding.
+      expect(getAgentConfig("recon", "session-b")?.model).toBe("magpie/other-session");
     });
 
     it("caches subagent-models.json by (path, mtimeMs, size) and picks up external edits immediately", () => {
@@ -237,7 +305,7 @@ describe("model-overrides", () => {
       expect(parseSpy).toHaveBeenCalledTimes(3);
 
       // In-process setAgentModelOverride updates the cache directly without needing another JSON.parse
-      setAgentModelOverride("recon", { mode: "inherit" }, "persistent");
+      setAgentModelOverride("recon", { mode: "inherit" });
       expect(getAgentConfig("recon")?.model).toBeUndefined();
       expect(parseSpy).toHaveBeenCalledTimes(3);
 
@@ -248,26 +316,26 @@ describe("model-overrides", () => {
     });
 
     it("default clear scope ('all') clears both session and persistent overrides", () => {
-      setAgentModelOverride("worker", { mode: "model", model: "openai/gpt-5" }, "persistent");
-      setAgentModelOverride("worker", { mode: "inherit" }, "session");
+      setAgentModelOverride("worker", { mode: "model", model: "openai/gpt-5" });
+      writeSessionOverride("session-a", "worker", { model: "inherit" });
 
-      expect(clearAgentModelOverride("worker")).toBe(true);
-      expect(getActiveModelOverride("worker")).toBeUndefined();
-      expect(getSessionModelOverrides()).toEqual({});
+      expect(clearAgentModelOverride("worker", "all", undefined, "session-a")).toBe(true);
+      expect(getActiveModelOverride("worker", undefined, "session-a")).toBeUndefined();
+      expect(getSessionModelOverrides("session-a")).toEqual({});
       expect(getPersistentModelOverrides()).toEqual({});
       expect(existsSync(join(tempAgentDir, SUBAGENT_MODELS_FILENAME))).toBe(false);
     });
 
-    it("clearSessionModelOverrides clears session state while preserving persistent overrides", () => {
-      setAgentModelOverride("recon", { mode: "model", model: "magpie/deepseek-v3.2" }, "persistent");
-      setAgentModelOverride("recon", { mode: "inherit" }, "session");
-      setAgentModelOverride("worker", { mode: "model", model: "openai/gpt-5" }, "session");
+    it("clearSessionModelOverrides clears one session's state while preserving persistent overrides", () => {
+      setAgentModelOverride("recon", { mode: "model", model: "magpie/deepseek-v3.2" });
+      writeSessionOverride("session-a", "recon", { model: "inherit" });
+      writeSessionOverride("session-a", "worker", { model: pair("openai/gpt-5") });
 
-      clearSessionModelOverrides();
+      clearSessionModelOverrides("session-a");
 
-      expect(getSessionModelOverrides()).toEqual({});
-      expect(getActiveModelOverride("worker")).toBeUndefined();
-      expect(getActiveModelOverride("recon")).toEqual({
+      expect(getSessionModelOverrides("session-a")).toEqual({});
+      expect(getActiveModelOverride("worker", undefined, "session-a")).toBeUndefined();
+      expect(getActiveModelOverride("recon", undefined, "session-a")).toEqual({
         scope: "persistent",
         value: { mode: "model", model: "magpie/deepseek-v3.2" },
       });
@@ -277,9 +345,9 @@ describe("model-overrides", () => {
   describe("council advisor protection and malformed file resilience", () => {
     it.each(COUNCIL_AGENT_NAMES)("rejects overriding pinned council advisor %s in any scope", advisor => {
       const expectedMsg = `Council advisor "${advisor}" has a pinned model and cannot be overridden.`;
-      expect(() => setAgentModelOverride(advisor, { mode: "inherit" }, "persistent")).toThrow(expectedMsg);
+      expect(() => setAgentModelOverride(advisor, { mode: "inherit" })).toThrow(expectedMsg);
       expect(() =>
-        setAgentModelOverride(advisor.toUpperCase(), { mode: "model", model: "openai/gpt-5" }, "session"),
+        writeSessionOverride("session-a", advisor.toUpperCase(), { model: pair("openai/gpt-5") }),
       ).toThrow(expectedMsg);
     });
 
@@ -352,39 +420,42 @@ describe("model-overrides", () => {
       expect(getAgentConfig("recon")?.model).toBe(originalReconModel);
 
       // Persistent override beats .md custom config and DEFAULT_AGENTS immediately (no re-register needed)
-      setAgentModelOverride("auditor", { mode: "model", model: "magpie/persistent-model" }, "persistent");
-      setAgentModelOverride("recon", { mode: "inherit" }, "persistent");
-      setAgentModelOverride("worker", { mode: "model", model: "magpie/worker-model" }, "persistent");
+      setAgentModelOverride("auditor", { mode: "model", model: "magpie/persistent-model" });
+      setAgentModelOverride("recon", { mode: "inherit" });
+      setAgentModelOverride("worker", { mode: "model", model: "magpie/worker-model" });
 
       expect(getAgentConfig("auditor")?.model).toBe("magpie/persistent-model");
       expect(getAgentConfig("recon")?.model).toBeUndefined();
       expect(getAgentConfig("worker")?.model).toBe("magpie/worker-model");
 
       // Session override beats persistent immediately
-      setAgentModelOverride("auditor", { mode: "inherit" }, "session");
-      setAgentModelOverride("recon", { mode: "model", model: "magpie/session-recon" }, "session");
-      expect(getAgentConfig("auditor")?.model).toBeUndefined();
-      expect(getAgentConfig("recon")?.model).toBe("magpie/session-recon");
+      writeSessionOverride("session-a", "auditor", { model: "inherit" });
+      writeSessionOverride("session-a", "recon", { model: pair("magpie/session-recon") });
+      expect(getAgentConfig("auditor", "session-a")?.model).toBeUndefined();
+      expect(getAgentConfig("recon", "session-a")?.model).toBe("magpie/session-recon");
+      // The same reads without a session id see the persistent state only.
+      expect(getAgentConfig("auditor")?.model).toBe("magpie/persistent-model");
+      expect(getAgentConfig("recon")?.model).toBeUndefined();
 
       // buildAgentRegistry (used by nested-tools) sees the same precedence and does not add unknown agents
-      setAgentModelOverride("nonexistent-agent", { mode: "model", model: "openai/gpt-5" }, "session");
-      const built = buildAgentRegistry(new Map([["auditor", auditor]]));
+      writeSessionOverride("session-a", "nonexistent-agent", { model: pair("openai/gpt-5") });
+      const built = buildAgentRegistry(new Map([["auditor", auditor]]), "session-a");
       expect(getAgentConfigIn(built, "auditor")?.model).toBeUndefined();
       expect(getAgentConfigIn(built, "recon")?.model).toBe("magpie/session-recon");
       expect(getAgentConfigIn(built, "worker")?.model).toBe("magpie/worker-model");
       expect(built.has("nonexistent-agent")).toBe(false);
 
       // Applying applyModelOverridesToRegistry twice is idempotent
-      const secondPass = applyModelOverridesToRegistry(built);
+      const secondPass = applyModelOverridesToRegistry(built, undefined, "session-a");
       expect(secondPass).toBe(built);
       expect(getAgentConfigIn(secondPass, "auditor")?.model).toBeUndefined();
       expect(getAgentConfigIn(secondPass, "recon")?.model).toBe("magpie/session-recon");
       expect(getAgentConfigIn(secondPass, "worker")?.model).toBe("magpie/worker-model");
 
       // Clearing overrides immediately restores persistent -> custom .md / DEFAULT_AGENTS without re-registering
-      clearSessionModelOverrides();
-      expect(getAgentConfig("auditor")?.model).toBe("magpie/persistent-model");
-      expect(getAgentConfig("recon")?.model).toBeUndefined();
+      clearSessionModelOverrides("session-a");
+      expect(getAgentConfig("auditor", "session-a")?.model).toBe("magpie/persistent-model");
+      expect(getAgentConfig("recon", "session-a")?.model).toBeUndefined();
 
       clearAgentModelOverride("auditor", "persistent");
       clearAgentModelOverride("recon", "persistent");

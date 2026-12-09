@@ -342,7 +342,7 @@ interface SpawnOptions {
   retain?: boolean;
   /** Extra session-link keys; validated by `spawnTopLevel`. */
   linkData?: Record<string, unknown>;
-  /** With `resumeSessionFile`: keep the saved session's model and thinking (reopen). Internal. */
+  /** With `resumeSessionFile`: open the file in place even when another parent owns it. Internal. */
   keepSessionModel?: boolean;
 }
 
@@ -981,6 +981,7 @@ export class AgentManager {
       linkData: options.linkData,
       nested: record.parentAgentId !== undefined,
       workflow: options.workflowId !== undefined,
+      rootSessionId: options.rootSessionId,
       // Worktree wins for the working dir (the agent must run in the copy —
       // which, with a custom cwd, was created from that target). Config stays
       // with the parent project when a caller-supplied cwd is in play; it must

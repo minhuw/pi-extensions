@@ -26,7 +26,7 @@ import { validateReopenSessionFile } from "./reopen.js";
 import { validateLinkData } from "./child-session-hooks.js";
 import { getDefaultMaxTurns, getGraceTurns, getRememberAgents, normalizeMaxTurns, resolveEffectiveMaxTurns, resolvePinnedCouncilModel, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, steerAgent } from "./agent-runner.js";
 import { getRecordConversation, openViewerSession } from "./session-transcript.js";
-import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, getConfig, getEnabledTypes, getFallbackSubagent, isDefaultsDisabled, isModelVisible, NO_FALLBACK, registerAgents, resolveEnabledType, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
+import { BUILTIN_TOOL_NAMES, getAgentConfig, getAgentRegistrySnapshot, getAllTypes, getAvailableTypes, getConfig, getEnabledTypes, getFallbackSubagent, isDefaultsDisabled, isModelVisible, NO_FALLBACK, registerAgents, resolveEnabledType, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
 import { inChildSessionContext } from "./child-context.js";
 import { CompletionOutbox, NOTIFICATION_HOLD_MS } from "./completion-outbox.js";
 import { type RpcHandle, registerRpcHandlers, type SendDelivery } from "./cross-extension-rpc.js";
@@ -52,11 +52,14 @@ import {
   clearAgentModelOverride,
   clearSessionModelOverrides,
   getActiveModelOverride,
+  getSessionModelPair,
   isCouncilAgentName,
   type ModelOverrideScope,
   setAgentModelOverride,
+  writeSessionOverride,
 } from "./model-overrides.js";
-import { describeModel, type ModelRegistry, resolveModel } from "./model-resolver.js";
+import { describeModel, type ModelRegistry, resolveModel, resolveSessionModel, verifySessionModel } from "./model-resolver.js";
+import { claimSession, releaseSession, type SessionOwner, sessionOwner } from "./session-override-hook.js";
 import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./model-scope.js";
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
@@ -479,6 +482,26 @@ export default function (pi: ExtensionAPI) {
   // session on the next unrelated spawn, so every later reload keeps warning.
   reloadCustomAgents(strictAgentFiles);
 
+  // This activation's entry in the cross-extension session-override hook
+  // (session-override-hook.ts). It claims its session from `session_start`,
+  // after its own clear and registry reload, so a sibling extension's
+  // `session_start` cannot bind before ours wipes it.
+  const sessionOverrideOwner: SessionOwner = {
+    types: () => getAgentRegistrySnapshot(),
+    modelRegistry: () => currentCtx?.modelRegistry,
+  };
+  const sessionIdOf = (ctx: { sessionManager?: { getSessionId?: () => string | undefined } } | undefined): string | undefined =>
+    ctx?.sessionManager?.getSessionId?.();
+  /**
+   * Whether this activation may clear `id`'s bindings. Two instances of one
+   * saved session share an id and the newer one owns it; an id nobody owns
+   * (bound only through `/agents model … --session`) is ours to clear.
+   */
+  const mayClearSession = (id: string): boolean => {
+    const owner = sessionOwner(id);
+    return owner === undefined || owner === sessionOverrideOwner;
+  };
+
   // ---- Agent activity tracking + widget ----
   const agentActivity = new Map<string, AgentActivity>();
   const workflowTasks = new Map<string, WorkflowTask>();
@@ -871,9 +894,9 @@ export default function (pi: ExtensionAPI) {
   // child manager — and the child's shutdown would then delete the root
   // session's entry. The first activation (the root session) wins; child
   // activations leave it alone.
-  const descriptorFor = (name: string): SubagentTypeDescriptor | undefined => {
+  const descriptorFor = (name: string, sessionId?: string): SubagentTypeDescriptor | undefined => {
     const resolved = resolveType(name);
-    const config = resolved ? getAgentConfig(resolved) : undefined;
+    const config = resolved ? getAgentConfig(resolved, sessionId) : undefined;
     // Host callers present these to models, so hidden types stay out.
     if (!resolved || !config || !isModelVisible(config)) return undefined;
     const declared = config.builtinToolNames;
@@ -895,13 +918,18 @@ export default function (pi: ExtensionAPI) {
     resolveType: descriptorFor,
     async spawnAndWait(piRef, ctx, request) {
       if (request.isolated !== true) throw new Error("Subagent host foreground delegation requires isolated: true.");
-      const descriptor = descriptorFor(request.type);
+      const sessionId = sessionIdOf(ctx);
+      const descriptor = descriptorFor(request.type, sessionId);
       if (!descriptor) throw new Error(`Unknown or disabled agent type: ${JSON.stringify(request.type)}.`);
-      const config = getAgentConfig(descriptor.name);
+      const config = getAgentConfig(descriptor.name, sessionId);
       if (config?.isolated === false) {
         throw new Error(`Agent "${descriptor.name}" declares isolated: false and cannot satisfy the host's mandatory isolation.`);
       }
-      const effectiveModel = resolveSubagentHostModel(request.resolvedModel, config?.model, ctx.model, ctx.modelRegistry, resolveModel);
+      // A host-supplied model still wins over a session binding.
+      const boundPair = getSessionModelPair(descriptor.name, sessionId);
+      const effectiveModel = boundPair && !request.resolvedModel
+        ? resolveSessionModel(boundPair, ctx.modelRegistry, descriptor.name)
+        : resolveSubagentHostModel(request.resolvedModel, config?.model, ctx.model, ctx.modelRegistry, resolveModel);
       const scopeCtx = currentCtx ?? ctx;
       const scopeVerdict = checkModelScope({
         model: effectiveModel,
@@ -916,7 +944,7 @@ export default function (pi: ExtensionAPI) {
       const effectiveThinking = config?.thinking ?? request.thinking;
       let effectiveServiceTier = config?.serviceTier ?? request.serviceTier;
       if (effectiveServiceTier && effectiveModel && !modelSupportsServiceTier(effectiveModel)) {
-        if (!request.serviceTier && getActiveModelOverride(descriptor.name)) {
+        if (!request.serviceTier && getActiveModelOverride(descriptor.name, undefined, sessionId)) {
           effectiveServiceTier = undefined;
         } else {
           throw new Error(`Model "${effectiveModel.provider}/${effectiveModel.id}" does not support service tier "${effectiveServiceTier}".`);
@@ -934,6 +962,7 @@ export default function (pi: ExtensionAPI) {
         cwd: request.cwd,
         signal: request.signal,
         metadata: request.metadata,
+        rootSessionId: sessionId,
         invocation: {
           modelName: formatModelName(effectiveModel),
           thinking: effectiveThinking,
@@ -1018,7 +1047,13 @@ export default function (pi: ExtensionAPI) {
     const { state, callbacks } = createActivityTracker(resolveEffectiveMaxTurns(dispatch.type, resolvedOptions?.maxTurns));
     // Repaints are left to the manager's `onStart` callback, which already starts
     // the widget/fleet timers for agents that enter this way.
-    const id = manager.spawn(piRef, ctxRef, dispatch.type, prompt, { ...resolvedOptions, ...callbacks });
+    // From the calling session's context, never the caller's options
+    // (`spawnTopLevel` strips a forged one): it selects the session overrides.
+    const id = manager.spawn(piRef, ctxRef, dispatch.type, prompt, {
+      ...resolvedOptions,
+      rootSessionId: sessionIdOf(ctxRef),
+      ...callbacks,
+    });
     agentActivity.set(id, state);
     return id;
   };
@@ -1044,7 +1079,7 @@ export default function (pi: ExtensionAPI) {
       }
     }
     if (safeOptions.linkData !== undefined) safeOptions.linkData = validateLinkData(safeOptions.linkData);
-    // Reopen-only: keeps a reopened file's model, meaningless without one.
+    // Reopen-only: opens a reopened file in place, meaningless without one.
     delete safeOptions.keepSessionModel;
     delete safeOptions.depth;
     delete safeOptions.maxSubagentDepth;
@@ -1209,8 +1244,12 @@ export default function (pi: ExtensionAPI) {
     // resumed session all land here, and any of them may follow a `pi install`
     // that added a package the cached root list predates.
     invalidatePackageCache();
-    clearSessionModelOverrides();
     reloadCustomAgents();
+    const sessionId = sessionIdOf(ctx);
+    if (sessionId !== undefined) {
+      if (mayClearSession(sessionId)) clearSessionModelOverrides(sessionId);
+      claimSession(sessionId, sessionOverrideOwner);
+    }
     if (ctx.hasUI) {
       widget.setUICtx(ctx.ui);
       fleet.setUICtx(ctx.ui as any);
@@ -1521,8 +1560,11 @@ export default function (pi: ExtensionAPI) {
     updateActivity();
   });
 
-  pi.on("session_before_switch", () => {
-    clearSessionModelOverrides();
+  pi.on("session_before_switch", (_event, ctx) => {
+    // The claim stays: the switch can still be cancelled, and the
+    // `session_shutdown` that follows a real one releases it.
+    const id = sessionIdOf(ctx);
+    if (id !== undefined && mayClearSession(id)) clearSessionModelOverrides(id);
     reloadCustomAgents();
     manager.clearCompleted(true);
     scheduler.stop();
@@ -1530,9 +1572,12 @@ export default function (pi: ExtensionAPI) {
 
   // On shutdown, abort all agents immediately and clean up.
   // If the session is going down, there's nothing left to consume agent results.
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (_event, ctx) => {
     shuttingDown = true;
-    clearSessionModelOverrides();
+    const sessionId = sessionIdOf(ctx);
+    if (sessionId !== undefined && (releaseSession(sessionId, sessionOverrideOwner) || sessionOwner(sessionId) === undefined)) {
+      clearSessionModelOverrides(sessionId);
+    }
     unsubscribeActivity();
     if (hostRegistration) {
       pi.events.emit("pi-extensions:activity", { source: "subagents", activities: [] });
@@ -2279,7 +2324,7 @@ Terse command-style prompts produce shallow, generic work.
         ? theme.getBgAnsi(context.isPartial ? "toolPendingBg" : context.isError ? "toolErrorBg" : "toolSuccessBg")
         : "";
       const subagentType = args.subagent_type as string | undefined;
-      const config = subagentType ? getAgentConfig(subagentType) : undefined;
+      const config = subagentType ? getAgentConfig(subagentType, sessionIdOf(currentCtx)) : undefined;
       const desc = args.description ?? "";
       const model = config?.model;
       const thinking = config?.thinking ?? normalizeOptionalString(args.thinking);
@@ -2472,8 +2517,12 @@ Terse command-style prompts produce shallow, generic work.
 
       const displayName = getDisplayName(subagentType);
 
-      // Get agent config (if any)
-      const customConfig = getAgentConfig(subagentType);
+      // Get agent config (if any), with this session's overrides. A resume or
+      // reopen continues a conversation on its own model, so no session binding
+      // applies to it — not even to fail it.
+      const continuesConversation = params.resume !== undefined || reopenOptions !== undefined;
+      const sessionId = continuesConversation ? undefined : sessionIdOf(ctx);
+      const customConfig = getAgentConfig(subagentType, sessionId);
 
       // service_tier was normalized and validated upfront by normalizeAgentToolParams.
       const toolServiceTier = params.service_tier;
@@ -2489,11 +2538,19 @@ Terse command-style prompts produce shallow, generic work.
       // Only the selected agent definition can choose a model; otherwise inherit
       // (except council advisors, whose pinned models never fall back to parent).
       let model = ctx.model;
+      const boundPair = getSessionModelPair(subagentType, sessionId);
       if (isCouncilAgentName(subagentType)) {
         try {
           model = resolvePinnedCouncilModel(ctx.modelRegistry, customConfig?.model, subagentType);
         } catch (err) {
           return textResult(err instanceof Error ? err.message : String(err));
+        }
+      } else if (boundPair) {
+        // Its exact pair or a refusal: never another provider, never the parent.
+        try {
+          model = resolveSessionModel(boundPair, ctx.modelRegistry, subagentType);
+        } catch (err) {
+          return { ...textResult(err instanceof Error ? err.message : String(err)), isError: true };
         }
       } else if (resolvedConfig.modelInput) {
         const resolved = resolveModel(resolvedConfig.modelInput, ctx.modelRegistry);
@@ -2535,7 +2592,7 @@ Terse command-style prompts produce shallow, generic work.
             `Model "${label}" (api: ${model.api ?? "unknown"}) does not support service_tier "${serviceTier}".`,
           );
         }
-        if (!toolServiceTier && getActiveModelOverride(subagentType)) {
+        if (!toolServiceTier && getActiveModelOverride(subagentType, undefined, sessionId)) {
           serviceTier = undefined;
         } else {
           ctx.ui.notify(
@@ -2663,7 +2720,10 @@ Terse command-style prompts produce shallow, generic work.
             // at fire time, and the original is what a user edits.
             subagent_type: requestedType,
             prompt: params.prompt as string,
-            thinking: thinking,
+            // The caller's own argument, not the resolved level: frontmatter and
+            // session pins resolve at fire time, so a pin cleared later does not
+            // live on in the job.
+            thinking: params.thinking,
             service_tier: serviceTier,
             max_turns: effectiveMaxTurns,
             isolated: isolated,
@@ -2835,11 +2895,12 @@ Terse command-style prompts produce shallow, generic work.
         id = manager.spawn(pi, ctx, subagentType, params.prompt, {
           description: params.description,
           name: params.name as string | undefined,
-          model,
+          // Neither for a reopen, so `runAgent` restores the conversation's own.
+          model: reopenOptions ? undefined : model,
           maxTurns: effectiveMaxTurns,
           isolated,
           inheritContext,
-          thinkingLevel: thinking,
+          thinkingLevel: reopenOptions ? undefined : thinking,
           serviceTier,
           isBackground: true,
           isolation,
@@ -2994,11 +3055,12 @@ Terse command-style prompts produce shallow, generic work.
         fgResult = await Promise.race([manager.spawnAndWait(pi, ctx, subagentType, params.prompt, {
           description: params.description,
           name: params.name as string | undefined,
-          model,
+          // Neither for a reopen, so `runAgent` restores the conversation's own.
+          model: reopenOptions ? undefined : model,
           maxTurns: effectiveMaxTurns,
           isolated,
           inheritContext,
-          thinkingLevel: thinking,
+          thinkingLevel: reopenOptions ? undefined : thinking,
           serviceTier,
           isolation,
           invocation: agentInvocation,
@@ -3712,8 +3774,8 @@ Terse command-style prompts produce shallow, generic work.
   // so they are reachable from tests — this command handler is only registered
   // through `registerCommand`, which every test mocks.
 
-  function getModelLabel(type: string, registry?: ModelRegistry): string {
-    const cfg = getAgentConfig(type);
+  function getModelLabel(type: string, registry?: ModelRegistry, sessionId?: string): string {
+    const cfg = getAgentConfig(type, sessionId);
     if (!cfg?.model) return "inherit"; // no model configured → really inherits parent
     const label = getModelLabelFromConfig(cfg.model);
     if (!registry) return label;
@@ -3778,16 +3840,39 @@ Terse command-style prompts produce shallow, generic work.
     );
   }
 
-  function formatOverrideBadge(name: string): string {
-    const active = getActiveModelOverride(name);
+  function formatOverrideBadge(name: string, sessionId?: string): string {
+    const active = getActiveModelOverride(name, undefined, sessionId);
     if (!active) return "";
     return active.scope === "session" ? " [session override]" : " [override]";
   }
 
-  function formatAgentModelRow(name: string): string {
-    const cfg = getAgentConfig(name);
+  function formatAgentModelRow(name: string, sessionId?: string): string {
+    const cfg = getAgentConfig(name, sessionId);
     const effective = cfg?.model ?? "inherit";
-    return `${name} — ${effective}${formatOverrideBadge(name)}`;
+    return `${name} — ${effective}${formatOverrideBadge(name, sessionId)}`;
+  }
+
+  /**
+   * The `/agents model` write of `model` (`"inherit"` or `provider/model`). A
+   * session write binds only the model half, keeping the session's thinking
+   * pin, and stores the pair this session's registry verifies, since every
+   * spawn resolves it strictly. Notifies and returns `false` when refused.
+   */
+  function writeAgentModel(ctx: ExtensionCommandContext, name: string, model: string, scope: ModelOverrideScope): boolean {
+    const sessionId = sessionIdOf(ctx);
+    try {
+      if (scope === "session") {
+        writeSessionOverride(sessionId, name, {
+          model: model === "inherit" ? "inherit" : verifySessionModel(model, ctx.modelRegistry, name),
+        });
+      } else {
+        setAgentModelOverride(name, model === "inherit" ? { mode: "inherit" } : { mode: "model", model }, undefined, sessionId);
+      }
+      return true;
+    } catch (err) {
+      ctx.ui.notify(err instanceof Error ? err.message : String(err), "warning");
+      return false;
+    }
   }
 
   async function promptAgentModelPicker(
@@ -3795,7 +3880,8 @@ Terse command-style prompts produce shallow, generic work.
     name: string,
     scope: ModelOverrideScope = "persistent",
   ): Promise<void> {
-    const cfg = getAgentConfig(name);
+    const sessionId = sessionIdOf(ctx);
+    const cfg = getAgentConfig(name, sessionId);
     const currentModel = cfg?.model;
     const resolvedCurrent = currentModel && ctx.modelRegistry
       ? resolveModel(currentModel, ctx.modelRegistry)
@@ -3803,7 +3889,7 @@ Terse command-style prompts produce shallow, generic work.
     const effectiveCurrent = resolvedCurrent && typeof resolvedCurrent !== "string"
       ? `${resolvedCurrent.provider}/${resolvedCurrent.id}`
       : currentModel;
-    const activeOverride = getActiveModelOverride(name);
+    const activeOverride = getActiveModelOverride(name, undefined, sessionId);
     const available = (ctx.modelRegistry?.getAvailable?.() ?? []) as Array<{ provider: string; id: string }>;
 
     const seen = new Set<string>();
@@ -3863,21 +3949,21 @@ Terse command-style prompts produce shallow, generic work.
     if (!action) return;
 
     if (action.kind === "model") {
-      setAgentModelOverride(name, { mode: "model", model: action.model }, scope);
+      if (!writeAgentModel(ctx, name, action.model, scope)) return;
       reloadCustomAgents();
       ctx.ui.notify(
         `${name} model set to ${action.model}${scope === "session" ? " (this session)" : ""}`,
         "info",
       );
     } else if (action.kind === "inherit") {
-      setAgentModelOverride(name, { mode: "inherit" }, scope);
+      if (!writeAgentModel(ctx, name, "inherit", scope)) return;
       reloadCustomAgents();
       ctx.ui.notify(`${name} model set to inherit parent model (${scope})`, "info");
     } else {
-      clearAgentModelOverride(name, scope === "session" ? "session" : "all");
+      clearAgentModelOverride(name, scope === "session" ? "session" : "all", undefined, sessionId);
       reloadCustomAgents();
-      const effectiveLabel = getAgentConfig(name)?.model ?? "inherit parent model";
-      if (scope === "session" && getActiveModelOverride(name)) {
+      const effectiveLabel = getAgentConfig(name, sessionId)?.model ?? "inherit parent model";
+      if (scope === "session" && getActiveModelOverride(name, undefined, sessionId)) {
         ctx.ui.notify(`${name} session model override cleared (now using ${effectiveLabel})`, "info");
       } else {
         ctx.ui.notify(`${name} model reset to default (${effectiveLabel})`, "info");
@@ -4628,6 +4714,7 @@ Terse command-style prompts produce shallow, generic work.
     ctx: ExtensionCommandContext,
   ): Promise<void> {
     reloadCustomAgents();
+    const sessionId = sessionIdOf(ctx);
 
     let hasSessionFlag = false;
     const positionals: string[] = [];
@@ -4659,12 +4746,12 @@ Terse command-style prompts produce shallow, generic work.
         return;
       }
       if (!ctx.hasUI) {
-        ctx.ui.notify(names.map(formatAgentModelRow).join("\n"), "info");
+        ctx.ui.notify(names.map(name => formatAgentModelRow(name, sessionId)).join("\n"), "info");
         return;
       }
       const rowByLabel = new Map<string, string>();
       const options = names.map(name => {
-        const row = formatAgentModelRow(name);
+        const row = formatAgentModelRow(name, sessionId);
         rowByLabel.set(row, name);
         return row;
       });
@@ -4684,7 +4771,7 @@ Terse command-style prompts produce shallow, generic work.
       if (ctx.hasUI) {
         await promptAgentModelPicker(ctx, agentName, scope);
       } else {
-        ctx.ui.notify(formatAgentModelRow(agentName), "info");
+        ctx.ui.notify(formatAgentModelRow(agentName, sessionId), "info");
       }
       return;
     }
@@ -4693,10 +4780,10 @@ Terse command-style prompts produce shallow, generic work.
     const lowerTarget = target.toLowerCase();
 
     if (lowerTarget === "default" || lowerTarget === "reset" || lowerTarget === "clear") {
-      clearAgentModelOverride(agentName, hasSessionFlag ? "session" : "all");
+      clearAgentModelOverride(agentName, hasSessionFlag ? "session" : "all", undefined, sessionId);
       reloadCustomAgents();
-      const effectiveLabel = getAgentConfig(agentName)?.model ?? "inherit parent model";
-      if (hasSessionFlag && getActiveModelOverride(agentName)) {
+      const effectiveLabel = getAgentConfig(agentName, sessionId)?.model ?? "inherit parent model";
+      if (hasSessionFlag && getActiveModelOverride(agentName, undefined, sessionId)) {
         ctx.ui.notify(`${agentName} session model override cleared (now using ${effectiveLabel})`, "info");
       } else {
         ctx.ui.notify(`${agentName} model reset to default (${effectiveLabel})`, "info");
@@ -4705,7 +4792,7 @@ Terse command-style prompts produce shallow, generic work.
     }
 
     if (lowerTarget === "inherit" || lowerTarget === "parent") {
-      setAgentModelOverride(agentName, { mode: "inherit" }, scope);
+      if (!writeAgentModel(ctx, agentName, "inherit", scope)) return;
       reloadCustomAgents();
       ctx.ui.notify(`${agentName} model set to inherit parent model (${scope})`, "info");
       return;
@@ -4717,12 +4804,7 @@ Terse command-style prompts produce shallow, generic work.
       return;
     }
 
-    try {
-      setAgentModelOverride(agentName, { mode: "model", model: resolved.model }, scope);
-    } catch (err) {
-      ctx.ui.notify(err instanceof Error ? err.message : String(err), "warning");
-      return;
-    }
+    if (!writeAgentModel(ctx, agentName, resolved.model, scope)) return;
     reloadCustomAgents();
     ctx.ui.notify(
       `${agentName} model set to ${resolved.model}${scope === "session" ? " (this session)" : ""}`,

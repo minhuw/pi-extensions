@@ -38,7 +38,7 @@ export interface AgentsMenuDeps {
   workflowMenuDeps: WorkflowMenuDeps;
   isWorkflowsEnabled(): boolean;
   reloadCustomAgents(): void;
-  getModelLabel(type: string, registry?: ModelRegistry): string;
+  getModelLabel(type: string, registry?: ModelRegistry, sessionId?: string): string;
   /** The conversation overlay, shared with the Workflows page. */
   viewAgentConversation(ctx: ExtensionCommandContext, record: AgentRecord): Promise<void>;
   showSettings(ctx: ExtensionCommandContext): Promise<void>;
@@ -47,7 +47,7 @@ export interface AgentsMenuDeps {
   /** The read-only conversation overlay for an external agent. */
   viewExternalConversation(ctx: ExtensionCommandContext, view: ExternalAgentView): Promise<void>;
   /** ` [override]` / ` [session override]` after an agent's model, or `""`. */
-  formatOverrideBadge(name: string): string;
+  formatOverrideBadge(name: string, sessionId?: string): string;
   /** The `Change model` picker (`model-overrides.ts`). */
   promptAgentModelPicker(ctx: ExtensionCommandContext, name: string): Promise<void>;
 }
@@ -139,7 +139,8 @@ export function createAgentsMenu(deps: AgentsMenuDeps): { showAgentsMenu(ctx: Ex
       return;
     }
 
-    const configs = allNames.map(name => getAgentConfig(name));
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    const configs = allNames.map(name => getAgentConfig(name, sessionId));
 
     // One row per agent (name in the left column, model on the right); the
     // full description renders below the highlighted row via SettingsList,
@@ -148,7 +149,7 @@ export function createAgentsMenu(deps: AgentsMenuDeps): { showAgentsMenu(ctx: Ex
     // it: the `▪` badge says a package won, not which one.
     const items: SettingItem[] = allNames.map((name, i) => {
       const cfg = configs[i];
-      const model = `${getModelLabel(name, ctx.modelRegistry)}${formatOverrideBadge(name)}`;
+      const model = `${getModelLabel(name, ctx.modelRegistry, sessionId)}${formatOverrideBadge(name, sessionId)}`;
       const invocation = [
         model,
         `thinking: ${cfg?.thinking ?? "inherit"}`,
@@ -188,7 +189,7 @@ export function createAgentsMenu(deps: AgentsMenuDeps): { showAgentsMenu(ctx: Ex
       };
     });
 
-    if (selected && getAgentConfig(selected)) {
+    if (selected && getAgentConfig(selected, sessionId)) {
       await showAgentDetail(ctx, selected);
       await showAllAgentsList(ctx);
     }
@@ -245,7 +246,8 @@ export function createAgentsMenu(deps: AgentsMenuDeps): { showAgentsMenu(ctx: Ex
   }
 
   async function showAgentDetail(ctx: ExtensionCommandContext, name: string) {
-    const cfg = getAgentConfig(name);
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    const cfg = getAgentConfig(name, sessionId);
     if (!cfg) {
       ctx.ui.notify(`Agent config not found for "${name}".`, "warning");
       return;
@@ -284,7 +286,7 @@ export function createAgentsMenu(deps: AgentsMenuDeps): { showAgentsMenu(ctx: Ex
     }
 
     if (!isCouncilAgentName(name)) {
-      const modelOptions = getActiveModelOverride(name)
+      const modelOptions = getActiveModelOverride(name, undefined, sessionId)
         ? ["Change model", "Reset model override"]
         : ["Change model"];
       menuOptions = [...modelOptions, ...menuOptions];
@@ -300,9 +302,9 @@ export function createAgentsMenu(deps: AgentsMenuDeps): { showAgentsMenu(ctx: Ex
     if (choice === "Change model") {
       await promptAgentModelPicker(ctx, name);
     } else if (choice === "Reset model override") {
-      clearAgentModelOverride(name, "all");
+      clearAgentModelOverride(name, "all", undefined, sessionId);
       reloadCustomAgents();
-      const restored = getAgentConfig(name)?.model ?? "inherit parent model";
+      const restored = getAgentConfig(name, sessionId)?.model ?? "inherit parent model";
       ctx.ui.notify(`${name} model reset to default (${restored})`, "info");
     } else if (choice === "Edit" && file) {
       const content = readFileSync(file.path, "utf-8");
@@ -524,6 +526,8 @@ Write the file using the write tool. Only write the file, nothing else.`;
     const { record } = await manager.spawnAndWait(pi, ctx, "worker", generatePrompt, {
       description: `Generate ${name} agent`,
       maxTurns: 5,
+      // The session's own `worker` binding applies here like every other spawn.
+      rootSessionId: ctx.sessionManager?.getSessionId?.(),
       // Exempt from maxConcurrentForeground. This runs from a modal wizard, not
       // a tool call: it passes no signal, and Esc in `ctx.ui` never reaches the
       // manager — so a user waiting behind a full pool would have no way to

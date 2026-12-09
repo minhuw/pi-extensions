@@ -32,7 +32,8 @@ import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
 import { normalizeOptionalString } from "./invocation-config.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
-import { isCouncilAgentName } from "./model-overrides.js";
+import { getSessionModelPair, getSessionThinking, isCouncilAgentName } from "./model-overrides.js";
+import { resolveSessionModel } from "./model-resolver.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { applyServiceTier, modelSupportsServiceTier, type ServiceTierInput } from "./service-tier.js";
@@ -588,15 +589,15 @@ export interface RunOptions {
    * Reopen this pi session file rather than starting an empty conversation.
    * `createAgentSession` seeds itself from whatever its SessionManager holds,
    * so pointing it at an existing file rehydrates that agent's history and the
-   * prompt continues it. Everything else — tools, model, system prompt, turn
-   * caps — is still resolved from the agent type, so the continuation runs
-   * under the type's *current* definition, not the one the original run used.
+   * prompt continues it. The conversation keeps its own model (when the
+   * registry still has it) and thinking level unless `model` / `thinkingLevel`
+   * is passed; tools, system prompt and turn caps are still resolved from the
+   * agent type's *current* definition.
    */
   resumeSessionFile?: string;
   /**
-   * With `resumeSessionFile`: keep the reopened session's own model (when the
-   * registry still has it) and thinking level instead of the type's, as an
-   * in-memory resume does. An explicit `model` / `thinkingLevel` still wins.
+   * With `resumeSessionFile`: open the file in place even when another parent
+   * owns it, instead of forking a copy (manager resume, RPC reopen).
    */
   keepSessionModel?: boolean;
   /**
@@ -689,6 +690,8 @@ export interface RunOptions {
   parentAgentId?: string;
   workflowId?: string;
   description?: string;
+  /** Root session id whose model/thinking overrides apply; omitted = persistent overrides only. */
+  rootSessionId?: string;
 }
 
 export interface RunResult {
@@ -932,10 +935,10 @@ function reopenSession(
   file: string,
   parentSessionFile: string | undefined,
   sessionDir: string | undefined,
-  keepSessionModel?: boolean,
+  inPlace?: boolean,
 ): SessionManager {
   const opened = SessionManager.open(file, sessionDir);
-  if (keepSessionModel) return opened;
+  if (inPlace) return opened;
   const owner = opened.getHeader?.()?.parentSession;
   if (owner === undefined || owner === parentSessionFile) return opened;
   return SessionManager.forkFrom(file, opened.getCwd(), sessionDir, { parentSession: parentSessionFile });
@@ -949,7 +952,11 @@ export async function runAgent(
 ): Promise<RunResult> {
   options.signal?.throwIfAborted();
   const config = getConfig(type);
-  const agentConfig = getAgentConfig(type);
+  // A continuation keeps its conversation's model and thinking level (restored
+  // below), so no session binding applies to it — not even to fail it.
+  const continuesConversation = options.resumeSessionFile !== undefined;
+  const sessionId = continuesConversation ? undefined : options.rootSessionId;
+  const agentConfig = getAgentConfig(type, sessionId);
 
   // Resolve working directory: worktree override > parent cwd
   const effectiveCwd = normalizeOptionalString(options.cwd) ?? ctx.cwd;
@@ -1296,7 +1303,7 @@ export async function runAgent(
 
   // Resolve model: council advisors require their pinned model and never fall
   // back to the parent session model; other agents use explicit option >
-  // config.model > parent model.
+  // session binding (its exact pair, or a refusal) > config.model > parent model.
   let model: Model<any> | undefined;
   if (isCouncilAgentName(type)) {
     if (options.model && `${options.model.provider}/${options.model.id}` !== agentConfig?.model) {
@@ -1306,19 +1313,23 @@ export async function runAgent(
     }
     model = resolvePinnedCouncilModel(ctx.modelRegistry, agentConfig?.model, type);
   } else {
-    model = options.model ?? resolveDefaultModel(
-      ctx.model, ctx.modelRegistry, agentConfig?.model,
-    );
+    const boundPair = getSessionModelPair(type, sessionId);
+    model = options.model ?? (boundPair
+      ? resolveSessionModel(boundPair, ctx.modelRegistry, type)
+      : resolveDefaultModel(ctx.model, ctx.modelRegistry, agentConfig?.model));
   }
 
-  // Resolve thinking level: explicit option > agent config > parent session level.
+  // Resolve thinking level: session pin > explicit option > agent config >
+  // parent session level. The pin is read on its own because the explicit
+  // option outranks `agentConfig.thinking`.
   // Without the parent step, an unset level falls through to pi's
   // defaultThinkingLevel (e.g. "max") instead of matching the spawning session.
-  // Undefined for a session-model reopen, so pi restores the saved level.
-  const keepSessionModel = options.keepSessionModel === true && options.resumeSessionFile !== undefined;
+  // Undefined for a continuation, so pi restores the saved level.
   const explicitThinkingLevel = normalizeOptionalString(options.thinkingLevel) as ThinkingLevel | undefined;
   const configThinkingLevel = normalizeOptionalString(agentConfig?.thinking) as ThinkingLevel | undefined;
-  const thinkingLevel = explicitThinkingLevel ?? (keepSessionModel ? undefined : (configThinkingLevel ?? ctx.thinkingLevel));
+  const thinkingLevel = getSessionThinking(type, sessionId)
+    ?? explicitThinkingLevel
+    ?? (continuesConversation ? undefined : (configThinkingLevel ?? ctx.thinkingLevel));
 
   // The `agent({ schema })` contract: this child reports its answer by calling
   // StructuredOutput, and `structuredJson` below is what the caller reads. The
@@ -1454,7 +1465,7 @@ export async function runAgent(
     // Reopening an existing conversation: the file already carries its own
     // header (cwd, parent) and history, so none of the create-time options
     // apply. `sessionDir` still matters for a later /new or /branch off it.
-    ? reopenSession(options.resumeSessionFile, parentSessionFile, childSessionDir, keepSessionModel)
+    ? reopenSession(options.resumeSessionFile, parentSessionFile, childSessionDir, options.keepSessionModel)
     : persistSession
       ? SessionManager.create(effectiveCwd, childSessionDir, {
           // Optional metadata — it only nests the subagent under its spawner in
@@ -1466,9 +1477,9 @@ export async function runAgent(
         })
       : SessionManager.inMemory(effectiveCwd);
 
-  // A reopen keeps the conversation's model when it is still available.
+  // A continuation keeps the conversation's model when it is still available.
   let sessionModel = model;
-  if (keepSessionModel && !options.model && !isCouncilAgentName(type)) {
+  if (continuesConversation && !options.model && !isCouncilAgentName(type)) {
     const saved = sessionManager.buildSessionContext().model;
     const restored = saved ? ctx.modelRegistry?.find(saved.provider, saved.modelId) : undefined;
     if (restored) sessionModel = restored;
