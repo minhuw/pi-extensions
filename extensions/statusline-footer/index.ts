@@ -1865,7 +1865,7 @@ function renderIdentityRow(
 		if (thinking && visibleWidth(identity()) > identityRoom) thinking = undefined;
 		return identity();
 	};
-	const buildLayout = (suppressLiveBadge: boolean) => {
+	const buildLayout = (suppressLiveBadge: boolean, withProvider: boolean) => {
 		const compactIdentity = buildIdentity(suppressLiveBadge);
 		const tail = compactMode ? [
 			renderPrice(ctx, s, theme, set),
@@ -1887,24 +1887,27 @@ function renderIdentityRow(
 		const rightStatuses = cluster([language, modes], "  ");
 		const context = renderContext(theme, usage, barWidth, s.compactions, set.compact, Infinity, contextOptions);
 		const right = cluster([rightStatuses, context, ...tail], "  ");
-		const left = cluster([compactIdentity, provider, leftStatuses], "  ");
+		const left = cluster([compactIdentity, withProvider && provider, leftStatuses], "  ");
 		return { compactIdentity, leftStatuses, rightStatuses, tail, left, right };
 	};
-	const clean = buildLayout(true);
 	const phase = renderLivePhase(ctx, theme, state);
-	const availableGap = width - visibleWidth(clean.left) - visibleWidth(clean.right) - (chrome - 1);
 	const minPillGap = visibleWidth(phase.text) + (chrome > 3 ? (hasNerdFonts() ? 6 : 4) : 2);
-	if (visibleWidth(clean.left) + visibleWidth(clean.right) + chrome <= width && availableGap >= minPillGap) {
-		return skin.bar(clean.left, clean.right, width, { text: phase.text, pill: true, tint: phase.tint });
+	// The provider gives way before the center state pill.
+	for (const withProvider of [true, false]) {
+		const clean = buildLayout(true, withProvider);
+		const availableGap = width - visibleWidth(clean.left) - visibleWidth(clean.right) - (chrome - 1);
+		if (visibleWidth(clean.left) + visibleWidth(clean.right) + chrome <= width && availableGap >= minPillGap) {
+			return skin.bar(clean.left, clean.right, width, { text: phase.text, pill: true, tint: phase.tint });
+		}
 	}
 
 	// Too narrow for the center state pill: keep live/queued indicators on the left and omit the pill.
-	const fallback = buildLayout(false);
+	const fallback = buildLayout(false, false);
 	if (visibleWidth(fallback.left) + visibleWidth(fallback.right) + chrome <= width) {
 		return skin.bar(fallback.left, fallback.right, width);
 	}
 
-	// Keep identity and context percent; shed provider, token counts, and compact extras first.
+	// Keep identity and context percent; shed token counts and compact extras first.
 	const reserved = fallback.rightStatuses ? visibleWidth(fallback.rightStatuses) + 2 : 0;
 	const left = truncateToWidth(cluster([fallback.compactIdentity, fallback.leftStatuses], "  "), Math.max(0, identityRoom - reserved));
 	const budget = Math.max(0, width - visibleWidth(left) - chrome - reserved);

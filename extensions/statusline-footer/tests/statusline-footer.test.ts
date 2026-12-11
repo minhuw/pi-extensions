@@ -1941,6 +1941,11 @@ describe("statusline footer powerline style", () => {
 			const chip = `${bgCode(hex("#D97757"))}${fgCode(hex("#1b1b1f"))}\x1b[1m \u{EC82} claude-opus-5-5 \x1b[22m`;
 			expect(bar.startsWith(chip)).toBe(true);
 			expect(bar).toContain("working");
+			// The provider gives way before the centered pill.
+			const tightBar = harness.getFooter()!.render(100)[0]!;
+			expect(tightBar.startsWith(chip)).toBe(true);
+			expect(tightBar).toContain("working");
+			expect(tightBar).not.toContain("(anthropic)");
 			// When too narrow for the centered pill, the chip carries the live ● indicator instead.
 			const narrowBar = harness.getFooter()!.render(74)[0]!;
 			const liveChip = `${bgCode(hex("#D97757"))}${fgCode(hex("#1b1b1f"))}\x1b[1m ● \u{EC82} claude-opus-5-5 \x1b[22m`;
