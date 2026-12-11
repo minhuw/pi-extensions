@@ -1934,7 +1934,7 @@ describe("statusline footer powerline style", () => {
 		await harness.emit("session_start", { reason: "startup" });
 		try {
 			vi.stubEnv("STATUSLINE_NERD_FONTS", "1");
-			const lines = harness.getFooter()!.render(100);
+			const lines = harness.getFooter()!.render(110);
 			// The bar, the READY status, and a laptop's essentials row.
 			expect(lines).toHaveLength(3);
 			const bar = lines[0]!;
@@ -2122,15 +2122,15 @@ describe("statusline footer powerline style", () => {
 		await harness.emit("session_start", { reason: "startup" });
 		try {
 			// No band in the first theme: a flat bar over the same rows.
-			let lines = harness.getFooter()!.render(100);
+			let lines = harness.getFooter()!.render(110);
 			expect(lines).toHaveLength(3);
 			expect(lines[0]).not.toContain("\x1b[48;");
 			current = rgbTheme();
-			lines = harness.getFooter()!.render(100);
+			lines = harness.getFooter()!.render(110);
 			expect(lines).toHaveLength(3);
 			expect(lines[0]).toContain(bgCode(hex(SURFACE)));
 			current = rgbTheme({ borderMuted: "#aa3355" }, "#20304a");
-			lines = harness.getFooter()!.render(100);
+			lines = harness.getFooter()!.render(110);
 			expect(lines[0]).toContain(bgCode(hex("#20304a")));
 			expect(lines[0]).not.toContain(bgCode(hex(SURFACE)));
 			expect(lines[0]).toContain(`${fgCode(hex("#aa3355"))}─`);
@@ -5011,7 +5011,7 @@ describe("statusline footer visual & live signal overhaul", () => {
 			harness.setContextUsage({ percent: 45, tokens: 45_000, contextWindow: 100_000 });
 			await harness.emit("message_end", assistantEnd(100));
 			const desk12 = harness.getFooter()!.render(200)[0]!;
-			expect(strip(desk12)).toContain("45k/100k +12k");
+			expect(strip(desk12)).toContain("45k/100k ▕84k +12k");
 			expect(desk12).not.toContain("\x1b[38;2;245;176;65m+12k");
 			expect(strip(harness.getFooter()!.render(130)[0]!)).not.toContain("+12k");
 
@@ -5019,7 +5019,7 @@ describe("statusline footer visual & live signal overhaul", () => {
 			harness.setContextUsage({ percent: 70, tokens: 70_000, contextWindow: 100_000 });
 			await harness.emit("message_end", assistantEnd(100));
 			const desk25 = harness.getFooter()!.render(200)[0]!;
-			expect(strip(desk25)).toContain("70k/100k +25k");
+			expect(strip(desk25)).toContain("70k/100k ▕84k +25k");
 			expect(desk25).toContain("\x1b[38;2;245;176;65m+25k");
 
 			// Compaction clears delta
@@ -5028,6 +5028,46 @@ describe("statusline footer visual & live signal overhaul", () => {
 		} finally {
 			harness.disposeFooter();
 		}
+	});
+
+	it("labels the compaction threshold after the counts only when it reads differently from the window", async () => {
+		const render = async (settings: unknown, contextUsage: { percent: number; tokens: number; contextWindow: number }) => {
+			const harness = createHarness("context-threshold", "tui", {
+				model: { id: "claude-opus-5-5", provider: "magpie", reasoning: true, magpiePricing: "estimate" },
+				contextUsage,
+				settings,
+				theme: rgbTheme(),
+				extensionStatuses: [],
+			});
+			statuslineFooter(harness.pi);
+			await harness.emit("session_start", { reason: "startup" });
+			try {
+				return harness.getFooter()!.render(200)[0]!;
+			} finally {
+				harness.disposeFooter();
+			}
+		};
+		const override = { compaction: { modelOverrides: { "magpie/claude-opus-5-5": { reserveTokens: 488_000 } } } };
+		const warning = "\x1b[38;2;245;176;65m";
+
+		// A per-model override on a 1M window shows the threshold in dim, then in warning within 5% of it.
+		const early = await render(override, { percent: 5.8, tokens: 58_000, contextWindow: 1_000_000 });
+		expect(strip(early)).toContain("58k/1.0M ▕512k");
+		expect(early).not.toContain(`${warning}▕512k`);
+		const near = await render(override, { percent: 48, tokens: 480_000, contextWindow: 1_000_000 });
+		expect(strip(near)).toContain("480k/1.0M ▕512k");
+		expect(near).toContain(`${warning}▕512k`);
+
+		// Pi's default reserve leaves 983,616 tokens of a 1M window, which reads as 1.0M.
+		const defaultReserve = strip(await render({}, { percent: 5.8, tokens: 58_000, contextWindow: 1_000_000 }));
+		expect(defaultReserve).toContain("58k/1.0M");
+		expect(defaultReserve).not.toContain("1.0M ▕");
+		expect(strip(await render({}, { percent: 29, tokens: 58_000, contextWindow: 200_000 }))).toContain("58k/200k ▕184k");
+
+		// No threshold without compaction.
+		const disabled = strip(await render({ compaction: { enabled: false } }, { percent: 29, tokens: 58_000, contextWindow: 200_000 }));
+		expect(disabled).toContain("58k/200k");
+		expect(disabled).not.toContain("200k ▕");
 	});
 
 	it("renders Pi native full-width input rules in quiet borderMuted, suppresses generic Working..., keeps special/custom indicators, and shows muted top-right session title", async () => {

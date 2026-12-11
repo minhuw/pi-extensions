@@ -50,7 +50,13 @@ interface CompactionSettings {
 	modelOverrides?: Record<string, { reserveTokens?: number }>;
 }
 
-export function compactionThresholdPct(pi: ExtensionAPI, ctx: ExtensionContext): number | undefined {
+export interface CompactionThreshold {
+	/** Context tokens at which Pi compacts: the window minus the resolved reserve. */
+	tokens: number;
+	pct: number;
+}
+
+export function compactionThreshold(pi: ExtensionAPI, ctx: ExtensionContext): CompactionThreshold | undefined {
 	const model = ctx.model;
 	const usage = ctx.getContextUsage();
 	const contextWindow = usage?.contextWindow ?? model?.contextWindow;
@@ -88,5 +94,6 @@ export function compactionThresholdPct(pi: ExtensionAPI, ctx: ExtensionContext):
 		return undefined;
 	}
 
-	return ((contextWindow - reserve) / contextWindow) * 100;
+	const tokens = contextWindow - reserve;
+	return { tokens, pct: (tokens / contextWindow) * 100 };
 }

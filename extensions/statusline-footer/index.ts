@@ -55,7 +55,7 @@ import {
 import { openCacheOverlay } from "./cache-overlay.ts";
 import { PROCESS_STATUS_KEY, watchProcesses } from "./processes.ts";
 import {
-	compactionThresholdPct,
+	compactionThreshold,
 	loadFooterMode,
 	saveFooterMode,
 	type FooterMode,
@@ -80,6 +80,15 @@ function fmtTokens(n: number): string {
 	if (n < 1_000_000) return `${Math.round(n / 1000)}k`;
 	if (n < 10_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
 	return `${Math.round(n / 1_000_000)}M`;
+}
+
+/** The rounding step fmtTokens displays n at. */
+function fmtTokensStep(n: number): number {
+	if (n < 1000) return 1;
+	if (n < 10_000) return 100;
+	if (n < 1_000_000) return 1000;
+	if (n < 10_000_000) return 100_000;
+	return 1_000_000;
 }
 
 function fmtCost(usd: number): string {
@@ -1691,6 +1700,7 @@ class TitledEditor extends CustomEditor {
 
 interface RenderContextOptions {
 	thresholdPct?: number;
+	thresholdTokens?: number;
 	surfaceRgb?: Rgb;
 	contextDelta?: number;
 }
@@ -1715,7 +1725,13 @@ function renderContext(
 		const used = fmtTokens(usage.tokens ?? 0);
 		const window = fmtTokens(usage.contextWindow);
 		const percent = theme.fg("muted", `${pct.toFixed(1)}%`);
-		const counts = theme.fg("dim", `${used}/${window}`);
+		// Show the compaction threshold only when it reads differently from the window at the window's precision.
+		const threshold = options?.thresholdTokens;
+		const step = fmtTokensStep(usage.contextWindow);
+		const thresholdLabel = threshold != null && Math.round(threshold / step) !== Math.round(usage.contextWindow / step)
+			? theme.fg(options?.thresholdPct != null && pct >= options.thresholdPct - 5 ? "warning" : "dim", `▕${fmtTokens(threshold)}`)
+			: "";
+		const counts = cluster([theme.fg("dim", `${used}/${window}`), thresholdLabel], " ");
 		const delta = options?.contextDelta != null && options.contextDelta >= 5_000
 			? theme.fg(options.contextDelta >= 20_000 ? "warning" : "dim", `+${fmtTokens(options.contextDelta)}`)
 			: "";
@@ -1829,8 +1845,10 @@ function renderIdentityRow(
 	const identityRoom = width - minimumContext - chrome;
 	const tier = tierLabel(ctx, s, state.serviceTier);
 	const provider = !compactMode && ctx.model?.provider && theme.fg("dim", `(${ctx.model.provider})`);
+	const threshold = compactionThreshold(pi, ctx);
 	const contextOptions: RenderContextOptions = {
-		thresholdPct: compactionThresholdPct(pi, ctx),
+		thresholdPct: threshold?.pct,
+		thresholdTokens: threshold?.tokens,
 		surfaceRgb: skin.surfaceRgb,
 		contextDelta: !compactMode && footerTier(width) === "desk" ? state.lastContextDelta : undefined,
 	};

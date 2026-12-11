@@ -5,7 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	DEFAULT_COMPACTION_RESERVE_TOKENS,
-	compactionThresholdPct,
+	compactionThreshold,
 	footerSettingsPath,
 	loadFooterMode,
 	saveFooterMode,
@@ -66,7 +66,7 @@ describe("settings: footer mode persistence", () => {
 	});
 });
 
-describe("settings: compactionThresholdPct", () => {
+describe("settings: compactionThreshold", () => {
 	function makeMocks(options: {
 		model?: { provider: string; id: string; contextWindow?: number } | undefined;
 		usage?: { contextWindow: number; tokens?: number; percent?: number } | undefined;
@@ -98,7 +98,7 @@ describe("settings: compactionThresholdPct", () => {
 			usage: { contextWindow: 200_000 },
 			settings: {},
 		});
-		expect(compactionThresholdPct(pi, ctx)).toBeCloseTo(91.808, 6);
+		expect(compactionThreshold(pi, ctx)?.pct).toBeCloseTo(91.808, 6);
 	});
 
 	it("falls back to model.contextWindow when usage is unavailable", () => {
@@ -107,7 +107,7 @@ describe("settings: compactionThresholdPct", () => {
 			usage: undefined,
 			settings: {},
 		});
-		expect(compactionThresholdPct(pi, ctx)).toBeCloseTo(91.808, 6);
+		expect(compactionThreshold(pi, ctx)?.pct).toBeCloseTo(91.808, 6);
 	});
 
 	it("applies custom compaction.reserveTokens", () => {
@@ -116,7 +116,7 @@ describe("settings: compactionThresholdPct", () => {
 			usage: { contextWindow: 200_000 },
 			settings: { compaction: { reserveTokens: 40_000 } },
 		});
-		expect(compactionThresholdPct(pi, ctx)).toBeCloseTo(80, 6);
+		expect(compactionThreshold(pi, ctx)?.pct).toBeCloseTo(80, 6);
 	});
 
 	it('applies per-model override from compaction.modelOverrides["provider/id"]', () => {
@@ -133,7 +133,23 @@ describe("settings: compactionThresholdPct", () => {
 				},
 			},
 		});
-		expect(compactionThresholdPct(pi, ctx)).toBeCloseTo(90, 6);
+		expect(compactionThreshold(pi, ctx)?.pct).toBeCloseTo(90, 6);
+	});
+
+	it("reports the threshold in tokens alongside the percent", () => {
+		const { pi, ctx } = makeMocks({
+			model: { provider: "magpie", id: "claude-opus-5-5", contextWindow: 1_000_000 },
+			usage: { contextWindow: 1_000_000 },
+			settings: { compaction: { modelOverrides: { "magpie/claude-opus-5-5": { reserveTokens: 488_000 } } } },
+		});
+		expect(compactionThreshold(pi, ctx)).toEqual({ tokens: 512_000, pct: 51.2 });
+
+		const disabled = makeMocks({
+			model: { provider: "magpie", id: "claude-opus-5-5", contextWindow: 1_000_000 },
+			usage: { contextWindow: 1_000_000 },
+			settings: { compaction: { enabled: false } },
+		});
+		expect(compactionThreshold(disabled.pi, disabled.ctx)).toBeUndefined();
 	});
 
 	it("returns undefined when compaction.enabled is false", () => {
@@ -142,7 +158,7 @@ describe("settings: compactionThresholdPct", () => {
 			usage: { contextWindow: 200_000 },
 			settings: { compaction: { enabled: false, reserveTokens: 16_384 } },
 		});
-		expect(compactionThresholdPct(pi, ctx)).toBeUndefined();
+		expect(compactionThreshold(pi, ctx)).toBeUndefined();
 	});
 
 	it("falls back to default 16384 when getSettings is missing or throws", () => {
@@ -151,14 +167,14 @@ describe("settings: compactionThresholdPct", () => {
 			usage: { contextWindow: 200_000 },
 			omitGetSettings: true,
 		});
-		expect(compactionThresholdPct(missing.pi, missing.ctx)).toBeCloseTo(91.808, 6);
+		expect(compactionThreshold(missing.pi, missing.ctx)?.pct).toBeCloseTo(91.808, 6);
 
 		const throwing = makeMocks({
 			model: { provider: "anthropic", id: "claude-opus-4-6", contextWindow: 200_000 },
 			usage: { contextWindow: 200_000 },
 			throwOnGetSettings: true,
 		});
-		expect(compactionThresholdPct(throwing.pi, throwing.ctx)).toBeCloseTo(91.808, 6);
+		expect(compactionThreshold(throwing.pi, throwing.ctx)?.pct).toBeCloseTo(91.808, 6);
 	});
 
 	it("returns undefined when reserve >= contextWindow or contextWindow is missing/invalid", () => {
@@ -167,28 +183,28 @@ describe("settings: compactionThresholdPct", () => {
 			usage: { contextWindow: 16_384 },
 			settings: {},
 		});
-		expect(compactionThresholdPct(equal.pi, equal.ctx)).toBeUndefined();
+		expect(compactionThreshold(equal.pi, equal.ctx)).toBeUndefined();
 
 		const larger = makeMocks({
 			model: { provider: "anthropic", id: "claude-opus-4-6", contextWindow: 8_192 },
 			usage: { contextWindow: 8_192 },
 			settings: {},
 		});
-		expect(compactionThresholdPct(larger.pi, larger.ctx)).toBeUndefined();
+		expect(compactionThreshold(larger.pi, larger.ctx)).toBeUndefined();
 
 		const zeroWindow = makeMocks({
 			model: { provider: "anthropic", id: "claude-opus-4-6", contextWindow: 0 },
 			usage: { contextWindow: 0 },
 			settings: {},
 		});
-		expect(compactionThresholdPct(zeroWindow.pi, zeroWindow.ctx)).toBeUndefined();
+		expect(compactionThreshold(zeroWindow.pi, zeroWindow.ctx)).toBeUndefined();
 
 		const noWindow = makeMocks({
 			model: undefined,
 			usage: undefined,
 			settings: {},
 		});
-		expect(compactionThresholdPct(noWindow.pi, noWindow.ctx)).toBeUndefined();
+		expect(compactionThreshold(noWindow.pi, noWindow.ctx)).toBeUndefined();
 	});
 });
 
