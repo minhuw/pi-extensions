@@ -703,6 +703,134 @@ describe("streamed remote compaction", () => {
 		}
 	});
 
+	it.each([
+		["milliseconds before seconds", { "retry-after-ms": "125", "retry-after": "9" }, 125],
+		["seconds after invalid milliseconds", { "retry-after-ms": "invalid", "retry-after": "3" }, 3000],
+		["HTTP date", { "retry-after": "Thu, 01 Jan 2026 00:00:04 GMT" }, 4000],
+		["default for invalid headers", { "retry-after-ms": "-1", "retry-after": "invalid" }, 1000],
+	] as const)("uses %s for the HTTP retry, then waits 2s after a network error", async (_name, headers, firstWait) => {
+		vi.useFakeTimers({ now: new Date("2026-01-01T00:00:00Z") });
+		const fetchImpl = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(new Response("busy", { status: 429, headers }))
+			.mockRejectedValueOnce(new TypeError("network error"))
+			.mockResolvedValueOnce(new Response("upstream details", { status: 502 }));
+		try {
+			const assertion = expect(callRemoteCompaction({ ...request, fetchImpl, timeoutMs: 50 })).rejects.toMatchObject({
+				name: "RemoteCompactionError",
+				message: "Native Responses compaction failed (502): bad_gateway",
+				code: "bad_gateway",
+				status: 502,
+				retryable: true,
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			for (const [index, wait] of [firstWait, 2000].entries()) {
+				expect(vi.getTimerCount()).toBe(1);
+				await vi.advanceTimersByTimeAsync(wait - 1);
+				expect(fetchImpl).toHaveBeenCalledTimes(index + 1);
+				expect(fetchImpl.mock.calls[index][1]?.signal?.aborted).toBe(false);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(fetchImpl).toHaveBeenCalledTimes(index + 2);
+			}
+			await assertion;
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("honors zero seconds and zero milliseconds immediately and rethrows the final network error", async () => {
+		vi.useFakeTimers();
+		const failure = new TypeError("connection lost");
+		const fetchImpl = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(new Response(null, { status: 503, headers: { "retry-after": "0" } }))
+			.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "retry-after-ms": "0", "retry-after": "5" } }))
+			.mockRejectedValueOnce(failure);
+		try {
+			const assertion = expect(callRemoteCompaction({ ...request, fetchImpl })).rejects.toBe(failure);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(fetchImpl).toHaveBeenCalledTimes(3);
+			await assertion;
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("stops on a permanent auth failure after a transient network error", async () => {
+		vi.useFakeTimers();
+		const fetchImpl = vi.fn<typeof fetch>()
+			.mockRejectedValueOnce(new TypeError("connection lost"))
+			.mockResolvedValueOnce(new Response("auth_unavailable", { status: 503, headers: { "retry-after": "5" } }));
+		try {
+			const assertion = expect(callRemoteCompaction({ ...request, fetchImpl })).rejects.toMatchObject({
+				message: "Native Responses compaction failed (503): auth_unavailable",
+				code: "auth_unavailable",
+				status: 503,
+				retryable: false,
+			});
+			await vi.advanceTimersByTimeAsync(999);
+			expect(fetchImpl).toHaveBeenCalledOnce();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(fetchImpl).toHaveBeenCalledTimes(2);
+			expect(vi.getTimerCount()).toBe(0);
+			await assertion;
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("propagates the caller's abort reason during an HTTP retry wait and clears the timer", async () => {
+		vi.useFakeTimers();
+		const controller = new AbortController();
+		const reason = new Error("cancel HTTP retry");
+		const fetchImpl = vi.fn<typeof fetch>(async () =>
+			new Response("busy", { status: 429, headers: { "retry-after": "5" } }),
+		);
+		try {
+			const assertion = expect(
+				callRemoteCompaction({ ...request, fetchImpl, signal: controller.signal }),
+			).rejects.toBe(reason);
+			await vi.advanceTimersByTimeAsync(2500);
+			expect(vi.getTimerCount()).toBe(1);
+			controller.abort(reason);
+			await assertion;
+			expect(fetchImpl).toHaveBeenCalledOnce();
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("retries a timeout with a fresh signal and cancels the late response after success", async () => {
+		vi.useFakeTimers();
+		let resolveLate!: (response: Response) => void;
+		const pending = new Promise<Response>((resolve) => { resolveLate = resolve; });
+		const fetchImpl = vi.fn<typeof fetch>()
+			.mockReturnValueOnce(pending)
+			.mockResolvedValueOnce(Response.json(completed.response));
+		try {
+			const result = callRemoteCompaction({ ...request, fetchImpl, timeoutMs: 250 });
+			await vi.advanceTimersByTimeAsync(250);
+			expect(fetchImpl.mock.calls[0][1]?.signal?.reason).toEqual(new Error("Native Responses compaction timed out after 250ms."));
+			await vi.advanceTimersByTimeAsync(999);
+			expect(fetchImpl).toHaveBeenCalledOnce();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(fetchImpl).toHaveBeenCalledTimes(2);
+			expect(fetchImpl.mock.calls[1][1]?.signal?.aborted).toBe(false);
+			await expect(result).resolves.toMatchObject({ replacementHistory: [opaque] });
+			expect(vi.getTimerCount()).toBe(0);
+
+			const late = streamResponse(frame(completed), true);
+			resolveLate(late.response);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(late.cancel).toHaveBeenCalledOnce();
+			expect(late.body.locked).toBe(false);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("enforces per-attempt timeout on a stalled fetch and retries until the retry limit", async () => {
 		vi.useFakeTimers();
 		const timeoutMs = 250;

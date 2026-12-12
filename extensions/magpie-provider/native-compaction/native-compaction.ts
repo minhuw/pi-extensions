@@ -921,11 +921,9 @@ export async function callRemoteCompaction(params: {
 	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
 		throw new RangeError(`Invalid remote compaction timeoutMs: ${String(timeoutMs)}`);
 	}
-	let lastError: unknown;
-	for (let attempt = 0; attempt <= MAX_REMOTE_RETRIES; attempt++) {
+	for (let attempt = 0; ; attempt++) {
+		let errorResponse: Response | undefined;
 		try {
-			let retryAfterMs: number | undefined;
-			let retryError: Error | undefined;
 			const timeoutController = new AbortController();
 			const attemptSignal = params.signal
 				? AbortSignal.any([params.signal, timeoutController.signal])
@@ -963,45 +961,32 @@ export async function callRemoteCompaction(params: {
 					const code: RemoteCompactionErrorCode = authUnavailable
 						? "auth_unavailable"
 						: httpStatusErrorCode(status);
-					const retryable = status !== undefined && isRetryableStatus(status) && !authUnavailable;
-					const error = new RemoteCompactionError({
+					errorResponse = response;
+					throw new RemoteCompactionError({
 						code,
 						status,
-						retryable,
+						// Repeating the same bound request cannot recover from an auth-selection miss.
+						retryable: status !== undefined && isRetryableStatus(status) && !authUnavailable,
 						message: `Native Responses compaction failed (${status ?? "unknown"}): ${code}`,
 					});
-					// auth_unavailable is a routing/auth-selection miss. Repeating the same bound request will not recover.
-					if (!retryable) {
-						throw error;
-					}
-					retryError = error;
-					if (attempt === MAX_REMOTE_RETRIES) throw retryError;
-					retryAfterMs = parseRetryDelay(response);
-				} else {
-					const parsed = await readCompactResponse(response, attemptSignal);
-					attemptSignal.throwIfAborted();
-					const input = Array.isArray(params.body.input)
-						? (params.body.input as unknown[]).filter(isResponseItem).filter((item) => item.type !== "compaction_trigger")
-						: [];
-					return {
-						replacementHistory: buildRemoteCompactionV2ReplacementHistory(input, parsed.output),
-						usage: usageFromResponse(params.model, parsed.usage),
-					};
 				}
+				const parsed = await readCompactResponse(response, attemptSignal);
+				attemptSignal.throwIfAborted();
+				const input = Array.isArray(params.body.input)
+					? (params.body.input as unknown[]).filter(isResponseItem).filter((item) => item.type !== "compaction_trigger")
+					: [];
+				return {
+					replacementHistory: buildRemoteCompactionV2ReplacementHistory(input, parsed.output),
+					usage: usageFromResponse(params.model, parsed.usage),
+				};
 			} finally {
 				if (timer !== undefined) clearTimeout(timer);
 			}
-			if (retryError) {
-				lastError = retryError;
-				await delay(retryAfterMs ?? Math.min(1000 * 2 ** attempt, MAX_RETRY_DELAY_MS), params.signal);
-				continue;
-			}
 		} catch (error) {
-			if (params.signal?.aborted || (error instanceof RemoteCompactionError && !error.retryable)) throw error;
-			lastError = error;
-			if (attempt === MAX_REMOTE_RETRIES) throw error;
-			await delay(Math.min(1000 * 2 ** attempt, MAX_RETRY_DELAY_MS), params.signal);
+			if (params.signal?.aborted || attempt === MAX_REMOTE_RETRIES) throw error;
+			if (error instanceof RemoteCompactionError && !error.retryable) throw error;
+			const retryAfterMs = errorResponse && parseRetryDelay(errorResponse);
+			await delay(retryAfterMs ?? Math.min(1000 * 2 ** attempt, MAX_RETRY_DELAY_MS), params.signal);
 		}
 	}
-	throw lastError instanceof Error ? lastError : new Error("Native Responses compaction failed.");
 }
