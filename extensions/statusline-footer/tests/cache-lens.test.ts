@@ -254,6 +254,29 @@ describe("fingerprintProviderPayload", () => {
 		expect(fpA.retentionActive).toBe(true);
 	});
 
+	it("renders sparse slots, repeated references and cycles in Responses object instructions", () => {
+		const shared = { z: 2, skip: undefined, a: "é" };
+		const slots = new Array<unknown>(3);
+		slots[1] = undefined;
+		const instructions = { slots, second: shared, first: shared };
+		slots[2] = instructions;
+
+		const fp = fingerprintProviderPayload({ instructions, input: [] });
+		expect(fp.systemText).toBe('{"first":{"a":"é","z":2},"second":{"a":"é","z":2},"slots":[null,null,"[Circular]"]}');
+		expect(fp.systemBytes).toBe(Buffer.byteLength(fp.systemText));
+		expect(fp.systemHash).toBe(referenceSha256Hex(instructions).slice(0, 12));
+	});
+
+	it("renders Responses instruction blocks as lines while hashing the normalized array", () => {
+		const text = { type: "text", text: "世界" };
+		const metadata = { z: false, a: [1, undefined] };
+		const instructions = [{ ...text, cache_control: { ttl: "1h" } }, metadata, "end"];
+		const fp = fingerprintProviderPayload({ instructions, input: [] });
+		expect(fp.systemText).toBe('世界\n{"a":[1,null],"z":false}\nend');
+		expect(fp.systemHash).toBe(referenceSha256Hex([text, metadata, "end"]).slice(0, 12));
+		expect(fp.retentionTtlSec).toBe(3600);
+	});
+
 	it("detects all retention TTL variants cleanly", () => {
 		expect(fingerprintProviderPayload({ system: [{ type: "text", text: "a", cache_control: { type: "ephemeral", ttl: "5m" } }] }).retentionTtlSec).toBe(290);
 		expect(fingerprintProviderPayload({ system: [{ type: "text", text: "a", cache_control: { type: "ephemeral", ttl: "1h" } }] }).retentionTtlSec).toBe(3600);
@@ -345,6 +368,18 @@ describe("CacheLensTracker root-cause classification", () => {
 		// "Prefix 世界 " is 10 UTF-16 code units, 7 + 6 + 1 = 14 UTF-8 bytes; "beta!!" vs "alpha" is +1 byte.
 		expect(rec?.detail).toBe(`char@10 byte@14 (+1 B, ${fp1.systemHash}->${fp2.systemHash})`);
 		expect(tracker.lastAnomalyBadge()).toEqual({ hitPct: 0, tag: "!sys", severity: "error" });
+	});
+
+	it("reports the start of a differing surrogate pair inside canonical instruction text", () => {
+		const tracker = new CacheLensTracker();
+		const before = tracker.recordRequest({ input: [], instructions: { a: "é🚀😀" } });
+		tracker.recordMessageEnd(assistantMsg({ input: 4000 }));
+		const after = tracker.recordRequest({ input: [], instructions: { a: "é🚀😁!" } });
+		const rec = tracker.recordMessageEnd(assistantMsg({ input: 4000 }));
+
+		// The prefix '{"a":"é🚀' takes 9 UTF-16 code units and 12 UTF-8 bytes.
+		expect(rec?.detail).toBe(`char@9 byte@12 (+1 B, ${before.systemHash}->${after.systemHash})`);
+		expect(JSON.stringify(tracker.toReloadSnapshot())).not.toContain("é🚀");
 	});
 
 	it("classifies tools_mutated with +added, -removed, ~modified tool names", () => {

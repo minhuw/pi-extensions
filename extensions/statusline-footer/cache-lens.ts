@@ -159,64 +159,61 @@ function sha256Short(input: string): string {
 	return createHash("sha256").update(input, "utf8").digest("hex").slice(0, 12);
 }
 
-/**
- * Streams deterministic canonical JSON (sorted object keys, matching
- * `stableStringify`) directly into a SHA-256 hasher without allocating an
- * intermediate serialized string for the whole value.
- */
+/** Streams canonical JSON into the hash without building a whole request string. */
 export function updateHashCanonical(hash: Hash, value: unknown, seen?: WeakSet<object>): void {
+	writeCanonical(value, chunk => hash.update(chunk, "utf8"), seen);
+}
+
+/** Only diagnostic text needs the complete canonical string. */
+function stableStringify(value: unknown): string {
+	const parts: string[] = [];
+	writeCanonical(value, chunk => parts.push(chunk));
+	return parts.join("");
+}
+
+function writeCanonical(value: unknown, write: (chunk: string) => void, seen?: WeakSet<object>): void {
 	if (value === null || typeof value !== "object") {
 		if (value === null || value === undefined) {
-			hash.update("null", "utf8");
-			return;
+			write("null");
+		} else if (typeof value === "boolean") {
+			write(value ? "true" : "false");
+		} else if (typeof value === "number") {
+			write(Number.isFinite(value) ? String(value) : "null");
+		} else {
+			write(JSON.stringify(value) ?? "null");
 		}
-		if (typeof value === "boolean") {
-			hash.update(value ? "true" : "false", "utf8");
-			return;
-		}
-		if (typeof value === "number") {
-			hash.update(Number.isFinite(value) ? String(value) : "null", "utf8");
-			return;
-		}
-		const encoded = JSON.stringify(value);
-		hash.update(encoded === undefined ? "null" : encoded, "utf8");
 		return;
 	}
 	const activeSeen = seen ?? new WeakSet<object>();
 	if (activeSeen.has(value)) {
-		hash.update('"[Circular]"', "utf8");
+		write('"[Circular]"');
 		return;
 	}
 	activeSeen.add(value);
 	try {
 		if (Array.isArray(value)) {
-			hash.update("[", "utf8");
+			write("[");
 			for (let i = 0; i < value.length; i++) {
-				if (i > 0) hash.update(",", "utf8");
-				const item = value[i];
-				if (item === undefined) {
-					hash.update("null", "utf8");
-				} else {
-					updateHashCanonical(hash, item, activeSeen);
-				}
+				if (i > 0) write(",");
+				writeCanonical(value[i], write, activeSeen);
 			}
-			hash.update("]", "utf8");
+			write("]");
 			return;
 		}
 		const record = value as Record<string, unknown>;
 		const keys = Object.keys(record).sort();
-		hash.update("{", "utf8");
+		write("{");
 		let first = true;
 		for (const key of keys) {
 			const prop = record[key];
 			if (prop === undefined) continue;
-			if (!first) hash.update(",", "utf8");
+			if (!first) write(",");
 			first = false;
-			hash.update(JSON.stringify(key), "utf8");
-			hash.update(":", "utf8");
-			updateHashCanonical(hash, prop, activeSeen);
+			write(JSON.stringify(key));
+			write(":");
+			writeCanonical(prop, write, activeSeen);
 		}
-		hash.update("}", "utf8");
+		write("}");
 	} finally {
 		activeSeen.delete(value);
 	}
@@ -227,37 +224,6 @@ export function sha256StableShort(value: unknown): string {
 	const hash = createHash("sha256");
 	updateHashCanonical(hash, value);
 	return hash.digest("hex").slice(0, 12);
-}
-
-/** Deterministic JSON serialization with sorted keys. */
-function stableStringify(value: unknown, seen = new WeakSet<object>()): string {
-	if (value === null || typeof value !== "object") {
-		const encoded = JSON.stringify(value);
-		return encoded === undefined ? "null" : encoded;
-	}
-	if (seen.has(value)) return '"[Circular]"';
-	seen.add(value);
-	try {
-		if (Array.isArray(value)) {
-			const parts: string[] = [];
-			for (let i = 0; i < value.length; i++) {
-				const item = value[i];
-				parts.push(item === undefined ? "null" : stableStringify(item, seen));
-			}
-			return `[${parts.join(",")}]`;
-		}
-		const record = value as Record<string, unknown>;
-		const keys = Object.keys(record).sort();
-		const entries: string[] = [];
-		for (const key of keys) {
-			const prop = record[key];
-			if (prop === undefined) continue;
-			entries.push(`${JSON.stringify(key)}:${stableStringify(prop, seen)}`);
-		}
-		return `{${entries.join(",")}}`;
-	} finally {
-		seen.delete(value);
-	}
 }
 
 interface RetentionCollector {
