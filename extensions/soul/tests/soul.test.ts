@@ -516,6 +516,121 @@ describe("subagent and child-session inheritance", () => {
 		expect(getRegisteredChildHooks()).toEqual([]);
 	});
 
+	it("uses an explicit off parent before the same link's file, later links, and the header", async () => {
+		const on = await start();
+		const off = await start();
+		await off.command("/soul off");
+		const manager = newManager({ parentSession: on.session.sessionFile });
+		manager.appendCustomEntry(SESSION_LINK_TYPE, {
+			parentSessionId: off.sessionId,
+			parentSessionFile: on.session.sessionFile,
+		});
+		manager.appendCustomEntry(SESSION_LINK_TYPE, { parentSessionId: on.sessionId });
+
+		const child = await start({ sessionManager: manager, bindAsChild: true });
+		expectUntouched(await child.run("follow the first ID"));
+		expect(child.entries()).toEqual([{ base: false }]);
+	});
+
+	it("uses a link's mapped file when its ID is unknown, before the next link or header", async () => {
+		const on = await start();
+		const off = await start();
+		await off.command("/soul off");
+		const manager = newManager({ parentSession: on.sessionId });
+		manager.appendCustomEntry(SESSION_LINK_TYPE, {
+			parentSessionId: "unknown",
+			parentSessionFile: off.session.sessionFile,
+		});
+		manager.appendCustomEntry(SESSION_LINK_TYPE, { parentSessionId: on.sessionId });
+
+		const child = await start({ sessionManager: manager, bindAsChild: true });
+		expectUntouched(await child.run("follow the first file"));
+		expect(child.entries()).toEqual([{ base: false }]);
+	});
+
+	it.each(["ID", "file"])("resolves a header parent by %s only for a child", async (source) => {
+		const parent = await start();
+		await parent.command("/soul off");
+		const parentSession = source === "ID" ? parent.sessionId : parent.session.sessionFile;
+		const fork = await start({ sessionManager: newManager({ parentSession }), mode: "rpc" });
+		expect((await fork.run("independent fork")).system).toContain(SECTION);
+
+		const child = await start({ sessionManager: newManager({ parentSession }), bindAsChild: true });
+		expectUntouched(await child.run("follow the header despite conflicting roots"));
+		expect(child.entries()).toEqual([{ base: false }]);
+	});
+
+	it("skips self links and reads the next parent's current state on each turn", async () => {
+		const parent = await start();
+		const other = await start();
+		const manager = newManager({ parentSession: other.sessionId });
+		manager.appendCustomEntry(SESSION_LINK_TYPE, {
+			parentSessionId: manager.getSessionId(),
+			parentSessionFile: manager.getSessionFile(),
+		});
+		manager.appendCustomEntry(SESSION_LINK_TYPE, { parentSessionId: parent.sessionId });
+		const child = await start({ sessionManager: manager, bindAsChild: true });
+		const first = await child.run("pin on");
+		expect(first.system).toContain(SECTION);
+
+		await parent.command("/soul off");
+		const second = await child.run("ignore my previous state");
+		expectSamePrefix(second, first);
+		expect(soulMessages(second)).toEqual([OFF_TEXT]);
+	});
+
+	it("inherits unanimous roots and falls back to the pin or configured default on disagreement", async () => {
+		const first = await start();
+		const second = await start();
+		await first.command("/soul off");
+		await second.command("/soul off");
+		const child = await start({ bindAsChild: true });
+		expectUntouched(await child.run("both off"));
+		expect(child.entries()).toEqual([{ base: false }]);
+
+		await second.command("/soul on");
+		expectUntouched(await child.run("keep the off pin"));
+		const fresh = await start({ bindAsChild: true });
+		expect((await fresh.run("use the default")).system).toContain(SECTION);
+
+		await first.command("/soul on");
+		expect(soulMessages(await child.run("both on"))).toEqual([ON_TEXT]);
+	});
+
+	it("preserves the resident hook and lets only the replacement owner clear shared state", async () => {
+		const original = await start();
+		await original.run("pin on");
+		const file = original.session.sessionFile!;
+		const id = original.sessionId;
+		const [hook] = getRegisteredChildHooks();
+		// A factory loaded before /reload can still store an edge in the shared map.
+		const shared = (globalThis as Record<symbol, unknown>)[SOUL_SHARED_KEY] as { parentBySession: Map<string, string> };
+		shared.parentBySession.set(id, "legacy-parent");
+
+		const replacement = await start({ sessionManager: SessionManager.open(file, sessionDir()) });
+		expect(replacement.sessionId).toBe(id);
+		await replacement.command("/soul off");
+		await original.dispose();
+		started.splice(started.indexOf(original), 1);
+		expect(getRegisteredChildHooks()[0]).toBe(hook);
+		expect(shared.parentBySession.has(id)).toBe(true);
+
+		await start(); // A conflicting root makes the replacement's file mapping decisive.
+		const child = await start({
+			sessionManager: newManager({ parentSession: file }),
+			extension: false,
+			useChildHooks: true,
+			bindAsChild: true,
+		});
+		expectUntouched(await child.run("inherit from the replacement"));
+		expect(child.entries()).toEqual([{ base: false }]);
+
+		await replacement.dispose();
+		started.splice(started.indexOf(replacement), 1);
+		expect(shared.parentBySession.has(id)).toBe(false);
+		expect(soulMessages(await child.run("follow the remaining root"))).toEqual([ON_TEXT]);
+	});
+
 	it("propagates parent /soul on and /soul off to isolated subagents, nested subagents, Herder steps, and resumed children", async () => {
 		const parent = await start();
 		await parent.run("start parent");

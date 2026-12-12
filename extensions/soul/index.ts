@@ -32,6 +32,7 @@ interface SoulSharedState {
 	topLevelSessions: Set<string>;
 	activeBySession: Map<string, boolean>;
 	sessionByFile: Map<string, string>;
+	/** Hook factories retained across /reload may still read and write this map. */
 	parentBySession: Map<string, string>;
 	hook?: ChildSessionHook;
 }
@@ -135,7 +136,7 @@ function isTopLevelSession(ctx: ExtensionContext): boolean {
 	return sessionLinks(ctx).length === 0;
 }
 
-function directParentIds(ctx: ExtensionContext, allowHeaderParent: boolean): string[] {
+function directParentIds(ctx: ExtensionContext): Set<string> {
 	const state = getSharedState();
 	const parents = new Set<string>();
 	for (const link of sessionLinks(ctx)) {
@@ -147,15 +148,13 @@ function directParentIds(ctx: ExtensionContext, allowHeaderParent: boolean): str
 			if (mapped) parents.add(mapped);
 		}
 	}
-	if (allowHeaderParent) {
-		const headerParent = ctx.sessionManager?.getHeader?.()?.parentSession;
-		if (typeof headerParent === "string" && headerParent) {
-			if (state.activeBySession.has(headerParent)) parents.add(headerParent);
-			const mapped = state.sessionByFile.get(headerParent);
-			if (mapped) parents.add(mapped);
-		}
+	const headerParent = ctx.sessionManager?.getHeader?.()?.parentSession;
+	if (typeof headerParent === "string" && headerParent) {
+		if (state.activeBySession.has(headerParent)) parents.add(headerParent);
+		const mapped = state.sessionByFile.get(headerParent);
+		if (mapped) parents.add(mapped);
 	}
-	return [...parents];
+	return parents;
 }
 
 /**
@@ -166,31 +165,23 @@ function directParentIds(ctx: ExtensionContext, allowHeaderParent: boolean): str
 function isChildSession(ctx: ExtensionContext): boolean {
 	if (sessionLinks(ctx).length > 0) return true;
 	if (ctx.mode === "tui" || ctx.mode === "rpc") return false;
-	if (directParentIds(ctx, true).length > 0) return true;
+	if (directParentIds(ctx).size > 0) return true;
 	const selfId = ctx.sessionManager?.getSessionId?.();
 	const topLevel = getSharedState().topLevelSessions;
 	return [...topLevel].some((id) => id !== selfId);
 }
 
-/** Walk the parent chain to inherit the active `soul` state of the spawning session, if known in this process. */
+/** Each open parent already records its effective state, including any inherited value. */
 function resolveInheritedActive(ctx: ExtensionContext): boolean | undefined {
 	const state = getSharedState();
 	const selfId = ctx.sessionManager?.getSessionId?.();
-	const visited = new Set<string>(selfId ? [selfId] : []);
-	const queue = directParentIds(ctx, true);
-
-	while (queue.length > 0) {
-		const id = queue.shift()!;
-		if (visited.has(id)) continue;
-		visited.add(id);
+	for (const id of directParentIds(ctx)) {
+		if (id === selfId) continue;
 		const active = state.activeBySession.get(id);
 		if (active !== undefined) return active;
-		const nextParent = state.parentBySession.get(id);
-		if (nextParent && !visited.has(nextParent)) queue.push(nextParent);
 	}
 
-	// Unlinked in-memory child spawned while top-level sessions are open (e.g. an in-memory step runner):
-	// inherit when all open top-level sessions agree on their active state.
+	// Without a known parent, inherit only when the other open top-level sessions agree.
 	const candidates = [...state.topLevelSessions]
 		.filter((id) => id !== selfId)
 		.map((id) => state.activeBySession.get(id))
@@ -201,7 +192,7 @@ function resolveInheritedActive(ctx: ExtensionContext): boolean | undefined {
 	return undefined;
 }
 
-function recordSessionState(ctx: ExtensionContext, active: boolean, child: boolean, owner: object): void {
+function recordSessionState(ctx: ExtensionContext, active: boolean, owner: object): void {
 	const sessionId = ctx.sessionManager?.getSessionId?.();
 	if (!sessionId) return;
 	const state = getSharedState();
@@ -209,12 +200,7 @@ function recordSessionState(ctx: ExtensionContext, active: boolean, child: boole
 	state.activeBySession.set(sessionId, active);
 	const sessionFile = ctx.sessionManager?.getSessionFile?.();
 	if (sessionFile) state.sessionByFile.set(sessionFile, sessionId);
-	if (child) {
-		const [parentId] = directParentIds(ctx, true);
-		if (parentId) state.parentBySession.set(sessionId, parentId);
-	} else if (isTopLevelSession(ctx)) {
-		state.topLevelSessions.add(sessionId);
-	}
+	if (isTopLevelSession(ctx)) state.topLevelSessions.add(sessionId);
 }
 
 function clearSessionState(ctx: ExtensionContext, owner: object): void {
@@ -352,7 +338,7 @@ export default function soulExtension(pi: ExtensionAPI): void {
 		const active = child
 			? (resolveInheritedActive(ctx) ?? sessionDefault(state) ?? await readDefault(ctx, false))
 			: await effectiveTopLevelActive(state, ctx, warnConfig);
-		recordSessionState(ctx, active, child, instanceToken);
+		recordSessionState(ctx, active, instanceToken);
 	}
 
 	function writePin(state: SoulBranchState, desiredDefault: boolean, desiredActive: boolean, ctx: ExtensionContext): void {
@@ -412,7 +398,7 @@ export default function soulExtension(pi: ExtensionAPI): void {
 			state = readBranch(ctx);
 		}
 		const active = child ? desiredActive : (state.explicitActive ?? sessionDefault(state) ?? false);
-		recordSessionState(ctx, active, child, instanceToken);
+		recordSessionState(ctx, active, instanceToken);
 
 		// Set on every run: Pi diffs each run's sections against the transcript, so a missing one would be removed.
 		if (state.base) event.systemPromptOptions.sections.soul = SECTION_TEXT;
@@ -449,7 +435,7 @@ export default function soulExtension(pi: ExtensionAPI): void {
 				await writeDefault(nextDefault);
 				const updated = readBranch(ctx);
 				const active = await effectiveTopLevelActive(updated, ctx, false);
-				recordSessionState(ctx, active, false, instanceToken);
+				recordSessionState(ctx, active, instanceToken);
 				notify(
 					ctx,
 					`Default for new sessions: ${nextDefault ? "on" : "off"}. Sessions that have had a first run keep their soul setting.`,
@@ -477,7 +463,7 @@ export default function soulExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				pi.appendEntry<SoulEntry>(ENTRY, { active: null });
-				recordSessionState(ctx, defaultActive, false, instanceToken);
+				recordSessionState(ctx, defaultActive, instanceToken);
 				notify(ctx, `Soul principles reset to ${defaultActive ? "on" : "off"}. Takes effect with the next prompt.`);
 				return;
 			}
@@ -499,7 +485,7 @@ export default function soulExtension(pi: ExtensionAPI): void {
 			} else {
 				pi.appendEntry<SoulEntry>(ENTRY, { active: next });
 			}
-			recordSessionState(ctx, next, false, instanceToken);
+			recordSessionState(ctx, next, instanceToken);
 			notify(
 				ctx,
 				next
