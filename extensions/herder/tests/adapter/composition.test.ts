@@ -30,10 +30,10 @@ The project needs a done marker.
 const fixtures = useGitFixtures();
 
 /** `wrap` replaces the runtime's view of git, to inject failures. */
-async function approvedRun(wrap: (vcs: Vcs) => Vcs = (vcs) => vcs) {
+async function approvedRun(wrap: (vcs: Vcs) => Vcs = (vcs) => vcs, roles = builtinRoles) {
 	const fixture = fixtures.create();
 	const runner = new FakeRunner([{ match: "create done.txt", files: { "done.txt": "done\n" }, text: "created done.txt" }]);
-	const factory = createRuntimeFactory({ roles: builtinRoles });
+	const factory = createRuntimeFactory({ roles });
 	const createRuntime: typeof factory = (env) => factory({ ...env, vcs: wrap(env.vcs) });
 	const h = harness({ cwd: fixture.dir, options: { createRuntime, runner: () => runner } });
 	fixtures.cleanup(h.shutdown);
@@ -86,6 +86,29 @@ describe("real runtime through the adapter", () => {
 		expect(run.state().status).toBe("delivered");
 		expect(readLock(run.paths.lock)).toBeNull();
 		expect(h.statuses.has("herder")).toBe(false);
+	});
+
+	it("resolves roles once per validation and rechecks permissions at execution", async () => {
+		const roles = builtinRoles();
+		const explorer = roles.get("explorer")!;
+		let loads = 0;
+		const { h, runner } = await approvedRun(undefined, () => {
+			loads++;
+			return new Map([["explorer", { ...explorer, write: loads === 2 }]]);
+		});
+		const script = 'await agent("inspect", { role: "explorer", write: true });';
+		const denied = await h.tool("herder_workflow", { mode: "validate", script });
+		expect(denied.details).toMatchObject({
+			ok: false, problems: [{ severity: "error", line: 1, message: 'agent() role "explorer" is read-only; it cannot run with write: true.' }],
+		});
+		expect(loads).toBe(1);
+		const allowed = await h.tool("herder_workflow", { mode: "validate", script });
+		expect(allowed.details).toMatchObject({ ok: true, problems: [], agentCalls: 1 });
+		expect(loads).toBe(2);
+		await expect(h.tool("herder_step", { prompt: "inspect", role: "explorer", write: true }))
+			.rejects.toThrow('role "explorer" is read-only; it cannot run with write: true');
+		expect(loads).toBe(3);
+		expect(runner.calls).toHaveLength(0);
 	});
 
 	it("runs a workflow script in the background and reports it in one follow-up", async () => {

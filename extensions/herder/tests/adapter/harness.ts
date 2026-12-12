@@ -39,8 +39,7 @@ export class FakeRuntime implements HerderRuntime {
 	readonly signals: AbortSignal[] = [];
 	constructor(env: RuntimeEnv) { this.env = env; }
 
-	roles() { return ["worker", "reviewer"]; }
-	readOnlyRoles() { return ["reviewer"]; }
+	validationRoles() { return { roles: ["worker", "reviewer"], readOnlyRoles: ["reviewer"] }; }
 	start() { this.calls.push(["start"]); }
 	async step(prompt: string, opts: AgentOptions, signal?: AbortSignal) {
 		this.calls.push(["step", prompt, opts]);

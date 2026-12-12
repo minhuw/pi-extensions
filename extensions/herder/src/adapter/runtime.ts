@@ -36,10 +36,8 @@ export interface LaunchProgress {
 }
 
 export interface HerderRuntime {
-	/** Role names available to `agent()`. */
-	roles(): string[];
-	/** The roles among them that cannot write. */
-	readOnlyRoles(): string[];
+	/** Role names and permissions from one load per workflow validation. */
+	validationRoles(): { roles: string[]; readOnlyRoles: string[] };
 	/** Pins `refs/herder/<runId>/base` and `integration` at the run's base commit. */
 	start(): void;
 	/** One direct `agent()` step; `base` defaults to the real integration head. */
@@ -101,8 +99,15 @@ export function createRuntimeFactory(options: RuntimeOptions = {}): RuntimeFacto
 		};
 
 		return {
-			roles: () => [...roles().keys()],
-			readOnlyRoles: () => [...roles()].filter(([, role]) => !role.write).map(([name]) => name),
+			validationRoles() {
+				const names: string[] = [];
+				const readOnlyRoles: string[] = [];
+				for (const [name, role] of roles()) {
+					names.push(name);
+					if (!role.write) readOnlyRoles.push(name);
+				}
+				return { roles: names, readOnlyRoles };
+			},
 			start() {
 				const base = run.state().base;
 				if (!base) throw new Error(`Herder run ${runId} has no base commit.`);

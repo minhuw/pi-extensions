@@ -344,7 +344,13 @@ describe("direct tools", () => {
 		expect(good.details.ok).toBe(true);
 		const bad = await h.tool("herder_workflow", { mode: "validate", script: 'await agent("x", { role: "ghost", gate: "nope" });' });
 		expect(bad.details.ok).toBe(false);
-		expect(bad.content[0].text).toMatch(/ghost/);
+		expect(bad.content[0].text).toContain('agent() role "ghost" is not a known role. Known roles: worker, reviewer.');
+		expect(bad.content[0].text).toContain('agent() opts.gate names unknown check "nope". Known checks: unit.');
+		const denied = await h.tool("herder_workflow", { mode: "validate", script: 'await agent("x", { role: args.role, write: true });', args: { role: "reviewer" } });
+		expect(denied.details).toMatchObject({
+			ok: false, agentCalls: 1,
+			problems: [{ line: 1, severity: "error", message: 'agent() role "reviewer" is read-only; it cannot run with write: true.' }],
+		});
 		await expect(h.tool("herder_workflow", { mode: "validate" })).rejects.toThrow(/exactly one/);
 	});
 
