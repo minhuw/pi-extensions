@@ -234,6 +234,72 @@ it("keeps only the first token and the first response, and adds no timing when n
 	} finally { now.mockRestore(); await uploader.stop(); }
 }, 20_000);
 
+it("keeps held calls while the uploader is absent and numbers only actual enqueues", async () => {
+	const uploader = new Uploader({ url: ingest.url, token: TOKEN, dir: workspace.pikaDir });
+	try {
+		await uploader.ready;
+		const enqueue = vi.spyOn(uploader, "enqueueRequest").mockResolvedValue(undefined);
+		const complete = vi.spyOn(uploader, "completeRequest").mockResolvedValue(undefined);
+		let active: Uploader | undefined;
+		const session = new SessionCapture("s1", "session:s1", () => active, {});
+		const assistant = { role: "assistant" as const, timestamp: 1 };
+		session.onContext([], {});
+		session.onAssistant(assistant); // Direct completion while unavailable.
+		session.onContext([], {});
+		session.onAssistantStart(assistant);
+		active = uploader;
+		session.onAssistantStart(assistant);
+		session.onAssistant(assistant);
+		expect(enqueue).not.toHaveBeenCalled();
+		expect(complete).toHaveBeenCalledWith(expect.any(String), { assistant: { timestamp: 1 } });
+
+		active = undefined;
+		session.onPayload({}, {});
+		active = uploader;
+		session.settle();
+		expect(complete).toHaveBeenNthCalledWith(2, expect.any(String));
+
+		active = undefined;
+		session.onContext([], {});
+		session.onAssistantStart(assistant);
+		active = uploader;
+		session.onPayload({}, {});
+		session.onAssistant(assistant);
+		expect(enqueue).toHaveBeenCalledTimes(1);
+		const [payload] = enqueue.mock.calls[0]!;
+		expect(payload).toMatchObject({ fidelity: "payload", seq: 1 });
+		expect(complete).toHaveBeenNthCalledWith(3, payload.id, expect.objectContaining({ assistant: { timestamp: 1 } }));
+	} finally { await uploader.stop(); }
+});
+
+it("releases unanswered calls once and enqueues a context directly when start is missing", async () => {
+	const uploader = new Uploader({ url: ingest.url, token: TOKEN, dir: workspace.pikaDir });
+	try {
+		await uploader.ready;
+		const enqueue = vi.spyOn(uploader, "enqueueRequest").mockResolvedValue(undefined);
+		const complete = vi.spyOn(uploader, "completeRequest").mockResolvedValue(undefined);
+		const session = new SessionCapture("s1", "session:s1", () => uploader, {});
+		const assistant = { role: "assistant" as const, timestamp: 1 };
+		session.onAssistantStart(assistant);
+		session.onAssistant(assistant);
+		session.onContext([], {});
+		session.onContext([], {});
+		session.onAssistantStart(assistant);
+		session.onContext([], {});
+		session.onAssistant(assistant);
+		session.onPayload({}, {});
+		session.onPayload({}, {});
+		session.settle();
+		session.settle();
+
+		const inputs = enqueue.mock.calls.map(([input]) => input);
+		expect(inputs.map((input) => input.seq)).toEqual([1, 2, 3, 4]);
+		expect(new Set(inputs.map((input) => input.id)).size).toBe(4);
+		expect(enqueue).toHaveBeenNthCalledWith(2, expect.objectContaining({ fidelity: "context", assistant: { timestamp: 1 } }), { value: { messages: [] } });
+		expect(complete.mock.calls).toEqual([[inputs[0]!.id], [inputs[2]!.id], [inputs[3]!.id]]);
+	} finally { await uploader.stop(); }
+});
+
 it("splits payloads by the spec's block rules", () => {
 	const payload = { model: "m", messages: [{ role: "user", content: "a" }, { role: "user", content: "a" }], tools: [], instructions: "z".repeat(2049), short: "z".repeat(2048), n: 1 };
 	const split = splitPayload(payload);
@@ -334,16 +400,24 @@ it("replaces a spooled context call with the payload that arrives after it, unde
 	try {
 		const session = new SessionCapture("s1", "session:s1", () => uploader, {});
 		session.onContext([{ role: "user", content: "hello" }], { provider: "p", model: "m" });
+		const enqueue = vi.spyOn(uploader, "enqueueRequest");
 		// A provider that starts its response before it exposes the payload.
 		session.onAssistantStart({ role: "assistant", timestamp: 1 });
 		session.onPayload({ model: "m", messages: [{ role: "user", content: "hello" }] }, { provider: "p", model: "m" });
 		session.onAssistant({ role: "assistant", timestamp: 5, responseId: "r1" });
+		const [context] = enqueue.mock.calls[0]!;
+		expect(context).toMatchObject({ fidelity: "context", seq: 1 });
+		expect(enqueue.mock.calls[1]![0]).toMatchObject({ id: context.id, at: context.at, fidelity: "payload", seq: 1 });
 		await waitFor(() => ingest.sessionRequests("s1").length === 1, 5_000, "the request");
 		await uploader.flush();
 		const requests = ingest.sessionRequests("s1");
 		expect(requests).toHaveLength(1);
 		expect(requests[0]).toMatchObject({ fidelity: "payload", seq: 1, assistant: { timestamp: 5, responseId: "r1" } });
 		expect(ingest.payload(requests[0]!.id)).toEqual({ model: "m", messages: [{ role: "user", content: "hello" }] });
+		session.onPayload({}, {});
+		session.settle();
+		await waitFor(() => ingest.sessionRequests("s1").length === 2, 5_000, "the next request");
+		expect(ingest.sessionRequests("s1")[1]).toMatchObject({ seq: 2, fidelity: "payload" });
 		await waitFor(async () => (await readdir(join(workspace.pikaDir, "spool", "requests"))).every((name) => !name.endsWith(".json")), 2_000, "an empty spool");
 		expect(await spooledBlobs()).toEqual([]);
 	} finally { await uploader.stop(); }

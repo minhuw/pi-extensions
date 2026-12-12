@@ -4,15 +4,25 @@ import type { RequestCompletion, RequestInput, Uploader } from "./uploader.ts";
 
 interface ModelInfo { provider?: string; api?: string; model?: string }
 
-/** One model call: the context pi built for it, once spooled its request id and what was spooled, and the times known so far. */
+/** A held request has an identity even if no uploader is available to enqueue it yet. */
+interface HeldRequest {
+	id: string;
+	fidelity: RequestInput["fidelity"];
+	seq?: number;
+}
+
 interface Call {
 	at: string;
 	model: ModelInfo;
 	messages?: unknown[];
-	requestId?: string;
-	seq?: number;
-	spooled?: "payload" | "context";
+	held?: HeldRequest;
 	timing?: RequestTiming;
+}
+
+function hold(call: Call, fidelity: HeldRequest["fidelity"]): HeldRequest {
+	if (call.held) call.held.fidelity = fidelity;
+	else call.held = { id: randomUUID(), fidelity };
+	return call.held;
 }
 
 /** The kind of first token an assistant stream event carries, if it carries one. */
@@ -75,25 +85,23 @@ export class SessionCapture {
 
 	onPayload(payload: unknown, model: ModelInfo): void {
 		const json = JSON.stringify(payload) ?? "null";
-		if (!this.call || this.call.spooled === "payload") {
+		if (!this.call || this.call.held?.fidelity === "payload") {
 			this.settle();
 			this.call = { at: new Date().toISOString(), model };
 		}
 		const call = this.call;
 		(call.timing ??= {}).sentAt = Date.now();
-		call.requestId ??= randomUUID();
-		call.spooled = "payload";
-		void this.uploader()?.enqueueRequest(this.input(call, "payload", model), { json }, { awaiting: true });
+		const held = hold(call, "payload");
+		void this.uploader()?.enqueueRequest(this.input(call, held, model), { json }, { awaiting: true });
 	}
 
 	/** The call's response started; without a payload by now, its context is spooled so a crash still records it. */
 	onAssistantStart(message: AssistantLike): void {
 		const call = this.call;
-		if (!call?.messages || call.spooled) return;
-		call.requestId = randomUUID();
-		call.spooled = "context";
+		if (!call?.messages || call.held) return;
+		const held = hold(call, "context");
 		const model = { provider: message.provider ?? call.model.provider, api: message.api ?? call.model.api, model: message.model ?? call.model.model };
-		void this.uploader()?.enqueueRequest(this.input(call, "context", model), { value: { messages: call.messages } }, { awaiting: true });
+		void this.uploader()?.enqueueRequest(this.input(call, held, model), { value: { messages: call.messages } }, { awaiting: true });
 	}
 
 	/** The provider answered the call's request; a transport that retries keeps the first answer. */
@@ -120,11 +128,13 @@ export class SessionCapture {
 		const model = { provider: message.provider ?? call.model.provider, api: message.api ?? call.model.api, model: message.model ?? call.model.model };
 		const assistant = { timestamp: message.timestamp, ...(message.responseId ? { responseId: message.responseId } : {}) };
 		const timing = call.timing ? { timing: call.timing } : {};
-		if (call.requestId !== undefined) {
+		if (call.held) {
 			const completion: RequestCompletion = { ...modelFields(model), assistant, ...timing };
-			void this.uploader()?.completeRequest(call.requestId, completion);
+			void this.uploader()?.completeRequest(call.held.id, completion);
 		} else if (call.messages) {
-			void this.uploader()?.enqueueRequest({ ...this.input(call, "context", model), assistant, ...timing }, { value: { messages: call.messages } });
+			void this.uploader()?.enqueueRequest({
+				...this.input(call, { id: randomUUID(), fidelity: "context" }, model), assistant, ...timing,
+			}, { value: { messages: call.messages } });
 		}
 	}
 
@@ -132,10 +142,11 @@ export class SessionCapture {
 	settle(): void {
 		const call = this.call;
 		this.call = undefined;
-		if (call?.requestId !== undefined) void this.uploader()?.completeRequest(call.requestId);
+		if (call?.held) void this.uploader()?.completeRequest(call.held.id);
 	}
 
-	private input(call: Call, fidelity: RequestInput["fidelity"], model: ModelInfo): RequestInput {
-		return { id: call.requestId ?? randomUUID(), sessionId: this.sessionId, seq: call.seq ??= ++this.seq, at: call.at, fidelity, ...modelFields(model) };
+	private input(call: Call, request: HeldRequest, model: ModelInfo): RequestInput {
+		request.seq ??= ++this.seq;
+		return { id: request.id, sessionId: this.sessionId, seq: request.seq, at: call.at, fidelity: request.fidelity, ...modelFields(model) };
 	}
 }
