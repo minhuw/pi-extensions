@@ -1,9 +1,8 @@
-import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import os from "node:os";
+import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { DefaultResourceLoader, SettingsManager, type PromptTemplate } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
+import { getPromptExpander, loadPrompts } from "../../../tests/support/prompts.ts";
 
 const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const writerRoot = path.join(repositoryRoot, "extensions/writer");
@@ -19,11 +18,6 @@ const descriptions = {
 };
 const names = Object.keys(descriptions);
 
-// Pi's native expansion helper is exported by this module, but not its package entry point.
-const { expandPromptTemplate } = await import(
-	new URL("./core/prompt-templates.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href
-) as { expandPromptTemplate: (text: string, templates: PromptTemplate[]) => string };
-
 describe("writer prompt templates", () => {
 	it("package loads eight explicit native Writer prompts without runtime or skills", async () => {
 		const manifest: { pi: { extensions: string[]; prompts: string[]; skills?: string[] } } = JSON.parse(
@@ -36,49 +30,28 @@ describe("writer prompt templates", () => {
 		expect(manifest.pi.skills?.some((entry) => entry.includes("extensions/writer/")) ?? false).toBe(false);
 		expect((await readdir(path.join(writerRoot, "prompts"))).sort()).toEqual(names.map((name) => `${name}.md`).sort());
 
-		const temporary = await mkdtemp(path.join(os.tmpdir(), "pi-writer-prompts-"));
-		try {
-			const cwd = path.join(temporary, "project");
-			const agentDir = path.join(temporary, "agent");
-			await mkdir(cwd);
-			await mkdir(agentDir);
-			const loader = new DefaultResourceLoader({
-				cwd,
-				agentDir,
-				settingsManager: SettingsManager.inMemory(),
-				noExtensions: true,
-				noSkills: true,
-				noThemes: true,
-				noContextFiles: true,
-				noPromptTemplates: true,
-				additionalPromptTemplatePaths: manifest.pi.prompts.map((entry) => path.resolve(repositoryRoot, entry)),
-			});
-			await loader.reload();
-			const { prompts, diagnostics } = loader.getPrompts();
-			expect(diagnostics).toEqual([]);
-			for (const [name, description] of Object.entries(descriptions)) {
-				const matches = prompts.filter((prompt) => prompt.name === name);
-				expect(matches).toHaveLength(1);
-				const [prompt] = matches;
-				expect(prompt.filePath).toBe(path.join(writerRoot, "prompts", `${name}.md`));
-				expect(prompt.description).toBe(description);
-				expect(prompt.argumentHint).toBe("[task or excerpt]");
-				expect(prompt.content).toMatch(/only to this invocation, not as permanent session rules/);
-				expect(prompt.content).toMatch(/Writing task or excerpt:\n\$ARGUMENTS\s*$/);
-				expect(prompt.content).not.toMatch(/<skill\b|SKILL\.md|^description:|When to Use This Skill/m);
-				for (const [args, expandedArgs] of [
-					["", ""],
-					["introduction.tex", "introduction.tex"],
-					['"the abstract"   and conclusion', "the abstract and conclusion"],
-					['"The system achieves [word_to_select] and <good> results; $1 stays literal."', "The system achieves [word_to_select] and <good> results; $1 stays literal."],
-				]) {
-					expect(expandPromptTemplate(`/${name}${args ? ` ${args}` : ""}`, prompts)).toBe(
-						prompt.content.replace("$ARGUMENTS", () => expandedArgs),
-					);
-				}
+		const prompts = await loadPrompts(repositoryRoot, manifest.pi.prompts);
+		const expandPromptTemplate = await getPromptExpander();
+		for (const [name, description] of Object.entries(descriptions)) {
+			const matches = prompts.filter((prompt) => prompt.name === name);
+			expect(matches).toHaveLength(1);
+			const [prompt] = matches;
+			expect(prompt.filePath).toBe(path.join(writerRoot, "prompts", `${name}.md`));
+			expect(prompt.description).toBe(description);
+			expect(prompt.argumentHint).toBe("[task or excerpt]");
+			expect(prompt.content).toMatch(/only to this invocation, not as permanent session rules/);
+			expect(prompt.content).toMatch(/Writing task or excerpt:\n\$ARGUMENTS\s*$/);
+			expect(prompt.content).not.toMatch(/<skill\b|SKILL\.md|^description:|When to Use This Skill/m);
+			for (const [args, expandedArgs] of [
+				["", ""],
+				["introduction.tex", "introduction.tex"],
+				['"the abstract"   and conclusion', "the abstract and conclusion"],
+				['"The system achieves [word_to_select] and <good> results; $1 stays literal."', "The system achieves [word_to_select] and <good> results; $1 stays literal."],
+			]) {
+				expect(expandPromptTemplate(`/${name}${args ? ` ${args}` : ""}`, prompts)).toBe(
+					prompt.content.replace("$ARGUMENTS", () => expandedArgs),
+				);
 			}
-		} finally {
-			await rm(temporary, { recursive: true, force: true });
 		}
 	});
 

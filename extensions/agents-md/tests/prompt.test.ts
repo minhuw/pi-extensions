@@ -1,37 +1,16 @@
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { DefaultResourceLoader, SettingsManager, type PromptTemplate } from "@earendil-works/pi-coding-agent";
-import { expect, it } from "vitest";
+import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
+import { expect, it, vi } from "vitest";
+import { getPromptExpander, loadPrompts } from "../../../tests/support/prompts.ts";
 
 const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const promptEntry = "./extensions/agents-md/prompts/agents-md.md";
 const manifest: { pi: { extensions: string[]; prompts: string[] }; scripts: Record<string, string> } = JSON.parse(
 	await readFile(path.join(repositoryRoot, "package.json"), "utf8"),
 );
-
-// Pi's native expansion helper is exported by this module, but not its package entry point.
-const { expandPromptTemplate } = await import(
-	new URL("./core/prompt-templates.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href
-) as { expandPromptTemplate: (text: string, templates: PromptTemplate[]) => string };
-
-async function loadPrompts(): Promise<PromptTemplate[]> {
-	const temporary = await mkdtemp(path.join(os.tmpdir(), "pi-agents-md-prompt-"));
-	try {
-		const cwd = path.join(temporary, "project"), agentDir = path.join(temporary, "agent");
-		await mkdir(cwd); await mkdir(agentDir);
-		const loader = new DefaultResourceLoader({
-			cwd, agentDir, settingsManager: SettingsManager.inMemory(),
-			noExtensions: true, noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true,
-			additionalPromptTemplatePaths: manifest.pi.prompts.map(entry => path.resolve(repositoryRoot, entry)),
-		});
-		await loader.reload();
-		const { prompts, diagnostics } = loader.getPrompts();
-		expect(diagnostics).toEqual([]);
-		return prompts;
-	} finally { await rm(temporary, { recursive: true, force: true }); }
-}
 
 it("registers the extension, lists the prompt, and wires test:agents-md", () => {
 	const { extensions, prompts } = manifest.pi;
@@ -40,11 +19,28 @@ it("registers the extension, lists the prompt, and wires test:agents-md", () => 
 	expect(manifest.scripts["test:agents-md"]).toBe("vitest run extensions/agents-md");
 });
 
+it("removes the isolated directories even when Pi fails to reload", async () => {
+	const parent = await mkdtemp(path.join(os.tmpdir(), "pi-prompt-cleanup-"));
+	const tmpdir = vi.spyOn(os, "tmpdir").mockReturnValue(parent);
+	const failure = new Error("reload failed");
+	const reload = vi.spyOn(DefaultResourceLoader.prototype, "reload").mockRejectedValueOnce(failure);
+	try {
+		await expect(loadPrompts(repositoryRoot, manifest.pi.prompts)).rejects.toBe(failure);
+		expect(await readdir(parent)).toEqual([]);
+	} finally {
+		reload.mockRestore();
+		tmpdir.mockRestore();
+		await rm(parent, { recursive: true, force: true });
+	}
+});
+
 it("parses the /agents-md frontmatter and expands the focus", async () => {
-	const prompts = await loadPrompts();
+	const prompts = await loadPrompts(repositoryRoot, manifest.pi.prompts);
+	const expandPromptTemplate = await getPromptExpander();
+	expect(prompts.map(prompt => prompt.filePath)).toEqual(manifest.pi.prompts.map(entry => path.resolve(repositoryRoot, entry)));
 	const matches = prompts.filter(prompt => prompt.name === "agents-md");
 	expect(matches).toHaveLength(1);
-	const [prompt] = matches as [PromptTemplate];
+	const [prompt] = matches;
 	expect(prompt.filePath).toBe(path.resolve(repositoryRoot, promptEntry));
 	expect(prompt.description).toBe("Audit the repository's AGENTS.md files against the code and move standing rules out of project memory");
 	expect(prompt.argumentHint).toBe("[focus]");

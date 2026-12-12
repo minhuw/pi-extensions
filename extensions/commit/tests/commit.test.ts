@@ -1,9 +1,8 @@
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import os from "node:os";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
+import { loadPrompts } from "../../../tests/support/prompts.ts";
 
 const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const promptEntry = "./extensions/commit/prompts/commit.md";
@@ -16,37 +15,15 @@ describe("commit prompt template", () => {
 		expect(manifest.pi.prompts).toContain(promptEntry);
 		expect(manifest.pi.extensions.some((entry) => entry.includes("extensions/commit/"))).toBe(false);
 
-		const temporary = await mkdtemp(path.join(os.tmpdir(), "pi-commit-prompt-"));
-		try {
-			const cwd = path.join(temporary, "project");
-			const agentDir = path.join(temporary, "agent");
-			await mkdir(cwd);
-			await mkdir(agentDir);
-			const loader = new DefaultResourceLoader({
-				cwd,
-				agentDir,
-				settingsManager: SettingsManager.inMemory(),
-				noExtensions: true,
-				noSkills: true,
-				noThemes: true,
-				noContextFiles: true,
-				noPromptTemplates: true,
-				additionalPromptTemplatePaths: manifest.pi.prompts.map((entry) => path.resolve(repositoryRoot, entry)),
-			});
-			await loader.reload();
-			const { prompts, diagnostics } = loader.getPrompts();
-			expect(diagnostics).toEqual([]);
-			const matches = prompts.filter((prompt) => prompt.name === "commit");
-			expect(matches).toHaveLength(1);
-			const [prompt] = matches;
-			expect(prompt.filePath).toBe(path.resolve(repositoryRoot, promptEntry));
-			expect(prompt.description).toBe("Commit existing changes as a self-contained patch series");
-			expect(prompt.argumentHint).toBe("[instructions]");
-			expect(prompt.content).toMatch(/^Commit the existing changes/);
-			expect(prompt.content).toMatch(/Additional user instructions:\n\$ARGUMENTS\s*$/);
-		} finally {
-			await rm(temporary, { recursive: true, force: true });
-		}
+		const prompts = await loadPrompts(repositoryRoot, manifest.pi.prompts);
+		const matches = prompts.filter((prompt) => prompt.name === "commit");
+		expect(matches).toHaveLength(1);
+		const [prompt] = matches;
+		expect(prompt.filePath).toBe(path.resolve(repositoryRoot, promptEntry));
+		expect(prompt.description).toBe("Commit existing changes as a self-contained patch series");
+		expect(prompt.argumentHint).toBe("[instructions]");
+		expect(prompt.content).toMatch(/^Commit the existing changes/);
+		expect(prompt.content).toMatch(/Additional user instructions:\n\$ARGUMENTS\s*$/);
 	});
 
 	it("prompt retains self-contained grouping, safety, verification, and message guidance", async () => {
