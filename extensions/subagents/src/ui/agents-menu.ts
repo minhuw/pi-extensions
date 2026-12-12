@@ -18,7 +18,7 @@ import type { AgentManager } from "../agent-manager.js";
 import { rowDescription, sourceIndicator, sourceLegend } from "../agent-source-badge.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes } from "../agent-types.js";
 import type { ExternalAgentView } from "../external-agents.js";
-import { clearAgentModelOverride, getActiveModelOverride, isCouncilAgentName } from "../model-overrides.js";
+import { getActiveModelOverride, isCouncilAgentName } from "../model-overrides.js";
 import type { ModelRegistry } from "../model-resolver.js";
 import { packageNameForPath } from "../package-resources.js";
 import type { SubagentScheduler } from "../schedule.js";
@@ -48,14 +48,15 @@ export interface AgentsMenuDeps {
   viewExternalConversation(ctx: ExtensionCommandContext, view: ExternalAgentView): Promise<void>;
   /** ` [override]` / ` [session override]` after an agent's model, or `""`. */
   formatOverrideBadge(name: string, sessionId?: string): string;
-  /** The `Change model` picker (`model-overrides.ts`). */
+  /** The `Change model` picker and the direct `Reset model override` action. */
   promptAgentModelPicker(ctx: ExtensionCommandContext, name: string): Promise<void>;
+  resetAgentModel(ctx: ExtensionCommandContext, name: string, sessionId: string | undefined): void;
 }
 
 export function createAgentsMenu(deps: AgentsMenuDeps): { showAgentsMenu(ctx: ExtensionCommandContext): Promise<void> } {
   const {
     pi, manager, scheduler, workflowMenuDeps, isWorkflowsEnabled, reloadCustomAgents, getModelLabel, viewAgentConversation, showSettings,
-    listExternalAgents, viewExternalConversation, formatOverrideBadge, promptAgentModelPicker,
+    listExternalAgents, viewExternalConversation, formatOverrideBadge, promptAgentModelPicker, resetAgentModel,
   } = deps;
 
   async function showAgentsMenu(ctx: ExtensionCommandContext) {
@@ -302,10 +303,7 @@ export function createAgentsMenu(deps: AgentsMenuDeps): { showAgentsMenu(ctx: Ex
     if (choice === "Change model") {
       await promptAgentModelPicker(ctx, name);
     } else if (choice === "Reset model override") {
-      clearAgentModelOverride(name, "all", undefined, sessionId);
-      reloadCustomAgents();
-      const restored = getAgentConfig(name, sessionId)?.model ?? "inherit parent model";
-      ctx.ui.notify(`${name} model reset to default (${restored})`, "info");
+      resetAgentModel(ctx, name, sessionId);
     } else if (choice === "Edit" && file) {
       const content = readFileSync(file.path, "utf-8");
       const edited = await ctx.ui.editor(`Edit ${name}`, content);

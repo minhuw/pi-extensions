@@ -3875,6 +3875,41 @@ Terse command-style prompts produce shallow, generic work.
     }
   }
 
+  type PickerAction =
+    | { kind: "model"; model: string }
+    | { kind: "inherit" }
+    | { kind: "reset" };
+
+  function applyAgentModelAction(
+    ctx: ExtensionCommandContext,
+    name: string,
+    sessionId: string | undefined,
+    scope: ModelOverrideScope,
+    action: PickerAction,
+  ): void {
+    // Reset the override shown when the menu opened. Writes use the live session in writeAgentModel.
+    if (action.kind === "reset") {
+      clearAgentModelOverride(name, scope === "session" ? "session" : "all", undefined, sessionId);
+    } else {
+      const model = action.kind === "inherit" ? "inherit" : action.model;
+      if (!writeAgentModel(ctx, name, model, scope)) return;
+    }
+
+    reloadCustomAgents();
+    let message: string;
+    if (action.kind === "model") {
+      message = `${name} model set to ${action.model}${scope === "session" ? " (this session)" : ""}`;
+    } else if (action.kind === "inherit") {
+      message = `${name} model set to inherit parent model (${scope})`;
+    } else {
+      const effectiveLabel = getAgentConfig(name, sessionId)?.model ?? "inherit parent model";
+      message = scope === "session" && getActiveModelOverride(name, undefined, sessionId)
+        ? `${name} session model override cleared (now using ${effectiveLabel})`
+        : `${name} model reset to default (${effectiveLabel})`;
+    }
+    ctx.ui.notify(message, "info");
+  }
+
   async function promptAgentModelPicker(
     ctx: ExtensionCommandContext,
     name: string,
@@ -3911,10 +3946,6 @@ Terse command-style prompts produce shallow, generic work.
       modelSpecs.unshift(currentSpec);
     }
 
-    type PickerAction =
-      | { kind: "model"; model: string }
-      | { kind: "inherit" }
-      | { kind: "reset" };
     const actionByOption = new Map<string, PickerAction>();
     const options: string[] = [];
 
@@ -3946,31 +3977,8 @@ Terse command-style prompts produce shallow, generic work.
       ?? (modelSpecs.some(spec => spec === normalizedChoice)
         ? { kind: "model" as const, model: normalizedChoice }
         : undefined);
-    if (!action) return;
-
-    if (action.kind === "model") {
-      if (!writeAgentModel(ctx, name, action.model, scope)) return;
-      reloadCustomAgents();
-      ctx.ui.notify(
-        `${name} model set to ${action.model}${scope === "session" ? " (this session)" : ""}`,
-        "info",
-      );
-    } else if (action.kind === "inherit") {
-      if (!writeAgentModel(ctx, name, "inherit", scope)) return;
-      reloadCustomAgents();
-      ctx.ui.notify(`${name} model set to inherit parent model (${scope})`, "info");
-    } else {
-      clearAgentModelOverride(name, scope === "session" ? "session" : "all", undefined, sessionId);
-      reloadCustomAgents();
-      const effectiveLabel = getAgentConfig(name, sessionId)?.model ?? "inherit parent model";
-      if (scope === "session" && getActiveModelOverride(name, undefined, sessionId)) {
-        ctx.ui.notify(`${name} session model override cleared (now using ${effectiveLabel})`, "info");
-      } else {
-        ctx.ui.notify(`${name} model reset to default (${effectiveLabel})`, "info");
-      }
-    }
+    if (action) applyAgentModelAction(ctx, name, sessionId, scope, action);
   }
-
 
   /**
    * Every settings mutation writes this WHOLE object back to disk, so a field
@@ -4778,38 +4786,20 @@ Terse command-style prompts produce shallow, generic work.
 
     const target = positionals[1].trim();
     const lowerTarget = target.toLowerCase();
-
+    let action: PickerAction;
     if (lowerTarget === "default" || lowerTarget === "reset" || lowerTarget === "clear") {
-      clearAgentModelOverride(agentName, hasSessionFlag ? "session" : "all", undefined, sessionId);
-      reloadCustomAgents();
-      const effectiveLabel = getAgentConfig(agentName, sessionId)?.model ?? "inherit parent model";
-      if (hasSessionFlag && getActiveModelOverride(agentName, undefined, sessionId)) {
-        ctx.ui.notify(`${agentName} session model override cleared (now using ${effectiveLabel})`, "info");
-      } else {
-        ctx.ui.notify(`${agentName} model reset to default (${effectiveLabel})`, "info");
+      action = { kind: "reset" };
+    } else if (lowerTarget === "inherit" || lowerTarget === "parent") {
+      action = { kind: "inherit" };
+    } else {
+      const resolved = resolveModelOverrideSpec(target, ctx.modelRegistry);
+      if (!resolved.ok) {
+        ctx.ui.notify(resolved.message, "warning");
+        return;
       }
-      return;
+      action = { kind: "model", model: resolved.model };
     }
-
-    if (lowerTarget === "inherit" || lowerTarget === "parent") {
-      if (!writeAgentModel(ctx, agentName, "inherit", scope)) return;
-      reloadCustomAgents();
-      ctx.ui.notify(`${agentName} model set to inherit parent model (${scope})`, "info");
-      return;
-    }
-
-    const resolved = resolveModelOverrideSpec(target, ctx.modelRegistry);
-    if (!resolved.ok) {
-      ctx.ui.notify(resolved.message, "warning");
-      return;
-    }
-
-    if (!writeAgentModel(ctx, agentName, resolved.model, scope)) return;
-    reloadCustomAgents();
-    ctx.ui.notify(
-      `${agentName} model set to ${resolved.model}${scope === "session" ? " (this session)" : ""}`,
-      "info",
-    );
+    applyAgentModelAction(ctx, agentName, sessionId, scope, action);
   }
 
   function getAgentsArgumentCompletions(prefix: string): AutocompleteItem[] | null {
@@ -4907,7 +4897,8 @@ Terse command-style prompts produce shallow, generic work.
     listExternalAgents: () => externalAgentTracker.list(),
     viewExternalConversation,
     formatOverrideBadge,
-    promptAgentModelPicker: (ctx, name) => promptAgentModelPicker(ctx, name),
+    promptAgentModelPicker,
+    resetAgentModel: (ctx, name, sessionId) => applyAgentModelAction(ctx, name, sessionId, "persistent", { kind: "reset" }),
   });
   pi.registerCommand("agents", {
     description: "Manage agents",

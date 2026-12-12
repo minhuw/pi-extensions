@@ -170,6 +170,48 @@ describe("which activation clears and publishes", () => {
 });
 
 describe("/agents model --session", () => {
+  it("keeps both roots' thinking pins and the other root's model through picker and detail resets", async () => {
+    const otherRoot = "other-root";
+    const b = await start(ROOT);
+    await start(otherRoot);
+    const command = b.commands.get("agents");
+    const c = sessionCtx(ROOT);
+    const original = getAgentConfig("recon")?.model;
+    const overrides = hook()!;
+    const otherBinding = { model: "magpie/codex/gpt-6-luna", thinking: "high" };
+    overrides.set(otherRoot, otherBinding, "recon");
+    overrides.set(ROOT, { model: "magpie/deepseek-v3.2", thinking: "low" }, "recon");
+
+    await command.handler("model recon inherit", c);
+    expect(overrides.get(ROOT)).toEqual({ recon: { thinking: "low" } });
+    expect(overrides.get(otherRoot)).toEqual({ recon: otherBinding });
+
+    c.hasUI = true;
+    c.ui.select = vi.fn().mockResolvedValueOnce("magpie/deepseek-v3.2").mockResolvedValueOnce("Reset to agent default");
+    await command.handler("model recon -s", c);
+    expect(overrides.get(ROOT)).toEqual({ recon: { model: "magpie/deepseek-v3.2", thinking: "low" } });
+    await command.handler("model recon -s", c);
+    expect(c.ui.notify).toHaveBeenLastCalledWith("recon session model override cleared (now using inherit parent model)", "info");
+    expect(overrides.get(ROOT)).toEqual({ recon: { thinking: "low" } });
+    expect(getAgentConfig("recon", ROOT)?.model).toBeUndefined();
+    expect(overrides.get(otherRoot)).toEqual({ recon: otherBinding });
+
+    await command.handler("model recon magpie/deepseek-v3.2 -s", c);
+    c.ui.select = vi.fn()
+      .mockImplementationOnce((_title: string, options: string[]) => options.find(option => option.startsWith("Agent types (")))
+      .mockResolvedValueOnce("Reset model override");
+    c.ui.custom = vi.fn().mockResolvedValueOnce("recon");
+    await command.handler("", c);
+    expect(c.ui.notify).toHaveBeenLastCalledWith(`recon model reset to default (${original})`, "info");
+    expect(getAgentConfig("recon", ROOT)).toMatchObject({ model: original, thinking: "low" });
+    expect(overrides.get(ROOT)).toEqual({ recon: { thinking: "low" } });
+    expect(overrides.get(otherRoot)).toEqual({ recon: otherBinding });
+
+    // The Swarm hook replaces both halves, so omitting thinking still clears it.
+    overrides.set(ROOT, { model: "magpie/deepseek-v3.2" }, "recon");
+    expect(overrides.get(ROOT)).toEqual({ recon: { model: "magpie/deepseek-v3.2" } });
+  });
+
   it("binds only the model half, so the session's thinking pin survives writes, resets and a persistent write", async () => {
     const b = await start();
     const command = b.commands.get("agents");
@@ -234,6 +276,7 @@ describe("what the runner is handed", () => {
       viewExternalConversation: async () => {},
       formatOverrideBadge: () => "",
       promptAgentModelPicker: async () => {},
+      resetAgentModel: () => {},
     });
     mkdirSync(join(process.cwd(), ".pi", "agents"), { recursive: true });
 

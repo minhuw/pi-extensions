@@ -10,9 +10,10 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { runAgent } from "../src/agent-runner.js";
 import { getAgentConfig, registerAgents } from "../src/agent-types.js";
+import * as customAgents from "../src/custom-agents.js";
 import { DEFAULT_AGENTS } from "../src/default-agents.js";
 import subagentsExtension from "../src/index.js";
-import { clearSessionModelOverrides, SUBAGENT_MODELS_FILENAME } from "../src/model-overrides.js";
+import { clearSessionModelOverrides, getSessionModelOverrides, SUBAGENT_MODELS_FILENAME } from "../src/model-overrides.js";
 import { ctx, type Hermetic, hermeticDir, makePi } from "./helpers/boot-extension.js";
 
 const DEFAULT_RECON_MODEL = DEFAULT_AGENTS.get("recon")!.model!;
@@ -303,6 +304,108 @@ describe("/agents model command & interactive Change model UI", () => {
     });
   });
 
+  it.each(["command", "picker"])("applies model, inherit and reset in both scopes via the %s", async input => {
+    const { command } = boot();
+    const gateway = { ...GPT_SOL_MODEL, provider: "gateway/team" };
+    const context = ctx({ hasUI: input === "picker", modelRegistry: makeRegistry([DEEPSEEK_V32_MODEL, gateway]) });
+    const file = join(getAgentDir(), SUBAGENT_MODELS_FILENAME);
+    const reload = vi.spyOn(customAgents, "loadCustomAgents");
+    const notify = context.ui.notify;
+
+    async function choose(args: string, target: string, option: string, notice: string) {
+      reload.mockClear();
+      notify.mockClear();
+      context.ui.select = vi.fn(async (_title: string, options: string[]) => {
+        expect(options).toContain(option);
+        return option;
+      });
+      await command.handler(input === "command" ? `${args} ${target}` : args, context);
+      expect(notify.mock.calls).toEqual([[notice, "info"]]);
+      // Discovery on entry, then one reload after the mutation and before the notice.
+      expect(reload).toHaveBeenCalledTimes(2);
+      expect(reload.mock.invocationCallOrder[1]).toBeLessThan(notify.mock.invocationCallOrder[0]);
+    }
+
+    await choose("model recon", "deepseek-v3.2", "magpie/deepseek-v3.2", "recon model set to magpie/deepseek-v3.2");
+    expect(JSON.parse(readFileSync(file, "utf-8"))).toEqual({ recon: "magpie/deepseek-v3.2" });
+
+    await choose(
+      "model recon -s", "parent", "Inherit parent session model",
+      "recon model set to inherit parent model (session)",
+    );
+    expect(getSessionModelOverrides(SESSION_ID)).toEqual({ recon: { model: "inherit" } });
+    expect(getAgentConfig("recon", SESSION_ID)?.model).toBeUndefined();
+
+    await choose(
+      "model recon -s", "clear", "Reset to agent default",
+      "recon session model override cleared (now using magpie/deepseek-v3.2)",
+    );
+    expect(getSessionModelOverrides(SESSION_ID)).toEqual({});
+    expect(getAgentConfig("recon", SESSION_ID)?.model).toBe("magpie/deepseek-v3.2");
+
+    await choose(
+      "model recon", "parent", "Inherit parent session model",
+      "recon model set to inherit parent model (persistent)",
+    );
+    expect(JSON.parse(readFileSync(file, "utf-8"))).toEqual({ recon: "inherit" });
+
+    await choose(
+      "model recon --session", "gateway/team/gpt-6.1-sol", "gateway/team/gpt-6.1-sol",
+      "recon model set to gateway/team/gpt-6.1-sol (this session)",
+    );
+    expect(getSessionModelOverrides(SESSION_ID)).toEqual({
+      recon: { model: { provider: "gateway/team", modelId: "gpt-6.1-sol" } },
+    });
+
+    await choose("model recon", "reset", "Reset to agent default", `recon model reset to default (${DEFAULT_RECON_MODEL})`);
+    expect(getSessionModelOverrides(SESSION_ID)).toEqual({});
+    expect(existsSync(file)).toBe(false);
+    expect(getAgentConfig("recon", SESSION_ID)?.model).toBe(DEFAULT_RECON_MODEL);
+  });
+
+  it.each(["command", "picker"])("refuses an ambiguous session binding from the %s without replacing the previous choice", async input => {
+    const { command } = boot();
+    const registry = makeRegistry([
+      { ...GPT_SOL_MODEL, provider: "gateway", id: "team/sol" },
+      { ...GPT_SOL_MODEL, provider: "gateway/team", id: "sol" },
+    ]);
+    const context = ctx({ hasUI: input === "picker", modelRegistry: registry });
+    await command.handler("model recon inherit -s", context);
+    context.ui.notify.mockClear();
+    context.ui.select = vi.fn().mockResolvedValue("gateway/team/sol");
+    const reload = vi.spyOn(customAgents, "loadCustomAgents");
+
+    await command.handler(input === "command" ? "model recon gateway/team/sol -s" : "model recon -s", context);
+
+    expect(context.ui.notify.mock.calls).toEqual([[
+      'Session model binding "gateway/team/sol" for agent "recon" is ambiguous: it matches more than one registered and available pair — ' +
+      'provider "gateway" with model "team/sol", and provider "gateway/team" with model "sol". ' +
+      "Bind a pair whose provider and model id cannot be read two ways.\n\nAvailable models:\n  gateway/team/sol",
+      "warning",
+    ]]);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(getSessionModelOverrides(SESSION_ID)).toEqual({ recon: { model: "inherit" } });
+    expect(existsSync(join(getAgentDir(), SUBAGENT_MODELS_FILENAME))).toBe(false);
+  });
+
+  it.each(["model", "model recon -s"])("leaves both scopes untouched when cancelling /agents %s", async args => {
+    const { command } = boot();
+    const context = ctx({ hasUI: true, modelRegistry: makeRegistry() });
+    await command.handler("model recon magpie/deepseek-v3.2", context);
+    await command.handler("model recon inherit -s", context);
+    context.ui.notify.mockClear();
+    context.ui.select = vi.fn().mockResolvedValue(undefined);
+    const reload = vi.spyOn(customAgents, "loadCustomAgents");
+
+    await command.handler(args, context);
+
+    expect(context.ui.select).toHaveBeenCalledTimes(1);
+    expect(context.ui.notify).not.toHaveBeenCalled();
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(getAgentConfig("recon")?.model).toBe("magpie/deepseek-v3.2");
+    expect(getSessionModelOverrides(SESSION_ID)).toEqual({ recon: { model: "inherit" } });
+  });
+
   it("rejects council advisors and leaves their pinned models intact", async () => {
     const { command } = boot();
     const notes: Array<{ text: string; level?: string }> = [];
@@ -327,6 +430,22 @@ describe("/agents model command & interactive Change model UI", () => {
       text: 'Council advisor "council-balthasar" has a pinned model and cannot be overridden.',
       level: "warning",
     });
+  });
+
+  it("omits model actions from a council advisor's detail menu", async () => {
+    const { command } = boot();
+    const context = ctx({ hasUI: true, modelRegistry: makeRegistry() });
+    context.ui.custom = vi.fn().mockResolvedValueOnce("council-balthasar");
+    context.ui.select = vi.fn()
+      .mockImplementationOnce((_title: string, options: string[]) => options.find(option => option.startsWith("Agent types (")));
+
+    await command.handler("", context);
+
+    const [title, options] = context.ui.select.mock.calls[1];
+    expect(title).toBe("council-balthasar");
+    expect(options).not.toContain("Change model");
+    expect(options).not.toContain("Reset model override");
+    expect(context.ui.notify).not.toHaveBeenCalled();
   });
 
   it("supports interactive /agents -> Agent types -> recon -> Change model & Reset model override flows", async () => {
@@ -396,6 +515,7 @@ describe("/agents model command & interactive Change model UI", () => {
     expect(getAgentConfig("recon")?.model).toBe("magpie/deepseek-v3.2");
     // Re-rendered Agent types list after Change model shows [override] badge
     expect(renderedAgentLists[1]).toContain("magpie/deepseek-v3.2 [override]");
+    expect(notes).toEqual([{ text: "recon model set to magpie/deepseek-v3.2", level: "info" }]);
 
     // Trip 2: /agents -> Agent types -> recon -> Reset model override
     phase = "reset";
@@ -407,6 +527,9 @@ describe("/agents model command & interactive Change model UI", () => {
     const resetIdx = detailMenusSeen[1]?.indexOf("Reset model override") ?? -1;
     expect(changeIdx).toBeGreaterThanOrEqual(0);
     expect(resetIdx).toBe(changeIdx + 1);
+    expect(modelPickersSeen).toHaveLength(1);
+    expect(notes).toHaveLength(2);
+    expect(notes[1]).toEqual({ text: `recon model reset to default (${DEFAULT_RECON_MODEL})`, level: "info" });
     expect(getAgentConfig("recon")?.model).toBe(DEFAULT_RECON_MODEL);
     expect(existsSync(join(getAgentDir(), SUBAGENT_MODELS_FILENAME))).toBe(false);
   });
