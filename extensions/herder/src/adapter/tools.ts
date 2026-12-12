@@ -14,7 +14,7 @@ import { describeChecks, describeDelivery, describeIntegration, describeStep, de
 import { requireApproved, requireIdle, type Herder, type Held, type Session } from "./session.ts";
 import type { StatusReport } from "./runtime.ts";
 import { blockedCheckCommand, sinceGrant, standingGrant, type StandingApproval } from "./standing.ts";
-import { describeRun, isFinished, isParked, planTasks, runDetails } from "./status.ts";
+import { describeRun, isFinished, planTasks } from "./status.ts";
 
 const literals = <T extends string>(values: readonly T[], description?: string) =>
 	Type.Union(values.map((value) => Type.Literal(value)), description ? { description } : {});
@@ -200,13 +200,8 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): void {
 				return reply(prompt, { runId, action: "start" });
 			}
 			if (params.action === "status") {
-				const run = herder.peek(s, params.runId);
-				if (!run) return reply("No Herder runs in this repository.", { runId: undefined });
-				const state = run.state();
-				const unfinished = herder.unfinished(s);
-				const parked = unfinished.filter((entry) => isParked(entry.state)).map(({ runId, state: other }) => ({ runId, title: other.title, head: other.verification!.head }));
-				const otherUnfinished = unfinished.filter((entry) => entry.runId !== run.runId && !isParked(entry.state)).map(({ runId, state: other }) => ({ runId, title: other.title, status: other.status }));
-				return reply(statusReport(herder, s, params.runId, unfinished), { ...runDetails(run, state, planTasks(run)), parked, ...(otherUnfinished.length ? { otherUnfinished } : {}) });
+				const report = statusReport(herder, s, params.runId);
+				return reply(report.text, report.details);
 			}
 			const held = params.runId ? herder.hold(s, params.runId) : herder.current(s);
 			if (params.action === "approve_goal") return herder.op(s, held, signal, (combined, report) => approveGoal(herder, s, held, ctx, combined, report), true, "reviewing goal");

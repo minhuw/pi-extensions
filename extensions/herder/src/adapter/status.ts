@@ -22,8 +22,7 @@ export interface RunEntry { runId: string; state: RunState }
 const titled = ({ runId, state }: RunEntry) => `${runId}${state.title ? ` ${clip(state.title, 80)}` : ""}`;
 
 /** One line per parked run: id, title, the verified head, and how to deliver it; empty without parked runs. */
-export function parkedLines(runs: readonly RunEntry[]): string[] {
-	const parked = runs.filter((run) => isParked(run.state));
+export function parkedLines(parked: readonly RunEntry[]): string[] {
 	if (!parked.length) return [];
 	return [
 		`Parked runs (verified, waiting for delivery): ${parked.length}`,
@@ -32,8 +31,7 @@ export function parkedLines(runs: readonly RunEntry[]): string[] {
 }
 
 /** One line per other non-parked unfinished run: id, title, status, and lock holder; empty without any. */
-export function otherUnfinishedLines(runs: readonly RunEntry[], currentRunId: string, lockOf: (runId: string) => LockInfo | null, sessionId: string): string[] {
-	const others = runs.filter((run) => run.runId !== currentRunId && !isParked(run.state));
+export function otherUnfinishedLines(others: readonly RunEntry[], lockOf: (runId: string) => LockInfo | null, sessionId: string): string[] {
 	if (!others.length) return [];
 	return [
 		`Other unfinished runs: ${others.length}`,

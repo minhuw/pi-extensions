@@ -12,7 +12,7 @@ import { activateHerderTools } from "./activation.ts";
 import { describeDelivery } from "./format.ts";
 import { auditPrompt, auditSkillDir, PROMPT_TYPE, resumePrompt, skillText, startPrompt, type AuditInvocation, type AuditKind } from "./prompts.ts";
 import { busy, message, unreadableRunError, type Herder, type Held, type Session } from "./session.ts";
-import { describeRun, isBlocked, isFinished, isParked, otherUnfinishedLines, parkedLines, planTasks, type RunEntry } from "./status.ts";
+import { describeRun, isBlocked, isFinished, isParked, otherUnfinishedLines, parkedLines, planTasks, runDetails, type RunEntry } from "./status.ts";
 
 export const DELIVERY_MODES: readonly DeliveryMode[] = ["series", "branch", "squash", "uncommitted"];
 const SUBCOMMANDS = ["status", "resume", "deliver", "abort", "clean", "help"] as const;
@@ -233,13 +233,37 @@ function clean(herder: Herder, s: Session, runId: string | undefined): string {
 }
 
 /** `/herder status` and `herder_run { action: "status" }`: the run, then parked runs and any other unfinished runs. */
-export function statusReport(herder: Herder, s: Session, runId: string | undefined, unfinished: readonly RunEntry[] = herder.unfinished(s)): string {
-	const run = herder.peek(s, runId);
-	if (!run) return "No Herder runs in this repository.";
+export function statusReport(herder: Herder, s: Session, runId: string | undefined) {
+	const unfinished = herder.unfinished(s);
+	// Reuse the oldest-first scan for active selection. Let peek handle held runs and the no-active-run fallback.
+	const activeId = s.held ? undefined : unfinished.at(-1)?.runId;
+	const run = herder.peek(s, runId ?? activeId);
+	if (!run) return { text: "No Herder runs in this repository.", details: { runId: undefined } };
+	const state = unfinished.find((entry) => entry.runId === run.runId)?.state ?? run.state();
+	const tasks = planTasks(run);
+	const parked: RunEntry[] = [];
+	const others: RunEntry[] = [];
+	for (const entry of unfinished) {
+		if (isParked(entry.state)) parked.push(entry);
+		else if (entry.runId !== run.runId) others.push(entry);
+	}
 	const commonDir = herder.vcs(s).commonDir();
 	const sessionId = herder.lockId(s);
-	const text = describeRun(run, run.state(), planTasks(run), { lock: readLock(run.paths.lock), sessionId, launch: s.held?.runId === run.runId ? s.held.launch?.launch : undefined, now: herder.now() });
-	return [text, ...parkedLines(unfinished), ...otherUnfinishedLines(unfinished, run.runId, (id) => readLock(runPaths(commonDir, id).lock), sessionId)].join("\n");
+	const summary = describeRun(run, state, tasks, {
+		lock: readLock(run.paths.lock), sessionId,
+		launch: s.held?.runId === run.runId ? s.held.launch?.launch : undefined,
+		now: herder.now(),
+	});
+	const lines = otherUnfinishedLines(others, (id) => readLock(runPaths(commonDir, id).lock), sessionId);
+	const otherUnfinished = others.map(({ runId, state }) => ({ runId, title: state.title, status: state.status }));
+	return {
+		text: [summary, ...parkedLines(parked), ...lines].join("\n"),
+		details: {
+			...runDetails(run, state, tasks),
+			parked: parked.map(({ runId, state }) => ({ runId, title: state.title, head: state.verification!.head })),
+			...(otherUnfinished.length ? { otherUnfinished } : {}),
+		},
+	};
 }
 
 export function registerCommands(pi: ExtensionAPI, herder: Herder): void {
@@ -263,7 +287,7 @@ export function registerCommands(pi: ExtensionAPI, herder: Herder): void {
 				const s = herder.session(ctx);
 				switch (command.action) {
 					case "start": ctx.ui.notify(start(herder, s, command.goal), "info"); break;
-					case "status": ctx.ui.notify(statusReport(herder, s, command.runId), "info"); break;
+					case "status": ctx.ui.notify(statusReport(herder, s, command.runId).text, "info"); break;
 					case "resume": ctx.ui.notify(resume(herder, s, command.runId), "info"); break;
 					case "abort": {
 						const { runId, warning } = await herder.abort(s, command.runId);

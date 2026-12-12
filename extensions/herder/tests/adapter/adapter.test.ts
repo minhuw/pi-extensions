@@ -312,7 +312,11 @@ describe("approved-goal guard", () => {
 	it("tools refuse without any run", async () => {
 		const { h } = setup();
 		await expect(h.tool("herder_step", { prompt: "x" })).rejects.toThrow(/No active Herder run/);
-		await expect(h.tool("herder_run", { action: "status" })).resolves.toMatchObject({ content: [{ text: "No Herder runs in this repository." }] });
+		await h.command("status");
+		const status = await h.tool("herder_run", { action: "status" });
+		expect(status.content[0].text).toBe("No Herder runs in this repository.");
+		expect(h.lastNotice()).toEqual({ text: status.content[0].text, level: "info" });
+		expect(status.details).toStrictEqual({ runId: undefined });
 	});
 });
 
@@ -976,6 +980,61 @@ describe("concurrent active runs across sessions", () => {
 		await expect(checkB).resolves.toMatchObject({ id: "b-live", passed: true, exitCode: 0, timedOut: false });
 	});
 
+	it("selects once per status request and reads plan changes without taking the run", async () => {
+		const { fixture, run, runId } = await started();
+		const viewer = harness({ cwd: fixture.dir, sessionId: "viewer" });
+		fixtures.cleanup(viewer.shutdown);
+		const peek = vi.spyOn(viewer.herder, "peek");
+		const unfinished = vi.spyOn(viewer.herder, "unfinished");
+		await viewer.command("status");
+		expect(viewer.lastNotice()!.text).toContain("Tasks: none planned");
+		expect(viewer.lastNotice()!.text).toContain("Lock: session session-a#");
+		expect(peek).toHaveBeenCalledTimes(1);
+		expect(unfinished).toHaveBeenCalledTimes(1);
+
+		writeFileSync(run.paths.plan, "- [ ] T1 (AC-1) Print greeting\n");
+		const status = await viewer.tool("herder_run", { action: "status" });
+		expect(status.content[0].text).toContain("Tasks: 0/1 integrated");
+		expect(status.details).toMatchObject({ runId, total: 1, done: 0 });
+		expect(peek).toHaveBeenCalledTimes(2);
+		expect(unfinished).toHaveBeenCalledTimes(2);
+		expect(viewer.herder.session(viewer.ctx).held).toBeUndefined();
+	});
+
+	it("includes a parked run even when explicitly selected and keeps the held launch separate", async () => {
+		const { h, run, runId } = await approved();
+		const { title, integrationHead: head } = run.state();
+		run.journal.append({ t: "verify.completed", head: head!, checks: [], verdict: "met", criteria: [], verifierRan: false });
+		writeFileSync(run.paths.plan, "- [ ] T1 (AC-1) Print greeting\n");
+		const next = await h.tool("herder_run", { action: "start", goal: "second feature" });
+		writeFileSync(h.runtime().env.run.paths.goal, VALID_GOAL);
+		await h.tool("herder_run", { action: "approve_goal" });
+		await h.tool("herder_workflow", { mode: "run", script: "return 1" });
+
+		await h.command(`status ${runId}`);
+		const explicit = await h.tool("herder_run", { action: "status", runId });
+		const text = explicit.content[0].text;
+		expect(h.lastNotice()).toEqual({ text, level: "info" });
+		expect(text).toContain(`Herder run ${runId}: ${title}`);
+		expect(text).toContain("Tasks: 0/1 integrated\n  T1 pending — Print greeting\nLaunches: 0");
+		expect(text).toContain("Lock: none");
+		expect(text).toContain(`Parked runs (verified, waiting for delivery): 1\n  ${runId} ${title} — verified met at ${head!.slice(0, 12)}; deliver with /herder deliver ${runId}`);
+		expect(text).toContain(`Other unfinished runs: 1\n  ${next.details.runId} second feature — approved (locked by this session)`);
+		const parked = [{ runId, title, head }];
+		expect(explicit.details).toMatchObject({
+			runId, done: 0, total: 1, launches: [], verdict: "met", parked,
+			otherUnfinished: [{ runId: next.details.runId, title: "second feature", status: "approved" }],
+		});
+
+		await h.command("status");
+		const held = await h.tool("herder_run", { action: "status" });
+		expect(held.content[0].text).toBe(h.lastNotice()!.text);
+		expect(held.content[0].text).toContain("Launches: 1; latest 1 running");
+		expect(held.content[0].text).not.toContain("Other unfinished runs");
+		expect(held.details).toMatchObject({ runId: next.details.runId, parked, launches: [{ launch: 1, status: "unsettled" }] });
+		expect(held.details).not.toHaveProperty("otherUnfinished");
+	});
+
 	it("reports other unfinished runs and their lock holders in /herder status and herder_run status", async () => {
 		const { fixture, h: a } = setup();
 		const b = harness({ cwd: fixture.dir, sessionId: "session-b" });
@@ -1004,6 +1063,9 @@ describe("concurrent active runs across sessions", () => {
 		await a.shutdown();
 		await b.command("status");
 		const unlockedText = b.lastNotice()!.text;
+		const unlocked = await b.tool("herder_run", { action: "status" });
+		expect(unlocked.content[0].text).toBe(unlockedText);
+		expect(unlocked.details).toEqual(statusTool.details);
 		expect(unlockedText).toContain("Other unfinished runs: 1");
 		expect(unlockedText).toContain(`  ${r1} first feature — drafting (unlocked; continue with /herder resume ${r1})`);
 	});
