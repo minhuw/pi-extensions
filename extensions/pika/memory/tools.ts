@@ -195,6 +195,16 @@ export function memoryReadTool(options: { recordUse?: boolean } = {}) {
 				const repository = where(await resolveRepository(cwd));
 				const ids = params.ids?.map(noteId).filter(Boolean);
 				const rawQuery = params.query?.trim() || "";
+				const filtered = Boolean(ids?.length || rawQuery || params.category || params.scope || params.tier);
+
+				function readResult(notes: Note[], scopes: Scope[] | undefined, total: number, mode?: SearchMode): AgentToolResult<ReadDetails> {
+					const { text, shown } = formatRead(notes, { total, scopes: Array.isArray(scopes) ? scopes : [], filtered, mode });
+					if (options.recordUse !== false && (ids?.length || rawQuery)) {
+						recordUse(cwd, repository, ctx.sessionManager.getSessionId(), ids?.length ? shown : shown.slice(0, MAX_SEARCH_USED));
+					}
+					return { content: [{ type: "text", text }], details: { noteIds: notes.map((note) => note.id), total } };
+				}
+
 				if (rawQuery && !ids?.length) {
 					const searchParams = new URLSearchParams({
 						q: rawQuery,
@@ -207,12 +217,8 @@ export function memoryReadTool(options: { recordUse?: boolean } = {}) {
 					try {
 						const searchView = await request<MemorySearchView>(cwd, "GET", `memory/search?${searchParams}`, { signal });
 						const notes = Array.isArray(searchView.notes) ? searchView.notes : [];
-						const scopes = Array.isArray(searchView.scopes) ? searchView.scopes : [];
 						const total = typeof searchView.total === "number" ? searchView.total : notes.length;
-						const mode: SearchMode | undefined = searchView.mode;
-						const { text, shown } = formatRead(notes, { total, scopes, filtered: true, mode });
-						if (options.recordUse !== false) recordUse(cwd, repository, ctx.sessionManager.getSessionId(), shown.slice(0, MAX_SEARCH_USED));
-						return { content: [{ type: "text", text }], details: { noteIds: notes.map((note) => note.id), total } };
+						return readResult(notes, searchView.scopes, total, searchView.mode);
 					} catch (error) {
 						if (!(error instanceof MemoryServerError && error.status === 404)) throw error;
 						// Older server without `GET memory/search`: fall back to `GET memory` + client-side filtering.
@@ -226,12 +232,7 @@ export function memoryReadTool(options: { recordUse?: boolean } = {}) {
 					&& (!params.category || note.category === params.category)
 					&& (!params.scope || note.scope?.kind === params.scope)
 					&& (!params.tier || (note.tier ?? "pinned") === params.tier));
-				const filtered = Boolean(ids?.length || query || params.category || params.scope || params.tier);
-				const { text, shown } = formatRead(notes, { total: all.length, scopes: Array.isArray(view.scopes) ? view.scopes : [], filtered });
-				if (options.recordUse !== false && (ids?.length || query)) {
-					recordUse(cwd, repository, ctx.sessionManager.getSessionId(), ids?.length ? shown : shown.slice(0, MAX_SEARCH_USED));
-				}
-				return { content: [{ type: "text", text }], details: { noteIds: notes.map((note) => note.id), total: all.length } };
+				return readResult(notes, view.scopes, all.length);
 			} catch (error) {
 				if (error instanceof MemoryServerError && error.status === 404) return failure(noMemoryApi());
 				return failure(errorText(error));

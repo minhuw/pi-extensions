@@ -95,6 +95,9 @@ it("memory_read with query calls GET memory/search with limit=20 and filters, re
 	pika.routes.set("GET memory/search", { body: { scopes: [USER_SCOPE, PROJECT_SCOPE], notes: bigArchival, mode: "lexical", total: 6 } });
 	const bounded = await callTool(h, "memory_read", { query: "x" });
 	expect(bounded.text).toContain("6 notes matching (lexical), of 6");
+	expect(bounded.details).toEqual({ noteIds: bigArchival.map((n) => n.id), total: 6 });
+	await waitFor(() => used().length === 3, 10_000, "memory/used after truncated search");
+	expect(used()[2]!.body).toMatchObject({ ids: [bigArchival[0]!.id, bigArchival[1]!.id] });
 	expect(bounded.text).toContain(`- [${bigArchival[5]!.id}] N5 — H5 (project ${PROJECT}, archival, project, revision 1)`);
 });
 
@@ -115,7 +118,7 @@ it("memory_read falls back from 404 memory/search to GET memory + client-side fi
 	// Non-404 error on `GET memory/search` fails directly without silently falling back to `GET memory`.
 	pika.routes.set("GET memory/search", { status: 500, body: { error: "internal" } });
 	const err = await callTool(h, "memory_read", { query: "needle" });
-	expect(err.isError).toBe(true);
+	expect(err).toMatchObject({ isError: true, text: `unexpected HTTP 500 (internal) from the pika server at ${pika.url}.` });
 	expect(pika.requestsTo("memory")).toHaveLength(1);
 
 	// 404 on BOTH `GET memory/search` and `GET memory` returns `noMemoryApi()`.
@@ -179,6 +182,7 @@ it("memory_read by ids or query tells the server which notes it showed in full; 
 	await callTool(h, "memory_read", { category: "project" });
 	await callTool(h, "memory_read", { scope: "project", category: "project" });
 	await callTool(h, "memory_read", { ids: ["000000000000"] });
+	expect(used()).toEqual([]);
 	// Only the notes shown in full count, not those past the budget that are listed by title.
 	const read = await callTool(h, "memory_read", { ids: notes.map((n) => `[${n.id}]`).reverse() });
 	expect(read.text).toContain("4 more notes not shown in full");
@@ -202,11 +206,19 @@ it("memory_read names at most 50 notes as used for ids reads, and at most 3 for 
 	await waitFor(() => used().length === 1, 10_000, "memory/used for ids");
 	expect((used()[0]!.body as { ids: string[] }).ids).toEqual(notes.slice(0, 50).map((n) => n.id));
 
+	// With both filters the ID usage limit takes precedence.
+	const matches = notes.slice(0, 55);
+	const combined = await callTool(h, "memory_read", { ids: matches.map((n) => n.id), query: "SHORT" });
+	expect(combined.details).toEqual({ noteIds: matches.map((n) => n.id), total: 60 });
+	expect(pika.requestsTo("memory/search")).toEqual([]);
+	await waitFor(() => used().length === 2, 10_000, "memory/used for ids with query");
+	expect(used()[1]!.body).toMatchObject({ ids: matches.slice(0, 50).map((n) => n.id) });
+
 	// 404 fallback `query` search records at most top 3 hits.
 	const byQuery = await callTool(h, "memory_read", { query: "short" });
 	expect(byQuery.details).toEqual({ noteIds: notes.map((n) => n.id), total: 60 });
-	await waitFor(() => used().length === 2, 10_000, "memory/used for query fallback");
-	expect((used()[1]!.body as { ids: string[] }).ids).toEqual(notes.slice(0, 3).map((n) => n.id));
+	await waitFor(() => used().length === 3, 10_000, "memory/used for query fallback");
+	expect((used()[2]!.body as { ids: string[] }).ids).toEqual(notes.slice(0, 3).map((n) => n.id));
 });
 
 it("memory_read returns its notes whether memory/used is missing, fails, or hangs", async () => {
