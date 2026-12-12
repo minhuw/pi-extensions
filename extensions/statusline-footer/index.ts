@@ -310,12 +310,14 @@ function cluster(parts: Array<string | false | null | undefined>, sep: string): 
 // band to draw, so the flat skin lays the same groups on the terminal
 // background. The rows below stay unfilled either way, so the bar leads.
 
+type LivePill = { text: string; pill: true; tint?: Rgb };
+
 interface Skin {
 	/** Columns the bar spends outside its content: margins, padding, caps, and the minimum gap. */
 	chrome: number;
 	/** Resolved RGB of a truecolor band surface, if the skin draws one. */
 	surfaceRgb?: Rgb;
-	bar(left: string, right: string, width: number, center?: BarCenter): string;
+	bar(left: string, right: string, width: number, center?: LivePill): string;
 	/** A chip that opens the bar's left group, if the skin draws chips. */
 	chip?(text: string, color: Rgb): string;
 }
@@ -482,11 +484,11 @@ function powerlineSkin(surface: string, [ruleOpen, ruleClose]: [string, string],
 			return out;
 		});
 	const truecolorSurface = surface.startsWith("\x1b[48;2;");
-	const pill = (content: string, tint?: Rgb): string => {
+	const pill = ({ text, tint }: LivePill): string => {
 		const tintedRgb = tint && truecolorSurface && surfaceRgb ? pillTintSurface(surfaceRgb, tint) : undefined;
 		const pillSurface = tintedRgb ? rgbBg(tintedRgb) : surface;
 		const pillCapInk = tintedRgb ? rgbFg(tintedRgb) : capInk;
-		const fill = `${pillSurface} ${rebandBody(content, pillSurface, tintedRgb ?? surfaceRgb)}${pillSurface} ${RESET}`;
+		const fill = `${pillSurface} ${rebandBody(text, pillSurface, tintedRgb ?? surfaceRgb)}${pillSurface} ${RESET}`;
 		return nerd
 			? `${pillCapInk}${POWERLINE.roundLeft}${RESET}${fill}${pillCapInk}${POWERLINE.roundRight}${RESET}`
 			: fill;
@@ -532,36 +534,20 @@ function powerlineSkin(surface: string, [ruleOpen, ruleClose]: [string, string],
 			// A rule across the gap joins the two bands into one bar; live status floats in a rounded pill
 			// tinted lightly by phase so waiting, thinking, writing, and tool calls read at a glance.
 			const close = ruleClose || RESET;
-			const plainRule = () => (gap >= 3 ? ` ${ruleOpen}${"─".repeat(gap - 2)}${close} ` : " ".repeat(gap));
+			const rendered = center && visibleWidth(center.text) > 0 ? pill(center) : "";
+			const spare = gap - visibleWidth(rendered);
 			let fill: string;
-			if (center && typeof center !== "string" && center.pill && visibleWidth(center.text) > 0) {
-				const rendered = pill(center.text, center.tint);
-				const pw = visibleWidth(rendered);
-				if (gap >= pw + 6) {
-					const totalRule = gap - pw - 4;
-					const leftRule = Math.floor(totalRule / 2);
-					const rightRule = totalRule - leftRule;
-					fill = ` ${ruleOpen}${"─".repeat(leftRule)}${close} ${rendered} ${ruleOpen}${"─".repeat(rightRule)}${close} `;
-				} else if (gap >= pw + 2) {
-					const leftPad = Math.floor((gap - pw) / 2);
-					const rightPad = gap - pw - leftPad;
-					fill = `${" ".repeat(leftPad)}${rendered}${" ".repeat(rightPad)}`;
-				} else {
-					fill = plainRule();
-				}
+			if (!rendered || spare < 2) {
+				fill = gap >= 3 ? ` ${ruleOpen}${"─".repeat(gap - 2)}${close} ` : " ".repeat(gap);
+			} else if (spare < 6) {
+				const leftPad = Math.floor(spare / 2);
+				const rightPad = spare - leftPad;
+				fill = `${" ".repeat(leftPad)}${rendered}${" ".repeat(rightPad)}`;
 			} else {
-				const rawCenter = typeof center === "string" ? center : center?.text;
-				if (rawCenter && visibleWidth(rawCenter) > 0 && gap >= 18) {
-					const maxCenter = gap - 8;
-					const centerText = truncateToWidth(rawCenter, maxCenter, "…");
-					const centerWidth = visibleWidth(centerText);
-					const totalRule = gap - centerWidth - 4;
-					const leftRule = Math.floor(totalRule / 2);
-					const rightRule = totalRule - leftRule;
-					fill = ` ${ruleOpen}${"─".repeat(leftRule)}${close} ${centerText} ${ruleOpen}${"─".repeat(rightRule)}${close} `;
-				} else {
-					fill = plainRule();
-				}
+				const totalRule = spare - 4;
+				const leftRule = Math.floor(totalRule / 2);
+				const rightRule = totalRule - leftRule;
+				fill = ` ${ruleOpen}${"─".repeat(leftRule)}${close} ${rendered} ${ruleOpen}${"─".repeat(rightRule)}${close} `;
 			}
 			return truncateToWidth(`${leftBand}${fill}${band(right, "right")}`, width);
 		},

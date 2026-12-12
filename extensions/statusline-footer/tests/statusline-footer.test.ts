@@ -252,6 +252,26 @@ describe("statusline footer visual language", () => {
 		expect(row.trimEnd().endsWith("8.2% / 1.05M")).toBe(true);
 	});
 
+	it("centers strings and non-pill objects with the same margins and truncation threshold", () => {
+		for (const text of ["text", { text: "text" }, { text: "text", pill: false }]) {
+			expect(alignRow("L", "R", 12, text)).toBe(" L  text  R ");
+			expect(alignRow("L", "R", 11, text)).toBe(` L${" ".repeat(7)}R `);
+		}
+		const long = "abcdefghijklmnop";
+		for (const center of [long, { text: long, pill: false }]) {
+			expect(alignRow("L", "R", 21, center)).toBe(` L${" ".repeat(17)}R `);
+			const truncated = alignRow("L", "R", 22, center);
+			expect(truncated.replace(/\x1b\[[0-9;]*m/g, "")).toBe(" L    abcdefghi…    R ");
+		}
+	});
+
+	it("gives a pill one space per side and omits it whole when it cannot fit", () => {
+		const pill = { text: "text", pill: true };
+		expect(alignRow("L", "R", 10, pill)).toBe(" L text R ");
+		expect(alignRow("L", "R", 9, pill)).toBe(" L     R ");
+		expect(alignRow("L", "R", 22, { text: "abcdefghijklmnopq", pill: true })).toBe(` L${" ".repeat(18)}R `);
+	});
+
 	it("builds a fixed-width gradient bar", () => {
 		expect(visibleWidth(gradientBar(0, 18))).toBe(18);
 		expect(visibleWidth(gradientBar(50, 18))).toBe(18);
@@ -1969,6 +1989,73 @@ describe("statusline footer powerline style", () => {
 		}
 	});
 
+	it.each([
+		["flat", "0", 87],
+		["flat", "1", 87],
+		["powerline", "0", 93],
+		["powerline", "1", 98],
+	] as const)("fits the busy and queued pill on the %s bar with Nerd Fonts %s at %i columns", async (skin, nerdFonts, fit) => {
+		const theme = rgbTheme({}, skin === "flat" ? null : SURFACE);
+		const harness = createHarness(`pill-fit-${skin}-${nerdFonts}`, "tui", {
+			model: claude, theme, isIdle: false, hasPendingMessages: true, extensionStatuses: [],
+		});
+		statuslineFooter(harness.pi);
+		await harness.emit("session_start", { reason: "startup" });
+		try {
+			vi.stubEnv("STATUSLINE_NERD_FONTS", nerdFonts);
+			const row = (width: number) => {
+				const line = harness.getFooter()!.render(width)[0]!;
+				expect(visibleWidth(line), `${width}`).toBe(width);
+				expect(backgroundAt(line), `${width}`).toBeUndefined();
+				if (skin === "flat") expect(line).not.toContain("\x1b[48;");
+				else expect(line.endsWith("\x1b[0m")).toBe(true);
+				return line.replace(/\x1b\[[0-9;]*m/g, "");
+			};
+			const phase = "◌ working · queued";
+			const providerFit = fit + visibleWidth("  (anthropic)");
+			const withProvider = row(providerFit);
+			expect(withProvider).toContain("(anthropic)");
+			expect(withProvider).toContain(phase);
+			const withoutProvider = row(providerFit - 1);
+			expect(withoutProvider).not.toContain("(anthropic)");
+			expect(withoutProvider).toContain(phase);
+
+			const centered = row(fit);
+			expect(centered).toContain(phase);
+			expect(centered).not.toContain("●");
+			expect(centered.match(/queued/g)).toHaveLength(1);
+			const fallback = row(fit - 1);
+			expect(fallback).toContain("●");
+			expect(fallback).toContain("queued");
+			expect(fallback).not.toContain("working");
+			expect(fallback).toContain("42.5%");
+			if (skin === "flat") {
+				expect(centered).toContain(`HIGH ${phase} ━`);
+				expect(fallback).toContain("HIGH        ━");
+			} else {
+				const pill = nerdFonts === "1" ? `\uE0B6 ${phase} \uE0B4` : ` ${phase} `;
+				expect(row(fit + 2)).toContain(`  ${pill}   `);
+				expect(row(fit + 3)).toContain(` ─ ${pill} ─ `);
+				expect(row(fit + 4)).toContain(` ─ ${pill} ── `);
+				expect(fallback).toContain(nerdFonts === "1" ? "\uE0B0 ──────────── \uE0B2" : "HIGH  ──────────  ━");
+
+				const firstRule = nerdFonts === "1" ? 86 : 83;
+				expect(row(firstRule - 1)).toContain(nerdFonts === "1" ? "\uE0B0  \uE0B2" : "HIGH    ━");
+				expect(row(firstRule)).toContain(nerdFonts === "1" ? "\uE0B0 ─ \uE0B2" : "HIGH  ─  ━");
+			}
+
+			harness.setIsIdle(true);
+			const queuedFit = fit - visibleWidth(phase) + visibleWidth("◔ queued");
+			expect(row(queuedFit)).toContain("◔ queued");
+			const narrowQueued = row(queuedFit - 1);
+			expect(narrowQueued).toContain("queued");
+			expect(narrowQueued).not.toContain("◔");
+		} finally {
+			vi.unstubAllEnvs();
+			harness.disposeFooter();
+		}
+	});
+
 	it.each(["full", "compact"])("keeps the %s bar within width and closes its bands at every width", async (mode) => {
 		const status = "\x1b[32m↻ build\x1b[m · next\x1b[0;2m soon";
 		for (const [index, model] of [claude, longClaude, { id: "模型模型模型模型", reasoning: true }, null].entries()) {
@@ -2166,6 +2253,17 @@ describe("statusline footer powerline style", () => {
 			expect(maxCell).not.toBeNull();
 			const [r, g, b] = maxCell!.slice(1).map(Number) as [number, number, number];
 			expect(contrastRatio({ r, g, b }, { r: 228, g: 228, b: 228 })).toBeGreaterThanOrEqual(3);
+
+			// Without a chip the pill can fit with exactly one space on each side.
+			harness.setPendingMessages(true);
+			const queued = harness.getFooter()!.render(84)[0]!;
+			expect(queued.replace(/\x1b\[[0-9;]*m/g, "")).toContain("\uE0B0 \uE0B6 ◔ queued \uE0B4 \uE0B2");
+			expect(backgroundAt(queued, queued.indexOf("queued"))).toBe("48;5;254");
+			expect(backgroundAt(queued)).toBeUndefined();
+			const narrow = harness.getFooter()!.render(83)[0]!;
+			expect(narrow.replace(/\x1b\[[0-9;]*m/g, "")).toContain("\uE0B0 ─── \uE0B2");
+			expect(narrow).toContain("queued");
+			expect(backgroundAt(narrow)).toBeUndefined();
 		} finally {
 			vi.unstubAllEnvs();
 			harness.disposeFooter();
