@@ -1027,6 +1027,82 @@ describe("agent_browser and agent_desktop", () => {
 	const judgeDesktop = (input: Record<string, unknown>, cwd = repo, active = [grant]) =>
 		blockReason("agent_desktop", input, cwd, "some-session", active);
 
+	it.each(["--help", "-h", "--version", "-V"])("checks global writes up to the subcommand when %s comes first", (flag) => {
+		expect(judgeBrowser({ argv: [flag, "--profile", "src/profile", "open"] })).toBe(
+			reasons.checkout(`agent_browser ${join(repo, "src/profile")}`),
+		);
+		expect(judgeBrowser({ argv: [flag, "pdf", "src/page.pdf", "--output=src/out.pdf"] })).toBeUndefined();
+	});
+
+	it.each(["--help", "-h", "--version", "-V"])("keeps explicit writes after the subcommand despite %s", (flag) => {
+		expect(judgeBrowser({ argv: ["pdf", "src/page.pdf", flag] })).toBeUndefined();
+		expect(judgeBrowser({ argv: ["pdf", flag, "--output=src/out.pdf"] })).toBe(
+			reasons.checkout(`agent_browser ${join(repo, "src/out.pdf")}`),
+		);
+		expect(judgeDesktop({ argv: ["trace", "export", "--out=src/trace.html", flag] })).toBeUndefined();
+		expect(judgeDesktop({ argv: ["trace", "export", flag, "-o", "src/trace.html", "--trace=src/log"] })).toBe(
+			reasons.checkout(`agent_desktop ${join(repo, "src/log")}`),
+		);
+	});
+
+	it("treats every argument after -- literally, including the subcommand if still missing", () => {
+		expect(judgeBrowser({ argv: ["--", "screenshot", "--help", "--output=src/out.png"] })).toBe(
+			reasons.checkout(`agent_browser ${join(repo, "--help")}`),
+		);
+		expect(judgeBrowser({ argv: ["download", "@e1", "--", "-V"] })).toBe(reasons.checkout(`agent_browser ${join(repo, "-V")}`));
+		expect(judgeDesktop({ argv: ["trace", "export", "--", "--out=nested-wt/trace.html"], cwd: "@src" })).toBe(
+			reasons.checkout(`agent_desktop ${join(repo, "src")}`),
+		);
+	});
+
+	it("consumes flag-looking values in global, subcommand and write options", () => {
+		expect(judgeBrowser({ argv: ["--session", "--help", "pdf", "--margin", "--", "--provider", "--out=ignored", "src/page.pdf"] })).toBe(
+			reasons.checkout(`agent_browser ${join(repo, "src/page.pdf")}`),
+		);
+		expect(judgeDesktop({ argv: ["screenshot", "--app", "--trace=ignored", "-o", "--version"] })).toBe(
+			reasons.checkout(`agent_desktop ${join(repo, "--version")}`),
+		);
+		expect(judgeDesktop({ argv: ["trace", "--limit", "--help", "export", "--output", "--"] })).toBe(
+			reasons.checkout(`agent_desktop ${join(repo, "--")}`),
+		);
+	});
+
+	it("preserves browser empty arguments and consumes only the flag token for equals forms", () => {
+		expect(judgeBrowser({ argv: ["--profile", "", "--session=s", "pdf", "--margin=0", "--out=", "src/page.pdf"] })).toBe(
+			reasons.checkout(`agent_browser ${join(repo, "src/page.pdf")}`),
+		);
+		expect(judgeBrowser({ argv: ["", "screenshot", "--output=src/out.png"] })).toBeUndefined();
+		expect(judgeBrowser({ argv: ["screenshot", "", "src/shot.png"] })).toBeUndefined();
+	});
+
+	it("reports the first protected flag target ahead of positional or trace export targets", () => {
+		expect(judgeBrowser({ argv: ["--profile", "nested-wt/profile", "screenshot", "src/pos.png", "--out=src/a=b.png", "-o", "src/b.png"] })).toBe(
+			reasons.checkout(`agent_browser ${join(repo, "src/a=b.png")}`),
+		);
+		expect(judgeDesktop({ argv: ["trace", "export", "-o", "src/trace.html", "--screenshot", "src/shot.png", "--trace", "src/log"] })).toBe(
+			reasons.checkout(`agent_desktop ${join(repo, "src/shot.png")}`),
+		);
+	});
+
+	it("captures only the last nonempty desktop trace output and only for export", () => {
+		expect(judgeDesktop({ argv: ["trace", "export", "--out", "src/first.html", "-o=.pi/workspaces/side/last.html"] })).toBeUndefined();
+		expect(judgeDesktop({ argv: ["trace", "--output=src/first.html", "export", "-o", "", "  ", "src/last.html", "--out=", "-o"] })).toBe(
+			reasons.checkout(`agent_desktop ${join(repo, "src/last.html")}`),
+		);
+		expect(judgeDesktop({ argv: ["trace", "list", "--output", "src/ignored.html"] })).toBeUndefined();
+		expect(judgeDesktop({ argv: ["--out=src/global", "trace", "export", "--out=nested-wt/trace.html"] })).toBe(
+			reasons.checkout(`agent_desktop ${join(repo, "src/global")}`),
+		);
+	});
+
+	it("defaults an empty desktop trace output to the tool cwd, respecting exemptions", () => {
+		const argv = ["trace", "export", "--out="];
+		expect(judgeDesktop({ argv, cwd: "@src" })).toBe(reasons.checkout(`agent_desktop ${join(repo, "src")}`));
+		for (const cwd of ["@.pi/workspaces/side", "nested-wt", ".git/herder/worktrees/w1", "link-out"]) {
+			expect(judgeDesktop({ argv, cwd })).toBeUndefined();
+		}
+	});
+
 	it("blocks agent_browser writes into the protected checkout and .git internals", () => {
 		const cases: Array<[string, Record<string, unknown>, string, string]> = [
 			["screenshot relative path", { argv: ["screenshot", "src/shot.png"] }, repo, join(repo, "src", "shot.png")],

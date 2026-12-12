@@ -147,6 +147,29 @@ describe("selfdrive child-session guard hook", () => {
 		expect(registeredSelfdriveHooks()).toEqual([]);
 	});
 
+	it("checks automation outputs through the child hook without loading the automation extensions", async () => {
+		const parent = await startParentSession();
+		const child = await startChildSession({ cwd: worktree, linkParentId: parent.session.sessionId });
+		const call = (toolName: string, argv: string[]) => child.session.extensionRunner.emitToolCall({
+			type: "tool_call", toolCallId: "automation", toolName, input: { argv },
+		});
+		const shot = join(repo, "src", "shot.png");
+		const trace = join(repo, "src", "trace.html");
+
+		publishGrant({ ...grant, id: parent.session.sessionId });
+		expect(await call("agent_browser", ["screenshot", "--selector", "--help", shot])).toEqual({
+			block: true,
+			reason: expect.stringContaining(`agent_browser ${shot} would change your user's checkout.`),
+		});
+		expect(await call("agent_desktop", ["trace", "export", "--out=local.html", "-o", trace])).toEqual({
+			block: true,
+			reason: expect.stringContaining(`agent_desktop ${trace} would change your user's checkout.`),
+		});
+		expect(await call("agent_desktop", ["trace", "export"])).toBeUndefined();
+		withdrawGrant(parent.session.sessionId);
+		expect(await call("agent_desktop", ["trace", "export", "-o", trace])).toBeUndefined();
+	});
+
 	it("ref-counts multiple parent sessions and cleans up on the last shutdown", async () => {
 		const parentA = await startParentSession();
 		const parentB = await startParentSession();

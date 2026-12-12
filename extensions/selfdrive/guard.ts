@@ -1434,7 +1434,6 @@ const AGENT_BROWSER_GLOBAL_VALUE_FLAGS = new Set([
 	"--engine",
 	"--config",
 	"--namespace",
-	"--profile",
 	"--allowed-domains",
 	"--idle-timeout",
 	"--user-agent",
@@ -1446,10 +1445,6 @@ const AGENT_BROWSER_GLOBAL_VALUE_FLAGS = new Set([
 	"--args",
 	"--proxy-bypass",
 	"--state",
-	"--download-path",
-	"--output",
-	"-o",
-	"--out",
 ]);
 
 const AGENT_BROWSER_WRITE_VALUE_FLAGS = new Set(["--profile", "--download-path", "--output", "-o", "--out"]);
@@ -1478,15 +1473,10 @@ const AGENT_DESKTOP_GLOBAL_VALUE_FLAGS = new Set([
 	"--session",
 	"-s",
 	"--agent-id",
-	"--trace",
 	"--wait-for",
 	"-w",
 	"--wait-for-gone",
 	"--wait-timeout",
-	"--screenshot",
-	"--output",
-	"-o",
-	"--out",
 ]);
 
 const AGENT_DESKTOP_WRITE_VALUE_FLAGS = new Set(["--screenshot", "--trace", "--output", "-o", "--out"]);
@@ -1502,14 +1492,7 @@ const AGENT_DESKTOP_SCREENSHOT_VALUE_FLAGS = new Set([
 	"--region",
 ]);
 
-const AGENT_DESKTOP_TRACE_VALUE_FLAGS = new Set(["--out", "--output", "-o", "--limit"]);
-
-function extractEqualsFlagValue(token: string, flagNames: ReadonlySet<string>): string | undefined {
-	const eq = token.indexOf("=");
-	if (eq <= 0) return undefined;
-	if (!flagNames.has(token.slice(0, eq))) return undefined;
-	return token.slice(eq + 1);
-}
+const AGENT_DESKTOP_TRACE_VALUE_FLAGS = new Set(["--limit"]);
 
 function normalizeAgentDesktopCwd(rawCwd: unknown): string | undefined {
 	if (typeof rawCwd !== "string") return undefined;
@@ -1537,102 +1520,51 @@ type ScannedCliWriteArgv = {
 
 function scanCliWriteArgv(tokens: readonly string[], spec: CliWriteArgvSpec): ScannedCliWriteArgv {
 	const rawTargets: string[] = [];
+	const positionals: string[] = [];
 	let subcommand: string | undefined;
-	let subcommandIndex = -1;
-	let afterDoubleDash = false;
+	let valueFlags: ReadonlySet<string> | undefined;
+	let captureFlags: ReadonlySet<string> | undefined;
+	let captured: string | undefined;
+	let parseFlags = true;
 	let hasHelpOrVersion = false;
 
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i]!;
-		if (token === "--") {
-			afterDoubleDash = true;
-			if (i + 1 < tokens.length) {
-				subcommand = tokens[i + 1];
-				subcommandIndex = i + 1;
+		if (parseFlags && token.startsWith("-")) {
+			if (token === "--") {
+				parseFlags = false;
+				continue;
 			}
-			break;
-		}
-		if (token === "--help" || token === "-h" || token === "--version" || token === "-V") {
-			hasHelpOrVersion = true;
+			if (token === "--help" || token === "-h" || token === "--version" || token === "-V") {
+				hasHelpOrVersion = true;
+				continue;
+			}
+
+			const equals = token.indexOf("=");
+			const flag = equals === -1 ? token : token.slice(0, equals);
+			// Desktop trace output overrides the global write flag and keeps only the last nonempty value.
+			const capture = captureFlags?.has(flag);
+			if (capture || spec.writeValueFlags.has(flag)) {
+				const value = equals === -1 ? tokens[++i] : token.slice(equals + 1);
+				if (!value) continue;
+				if (capture) captured = value;
+				else rawTargets.push(value);
+			} else if (spec.globalValueFlags.has(token) || valueFlags?.has(token)) {
+				i++;
+			}
 			continue;
 		}
-		const eqVal = extractEqualsFlagValue(token, spec.writeValueFlags);
-		if (eqVal !== undefined) {
-			if (eqVal.length > 0) rawTargets.push(eqVal);
+
+		if (subcommand !== undefined) {
+			positionals.push(token);
 			continue;
 		}
-		if (spec.writeValueFlags.has(token)) {
-			const next = tokens[i + 1];
-			if (typeof next === "string" && next.length > 0) rawTargets.push(next);
-			i++;
-			continue;
-		}
-		if (spec.globalValueFlags.has(token)) {
-			i++;
-			continue;
-		}
-		if (token.startsWith("-")) continue;
 		subcommand = token;
-		subcommandIndex = i;
-		break;
-	}
-
-	const positionals: string[] = [];
-	let captured: string | undefined;
-
-	if (subcommand && !hasHelpOrVersion) {
-		const rest = tokens.slice(subcommandIndex + 1);
-		const valueFlags = Object.hasOwn(spec.subcommandValueFlags, subcommand)
-			? spec.subcommandValueFlags[subcommand]!
-			: undefined;
-		const extraFlags = spec.extraCaptureFlags && Object.hasOwn(spec.extraCaptureFlags, subcommand)
-			? spec.extraCaptureFlags[subcommand]!
-			: undefined;
-
-		if (afterDoubleDash) {
-			positionals.push(...rest);
-		} else {
-			for (let i = 0; i < rest.length; i++) {
-				const token = rest[i]!;
-				if (token === "--") {
-					positionals.push(...rest.slice(i + 1));
-					break;
-				}
-				if (token === "--help" || token === "-h" || token === "--version" || token === "-V") {
-					hasHelpOrVersion = true;
-					continue;
-				}
-				if (extraFlags) {
-					const eqExtra = extractEqualsFlagValue(token, extraFlags);
-					if (eqExtra !== undefined) {
-						if (eqExtra.length > 0) captured = eqExtra;
-						continue;
-					}
-					if (extraFlags.has(token)) {
-						const next = rest[i + 1];
-						if (typeof next === "string" && next.length > 0) captured = next;
-						i++;
-						continue;
-					}
-				}
-				const eqWrite = extractEqualsFlagValue(token, spec.writeValueFlags);
-				if (eqWrite !== undefined) {
-					if (eqWrite.length > 0) rawTargets.push(eqWrite);
-					continue;
-				}
-				if (spec.writeValueFlags.has(token)) {
-					const next = rest[i + 1];
-					if (typeof next === "string" && next.length > 0) rawTargets.push(next);
-					i++;
-					continue;
-				}
-				if (spec.globalValueFlags.has(token) || valueFlags?.has(token)) {
-					i++;
-					continue;
-				}
-				if (token.startsWith("-")) continue;
-				positionals.push(token);
-			}
+		// Help before the subcommand ends inspection here. Later help still permits explicit write flags.
+		if (!subcommand || hasHelpOrVersion) break;
+		if (Object.hasOwn(spec.subcommandValueFlags, subcommand)) valueFlags = spec.subcommandValueFlags[subcommand];
+		if (spec.extraCaptureFlags && Object.hasOwn(spec.extraCaptureFlags, subcommand)) {
+			captureFlags = spec.extraCaptureFlags[subcommand];
 		}
 	}
 
@@ -1688,8 +1620,7 @@ function extractAgentBrowserWriteTargets(argv: readonly string[], cwd: string): 
  */
 function extractAgentDesktopWriteTargets(argv: readonly string[], cwd: string): string[] {
 	const baseCwd = canonical(cwd);
-	const cleaned = argv.filter((arg): arg is string => typeof arg === "string" && arg.trim().length > 0);
-	const { subcommand, positionals, rawTargets, captured, hasHelpOrVersion } = scanCliWriteArgv(cleaned, {
+	const { subcommand, positionals, rawTargets, captured, hasHelpOrVersion } = scanCliWriteArgv(argv, {
 		globalValueFlags: AGENT_DESKTOP_GLOBAL_VALUE_FLAGS,
 		writeValueFlags: AGENT_DESKTOP_WRITE_VALUE_FLAGS,
 		subcommandValueFlags: {
