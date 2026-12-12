@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { Session } from "node:inspector/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1591,6 +1592,67 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 			{ path: path.join(base, "outer", "inner", "first"), deletes: true },
 			{ path: path.join(base, "outer", "inner", "second"), deletes: true },
 			{ path: path.join(base, "after"), deletes: false },
+		]);
+	});
+
+	it("scans each wrapper once and splits at most once per env, including in pipelines", async () => {
+		const project = resolveCanonicalPath(projectCwd);
+		const profiler = new Session();
+		profiler.connect();
+		try {
+			await profiler.post("Profiler.enable");
+			await profiler.post("Profiler.startPreciseCoverage", { callCount: true });
+			for (const [command, scans, splits, targets] of [
+				['env -C sub -S "touch a"', 1, 1, ["sub/a"]],
+				['env -C sub -S "touch a" | wc', 1, 1, ["sub/a"]],
+				['echo ok | env -C sub -S "bash"', 1, 1, []],
+				["env -S '(' -S 'touch ignored' touch out | wc", 1, 1, ["out"]],
+				[
+					'cd base; env -C left -S "rm a" >log | sudo -D right env -C inner -S "tee b"; touch end',
+					3, 2, ["base/log", "base/left/a", "base/right/inner/b", "base/end"],
+				],
+			] as const) {
+				const paths = bashWritePaths(command, projectCwd);
+				// Taking coverage resets the counters for the next inspection.
+				const { result } = await profiler.post("Profiler.takePreciseCoverage");
+				const policy = result.find((script) => script.url.endsWith("/extensions/workspace/policy.ts"));
+				const calls = (name: string) => policy?.functions.find((fn) => fn.functionName === name)?.ranges[0].count;
+				expect(paths, command).toEqual(targets.map((target) => path.join(project, target)));
+				expect(calls("consumeWrapperOptions"), command).toBe(scans);
+				expect(calls("splitEnvString"), command).toBe(splits);
+			}
+		} finally {
+			profiler.disconnect();
+		}
+	});
+
+	it("uses the first wrapped shell's directory for piped heredocs and each shell's own directory for its input", () => {
+		const base = path.join(resolveCanonicalPath(projectCwd), "base");
+		const command = [
+			`cd base; cat <<'EOF' | env -C sub -S "bash" | sudo -D other sh <<< "touch y"`,
+			"env -C nested -S 'touch x' | wc",
+			"EOF",
+			"cat <<< 'touch data' | env -S 'wc'; touch z",
+		].join("\n");
+		expect(bashWritePaths(command, projectCwd)).toEqual([
+			path.join(base, "sub", "nested", "x"),
+			path.join(base, "other", "y"),
+			path.join(base, "z"),
+		]);
+	});
+
+	it("keeps nested pipelines, substitutions and redirects in their starting directories", () => {
+		const base = path.join(resolveCanonicalPath(projectCwd), "base");
+		const command = [
+			`cd base; env -C outer -S 'echo' "$(env -C sub -S 'touch a')" >log`,
+			"(cd inner; env -C sub -S 'touch a' | wc) >out; touch end",
+		].join(" | ");
+		expect(bashWritePaths(command, projectCwd)).toEqual([
+			path.join(base, "sub", "a"),
+			path.join(base, "log"),
+			path.join(base, "inner", "sub", "a"),
+			path.join(base, "out"),
+			path.join(base, "end"),
 		]);
 	});
 

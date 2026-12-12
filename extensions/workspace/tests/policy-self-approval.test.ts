@@ -734,6 +734,7 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 			["bash", { command: "sudo -D .pi/workspaces cp /tmp/policy.json ." }, policyFile],
 			["bash", { command: "command -p mv /tmp/policy.json .pi/workspaces/policy.json" }, policyFile],
 			["bash", { command: "env -C.pi -S 'sudo -nDworkspaces truncate -s 0' policy.json" }, policyFile],
+			["bash", { command: "cat <<< 'truncate -s 0 policy.json' | env -C.pi -S 'sudo -Dworkspaces bash'" }, policyFile],
 			// A command query or a path named command keeps its own verb, even when followed by a read-only verb.
 			["bash", { command: "sudo -D.pi/workspaces command -pV cat .registry.json" }, registryFile],
 			["bash", { command: "/bin/command -p cat .pi/workspaces/policy.json" }, policyFile],
@@ -772,6 +773,7 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 			["bash", { command: "sudo -u root grep -c allowedPaths .pi/workspaces/policy.json" }],
 			["bash", { command: "env -C .pi/workspaces cat policy.json" }],
 			["bash", { command: "env -C.pi -S 'sudo -nDworkspaces command -p cat' policy.json" }],
+			["bash", { command: "cat <<< 'truncate -s 0 policy.json' | env -C.pi -S 'sudo -Dworkspaces wc'" }],
 			["bash", { command: "env --split-string='-C .pi/workspaces' timeout -sTERM 5s grep id .registry.json" }],
 			["process_start", { command: "cat .pi/workspaces/policy.json" }],
 			["agent_browser", { argv: ["state", "load", ".pi/workspaces/policy.json"] }],

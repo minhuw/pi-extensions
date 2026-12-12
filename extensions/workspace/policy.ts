@@ -650,12 +650,18 @@ function consumeWrapperOptions(
 	return { idx, effectiveCwd };
 }
 
+interface UnwrappedCommand {
+	words: string[];
+	effectiveCwd: string;
+	isLocalShell: boolean;
+}
+
 /**
  * Words of a simple command past leading `KEY=VALUE` assignments and `env`/`sudo`/`command`/`nohup`/`nice`/`timeout`
  * wrappers (with their option flags), plus the effective working directory after any `env -C`/`--chdir` or
  * `sudo -D`/`--chdir`.
  */
-function unwrapCommand(command: Command, baseCwd: string): { words: string[]; effectiveCwd: string } {
+function unwrapCommand(command: Command, baseCwd: string): UnwrappedCommand {
 	const tokens = [command.name, ...command.args]
 		.filter((arg): arg is Word => arg?.type === "Word")
 		.map((word) => bashWordValue(word));
@@ -674,13 +680,9 @@ function unwrapCommand(command: Command, baseCwd: string): { words: string[]; ef
 		idx = next.idx;
 		effectiveCwd = next.effectiveCwd;
 	}
-	return { words: tokens.slice(idx), effectiveCwd };
-}
-
-function isLocalShell(node: SyntaxNode, baseCwd: string): boolean {
-	if (node.type !== "Command") return false;
-	const verb = unwrapCommand(node, baseCwd).words[0];
-	return verb !== undefined && LOCAL_SHELLS.has(path.basename(verb));
+	const words = tokens.slice(idx);
+	const verb = words[0];
+	return { words, effectiveCwd, isLocalShell: verb !== undefined && LOCAL_SHELLS.has(path.basename(verb)) };
 }
 
 const GIT_CLONE_VALUE_FLAGS = new Set([
@@ -950,7 +952,7 @@ function walkBashCommands(command: string, canonicalCwd: string, visitor: BashWa
 	let shellReadsStdin = false;
 	let shellStdinCwd = canonicalCwd;
 
-	const visit = (node: SyntaxNode): void => {
+	const visit = (node: SyntaxNode, pipelineCommand?: UnwrappedCommand): void => {
 		switch (node.type) {
 			case "Subshell":
 			case "CommandExpansion":
@@ -965,14 +967,18 @@ function walkBashCommands(command: string, canonicalCwd: string, visitor: BashWa
 			case "Pipeline": {
 				// Every stage runs in its own subshell; a local shell in any stage reads the heredocs.
 				const saved = { cwd: effectiveCwd, shellReadsStdin, shellStdinCwd };
-				const localShellStage = node.commands.find((stage) => isLocalShell(stage, effectiveCwd));
-				if (localShellStage) {
+				const stages = node.commands.map((stage) => ({
+					stage,
+					unwrapped: stage.type === "Command" ? unwrapCommand(stage, saved.cwd) : undefined,
+				}));
+				const localShell = stages.find(({ unwrapped }) => unwrapped?.isLocalShell)?.unwrapped;
+				if (localShell) {
 					shellReadsStdin = true;
-					shellStdinCwd = unwrapCommand(localShellStage as Command, effectiveCwd).effectiveCwd;
+					shellStdinCwd = localShell.effectiveCwd;
 				}
-				for (const stage of node.commands) {
+				for (const { stage, unwrapped } of stages) {
 					effectiveCwd = saved.cwd;
-					visit(stage);
+					visit(stage, unwrapped);
 				}
 				effectiveCwd = saved.cwd;
 				shellReadsStdin = saved.shellReadsStdin;
@@ -1010,9 +1016,9 @@ function walkBashCommands(command: string, canonicalCwd: string, visitor: BashWa
 				return;
 			}
 			case "Command": {
-				const unwrapped = unwrapCommand(node, effectiveCwd);
+				const unwrapped = pipelineCommand ?? unwrapCommand(node, effectiveCwd);
 				const saved = { shellReadsStdin, shellStdinCwd };
-				if (unwrapped.words[0] !== undefined && LOCAL_SHELLS.has(path.basename(unwrapped.words[0]))) {
+				if (unwrapped.isLocalShell) {
 					shellReadsStdin = true;
 					shellStdinCwd = unwrapped.effectiveCwd;
 				}
