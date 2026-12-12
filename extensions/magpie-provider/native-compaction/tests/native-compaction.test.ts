@@ -836,6 +836,55 @@ describe("streamed remote compaction", () => {
 		}
 	});
 
+	it.each([
+		[1, 503, "abort"],
+		[2, 429, "abort"],
+		[3, 503, "service_unavailable"],
+		[1, 400, "bad_request"],
+	] as const)("on attempt %i, abort during HTTP %i prefix cleanup rejects with %s", async (attempt, status, expected) => {
+		vi.useFakeTimers();
+		const controller = new AbortController();
+		const reason = new Error("cancel during HTTP cleanup");
+		let finishCancel!: () => void;
+		const cancel = vi.fn(() => new Promise<void>((resolve) => { finishCancel = resolve; }));
+		const body = new ReadableStream<Uint8Array>({
+			start(stream) {
+				stream.enqueue(new Uint8Array(16 * 1024));
+			},
+			cancel,
+		});
+		const fetchImpl = vi.fn<typeof fetch>();
+		for (let i = 1; i < attempt; i++) {
+			fetchImpl.mockResolvedValueOnce(new Response(null, { status: 503, headers: { "retry-after": "0" } }));
+		}
+		fetchImpl.mockResolvedValueOnce(new Response(body, { status }));
+		try {
+			const result = callRemoteCompaction({ ...request, signal: controller.signal, fetchImpl });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(cancel).toHaveBeenCalledOnce();
+			expect(body.locked).toBe(true);
+			expect(vi.getTimerCount()).toBe(1);
+			controller.abort(reason);
+			finishCancel();
+			if (expected === "abort") {
+				await expect(result).rejects.toBe(reason);
+			} else {
+				await expect(result).rejects.toMatchObject({
+					name: "RemoteCompactionError",
+					code: expected,
+					status,
+					retryable: status === 503,
+					message: `Native Responses compaction failed (${status}): ${expected}`,
+				});
+			}
+			expect(fetchImpl).toHaveBeenCalledTimes(attempt);
+			expect(body.locked).toBe(false);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("propagates the caller's abort reason during an HTTP retry wait and clears the timer", async () => {
 		vi.useFakeTimers();
 		const controller = new AbortController();

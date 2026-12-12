@@ -922,8 +922,10 @@ export async function callRemoteCompaction(params: {
 				if (timer !== undefined) clearTimeout(timer);
 			}
 		} catch (error) {
-			if (params.signal?.aborted || attempt === MAX_REMOTE_RETRIES) throw error;
+			if (attempt === MAX_REMOTE_RETRIES) throw error;
 			if (error instanceof RemoteCompactionError && !error.retryable) throw error;
+			// For retryable HTTP responses, delay propagates a caller abort during reader cleanup.
+			if (!errorResponse && params.signal?.aborted) throw error;
 			const retryAfterMs = errorResponse && parseRetryDelay(errorResponse);
 			await delay(retryAfterMs ?? Math.min(1000 * 2 ** attempt, MAX_RETRY_DELAY_MS), params.signal);
 		}
