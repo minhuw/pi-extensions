@@ -456,15 +456,16 @@ function formatCouncilFailure(input: {
 
 interface ActiveCouncilRun {
 	councilId: string;
-	topic: string;
 	shortTopic: string;
-	rounds: 1 | 2;
-	members: CouncilMemberId[];
 	phase: 1 | 2;
-	completedInPhase: number;
+	phaseSettledIds: Set<string>;
 	totalInPhase: number;
 	startedAt: number;
 	cancel: (reason: string) => void;
+}
+
+function formatPhaseProgress(run: ActiveCouncilRun): string {
+	return `R${run.phase} (${run.phaseSettledIds.size}/${run.totalInPhase})`;
 }
 
 const COUNCIL_USAGE = [
@@ -506,7 +507,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 		let nextText: string | undefined;
 		if (activeRuns.size === 1) {
 			const run = activeRuns.values().next().value!;
-			nextText = `council R${run.phase} (${run.completedInPhase}/${run.totalInPhase})`;
+			nextText = `council ${formatPhaseProgress(run)}`;
 		} else if (activeRuns.size > 1) {
 			nextText = `council ×${activeRuns.size}`;
 		}
@@ -971,17 +972,13 @@ export default function councilExtension(pi: ExtensionAPI): void {
 			// Launch succeeded: detach from tool call's AbortSignal and hand off to background orchestration.
 			signal?.removeEventListener("abort", onLaunchAbort);
 
-			const phaseSettledIds = new Set<string>(
-				spawned.filter((s) => settledAgents.has(s.agentId)).map((s) => s.agentId),
-			);
 			const activeRun: ActiveCouncilRun = {
 				councilId,
-				topic,
 				shortTopic,
-				rounds,
-				members: memberIds,
 				phase: 1,
-				completedInPhase: phaseSettledIds.size,
+				phaseSettledIds: new Set(
+					spawned.filter((s) => settledAgents.has(s.agentId)).map((s) => s.agentId),
+				),
 				totalInPhase: spawned.length,
 				startedAt: Date.now(),
 				cancel,
@@ -991,8 +988,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 			refreshStatus(runStatusSetter);
 
 			const recordPhaseSettle = (agentId: string) => {
-				phaseSettledIds.add(agentId);
-				activeRun.completedInPhase = phaseSettledIds.size;
+				activeRun.phaseSettledIds.add(agentId);
 				if (!isCancelledOrDone()) refreshStatus();
 			};
 
@@ -1099,8 +1095,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 					if (rounds === 2) {
 						inRound2 = true;
 						activeRun.phase = 2;
-						phaseSettledIds.clear();
-						activeRun.completedInPhase = 0;
+						activeRun.phaseSettledIds.clear();
 						activeRun.totalInPhase = round1.length;
 						if (!isCancelledOrDone()) refreshStatus();
 
@@ -1328,7 +1323,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				const now = Date.now();
 				const activeLines = [...activeRuns.values()].map(
 					(run) =>
-						`  - ${run.councilId}: R${run.phase} (${run.completedInPhase}/${run.totalInPhase}), elapsed ${formatElapsed(now - run.startedAt)}, topic: ${run.shortTopic}`,
+						`  - ${run.councilId}: ${formatPhaseProgress(run)}, elapsed ${formatElapsed(now - run.startedAt)}, topic: ${run.shortTopic}`,
 				);
 				ctx.ui.notify(
 					[

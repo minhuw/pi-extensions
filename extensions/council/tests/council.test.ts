@@ -723,6 +723,49 @@ describe("council tool execution and RPC deliberation", () => {
 		expect(harness.setStatus).toHaveBeenLastCalledWith("council", undefined);
 	});
 
+	it("counts early and duplicate settlements once in both displays and resets progress for surviving advisors", async () => {
+		const harness = bootCouncilHarness({
+			deferSpawn: ({ type }) => type === "council-balthasar",
+			round1Handler: () => "hang",
+			round2Handler: () => "hang",
+		});
+		const topic = "Track phase progress";
+		const launch = harness.tool.execute("tc-progress", { topic }, undefined, undefined, harness.ctx);
+		await vi.waitFor(() => expect(harness.deferredSpawns).toHaveLength(1));
+		const [caspar, melchior, balthasar] = harness.spawns.map((spawn) => spawn.id);
+		const proposal = { event: "completed" as const, result: "Caspar proposal" };
+		harness.settleAgent(caspar!, proposal);
+		harness.settleAgent(caspar!, proposal);
+		harness.deferredSpawns[0]!.resolve();
+		const receipt = await launch;
+		const { councilId } = receipt.details;
+		const notify = vi.fn();
+		const cmdCtx = { ui: { notify } } as unknown as ExtensionContext;
+		const expectProgress = async (progress: string) => {
+			await vi.waitFor(() => expect(harness.setStatus).toHaveBeenLastCalledWith("council", `council ${progress}`));
+			await harness.command.handler("status", cmdCtx);
+			expect(notify).toHaveBeenLastCalledWith(expect.stringContaining(`${councilId}: ${progress},`), "info");
+		};
+
+		expect(harness.setStatus).toHaveBeenNthCalledWith(1, "council", "council R1 (1/3)");
+		await expectProgress("R1 (1/3)");
+		harness.settleAgent(melchior!, { event: "failed", error: "Unavailable" });
+		await expectProgress("R1 (2/3)");
+		harness.settleAgent(balthasar!, { event: "completed", result: "Balthasar proposal" });
+		await expectProgress("R2 (0/2)");
+		harness.settleAgent(caspar!, { event: "completed", result: "Caspar verdict" });
+		await expectProgress("R2 (1/2)");
+		harness.settleAgent(balthasar!, { event: "completed", result: "Balthasar verdict" });
+		await vi.waitFor(() => expect(harness.sentMessages).toHaveLength(1));
+		expect(harness.sentMessages[0]!.message.details).toMatchObject({
+			councilId,
+			topic,
+			rounds: 2,
+			members: ["caspar", "melchior", "balthasar"],
+			status: "completed",
+		});
+	});
+
 	it("runs a 2-round deliberation in parallel, counterbalances anonymized peers, and consumes every settle synchronously", async () => {
 		const harness = bootCouncilHarness({
 			round1Handler: ({ type }) => {
