@@ -1485,6 +1485,73 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 		]);
 	});
 
+	it("consumes separate and attached wrapper values, stopping a cluster at its first value option", () => {
+		const project = resolveCanonicalPath(projectCwd);
+		for (const [wrapper, dir] of [
+			["env - -iu X -iC one --chdir two", "one/two"],
+			["env -iuCignored -iCone --chdir=two=three", "one/two=three"],
+			["env --unset -C -P bin --argv0=name --chdir= -C ''", "."],
+			["sudo -nu root -C 3 -nD one --chdir two", "one/two"],
+			["sudo -nuDignored --close-from=3 -nDone --chdir=two", "one/two"],
+			["nice --adjustment 1 nice --adjustment=2", "."],
+			["timeout --signal TERM --kill-after=2s -- 5s", "."],
+			["timeout -k1s -s TERM 5s", "."],
+			["timeout -", "."], // A bare dash ends option scanning and counts as the duration.
+			["command --verbose -p", "."],
+		] as const) {
+			expect(bashWritePaths(`${wrapper} touch out`, projectCwd), wrapper).toEqual([path.join(project, dir, "out")]);
+		}
+	});
+
+	it("stops at non-wrappers, command queries, bare dashes outside env, and missing operands", () => {
+		for (const command of [
+			"/bin/command -p touch out",
+			"command -V touch out",
+			"command -pv touch out",
+			"env -- -C ignored touch out",
+			"env BAD-NAME=value touch out",
+			"sudo - touch out",
+			"command - touch out",
+			"nohup - touch out",
+			"nice - touch out",
+			"timeout touch out",
+			"timeout --kill-after",
+			"sudo -nD",
+			"env --split-string",
+		]) {
+			expect(bashWritePaths(command, projectCwd), command).toEqual([]);
+		}
+	});
+
+	it("inserts only the first nonempty split string per env, even if that payload yields no words", () => {
+		const project = resolveCanonicalPath(projectCwd);
+		for (const [command, targets] of [
+			[`env -iS'-C sub touch "two words"' last`, ["sub/two words", "sub/last"]],
+			["env --split-string '-C first' -S '-C ignored' touch out", ["first/out"]],
+			["env --split-string= -S '' --split-string='touch first' last", ["first", "last"]],
+			["env -S '(' --split-string='-C ignored' touch out", ["out"]],
+			["env --split-string='touch a; touch b' -S 'touch ignored' touch out", ["out"]],
+			["env -S '-C outer' env --split-string='-C inner touch first' last", ["outer/inner/first", "outer/inner/last"]],
+		] as const) {
+			expect(bashWritePaths(command, projectCwd), command).toEqual(targets.map((target) => path.join(project, target)));
+		}
+	});
+
+	it("scopes nested wrapper directories to the wrapped verb and preserves target order and deletion tags", () => {
+		const base = path.join(resolveCanonicalPath(projectCwd), "base");
+		const command = [
+			"cd base; A=1 /usr/bin/env -C outer -S 'B=2 /usr/bin/sudo -nDinner' C=3",
+			"command -p /usr/bin/nohup -- /usr/bin/nice -n3 /usr/bin/timeout -sTERM -k 1s -- 5s",
+			"/bin/rm first second > log; touch after",
+		].join(" ");
+		expect(inspectBashCommand(command, projectCwd).writeTargets).toEqual([
+			{ path: path.join(base, "log"), deletes: false },
+			{ path: path.join(base, "outer", "inner", "first"), deletes: true },
+			{ path: path.join(base, "outer", "inner", "second"), deletes: true },
+			{ path: path.join(base, "after"), deletes: false },
+		]);
+	});
+
 	it("guards bash wrapper commands with option flags in tool_call", async () => {
 		const toolCall = loadToolCallHandler();
 		const canonicalOutside = resolveCanonicalPath(outsideDir);
@@ -1494,6 +1561,7 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 			[`command -p mv a ${outsideDir}/b`, path.join(canonicalOutside, "b")],
 			[`env -C ${outsideDir} touch created.txt`, path.join(canonicalOutside, "created.txt")],
 			[`sudo -D ${outsideDir} touch created2.txt`, path.join(canonicalOutside, "created2.txt")],
+			["env --split-string='-C ../outside sudo -nDsub' timeout 5s touch out", path.join(canonicalOutside, "sub", "out")],
 		];
 
 		for (const [command, expectedPath] of cases) {

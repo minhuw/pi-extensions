@@ -520,11 +520,10 @@ const NICE_VALUE_SHORT = new Set(["n"]);
 const NICE_VALUE_LONG = new Set(["--adjustment"]);
 const TIMEOUT_VALUE_SHORT = new Set(["k", "s"]);
 const TIMEOUT_VALUE_LONG = new Set(["--kill-after", "--signal"]);
-const COMMAND_QUERY_SHORT = new Set(["v", "V"]);
 
 interface WrapperOptionConfig {
-	valueShort: ReadonlySet<string>;
-	valueLong: ReadonlySet<string>;
+	valueShort?: ReadonlySet<string>;
+	valueLong?: ReadonlySet<string>;
 	chdirShort?: string;
 	chdirLong?: string;
 	allowBareDash?: boolean;
@@ -533,6 +532,42 @@ interface WrapperOptionConfig {
 	stopOnShort?: ReadonlySet<string>;
 	skipLeadingPositional?: boolean;
 }
+
+// Only the literal shell builtin `command` is a wrapper. The other wrappers also match executable paths.
+const COMMAND_OPTIONS: WrapperOptionConfig = { stopOnShort: new Set(["v", "V"]) };
+const WRAPPERS_BY_BASENAME = new Map<string, WrapperOptionConfig>([
+	[
+		"env",
+		{
+			valueShort: ENV_VALUE_SHORT,
+			valueLong: ENV_VALUE_LONG,
+			chdirShort: "C",
+			chdirLong: "--chdir",
+			allowBareDash: true,
+			splitStringShort: "S",
+			splitStringLong: "--split-string",
+		},
+	],
+	[
+		"sudo",
+		{
+			valueShort: SUDO_VALUE_SHORT,
+			valueLong: SUDO_VALUE_LONG,
+			chdirShort: "D",
+			chdirLong: "--chdir",
+		},
+	],
+	["nohup", {}],
+	["nice", { valueShort: NICE_VALUE_SHORT, valueLong: NICE_VALUE_LONG }],
+	[
+		"timeout",
+		{
+			valueShort: TIMEOUT_VALUE_SHORT,
+			valueLong: TIMEOUT_VALUE_LONG,
+			skipLeadingPositional: true,
+		},
+	],
+]);
 
 function splitEnvString(value: string): string[] {
 	try {
@@ -549,14 +584,13 @@ function splitEnvString(value: string): string[] {
 	return [];
 }
 
+/** Returns undefined for a `command -v` / `-V` query so the caller keeps `command` as the verb. */
 function consumeWrapperOptions(
 	tokens: string[],
-	startIdx: number,
+	idx: number,
 	config: WrapperOptionConfig,
-	baseCwd: string,
-): { idx: number; effectiveCwd: string; aborted?: boolean } {
-	let idx = startIdx;
-	let effectiveCwd = baseCwd;
+	effectiveCwd: string,
+): { idx: number; effectiveCwd: string } | undefined {
 	let usedSplitString = false;
 
 	while (idx < tokens.length) {
@@ -566,83 +600,46 @@ function consumeWrapperOptions(
 			break;
 		}
 		if (token === "-") {
-			if (config.allowBareDash) {
-				idx++;
-				continue;
-			}
-			break;
-		}
-		if (!token.startsWith("-")) {
-			break;
-		}
-		if (token.startsWith("--")) {
-			const eq = token.indexOf("=");
-			if (eq >= 0) {
-				const name = token.slice(0, eq);
-				const value = token.slice(eq + 1);
-				if (config.chdirLong && name === config.chdirLong && value) {
-					effectiveCwd = resolveBashWord(value, effectiveCwd);
-				}
-				idx++;
-				if (config.splitStringLong && name === config.splitStringLong && value && !usedSplitString) {
-					usedSplitString = true;
-					const extra = splitEnvString(value);
-					if (extra.length > 0) tokens.splice(idx, 0, ...extra);
-				}
-				continue;
-			}
-			if (config.valueLong.has(token)) {
-				const value = tokens[idx + 1];
-				idx += value !== undefined ? 2 : 1;
-				if (config.chdirLong && token === config.chdirLong && value) {
-					effectiveCwd = resolveBashWord(value, effectiveCwd);
-				}
-				if (config.splitStringLong && token === config.splitStringLong && value && !usedSplitString) {
-					usedSplitString = true;
-					const extra = splitEnvString(value);
-					if (extra.length > 0) tokens.splice(idx, 0, ...extra);
-				}
-				continue;
-			}
+			if (!config.allowBareDash) break;
 			idx++;
 			continue;
 		}
+		if (!token.startsWith("-")) break;
+		idx++;
 
-		// Short option cluster (`-i`, `-u FOO`, `-iu FOO`, `-C/outside`).
-		if (config.stopOnShort) {
+		let name: string | undefined;
+		let value: string | undefined;
+		if (token.startsWith("--")) {
+			const eq = token.indexOf("=");
+			name = eq < 0 ? token : token.slice(0, eq);
+			if (!config.valueLong?.has(name)) continue;
+			if (eq >= 0) value = token.slice(eq + 1);
+		} else {
+			// The first option taking a value owns the rest of the cluster (`-iu FOO`, `-iC/outside`).
 			for (let j = 1; j < token.length; j++) {
-				if (config.stopOnShort.has(token[j]!)) {
-					return { idx: startIdx - 1, effectiveCwd: baseCwd, aborted: true };
-				}
-			}
-		}
-		let consumedValue = false;
-		for (let j = 1; j < token.length; j++) {
-			const ch = token[j]!;
-			if (config.valueShort.has(ch)) {
-				const attached = token.slice(j + 1);
-				let value: string | undefined;
-				if (attached.length > 0) {
-					value = attached;
-					idx++;
-				} else {
-					value = tokens[idx + 1];
-					idx += value !== undefined ? 2 : 1;
-				}
-				if (config.chdirShort && ch === config.chdirShort && value) {
-					effectiveCwd = resolveBashWord(value, effectiveCwd);
-				}
-				if (config.splitStringShort && ch === config.splitStringShort && value && !usedSplitString) {
-					usedSplitString = true;
-					const extra = splitEnvString(value);
-					if (extra.length > 0) tokens.splice(idx, 0, ...extra);
-				}
-				consumedValue = true;
+				const ch = token[j]!;
+				if (config.stopOnShort?.has(ch)) return undefined;
+				if (!config.valueShort?.has(ch)) continue;
+				name = ch;
+				if (j + 1 < token.length) value = token.slice(j + 1);
 				break;
 			}
+			if (name === undefined) continue;
 		}
-		if (!consumedValue) {
+
+		// An explicit empty value (`--chdir=`) still leaves the next word untouched.
+		if (value === undefined && idx < tokens.length) {
+			value = tokens[idx];
 			idx++;
+		}
+		if (!value) continue;
+
+		if (name === config.chdirShort || name === config.chdirLong) {
+			effectiveCwd = resolveBashWord(value, effectiveCwd);
+		} else if (!usedSplitString && (name === config.splitStringShort || name === config.splitStringLong)) {
+			usedSplitString = true;
+			const extra = splitEnvString(value);
+			if (extra.length > 0) tokens.splice(idx, 0, ...extra);
 		}
 	}
 
@@ -670,92 +667,12 @@ function unwrapCommand(command: Command, baseCwd: string): { words: string[]; ef
 			idx++;
 			continue;
 		}
-		const base = path.basename(word);
-		if (base === "env") {
-			const next = consumeWrapperOptions(
-				tokens,
-				idx + 1,
-				{
-					valueShort: ENV_VALUE_SHORT,
-					valueLong: ENV_VALUE_LONG,
-					chdirShort: "C",
-					chdirLong: "--chdir",
-					allowBareDash: true,
-					splitStringShort: "S",
-					splitStringLong: "--split-string",
-				},
-				effectiveCwd,
-			);
-			idx = next.idx;
-			effectiveCwd = next.effectiveCwd;
-			continue;
-		}
-		if (base === "sudo") {
-			const next = consumeWrapperOptions(
-				tokens,
-				idx + 1,
-				{
-					valueShort: SUDO_VALUE_SHORT,
-					valueLong: SUDO_VALUE_LONG,
-					chdirShort: "D",
-					chdirLong: "--chdir",
-				},
-				effectiveCwd,
-			);
-			idx = next.idx;
-			effectiveCwd = next.effectiveCwd;
-			continue;
-		}
-		if (word === "command") {
-			const next = consumeWrapperOptions(
-				tokens,
-				idx + 1,
-				{
-					valueShort: new Set(),
-					valueLong: new Set(),
-					stopOnShort: COMMAND_QUERY_SHORT,
-				},
-				effectiveCwd,
-			);
-			if (next.aborted) break;
-			idx = next.idx;
-			continue;
-		}
-		if (base === "nohup") {
-			const next = consumeWrapperOptions(
-				tokens,
-				idx + 1,
-				{ valueShort: new Set(), valueLong: new Set() },
-				effectiveCwd,
-			);
-			idx = next.idx;
-			continue;
-		}
-		if (base === "nice") {
-			const next = consumeWrapperOptions(
-				tokens,
-				idx + 1,
-				{ valueShort: NICE_VALUE_SHORT, valueLong: NICE_VALUE_LONG },
-				effectiveCwd,
-			);
-			idx = next.idx;
-			continue;
-		}
-		if (base === "timeout") {
-			const next = consumeWrapperOptions(
-				tokens,
-				idx + 1,
-				{
-					valueShort: TIMEOUT_VALUE_SHORT,
-					valueLong: TIMEOUT_VALUE_LONG,
-					skipLeadingPositional: true,
-				},
-				effectiveCwd,
-			);
-			idx = next.idx;
-			continue;
-		}
-		break;
+		const config = word === "command" ? COMMAND_OPTIONS : WRAPPERS_BY_BASENAME.get(path.basename(word));
+		if (!config) break;
+		const next = consumeWrapperOptions(tokens, idx + 1, config, effectiveCwd);
+		if (!next) break;
+		idx = next.idx;
+		effectiveCwd = next.effectiveCwd;
 	}
 	return { words: tokens.slice(idx), effectiveCwd };
 }
