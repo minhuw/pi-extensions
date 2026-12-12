@@ -1595,14 +1595,14 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 		]);
 	});
 
-	it("scans each wrapper once and splits at most once per env, including in pipelines", async () => {
+	it("scans each wrapper once and splits at most once per env in pipelines and local shell input", async () => {
 		const project = resolveCanonicalPath(projectCwd);
 		const profiler = new Session();
 		profiler.connect();
 		try {
 			await profiler.post("Profiler.enable");
 			await profiler.post("Profiler.startPreciseCoverage", { callCount: true });
-			for (const [command, scans, splits, targets] of [
+			for (const [command, scans, splits, targets, visits] of [
 				['env -C sub -S "touch a"', 1, 1, ["sub/a"]],
 				['env -C sub -S "touch a" | wc', 1, 1, ["sub/a"]],
 				['echo ok | env -C sub -S "bash"', 1, 1, []],
@@ -1610,6 +1610,18 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 				[
 					'cd base; env -C left -S "rm a" >log | sudo -D right env -C inner -S "tee b"; touch end',
 					3, 2, ["base/log", "base/left/a", "base/right/inner/b", "base/end"],
+				],
+				// Both shells inspect touch, in addition to the visits to echo and bash.
+				[`bash <<< "echo $(env -C sub -S 'touch a')"`, 1, 1, ["sub/a"], 4],
+				["bash <<EOF\necho $(env -C sub -S 'touch a')\nEOF", 1, 1, ["sub/a"], 4],
+				[
+					`env -C other bash <<< "echo $(env -C sub -S 'touch a' >log)"`,
+					3, 2, ["log", "sub/a", "other/log", "other/sub/a"],
+				],
+				["bash <<EOF\ncd other; echo $(env -C sub -S 'touch a')\nEOF", 2, 2, ["sub/a", "other/sub/a"]],
+				[
+					`bash <<EOF\necho $(env -C sub -S 'bash' <<< "echo $(env -C left -S 'touch a') >log")\nEOF`,
+					3, 3, ["left/a", "sub/left/a", "sub/log"],
 				],
 			] as const) {
 				const paths = bashWritePaths(command, projectCwd);
@@ -1620,10 +1632,25 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 				expect(paths, command).toEqual(targets.map((target) => path.join(project, target)));
 				expect(calls("consumeWrapperOptions"), command).toBe(scans);
 				expect(calls("splitEnvString"), command).toBe(splits);
+				if (visits !== undefined) expect(calls("extractCommandTargets"), command).toBe(visits);
 			}
 		} finally {
 			profiler.disconnect();
 		}
+	});
+
+	it("keeps literal word boundaries, redirects and expansion order when a shell reads its input", () => {
+		const project = resolveCanonicalPath(projectCwd);
+		const command = [
+			"bash <<EOF",
+			"touch before",
+			"echo $(env -C sub -S 'touch' 'a b' >first | wc)",
+			"env -C sub -S 'touch' a b >second",
+			"EOF",
+		].join("\n");
+		expect(bashWritePaths(command, projectCwd)).toEqual(
+			["first", "sub/a b", "before", "second", "sub/a", "sub/b"].map((target) => path.join(project, target)),
+		);
 	});
 
 	it("uses the first wrapped shell's directory for piped heredocs and each shell's own directory for its input", () => {

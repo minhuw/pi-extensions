@@ -661,10 +661,7 @@ interface UnwrappedCommand {
  * wrappers (with their option flags), plus the effective working directory after any `env -C`/`--chdir` or
  * `sudo -D`/`--chdir`.
  */
-function unwrapCommand(command: Command, baseCwd: string): UnwrappedCommand {
-	const tokens = [command.name, ...command.args]
-		.filter((arg): arg is Word => arg?.type === "Word")
-		.map((word) => bashWordValue(word));
+function unwrapCommand(tokens: string[], baseCwd: string): UnwrappedCommand {
 	let idx = 0;
 	let effectiveCwd = baseCwd;
 	while (idx < tokens.length) {
@@ -951,6 +948,22 @@ function walkBashCommands(command: string, canonicalCwd: string, visitor: BashWa
 	let effectiveCwd = canonicalCwd;
 	let shellReadsStdin = false;
 	let shellStdinCwd = canonicalCwd;
+	let stdinCommands: Map<string, UnwrappedCommand> | undefined;
+
+	const readCommand = (node: Command, cwd: string): UnwrappedCommand => {
+		const tokens = [node.name, ...node.args]
+			.filter((arg): arg is Word => arg?.type === "Word")
+			.map((word) => bashWordValue(word));
+		if (!stdinCommands) return unwrapCommand(tokens, cwd);
+
+		// Reparsing shell input creates new nodes. Preserve word boundaries before `env -S` inserts tokens.
+		const key = JSON.stringify([cwd, tokens]);
+		const cached = stdinCommands.get(key);
+		if (cached) return cached;
+		const unwrapped = unwrapCommand(tokens, cwd);
+		stdinCommands.set(key, unwrapped);
+		return unwrapped;
+	};
 
 	const visit = (node: SyntaxNode, pipelineCommand?: UnwrappedCommand): void => {
 		switch (node.type) {
@@ -969,7 +982,7 @@ function walkBashCommands(command: string, canonicalCwd: string, visitor: BashWa
 				const saved = { cwd: effectiveCwd, shellReadsStdin, shellStdinCwd };
 				const stages = node.commands.map((stage) => ({
 					stage,
-					unwrapped: stage.type === "Command" ? unwrapCommand(stage, saved.cwd) : undefined,
+					unwrapped: stage.type === "Command" ? readCommand(stage, saved.cwd) : undefined,
 				}));
 				const localShell = stages.find(({ unwrapped }) => unwrapped?.isLocalShell)?.unwrapped;
 				if (localShell) {
@@ -1004,7 +1017,9 @@ function walkBashCommands(command: string, canonicalCwd: string, visitor: BashWa
 			}
 			case "HereDoc":
 			case "HereString": {
-				// Expansions in an unquoted body run in this shell; the body itself is a script only for a local shell.
+				// Expansions run here and may reappear in the local shell's script, including in nested redirects.
+				const parentCommands = stdinCommands;
+				if (shellReadsStdin) stdinCommands ??= new Map();
 				forEachChild(node, visit);
 				const script = node.type === "HereDoc" ? hereDocText(node) : node.target && bashWordValue(node.target);
 				if (shellReadsStdin && script) {
@@ -1013,10 +1028,11 @@ function walkBashCommands(command: string, canonicalCwd: string, visitor: BashWa
 					visit(parse(script));
 					effectiveCwd = saved;
 				}
+				stdinCommands = parentCommands;
 				return;
 			}
 			case "Command": {
-				const unwrapped = pipelineCommand ?? unwrapCommand(node, effectiveCwd);
+				const unwrapped = pipelineCommand ?? readCommand(node, effectiveCwd);
 				const saved = { shellReadsStdin, shellStdinCwd };
 				if (unwrapped.isLocalShell) {
 					shellReadsStdin = true;
