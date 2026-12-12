@@ -10,7 +10,7 @@ import { baseRef, integrationRef } from "../run/paths.ts";
 import type { RunStore } from "../run/store.ts";
 import { createStepExecutor, type StepActivity, type StepDeps } from "../steps/executor.ts";
 import { launchScript, type LaunchHandle, type LaunchOutcome, type LaunchRequest } from "../steps/launch.ts";
-import type { AgentOptions, AgentRunner, CheckResult, Faults, IntegrateOptions, IntegrateResult, Limits, RoleDefinition, StepResult, Vcs } from "../types.ts";
+import type { AgentOptions, AgentRunner, CheckResult, IntegrateOptions, IntegrateResult, RoleDefinition, StepResult, Vcs } from "../types.ts";
 import { verifyRun, type VerifyOutcome } from "../verify/verify.ts";
 import { planTasks } from "./status.ts";
 
@@ -59,11 +59,9 @@ export interface HerderRuntime {
 
 export type RuntimeFactory = (env: RuntimeEnv) => HerderRuntime;
 
-/** Test seams; production uses the defaults. */
+/** Tests can inject roles; production loads them from disk. */
 export interface RuntimeOptions {
 	roles?: () => ReadonlyMap<string, RoleDefinition>;
-	limits?: Limits; faults?: Faults;
-	sleep?: StepDeps["sleep"];
 }
 
 export const CHECK_SLOT = "check";
@@ -92,10 +90,10 @@ export function createRuntimeFactory(options: RuntimeOptions = {}): RuntimeFacto
 			const { checks, maxAgents } = goal();
 			return {
 				runId, store: run, vcs, runner: env.runner(), roles: roles(), checks, maxAgents, signal,
-				limits: options.limits, faults: options.faults, sleep: options.sleep, onProgress: progress, onActivity: env.onActivity,
+				onProgress: progress, onActivity: env.onActivity,
 			};
 		};
-		const integrator = (signal: AbortSignal) => createIntegrator({ runId, store: run, vcs, checks: goal().checks, faults: options.faults, signal, onProgress: progress });
+		const integrator = (signal: AbortSignal) => createIntegrator({ runId, store: run, vcs, checks: goal().checks, signal, onProgress: progress });
 		const integrationHead = () => {
 			const head = vcs.readRef(integrationRef(runId));
 			if (!head) throw new Error(`Herder run ${runId} has no integration ref.`);
@@ -129,7 +127,7 @@ export function createRuntimeFactory(options: RuntimeOptions = {}): RuntimeFacto
 			},
 			verify(signal, report) {
 				const { checks } = goal();
-				return verifyRun({ runId, store: run, vcs, runner: env.runner(), roles: roles(), checks, limits: options.limits, signal: combine(signal), onProgress: progress, onStage: (stage) => report?.(`verifying · ${stage}`) });
+				return verifyRun({ runId, store: run, vcs, runner: env.runner(), roles: roles(), checks, signal: combine(signal), onProgress: progress, onStage: (stage) => report?.(`verifying · ${stage}`) });
 			},
 			deliver(request, confirm, signal, report) {
 				const { checks, title } = goal();
