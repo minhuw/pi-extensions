@@ -731,94 +731,87 @@ export function usageFromResponse(model: Model<any>, value: unknown): Usage | un
 	return pricing === "estimate" || pricing === "unavailable" ? markMagpieUsage(usage, pricing) : usage;
 }
 
-async function readBoundedErrorPrefix(
-	response: Response,
-	maxBytes: number,
-	signal?: AbortSignal,
-): Promise<string> {
-	if (signal?.aborted) {
+async function* readBoundedTextChunks(response: Response, signal: AbortSignal) {
+	if (signal.aborted) {
 		await response.body?.cancel(signal.reason).catch(() => {});
 		throw abortError(signal);
 	}
-	if (!response.body) return "";
-	const reader = response.body.getReader();
-	const chunks: Uint8Array[] = [];
-	let totalBytes = 0;
-	const onAbort = () => {
-		void reader.cancel(signal?.reason).catch(() => {});
-	};
-	signal?.addEventListener("abort", onAbort, { once: true });
-	try {
-		while (totalBytes < maxBytes) {
-			if (signal?.aborted) throw abortError(signal);
-			const { value, done } = await waitForAbort(reader.read(), signal);
-			if (signal?.aborted) throw abortError(signal);
-			if (done) break;
-			if (!value || value.byteLength === 0) continue;
-			const remaining = maxBytes - totalBytes;
-			if (value.byteLength >= remaining) {
-				chunks.push(value.byteLength === remaining ? value : value.subarray(0, remaining));
-				totalBytes = maxBytes;
-				break;
-			}
-			chunks.push(value);
-			totalBytes += value.byteLength;
-		}
-		if (signal?.aborted) throw abortError(signal);
-		return new TextDecoder().decode(Buffer.concat(chunks, totalBytes));
-	} finally {
-		signal?.removeEventListener("abort", onAbort);
-		await reader.cancel().catch(() => {});
-		reader.releaseLock();
-	}
-}
-
-async function readBoundedText(
-	response: Response,
-	maxBytes: number,
-	signal?: AbortSignal,
-): Promise<string> {
-	if (signal?.aborted) {
-		await response.body?.cancel(signal.reason).catch(() => {});
-		throw abortError(signal);
-	}
-	if (exceedsContentLength(response, maxBytes)) {
+	const prefixOnly = !response.ok;
+	if (!prefixOnly && exceedsContentLength(response, MAX_COMPACT_RESPONSE_BYTES)) {
 		await response.body?.cancel().catch(() => {});
 		throw responseTooLargeError();
 	}
-	if (!response.body) return "";
-	const reader = response.body.getReader();
-	const chunks: Uint8Array[] = [];
+	if (!response.body) return;
+
+	const decoder = new TextDecoder();
 	let totalBytes = 0;
-	const onAbort = () => {
-		void reader.cancel(signal?.reason).catch(() => {});
-	};
-	signal?.addEventListener("abort", onAbort, { once: true });
+	const reader = response.body.getReader();
+	const cancel = () => reader.cancel(signal.reason).catch(() => {});
+	signal.addEventListener("abort", cancel, { once: true });
 	try {
 		while (true) {
-			if (signal?.aborted) throw abortError(signal);
+			if (signal.aborted) throw abortError(signal);
 			const { value, done } = await waitForAbort(reader.read(), signal);
-			if (signal?.aborted) throw abortError(signal);
-			if (done) break;
-			if (!value || value.byteLength === 0) continue;
-			totalBytes += value.byteLength;
-			if (totalBytes > maxBytes) {
+			if (signal.aborted) throw abortError(signal);
+			if (done) {
+				yield { text: decoder.decode(), done: true };
+				return;
+			}
+			if (!value?.byteLength) continue;
+			if (prefixOnly) {
+				const remaining = MAX_ERROR_PREFIX_BYTES - totalBytes;
+				if (value.byteLength >= remaining) {
+					yield { text: decoder.decode(value.subarray(0, remaining)), done: true };
+					return;
+				}
+			} else if (totalBytes + value.byteLength > MAX_COMPACT_RESPONSE_BYTES) {
 				throw responseTooLargeError();
 			}
-			chunks.push(value);
+			totalBytes += value.byteLength;
+			yield { text: decoder.decode(value, { stream: true }), done: false };
 		}
-		if (signal?.aborted) throw abortError(signal);
-		return new TextDecoder().decode(Buffer.concat(chunks, totalBytes));
 	} finally {
-		signal?.removeEventListener("abort", onAbort);
-		await reader.cancel().catch(() => {});
+		signal.removeEventListener("abort", cancel);
+		if (!signal.aborted) await cancel();
 		reader.releaseLock();
 	}
 }
 
-async function readCompactResponse(response: Response, signal?: AbortSignal): Promise<CompactResponse> {
+async function readBoundedText(response: Response, signal: AbortSignal): Promise<string> {
+	let text = "";
+	for await (const chunk of readBoundedTextChunks(response, signal)) text += chunk.text;
+	return text;
+}
+
+function parseCompactStreamEvent(eventName: string, payload: string): CompactResponse | undefined {
+	if (!payload) return;
+	if (payload === "[DONE]") throw new Error("Native Responses stream ended without response.completed.");
+	let message: unknown;
+	try {
+		message = JSON.parse(payload);
+	} catch {
+		throw new Error("Native Responses returned an invalid JSON stream event.");
+	}
+	if (!isJsonObject(message)) throw new Error("Native Responses returned a non-object stream event.");
+	if (eventName && message.type !== undefined && eventName !== message.type) {
+		throw new Error("Native Responses returned conflicting stream event types.");
+	}
+	const type = message.type ?? eventName;
+	if (type === "error" || type === "response.failed" || type === "response.incomplete" || type === "response.error") {
+		const authUnavailable = isAuthUnavailableStreamEvent(message);
+		const code: RemoteCompactionErrorCode = authUnavailable ? "auth_unavailable" : "upstream_stream_error";
+		throw new RemoteCompactionError({
+			code,
+			retryable: !authUnavailable,
+			message: `Native Responses compaction stream failed (${type}): ${code}`,
+		});
+	}
+	if (type === "response.completed") return parseCompactResponse(message.response);
+}
+
+async function readCompactResponse(response: Response, signal: AbortSignal): Promise<CompactResponse> {
 	if (response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "text/event-stream") {
-		const text = await readBoundedText(response, MAX_COMPACT_RESPONSE_BYTES, signal);
+		const text = await readBoundedText(response, signal);
 		let value: unknown;
 		try {
 			value = JSON.parse(text);
@@ -827,84 +820,34 @@ async function readCompactResponse(response: Response, signal?: AbortSignal): Pr
 		}
 		return parseCompactResponse(value);
 	}
-	if (signal?.aborted) {
-		await response.body?.cancel(signal.reason).catch(() => {});
-		throw abortError(signal);
-	}
-	if (exceedsContentLength(response, MAX_COMPACT_RESPONSE_BYTES)) {
-		await response.body?.cancel().catch(() => {});
-		throw responseTooLargeError();
-	}
-	if (!response.body) throw new Error("Native Responses returned an empty event stream.");
-	const reader = response.body.getReader();
-	const decoder = new TextDecoder();
-	let totalBytes = 0;
+
 	let buffer = "";
 	let event = "";
 	let data: string[] = [];
-	const onAbort = () => { void reader.cancel(signal?.reason).catch(() => {}); };
-	signal?.addEventListener("abort", onAbort, { once: true });
-	try {
-		while (true) {
-			if (signal?.aborted) throw abortError(signal);
-			const { value, done } = await waitForAbort(reader.read(), signal);
-			if (signal?.aborted) throw abortError(signal);
-			if (value && value.byteLength > 0) {
-				totalBytes += value.byteLength;
-				if (totalBytes > MAX_COMPACT_RESPONSE_BYTES) {
-					throw responseTooLargeError();
-				}
+	for await (const { text, done } of readBoundedTextChunks(response, signal)) {
+		buffer += text;
+		let newline: number;
+		while ((newline = buffer.search(/[\r\n]/)) !== -1) {
+			// A CR at a chunk boundary may be the first half of CRLF.
+			if (!done && buffer[newline] === "\r" && newline === buffer.length - 1) break;
+			const line = buffer.slice(0, newline);
+			buffer = buffer.slice(newline + (buffer.slice(newline, newline + 2) === "\r\n" ? 2 : 1));
+			if (line === "") {
+				const completed = parseCompactStreamEvent(event, data.join("\n"));
+				if (completed) return completed;
+				event = "";
+				data = [];
+				continue;
 			}
-			buffer += decoder.decode(value, { stream: !done });
-			let newline: number;
-			while ((newline = buffer.search(/[\r\n]/)) !== -1) {
-				// A CR at a chunk boundary may be the first half of CRLF.
-				if (!done && buffer[newline] === "\r" && newline === buffer.length - 1) break;
-				const line = buffer.slice(0, newline);
-				buffer = buffer.slice(newline + (buffer.slice(newline, newline + 2) === "\r\n" ? 2 : 1));
-				if (line === "") {
-					const eventName = event;
-					const payload = data.join("\n");
-					event = "";
-					data = [];
-					if (!payload) continue;
-					if (payload === "[DONE]") throw new Error("Native Responses stream ended without response.completed.");
-					let message: unknown;
-					try {
-						message = JSON.parse(payload);
-					} catch {
-						throw new Error("Native Responses returned an invalid JSON stream event.");
-					}
-					if (!isJsonObject(message)) throw new Error("Native Responses returned a non-object stream event.");
-					if (eventName && message.type !== undefined && eventName !== message.type) {
-						throw new Error("Native Responses returned conflicting stream event types.");
-					}
-					const type = message.type ?? eventName;
-					if (type === "error" || type === "response.failed" || type === "response.incomplete" || type === "response.error") {
-						const authUnavailable = isAuthUnavailableStreamEvent(message);
-						const code: RemoteCompactionErrorCode = authUnavailable ? "auth_unavailable" : "upstream_stream_error";
-						throw new RemoteCompactionError({
-							code,
-							retryable: !authUnavailable,
-							message: `Native Responses compaction stream failed (${type}): ${code}`,
-						});
-					}
-					if (type === "response.completed") return parseCompactResponse(message.response);
-					continue;
-				}
-				const colon = line.indexOf(":");
-				const field = colon === -1 ? line : line.slice(0, colon);
-				const content = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
-				if (field === "data") data.push(content);
-				else if (field === "event") event = content;
-			}
-			if (done) throw new Error("Native Responses stream ended without response.completed.");
+			const colon = line.indexOf(":");
+			const field = colon === -1 ? line : line.slice(0, colon);
+			const content = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
+			if (field === "data") data.push(content);
+			else if (field === "event") event = content;
 		}
-	} finally {
-		signal?.removeEventListener("abort", onAbort);
-		await reader.cancel().catch(() => {});
-		reader.releaseLock();
 	}
+	if (!response.body) throw new Error("Native Responses returned an empty event stream.");
+	throw new Error("Native Responses stream ended without response.completed.");
 }
 
 export async function callRemoteCompaction(params: {
@@ -948,11 +891,7 @@ export async function callRemoteCompaction(params: {
 					},
 				);
 				if (!response.ok) {
-					const errorPrefix = await readBoundedErrorPrefix(
-						response,
-						MAX_ERROR_PREFIX_BYTES,
-						attemptSignal,
-					).catch((error) => {
+					const errorPrefix = await readBoundedText(response, attemptSignal).catch((error) => {
 						if (attemptSignal.aborted) throw error;
 						return "";
 					});

@@ -558,8 +558,34 @@ describe("streamed remote compaction", () => {
 	});
 
 	it.each([
+		["application/json", "Native Responses returned invalid JSON."],
+		["text/event-stream", "Native Responses returned an empty event stream."],
+	] as const)("rejects a missing %s body", async (contentType, message) => {
+		vi.useFakeTimers();
+		try {
+			const fetchImpl = vi.fn<typeof fetch>(async () => new Response(null, { headers: { "content-type": contentType } }));
+			const assertion = expect(callRemoteCompaction({ ...request, fetchImpl })).rejects.toThrow(message);
+			await vi.runAllTimersAsync();
+			await assertion;
+			expect(fetchImpl).toHaveBeenCalledTimes(3);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("uses the event name when type is absent and resolves a final bare CR at EOF", async () => {
+		const text = `event: response.completed\rdata: ${JSON.stringify({ response: completed.response })}\r\r`;
+		const { response, body } = streamResponse(text);
+		await expect(callRemoteCompaction({ ...request, fetchImpl: async () => response }))
+			.resolves.toMatchObject({ replacementHistory: [opaque] });
+		expect(body.locked).toBe(false);
+	});
+
+	it.each([
 		["partial output only", frame({ type: "response.output_item.done", item: opaque })],
 		["DONE without completion", "data: [DONE]\n\n"],
+		["completion after DONE", "data: [DONE]\n\n" + frame(completed)],
+		["completion after failure", frame({ type: "response.failed" }) + frame(completed)],
 		["malformed JSON", "data: {bad}\n\n"],
 		["non-object", "data: null\n\n"],
 		["unterminated frame", frame(completed).trimEnd()],
@@ -606,6 +632,37 @@ describe("streamed remote compaction", () => {
 				expect(cancel).toHaveBeenCalledOnce();
 				expect(body.locked).toBe(false);
 			}
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it.each([
+		["application/json", 200],
+		["text/event-stream", 200],
+		["text/plain", 503],
+	] as const)("aborts a hanging %s read (HTTP %i) without retrying", async (contentType, status) => {
+		vi.useFakeTimers();
+		const controller = new AbortController();
+		const reason = new Error("stop reading");
+		const cancel = vi.fn();
+		const pull = vi.fn(() => new Promise<void>(() => {}));
+		const body = new ReadableStream<Uint8Array>({ pull, cancel }, { highWaterMark: 0 });
+		const fetchImpl = vi.fn<typeof fetch>(async () =>
+			new Response(body, { status, headers: { "content-type": contentType } }),
+		);
+		try {
+			const result = callRemoteCompaction({ ...request, signal: controller.signal, fetchImpl });
+			const assertion = expect(result).rejects.toBe(reason);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(pull).toHaveBeenCalledOnce();
+			expect(body.locked).toBe(true);
+			controller.abort(reason);
+			await assertion;
+			expect(fetchImpl).toHaveBeenCalledOnce();
+			expect(cancel).toHaveBeenCalledExactlyOnceWith(reason);
+			expect(body.locked).toBe(false);
+			expect(vi.getTimerCount()).toBe(0);
 		} finally {
 			vi.useRealTimers();
 		}
@@ -1084,6 +1141,102 @@ describe("bounded and sanitized upstream compaction responses", () => {
 		expect(cancel).toHaveBeenCalledOnce();
 		expect(body.locked).toBe(false);
 		expect(chunksPulled * chunkSize).toBeLessThanOrEqual(MAX_ERROR_PREFIX_BYTES + chunkSize);
+	});
+
+	it("keeps the sanitized HTTP classification if the error body fails to read", async () => {
+		const body = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				controller.error(new Error("upstream read failed"));
+			},
+		});
+		const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body, { status: 403 }));
+		await expect(callRemoteCompaction({ ...request, fetchImpl })).rejects.toMatchObject({
+			message: "Native Responses compaction failed (403): forbidden",
+			code: "forbidden",
+			retryable: false,
+		});
+		expect(fetchImpl).toHaveBeenCalledOnce();
+		expect(body.locked).toBe(false);
+	});
+
+	it.each([
+		[0, "auth_unavailable", 1],
+		[1, "service_unavailable", 3],
+	] as const)("classifies a split marker ending at 16 KiB + %i in an oversized HTTP error", async (extra, code, attempts) => {
+		const marker = Buffer.from("✓auth_unavailable");
+		const padding = Buffer.alloc(16 * 1024 + extra - marker.byteLength, " ");
+		const bodies: ReadableStream[] = [];
+		const cancel = vi.fn();
+		const fetchImpl = vi.fn<typeof fetch>(async () => {
+			const body = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(padding);
+					controller.enqueue(marker.subarray(0, 8));
+					controller.enqueue(marker.subarray(8));
+				},
+				cancel,
+			});
+			bodies.push(body);
+			return new Response(body, {
+				status: 503,
+				headers: { "content-length": String(MAX_COMPACT_RESPONSE_BYTES + 1), "retry-after": "0" },
+			});
+		});
+		await expect(callRemoteCompaction({ ...request, fetchImpl })).rejects.toMatchObject({
+			code,
+			status: 503,
+			retryable: attempts > 1,
+			message: `Native Responses compaction failed (503): ${code}`,
+		});
+		expect(fetchImpl).toHaveBeenCalledTimes(attempts);
+		expect(cancel).toHaveBeenCalledTimes(attempts);
+		expect(bodies.every((body) => !body.locked)).toBe(true);
+	});
+
+	it.each([
+		["application/json", 0],
+		["application/json", 1],
+		["text/event-stream", 0],
+		["text/event-stream", 1],
+	] as const)("checks %s declared at 32 MiB and delivering 32 MiB + %i bytes", async (contentType, extra) => {
+		const limit = 32 * 1024 * 1024;
+		const opaque = { type: "compaction", encrypted_content: "sealed-✓" };
+		const response = { output: [opaque] };
+		const sse = contentType === "text/event-stream";
+		const tail = Buffer.from(sse
+			? `data: ${JSON.stringify({ type: "response.completed", response })}\n\n`
+			: JSON.stringify(response),
+		);
+		const split = tail.indexOf("✓") + 1;
+		const padding = Buffer.alloc(1024 * 1024, " ");
+		padding[padding.length - 1] = 0x0a;
+		const cancel = vi.fn();
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				let remaining = limit + extra - tail.length;
+				while (remaining > padding.length) {
+					controller.enqueue(padding);
+					remaining -= padding.length;
+				}
+				controller.enqueue(padding.subarray(padding.length - remaining));
+				controller.enqueue(tail.subarray(0, split));
+				controller.enqueue(tail.subarray(split));
+				if (!sse && extra === 0) controller.close();
+			},
+			cancel,
+		});
+		const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body, {
+			headers: { "content-type": contentType, "content-length": String(limit) },
+		}));
+		const result = callRemoteCompaction({ ...request, fetchImpl });
+		if (extra === 0) {
+			await expect(result).resolves.toMatchObject({ replacementHistory: [opaque] });
+		} else {
+			await expect(result).rejects.toMatchObject({ code: "response_too_large", retryable: false });
+		}
+		expect(fetchImpl).toHaveBeenCalledOnce();
+		if (sse || extra > 0) expect(cancel).toHaveBeenCalledOnce();
+		expect(body.locked).toBe(false);
 	});
 
 	it("rejects oversized JSON responses via Content-Length and streaming cap and cancels the stream", async () => {
