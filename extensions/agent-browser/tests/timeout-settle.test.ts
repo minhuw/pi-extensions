@@ -1,10 +1,14 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { PassThrough } from "node:stream";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runAgentBrowser } from "../index.ts";
+
+vi.mock("node:child_process", { spy: true });
 
 // How long the fake binary's background descendant keeps stdout and stderr open.
 const DESCENDANT_LIFETIME_S = 5;
@@ -97,6 +101,76 @@ afterEach(async () => {
 		}
 	}
 	await rm(sandboxRoot, { recursive: true, force: true });
+});
+
+describe("agent_browser exit, close and cancellation races", () => {
+	function mockNextChild() {
+		vi.useFakeTimers();
+		const child = Object.assign(new EventEmitter(), {
+			stdout: new PassThrough(),
+			stderr: new PassThrough(),
+			kill: vi.fn(),
+		});
+		vi.mocked(spawn).mockReturnValueOnce(child as unknown as ChildProcess);
+		return child;
+	}
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("drains through close and ignores both timeout and abort after exit", async () => {
+		const child = mockNextChild();
+		const controller = new AbortController();
+		const pending = run(["open"], { timeoutMs: 20, signal: controller.signal });
+		child.stdout.write(Buffer.from([0xe2]));
+		child.emit("exit", 0, null);
+		controller.abort();
+		await vi.advanceTimersByTimeAsync(30);
+		child.stdout.write(Buffer.from([0x82, 0xac]));
+		child.stderr.write("late output");
+		child.emit("close", 0, null);
+
+		expect(await pending).toMatchObject({ status: "success", stdout: "€", stderr: "late output" });
+		expect(child.kill).not.toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("allows exactly 100 ms for inherited pipes before settling on exit alone", async () => {
+		const child = mockNextChild();
+		const pending = run(["open"]);
+		child.emit("exit", 7, null);
+		await vi.advanceTimersByTimeAsync(99);
+		expect(child.stdout.destroyed).toBe(false);
+		child.stdout.write("last bytes");
+		await vi.advanceTimersByTimeAsync(1);
+		expect(child.stdout.destroyed).toBe(true);
+		expect(child.stderr.destroyed).toBe(true);
+		expect(await pending).toMatchObject({ status: "error", exitCode: 7, stdout: "last bytes" });
+		child.emit("close", 7, null);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it.each(["timeout", "cancelled"])("keeps %s as the first reason and escalates after 500 ms", async (reason) => {
+		const child = mockNextChild();
+		const controller = new AbortController();
+		const pending = run(["hang"], { timeoutMs: 20, signal: controller.signal });
+		child.stderr.write("partial diagnostic");
+		if (reason === "timeout") await vi.advanceTimersByTimeAsync(20);
+		controller.abort();
+		await vi.advanceTimersByTimeAsync(499);
+		expect(child.kill.mock.calls).toEqual([["SIGTERM"]]);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(child.kill.mock.calls).toEqual([["SIGTERM"], ["SIGKILL"]]);
+		child.emit("exit", null, "SIGKILL");
+		child.emit("close", null, "SIGKILL");
+		expect(await pending).toMatchObject({
+			status: reason,
+			signal: "SIGKILL",
+			exitCode: null,
+			stderr: "partial diagnostic",
+		});
+	});
 });
 
 describe("agent_browser settles while a descendant holds stdout and stderr open", () => {

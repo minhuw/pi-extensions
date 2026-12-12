@@ -118,6 +118,9 @@ if (isHelp) {
 		lines.push("line-" + i + "-payload");
 	}
 	process.stdout.write(lines.join("\\n") + "\\n");
+} else if (subcommand === "large-output") {
+	process.stdout.write("a".repeat(50 * 1024 - 1) + "€");
+	process.stderr.write("err\\n".repeat(2000) + "x".repeat(4 * 1024 * 1024));
 } else if (subcommand === "fail") {
 	process.stderr.write("simulated browser error\\n");
 	process.exitCode = 2;
@@ -470,6 +473,7 @@ describe("AC-2 & AC-3 — Direct argv execution, session isolation, and inline s
 		});
 		expect(timeoutRes.ok).toBe(false);
 		expect(timeoutRes.status).toBe("timeout");
+		expect(timeoutRes.stderr).toBe("agent-browser timed out after 150 ms.");
 
 		// Missing binary (ENOENT)
 		const missingRes = await runAgentBrowser({
@@ -481,6 +485,50 @@ describe("AC-2 & AC-3 — Direct argv execution, session isolation, and inline s
 		expect(missingRes.status).toBe("unavailable");
 		expect(missingRes.message).toBe(INSTALL_HINT);
 		expect(missingRes.stderr).toContain("npm install -g agent-browser && agent-browser install");
+	});
+
+	it("bounds stdout by UTF-8 bytes and stderr by lines independently", async () => {
+		const result = await runAgentBrowser({ argv: ["large-output"], cwd: projectCwd });
+		expect(result.status).toBe("truncated");
+		expect(result.stdoutTruncated).toBe(true);
+		expect(result.stderrTruncated).toBe(true);
+		expect(result.stdout).toBe("a".repeat(50 * 1024 - 1));
+		expect(result.stderr).toBe(Array(2000).fill("err").join("\n"));
+		expect(result.message).toBe("Output exceeded 2000 lines or 50 KiB and was truncated.");
+		expect(result).not.toHaveProperty("rawStdout");
+	});
+
+	it("keeps exit diagnostics separate from a synchronous spawn failure", async () => {
+		const failed = await runAgentBrowser({ argv: ["fail"], cwd: projectCwd });
+		expect(failed).toMatchObject({
+			status: "error",
+			exitCode: 2,
+			stderr: "simulated browser error\n",
+			message: "agent-browser exited with code 2.",
+		});
+
+		const invalid = await runAgentBrowser({ argv: ["open", "bad\0arg"], cwd: projectCwd });
+		expect(invalid.status).toBe("error");
+		expect(invalid.exitCode).toBeNull();
+		expect(invalid.message).toContain(`Failed to execute ${fakeBinPath}:`);
+		expect(invalid.stderr).toBe(invalid.message);
+		expect(await readInvocations()).toHaveLength(1);
+	});
+
+	it("skips spawning on pre-abort and leaves base64 screenshot argv intact", async () => {
+		const cancelled = await runAgentBrowser({ argv: ["open"], signal: AbortSignal.abort() });
+		expect(cancelled).toMatchObject({
+			status: "cancelled",
+			message: "agent-browser invocation was cancelled before spawn.",
+			stderr: "",
+		});
+		expect(await readInvocations()).toEqual([]);
+
+		const argv = ["screenshot", "--base64"];
+		const shot = await runAgentBrowser({ argv, cwd: projectCwd, env: { AGENT_BROWSER_SESSION: "from-env" } });
+		expect(shot.ok).toBe(true);
+		expect(shot.image).toBeUndefined();
+		expect((await readInvocations())[0]).toMatchObject({ argv, session: "from-env" });
 	});
 
 	it("AC-3 captures screenshots via temporary file (cleaned up afterward) or caller-supplied path and returns inline image data", async () => {

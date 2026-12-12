@@ -47,6 +47,7 @@ interface RecordedInvocation {
 	cwd: string;
 	session: string | undefined;
 	stdin: string;
+	stdinPiped: boolean;
 }
 
 let sandboxRoot: string;
@@ -67,6 +68,8 @@ const { spawn } = require("node:child_process");
 
 const argv = process.argv.slice(2);
 const logFile = ${JSON.stringify(logPath)};
+const input = fs.fstatSync(0);
+const stdinPiped = input.isFIFO() || input.isSocket();
 
 if (argv.includes("hang")) {
 	fs.appendFileSync(
@@ -76,6 +79,7 @@ if (argv.includes("hang")) {
 			cwd: process.cwd(),
 			session: process.env.AGENT_DESKTOP_SESSION,
 			stdin: "",
+			stdinPiped,
 		}) + "\\n",
 		"utf8",
 	);
@@ -95,6 +99,7 @@ if (argv.includes("hang")) {
 		cwd: process.cwd(),
 		session: process.env.AGENT_DESKTOP_SESSION,
 		stdin,
+		stdinPiped,
 	};
 	fs.appendFileSync(logFile, JSON.stringify(record) + "\\n", "utf8");
 
@@ -181,6 +186,11 @@ if (argv.includes("hang")) {
 			lines.push("line-" + i + "-payload");
 		}
 		process.stdout.write(lines.join("\\n") + "\\n");
+	} else if (subcommand === "large-envelope") {
+		const bytes = Number(argv[subIdx + 1]);
+		const suffix = '","ok":false,"error":"outside display"}';
+		process.stderr.write("é".repeat(25 * 1024) + "x".repeat(4 * 1024 * 1024));
+		process.stdout.write('{"padding":"'.padEnd(bytes - suffix.length, "a") + suffix);
 	} else if (subcommand === "hold-stdio") {
 		const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 5000)"], {
 			detached: true,
@@ -759,6 +769,59 @@ describe("3 — Direct execution (runAgentDesktop)", () => {
 		expect(invocations[0]!.stdin).toBe(secret);
 		expect(invocations[1]!.stdin).toBe("");
 		expect(invocations[2]!.stdin).toBe("");
+		expect(invocations.every((inv) => inv.stdinPiped)).toBe(true);
+	});
+
+	it("pipes supplied text without a flag and ignores --stdin for help", async () => {
+		await runAgentDesktop({ argv: ["type"], stdin: "  sample\n", cwd: projectCwd });
+		await runAgentDesktop({ argv: ["type", "--stdin", "--help"], cwd: projectCwd });
+		const [type, help] = await readInvocations();
+		expect(type).toMatchObject({ stdinPiped: true, stdin: "  sample\n", argv: ["type"] });
+		expect(help).toMatchObject({ stdinPiped: false, stdin: "" });
+	});
+
+	it("checks JSON through exactly 4 MiB of stdout independently of stderr and display limits", async () => {
+		const limit = 4 * 1024 * 1024;
+		const complete = await runAgentDesktop({ argv: ["large-envelope", String(limit)], cwd: projectCwd });
+		expect(complete).toMatchObject({
+			ok: false,
+			status: "error",
+			exitCode: 0,
+			message: "outside display",
+			stdoutTruncated: true,
+			stderrTruncated: true,
+		});
+		expect(complete.stdout).toHaveLength(50 * 1024);
+		expect(complete.stdout).not.toContain("outside display");
+		expect(complete.stderr).toBe("é".repeat(25 * 1024));
+		expect(complete).not.toHaveProperty("rawStdout");
+
+		// The closing brace falls outside the capture. Incomplete JSON falls back to the exit code.
+		const partial = await runAgentDesktop({ argv: ["large-envelope", String(limit + 1)], cwd: projectCwd });
+		expect(partial).toMatchObject({ ok: true, status: "truncated", exitCode: 0 });
+		expect(partial.stdout).toBe(complete.stdout);
+	});
+
+	it("keeps headed checks ahead of cancellation and distinguishes abort before and after spawn", async () => {
+		const signal = AbortSignal.abort();
+		const denied = await runAgentDesktop({ argv: ["hover"], signal });
+		expect(denied.status).toBe("error");
+		expect(denied.message).toContain("headed: true");
+		const before = await runAgentDesktop({ argv: ["status"], signal });
+		expect(before).toMatchObject({
+			status: "cancelled",
+			message: "agent-desktop invocation was cancelled before spawn.",
+		});
+		expect(await readInvocations()).toEqual([]);
+
+		const controller = new AbortController();
+		const pending = runAgentDesktop({ argv: ["hang"], cwd: projectCwd, signal: controller.signal });
+		controller.abort();
+		expect(await pending).toMatchObject({
+			status: "cancelled",
+			message: "agent-desktop invocation was cancelled.",
+			stderr: "",
+		});
 	});
 
 	it("captures inline screenshots via temp file or explicit path, cleans up temp dir, and rejects JSON ok: false", async () => {
@@ -847,6 +910,7 @@ describe("3 — Direct execution (runAgentDesktop)", () => {
 		});
 		expect(timeoutRes.ok).toBe(false);
 		expect(timeoutRes.status).toBe("timeout");
+		expect(timeoutRes.stderr).toBe("agent-desktop timed out after 1000 ms.");
 
 		// Missing binary (ENOENT)
 		const missingRes = await runAgentDesktop({

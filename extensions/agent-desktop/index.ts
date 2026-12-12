@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { accessSync, chmodSync, constants, copyFileSync, existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -6,16 +5,20 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Type, type Static } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	MAX_RESULT_BYTES,
+	MAX_RESULT_LINES,
+	runAutomationProcess,
+	truncateText,
+} from "../automation-process.ts";
+
+export { MAX_RESULT_LINES };
 
 export const AGENT_DESKTOP_STATUS_KEY = "agent-desktop";
 export const AGENT_DESKTOP_SHARED_KEY = Symbol.for("pi-extensions.agent-desktop");
 export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
 
 const DEFAULT_TIMEOUT_MS = 120_000;
-const EXIT_STDIO_GRACE_MS = 100;
-const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
-const MAX_RESULT_BYTES = 50 * 1024;
-export const MAX_RESULT_LINES = 2000;
 
 export const INSTALL_HINT =
 	"agent-desktop binary is unavailable. Run npm ci in pi-extensions or set AGENT_DESKTOP_BIN.";
@@ -378,58 +381,6 @@ export function parseAgentDesktopArgv(argv: readonly string[]): ParsedAgentDeskt
 	};
 }
 
-class BoundedOutput {
-	private chunks: Buffer[] = [];
-	private storedBytes = 0;
-	public totalBytes = 0;
-	private readonly maxBytes: number;
-
-	constructor(maxBytes: number) {
-		this.maxBytes = maxBytes;
-	}
-
-	push(chunk: Buffer): void {
-		this.totalBytes += chunk.length;
-		const remaining = this.maxBytes - this.storedBytes;
-		if (remaining <= 0) return;
-		if (chunk.length <= remaining) {
-			this.chunks.push(chunk);
-			this.storedBytes += chunk.length;
-		} else {
-			this.chunks.push(chunk.subarray(0, remaining));
-			this.storedBytes += remaining;
-		}
-	}
-
-	get truncated(): boolean {
-		return this.totalBytes > this.maxBytes;
-	}
-
-	text(): string {
-		return Buffer.concat(this.chunks).toString("utf8");
-	}
-}
-
-function truncateText(
-	input: string,
-	maxBytes = MAX_RESULT_BYTES,
-	maxLines = MAX_RESULT_LINES,
-): { text: string; truncated: boolean } {
-	let text = input;
-	let truncated = false;
-	const lines = text.split("\n");
-	if (lines.length > maxLines) {
-		text = lines.slice(0, maxLines).join("\n");
-		truncated = true;
-	}
-	const buf = Buffer.from(text, "utf8");
-	if (buf.length > maxBytes) {
-		text = buf.subarray(0, maxBytes).toString("utf8").replace(/\uFFFD+$/, "");
-		truncated = true;
-	}
-	return { text, truncated };
-}
-
 function detectImageMimeType(filePath: string): string {
 	const ext = path.extname(filePath).toLowerCase();
 	if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
@@ -587,26 +538,6 @@ export function resolveBundledAgentDesktop(
 	};
 }
 
-async function checkWorkingDirectoryError(cwd: string): Promise<string | undefined> {
-	try {
-		const st = await stat(cwd);
-		if (!st.isDirectory()) {
-			return `Working directory is not a directory: ${cwd}`;
-		}
-		return undefined;
-	} catch (err) {
-		const code = (err as NodeJS.ErrnoException).code;
-		if (code === "ENOENT") {
-			return `Working directory does not exist: ${cwd}`;
-		}
-		if (code === "ENOTDIR") {
-			return `Working directory is not a directory: ${cwd}`;
-		}
-		const detail = err instanceof Error ? err.message : String(err);
-		return `Working directory is not accessible (${cwd}): ${detail}`;
-	}
-}
-
 export async function runAgentDesktop(
 	options: RunAgentDesktopOptions,
 ): Promise<AgentDesktopRunResult> {
@@ -665,7 +596,6 @@ export async function runAgentDesktop(
 
 	try {
 		const timeoutMs = normalizeTimeoutMs(options.timeoutMs);
-		let reason: "timeout" | "cancelled" | undefined;
 		if (options.signal?.aborted) {
 			return makeResult({
 				status: "cancelled",
@@ -686,12 +616,8 @@ export async function runAgentDesktop(
 			finalArgv = [...finalArgv, tempScreenshotPath];
 		}
 
-		const stdoutCapture = new BoundedOutput(MAX_CAPTURE_BYTES);
-		const stderrCapture = new BoundedOutput(MAX_CAPTURE_BYTES);
-
-		const normalizedStdin = normalizeOptionalStdin(options.stdin);
-		const usePipeStdin =
-			normalizedStdin !== undefined || (parsed.hasStdinFlag && !isHelpOrVersion);
+		const stdin =
+			normalizeOptionalStdin(options.stdin) ?? (parsed.hasStdinFlag && !isHelpOrVersion ? "" : undefined);
 
 		const spawnEnv: NodeJS.ProcessEnv = {
 			...process.env,
@@ -706,156 +632,21 @@ export async function runAgentDesktop(
 			spawnEnv.AGENT_DESKTOP_MACOS_HELPER_PATH = bundled.macosHelperPath;
 		}
 
-		const handleSpawnError = async (err: NodeJS.ErrnoException): Promise<AgentDesktopRunResult> => {
-			if (err.code === "ENOENT" || err.code === "ENOTDIR") {
-				const cwdError = await checkWorkingDirectoryError(cwd);
-				if (cwdError) {
-					return makeResult({
-						status: "error",
-						stderr: cwdError,
-						message: cwdError,
-					});
-				}
-				if (err.code === "ENOENT") {
-					return makeResult({
-						status: "unavailable",
-						stderr: INSTALL_HINT,
-						message: INSTALL_HINT,
-					});
-				}
-			}
-			const errMsg = `Failed to execute ${binary}: ${err.message}`;
-			return makeResult({
-				status: "error",
-				stderr: errMsg,
-				message: errMsg,
-			});
-		};
-
-		let child: ReturnType<typeof spawn>;
-		try {
-			child = spawn(binary, finalArgv, {
-				cwd,
-				shell: false,
-				windowsHide: true,
-				stdio: [usePipeStdin ? "pipe" : "ignore", "pipe", "pipe"],
-				env: spawnEnv,
-			});
-		} catch (err) {
-			return await handleSpawnError(err as NodeJS.ErrnoException);
-		}
-
-		if (usePipeStdin && child.stdin) {
-			child.stdin.on("error", () => {});
-			child.stdin.end(normalizedStdin ?? "", "utf8");
-		}
-
-		child.stdout?.on("data", (chunk: Buffer) => stdoutCapture.push(chunk));
-		child.stderr?.on("data", (chunk: Buffer) => stderrCapture.push(chunk));
-
-		let spawnError: NodeJS.ErrnoException | undefined;
-		let childExited = false;
-		let graceTimer: NodeJS.Timeout | undefined;
-		const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-			child.on("error", (err: NodeJS.ErrnoException) => {
-				spawnError = err;
-				resolve({ code: null, signal: null });
-			});
-			child.on("close", (code, sig) => {
-				resolve({ code, signal: sig });
-			});
-			// `close` waits for stdout and stderr, which a background cursor overlay or helper
-			// that inherited them can hold open long after the CLI child has exited.
-			child.on("exit", (code, sig) => {
-				childExited = true;
-				graceTimer = setTimeout(() => resolve({ code, signal: sig }), EXIT_STDIO_GRACE_MS);
-			});
+		const result = await runAutomationProcess({
+			name: "agent-desktop",
+			installHint: INSTALL_HINT,
+			binary,
+			argv: finalArgv,
+			cwd,
+			env: spawnEnv,
+			stdin,
+			timeoutMs,
+			signal: options.signal,
+			inspectStdout: inspectJsonEnvelopeFailure,
 		});
 
-		const terminateChild = () => {
-			try {
-				child.kill("SIGTERM");
-			} catch {
-				// Ignore if already exited.
-			}
-			const killTimer = setTimeout(() => {
-				try {
-					child.kill("SIGKILL");
-				} catch {
-					// Ignore if already exited.
-				}
-			}, 500);
-			killTimer.unref?.();
-		};
-
-		const onAbort = () => {
-			if (reason === undefined && !childExited) {
-				reason = "cancelled";
-				terminateChild();
-			}
-		};
-		options.signal?.addEventListener("abort", onAbort, { once: true });
-
-		const timer = setTimeout(() => {
-			if (reason === undefined && !childExited) {
-				reason = "timeout";
-				terminateChild();
-			}
-		}, timeoutMs);
-		timer.unref?.();
-
-		const exit = await exited;
-		clearTimeout(timer);
-		clearTimeout(graceTimer);
-		options.signal?.removeEventListener("abort", onAbort);
-		// Stop reading, so pipes a descendant still holds do not keep this process alive.
-		child.stdin?.destroy();
-		child.stdout?.destroy();
-		child.stderr?.destroy();
-
-		if (spawnError) {
-			return await handleSpawnError(spawnError);
-		}
-
-		const rawStdout = stdoutCapture.text();
-		const stdout = truncateText(rawStdout, MAX_RESULT_BYTES, MAX_RESULT_LINES);
-		const stderr = truncateText(stderrCapture.text(), MAX_RESULT_BYTES, MAX_RESULT_LINES);
-		const stdoutTruncated = stdoutCapture.truncated || stdout.truncated;
-		const stderrTruncated = stderrCapture.truncated || stderr.truncated;
-
-		if (reason === "timeout") {
-			const message = `agent-desktop timed out after ${timeoutMs} ms.`;
-			return makeResult({
-				status: "timeout",
-				exitCode: exit.code,
-				signal: exit.signal,
-				stdout: stdout.text,
-				stderr: stderr.text || message,
-				stdoutTruncated,
-				stderrTruncated,
-				message,
-			});
-		}
-
-		if (reason === "cancelled") {
-			const message = "agent-desktop invocation was cancelled.";
-			return makeResult({
-				status: "cancelled",
-				exitCode: exit.code,
-				signal: exit.signal,
-				stdout: stdout.text,
-				stderr: stderr.text,
-				stdoutTruncated,
-				stderrTruncated,
-				message,
-			});
-		}
-
-		const envelope = inspectJsonEnvelopeFailure(rawStdout);
-		const ok = exit.code === 0 && !envelope.failed;
-
 		let image: AgentDesktopImage | undefined;
-		if (parsed.subcommand === "screenshot" && ok) {
+		if (parsed.subcommand === "screenshot" && result.ok) {
 			const candidatePaths: string[] = [];
 			if (tempScreenshotPath) {
 				candidatePaths.push(tempScreenshotPath);
@@ -884,33 +675,7 @@ export async function runAgentDesktop(
 			}
 		}
 
-		let status: AgentDesktopRunStatus;
-		let message: string | undefined;
-		if (ok) {
-			status = stdoutTruncated || stderrTruncated ? "truncated" : "success";
-			if (status === "truncated") {
-				message = `Output exceeded ${MAX_RESULT_LINES} lines or ${Math.round(MAX_RESULT_BYTES / 1024)} KiB and was truncated.`;
-			}
-		} else {
-			status = "error";
-			const fallbackExitMsg = exit.signal
-				? `agent-desktop terminated by signal ${exit.signal}.`
-				: `agent-desktop exited with code ${exit.code ?? "null"}.`;
-			message = envelope.errorMessage ?? fallbackExitMsg;
-		}
-
-		return makeResult({
-			ok,
-			status,
-			exitCode: exit.code,
-			signal: exit.signal,
-			stdout: stdout.text,
-			stderr: stderr.text,
-			stdoutTruncated,
-			stderrTruncated,
-			message,
-			...(image ? { image } : {}),
-		});
+		return makeResult({ ...result, ...(image ? { image } : {}) });
 	} finally {
 		if (tempDir) {
 			await rm(tempDir, { recursive: true, force: true }).catch(() => {});
@@ -948,7 +713,7 @@ function renderAgentDesktopResult(result: AgentDesktopRunResult): string {
 		}
 	}
 
-	return truncateText(parts.join("\n\n"), MAX_RESULT_BYTES, MAX_RESULT_LINES).text;
+	return truncateText(parts.join("\n\n")).text;
 }
 
 const AgentDesktopToolParameters = Type.Object({
