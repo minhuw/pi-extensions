@@ -987,6 +987,33 @@ describe("concurrent active runs across sessions", () => {
 		await expect(checkB).resolves.toMatchObject({ id: "b-live", passed: true, exitCode: 0, timedOut: false });
 	});
 
+	it.each(["healthy", "unreadable"])("reports the held run after switching repositories with a same-ID journal (%s)", async (journal) => {
+		const { h, run, runId } = await approved();
+		const { title } = run.state();
+		writeFileSync(run.paths.plan, "- [ ] T1 (AC-1) Print greeting\n");
+		const other = fixtures.create();
+		const local = createRun(other.commonDir, { runId, title: "local feature", base: other.head(), repo: other.dir });
+		if (journal === "unreadable") writeFileSync(local.paths.journal, `{oops\n${readFileSync(local.paths.journal, "utf8")}`);
+		Object.assign(h.ctx, { cwd: other.dir });
+
+		await h.command("status");
+		expect.soft(h.lastNotice()!.text).toContain(`Herder run ${runId}: ${title}`);
+		const held = await h.tool("herder_run", { action: "status" });
+		expect(h.lastNotice()).toEqual({ level: "info", text: held.content[0].text });
+		expect(held.details).toMatchObject({ runId, title, goalApproved: true, total: 1, dir: run.paths.dir });
+
+		await h.command(`status ${runId}`);
+		const explicit = h.tool("herder_run", { action: "status", runId });
+		if (journal === "unreadable") {
+			await expect(explicit).rejects.toThrow(/corrupt at line 1/);
+			expect(h.lastNotice()).toMatchObject({ level: "error", text: expect.stringContaining("corrupt at line 1") });
+		} else {
+			const status = await explicit;
+			expect(h.lastNotice()).toEqual({ level: "info", text: status.content[0].text });
+			expect(status.details).toMatchObject({ runId, title: "local feature", goalApproved: false, total: 0, dir: local.paths.dir });
+		}
+	});
+
 	it.each(["explicit", "latest"])("reads each journal once for %s finished status in both entry points", async (selection) => {
 		const { fixture, h } = setup();
 		const init = { base: fixture.head(), repo: fixture.dir };

@@ -238,11 +238,17 @@ export function statusReport(herder: Herder, s: Session, runId: string | undefin
 	const scan = scanRuns(commonDir, runId || s.held?.runId);
 	const run = herder.peek(s, runId, scan);
 	if (!run) return { text: "No Herder runs in this repository.", details: { runId: undefined } };
-	const fallback = run.runId === scan.fallbackId;
-	if (fallback && scan.fallbackError) throw scan.fallbackError;
-	const scanned = fallback ? scan.fallbackState : scan.unfinished.find((entry) => entry.runId === run.runId)?.state;
-	// A held run can be outside the current repository's scan.
-	const state = scanned ?? run.state();
+	// A held run can share its ID with a different run in the current repository.
+	let state: RunState | undefined;
+	if (run.paths.journal === runPaths(commonDir, run.runId).journal) {
+		if (run.runId === scan.fallbackId) {
+			if (scan.fallbackError) throw scan.fallbackError;
+			state = scan.fallbackState;
+		} else {
+			state = scan.unfinished.find((entry) => entry.runId === run.runId)?.state;
+		}
+	}
+	state ??= run.state();
 	const tasks = planTasks(run);
 	const parked: RunEntry[] = [];
 	const others: RunEntry[] = [];
