@@ -853,6 +853,50 @@ export class AgentManager {
     return this.startups.get(id) ?? Promise.resolve();
   }
 
+  /** Record each runner event before notifying observers. Only spawns forward text deltas. */
+  private runCallbacks(
+    record: AgentRecord,
+    options?: SpawnOptions | ResumeOptions,
+    forwardText?: SpawnOptions["onTextDelta"],
+  ) {
+    return {
+      onToolActivity: (activity: ToolActivity) => {
+        if (activity.type === "start") {
+          record.activeTools.push(activity.toolName);
+        } else {
+          const index = record.activeTools.indexOf(activity.toolName);
+          if (index >= 0) record.activeTools.splice(index, 1);
+          record.toolUses++;
+          record.runToolUses = (record.runToolUses ?? 0) + 1;
+        }
+        options?.onToolActivity?.(activity);
+        this.onUpdate?.(record);
+      },
+      onTurnEnd: (turnCount: number) => {
+        record.turnCount = turnCount;
+        options?.onTurnEnd?.(turnCount);
+        this.onUpdate?.(record);
+      },
+      onTextDelta: (delta: string, fullText: string) => {
+        record.responseText = fullText;
+        forwardText?.(delta, fullText);
+        // The next turn, tool or usage update carries the latest text to telemetry.
+      },
+      onAssistantUsage: (usage: LifetimeUsage) => {
+        addUsage(record.lifetimeUsage, usage);
+        addUsage(record.ownUsage, usage);
+        this.onUsage?.(record, usage);
+        options?.onAssistantUsage?.(usage);
+        this.onUpdate?.(record);
+      },
+      onCompaction: (info: CompactionInfo) => {
+        record.compactionCount++;
+        this.onCompact?.(record, info);
+        options?.onCompaction?.(info);
+      },
+    };
+  }
+
   /** Actually start an agent (called immediately or from queue drain). */
   private async startAgent(
     id: string,
@@ -993,41 +1037,7 @@ export class AgentManager {
       worktreeBase: worktreeCwd ? baseCwd : undefined,
       configCwd: options.configCwd ?? (customCwd !== undefined ? ctx.cwd : undefined),
       signal: record.abortController!.signal,
-      onToolActivity: (activity) => {
-        if (activity.type === "start") {
-          record.activeTools.push(activity.toolName);
-        } else {
-          const index = record.activeTools.indexOf(activity.toolName);
-          if (index >= 0) record.activeTools.splice(index, 1);
-          record.toolUses++;
-          record.runToolUses = (record.runToolUses ?? 0) + 1;
-        }
-        options.onToolActivity?.(activity);
-        this.onUpdate?.(record);
-      },
-      onTurnEnd: (turnCount) => {
-        record.turnCount = turnCount;
-        options.onTurnEnd?.(turnCount);
-        this.onUpdate?.(record);
-      },
-      onTextDelta: (delta, fullText) => {
-        record.responseText = fullText;
-        options.onTextDelta?.(delta, fullText);
-        // Text deltas are intentionally not emitted individually. The next
-        // turn/tool/usage update carries the latest bounded response text.
-      },
-      onAssistantUsage: (usage) => {
-        addUsage(record.lifetimeUsage, usage);
-        addUsage(record.ownUsage, usage);
-        this.onUsage?.(record, usage);
-        options.onAssistantUsage?.(usage);
-        this.onUpdate?.(record);
-      },
-      onCompaction: (info) => {
-        record.compactionCount++;
-        this.onCompact?.(record, info);
-        options.onCompaction?.(info);
-      },
+      ...this.runCallbacks(record, options, (delta, fullText) => options.onTextDelta?.(delta, fullText)),
       nestedRuntime: {
         manager: this,
         parentAgentId: id,
@@ -1485,35 +1495,7 @@ export class AgentManager {
         ? await resumeAgent(record.session, prompt, {
             type: record.type,
             maxTurns: options?.maxTurns ?? record.maxTurns ?? record.invocation?.maxTurns,
-            onTextDelta: (_delta, fullText) => { record.responseText = fullText; },
-            onTurnEnd: (turnCount) => {
-              record.turnCount = turnCount;
-              options?.onTurnEnd?.(turnCount);
-              this.onUpdate?.(record);
-            },
-            onToolActivity: (activity) => {
-              if (activity.type === "start") record.activeTools.push(activity.toolName);
-              else {
-                const index = record.activeTools.indexOf(activity.toolName);
-                if (index >= 0) record.activeTools.splice(index, 1);
-                record.toolUses++;
-                record.runToolUses = (record.runToolUses ?? 0) + 1;
-              }
-              options?.onToolActivity?.(activity);
-              this.onUpdate?.(record);
-            },
-            onAssistantUsage: (usage) => {
-              addUsage(record.lifetimeUsage, usage);
-              addUsage(record.ownUsage, usage);
-              this.onUsage?.(record, usage);
-              options?.onAssistantUsage?.(usage);
-              this.onUpdate?.(record);
-            },
-            onCompaction: (info) => {
-              record.compactionCount++;
-              this.onCompact?.(record, info);
-              options?.onCompaction?.(info);
-            },
+            ...this.runCallbacks(record, options),
             signal: abortController.signal,
           })
         : await this.runReopenedResume(id, record, prompt, abortController, options);
@@ -1623,35 +1605,7 @@ export class AgentManager {
       workflowId: record.workflowId,
       description: record.description,
       signal: abortController.signal,
-      onTextDelta: (_delta, fullText) => { record.responseText = fullText; },
-      onTurnEnd: (turnCount) => {
-        record.turnCount = turnCount;
-        options?.onTurnEnd?.(turnCount);
-        this.onUpdate?.(record);
-      },
-      onToolActivity: (activity) => {
-        if (activity.type === "start") record.activeTools.push(activity.toolName);
-        else {
-          const index = record.activeTools.indexOf(activity.toolName);
-          if (index >= 0) record.activeTools.splice(index, 1);
-          record.toolUses++;
-          record.runToolUses = (record.runToolUses ?? 0) + 1;
-        }
-        options?.onToolActivity?.(activity);
-        this.onUpdate?.(record);
-      },
-      onAssistantUsage: (usage) => {
-        addUsage(record.lifetimeUsage, usage);
-        addUsage(record.ownUsage, usage);
-        this.onUsage?.(record, usage);
-        options?.onAssistantUsage?.(usage);
-        this.onUpdate?.(record);
-      },
-      onCompaction: (info) => {
-        record.compactionCount++;
-        this.onCompact?.(record, info);
-        options?.onCompaction?.(info);
-      },
+      ...this.runCallbacks(record, options),
       onSessionCreated: (session) => {
         record.session = session;
         record.sessionFile = session.sessionManager?.getSessionFile?.() ?? record.sessionFile;
@@ -1789,35 +1743,7 @@ export class AgentManager {
       ? resumeAgent(record.session, prompt, {
           type: record.type,
           maxTurns: options.maxTurns ?? record.maxTurns ?? record.invocation?.maxTurns,
-          onTextDelta: (_delta, fullText) => { record.responseText = fullText; },
-          onTurnEnd: (turnCount) => {
-            record.turnCount = turnCount;
-            options.onTurnEnd?.(turnCount);
-            this.onUpdate?.(record);
-          },
-          onToolActivity: (activity) => {
-            if (activity.type === "start") record.activeTools.push(activity.toolName);
-            else {
-              const index = record.activeTools.indexOf(activity.toolName);
-              if (index >= 0) record.activeTools.splice(index, 1);
-              record.toolUses++;
-              record.runToolUses = (record.runToolUses ?? 0) + 1;
-            }
-            options.onToolActivity?.(activity);
-            this.onUpdate?.(record);
-          },
-          onAssistantUsage: (usage) => {
-            addUsage(record.lifetimeUsage, usage);
-            addUsage(record.ownUsage, usage);
-            this.onUsage?.(record, usage);
-            options.onAssistantUsage?.(usage);
-            this.onUpdate?.(record);
-          },
-          onCompaction: (info) => {
-            record.compactionCount++;
-            this.onCompact?.(record, info);
-            options.onCompaction?.(info);
-          },
+          ...this.runCallbacks(record, options),
           signal: abortController.signal,
         })
       : this.runReopenedResume(id, record, prompt, abortController, options);

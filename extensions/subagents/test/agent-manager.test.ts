@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AgentManager } from "../src/agent-manager.js";
+import { AgentManager, type CompactionInfo } from "../src/agent-manager.js";
 import { registerAgents } from "../src/agent-types.js";
 import type { AgentRecord } from "../src/types.js";
 
@@ -20,8 +20,8 @@ vi.mock("../src/worktree.js", () => ({
   isWorktreeIsolationEnabled: vi.fn(() => true),
 }));
 
-import { type RunResult, resumeAgent, runAgent } from "../src/agent-runner.js";
-import { addUsage } from "../src/usage.js";
+import { type RunResult, type ToolActivity, resumeAgent, runAgent } from "../src/agent-runner.js";
+import { addUsage, type LifetimeUsage } from "../src/usage.js";
 import { createWorktree, isWorktreeIsolationEnabled } from "../src/worktree.js";
 
 const mockPi = {} as any;
@@ -668,6 +668,92 @@ describe("AgentManager — Bug 3 clearCompleted", () => {
     manager.clearCompleted(true);
     expect(manager.getRecord(parentId)).toBeDefined();
     expect(manager.getRecord(childId)).toBeDefined();
+  });
+});
+
+describe("AgentManager — runner events", () => {
+  let manager: AgentManager;
+
+  afterEach(() => manager.dispose());
+
+  it.each(["spawn", "foreground resume", "background resume"])("records events before observers on %s", async (mode) => {
+    const seen = vi.fn();
+    manager = new AgentManager(
+      undefined, undefined, undefined,
+      (record, info) => seen("manager compact", info, record.compactionCount),
+      (record) => seen("update", record.responseText),
+      (record, usage) => seen("manager usage", usage, record.ownUsage.input, record.lifetimeUsage.input),
+    );
+    const callbacks = {
+      onToolActivity: (activity: ToolActivity) => {
+        seen("tool", activity, [...record.activeTools], record.toolUses, record.runToolUses);
+      },
+      onTurnEnd: (turn: number) => seen("turn", turn, record.turnCount),
+      onCompaction: (info: CompactionInfo) => seen("caller compact", info, record.compactionCount),
+      onAssistantUsage: (usage: LifetimeUsage) => seen("caller usage", usage, record.ownUsage.input, record.lifetimeUsage.input),
+      onTextDelta: (delta: string, text: string) => seen("text", delta, text, record.responseText),
+    };
+
+    // Drive the runner callbacks synchronously before the mock promise settles.
+    resolvedRun();
+    const id = manager.spawn(mockPi, mockCtx, "worker", "start", { description: "start", ...callbacks });
+    const record = manager.getRecord(id)!;
+    const spawn = vi.mocked(runAgent).mock.lastCall![3];
+    let settled: Promise<unknown> = record.promise!;
+    if (mode !== "spawn") {
+      spawn.onToolActivity!({ type: "end", toolName: "grep" });
+      await settled;
+      seen.mockClear();
+      vi.mocked(resumeAgent).mockResolvedValueOnce({ text: "done", aborted: false, steered: false });
+      // Even when a caller reuses its spawn hooks, only a spawn forwards text.
+      const options = { ...callbacks, isBackground: mode === "background resume" };
+      settled = manager.resume(id, "more", undefined, options).then(resumed => resumed?.promise);
+    }
+
+    const runner = mode === "spawn" ? spawn : vi.mocked(resumeAgent).mock.lastCall![2];
+    runner.onTextDelta!("one", "one");
+    runner.onTextDelta!(" two", "one two");
+    expect(record.responseText).toBe("one two");
+    expect(seen.mock.calls).toEqual(mode === "spawn" ? [
+      ["text", "one", "one", "one"],
+      ["text", " two", "one two", "one two"],
+    ] : []);
+    seen.mockClear();
+
+    const start = { type: "start", toolName: "read" } as const;
+    const end = { type: "end", toolName: "read" } as const;
+    runner.onToolActivity!(start);
+    runner.onToolActivity!(start);
+    runner.onToolActivity!(end);
+    runner.onToolActivity!(end);
+    const priorUses = mode === "spawn" ? 0 : 1;
+    expect(seen.mock.calls).toEqual([
+      ["tool", start, ["read"], priorUses, 0], ["update", "one two"],
+      ["tool", start, ["read", "read"], priorUses, 0], ["update", "one two"],
+      ["tool", end, ["read"], priorUses + 1, 1], ["update", "one two"],
+      ["tool", end, [], priorUses + 2, 2], ["update", "one two"],
+    ]);
+    seen.mockClear();
+
+    const first = { input: 10, output: 7, cacheWrite: 3, cacheRead: 20, cost: 0.25 };
+    const second = { input: 4, output: 2, cacheWrite: 1, cacheRead: 30, cost: 0.125 };
+    const compact = { reason: "threshold", tokensBefore: 1234 } as const;
+    runner.onAssistantUsage!(first);
+    runner.onTurnEnd!(1);
+    runner.onCompaction!(compact);
+    runner.onAssistantUsage!(second);
+    runner.onTurnEnd!(2);
+    expect(seen.mock.calls).toEqual([
+      ["manager usage", first, 10, 10], ["caller usage", first, 10, 10], ["update", "one two"],
+      ["turn", 1, 1], ["update", "one two"],
+      ["manager compact", compact, 1], ["caller compact", compact, 1],
+      ["manager usage", second, 14, 14], ["caller usage", second, 14, 14], ["update", "one two"],
+      ["turn", 2, 2], ["update", "one two"],
+    ]);
+    await settled;
+    const total = { input: 14, output: 9, cacheWrite: 4, cacheRead: 50, cost: 0.375 };
+    expect(record.ownUsage).toEqual(total);
+    expect(record.lifetimeUsage).toEqual(total);
   });
 });
 

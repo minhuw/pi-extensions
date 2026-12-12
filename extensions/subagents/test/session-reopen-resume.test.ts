@@ -2,7 +2,7 @@ import { nextManager } from "./helpers/manager-probe.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { type AgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -13,6 +13,7 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { getAgentConversation, resumeAgent, runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
+import { createNestedSubagentTools } from "../src/nested-tools.js";
 import { getRecordConversation, getRecordMessages, openViewerSession } from "../src/session-transcript.js";
 import type { AgentRecord } from "../src/types.js";
 import { ConversationViewer } from "../src/ui/conversation-viewer.js";
@@ -174,6 +175,94 @@ describe("session-transcript on-demand reader", () => {
 });
 
 describe("extension end-to-end wiring with immediate session teardown", () => {
+  it("credits only new messages to ancestors and preserves telemetry when a reopened child is stopped", async () => {
+    hermetic = hermeticDir({ settings: { schedulingEnabled: false } });
+    const { pi, lifecycle } = makePi();
+    const getManager = nextManager();
+    subagentsExtension(pi);
+    booted = lifecycle;
+    const manager = getManager()!;
+    const context = ctx();
+    const { sessionFile } = writeRealSessionFile(tempDir);
+    const openChild = () => ({ sessionManager: SessionManager.open(sessionFile), dispose() {} } as AgentSession);
+    const ancestorUsage = { input: 5, output: 1, cacheWrite: 0, cost: 0.125 };
+    vi.mocked(runAgent).mockImplementation(async (_ctx, type, _prompt, opts) => {
+      const session = type === "recon" ? openChild() : { dispose() {} } as AgentSession;
+      opts.onSessionCreated?.(session);
+      if (type === "recon") {
+        opts.onAssistantUsage?.({ input: 30, output: 25, cacheWrite: 0, cost: 0 });
+        opts.onCompaction?.({ reason: "manual", tokensBefore: 800 });
+      } else {
+        opts.onAssistantUsage?.(ancestorUsage);
+      }
+      return { responseText: "first", session, aborted: false, steered: false };
+    });
+    const { record: root } = await manager.spawnAndWait(pi, context, "worker", "start", { description: "root" });
+    const { record: parent } = await manager.spawnAndWait(pi, context, "worker", "start", {
+      description: "parent", parentAgentId: root.id, depth: 2,
+    });
+    const { id, record } = await manager.spawnAndWait(pi, context, "recon", "start", {
+      description: "child", parentAgentId: parent.id, depth: 3,
+    });
+    expect(record.session).toBeUndefined();
+    const [agent] = createNestedSubagentTools({
+      manager, pi, parentAgentId: parent.id, depth: 2, maxSubagentDepth: 3,
+      allowedSubagents: ["recon"], configCwd: context.cwd,
+    });
+    pi.events.emit.mockClear();
+
+    const controller = new AbortController();
+    vi.mocked(runAgent).mockImplementationOnce(async (_ctx, _type, _prompt, opts) => {
+      const session = openChild();
+      opts.onSessionCreated?.(session);
+      opts.onTextDelta?.("part", "part");
+      opts.onTextDelta?.("ial", "partial");
+      opts.onToolActivity?.({ type: "start", toolName: "read" });
+      opts.onToolActivity?.({ type: "end", toolName: "read" });
+      opts.onAssistantUsage?.({ input: 10, output: 3, cacheWrite: 2, cacheRead: 20, cost: 0.25 });
+      opts.onTurnEnd?.(1);
+      opts.onCompaction?.({ reason: "overflow", tokensBefore: 900 });
+      opts.onAssistantUsage?.({ input: 4, output: 1, cacheWrite: 0, cacheRead: 5, cost: 0.5 });
+      controller.abort();
+      return { responseText: "partial", session, aborted: true, steered: false };
+    });
+    await agent.execute("call", {
+      subagent_type: "recon", description: "continue", prompt: "continue", resume: id,
+    }, controller.signal, undefined, context);
+
+    const reopened = vi.mocked(runAgent).mock.lastCall![3];
+    expect(reopened).toMatchObject({ agentId: id, resumeSessionFile: sessionFile, keepSessionModel: true });
+    expect(reopened.signal?.aborted).toBe(true);
+    const childTotal = { input: 44, output: 29, cacheWrite: 2, cacheRead: 25, cost: 0.75 };
+    expect(record).toMatchObject({ status: "stopped", result: "partial", runToolUses: 1 });
+    expect(record.ownUsage).toEqual(childTotal);
+    expect(record.lifetimeUsage).toEqual(childTotal);
+    expect(record.session).toBeUndefined();
+    for (const ancestor of [parent, root]) {
+      expect(ancestor.ownUsage).toEqual(ancestorUsage);
+      expect(ancestor.lifetimeUsage).toEqual({ input: 19, output: 5, cacheWrite: 2, cacheRead: 25, cost: 0.875 });
+    }
+
+    const calls: [string, unknown][] = pi.events.emit.mock.calls;
+    const events = (name: string) => calls.filter(([event]) => event === name).map(([, payload]) => payload);
+    expect(events("subagents:usage")).toMatchObject([
+      { id, usage: { totalTokens: 35, cost: { total: 0.25 } } },
+      { id, usage: { totalTokens: 10, cost: { total: 0.5 } } },
+    ]);
+    expect(events("subagents:telemetry")).toMatchObject([
+      { phase: "started", agentId: id },
+      { phase: "updated", activeTools: [] },
+      { phase: "updated", activeTools: ["read"], responseText: "partial" },
+      { phase: "updated", activeTools: [], toolUses: 1 },
+      { phase: "updated", lifetimeTokens: 70 },
+      { phase: "updated", turnCount: 1 },
+      { phase: "compacted", compactionCount: 2 },
+      { phase: "updated", lifetimeTokens: 75 },
+      { phase: "updated", status: "stopped" },
+      { phase: "completed", status: "stopped" },
+    ]);
+  });
+
   it("preserves verbose conversation, contextPercent, output-file anchoring, Agent({ resume }), @handle, and workflow resume", async () => {
     hermetic = hermeticDir({
       settings: { schedulingEnabled: false, outputTranscript: true, defaultJoinMode: "async" },
