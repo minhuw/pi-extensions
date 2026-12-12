@@ -193,6 +193,29 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 		}
 	});
 
+	it.each(["bash", "process_start"])("%s checks managed targets before names, then quota", async (toolName) => {
+		const toolCall = loadToolCallHandler();
+		const policy = policyFilePath(projectCwd);
+		const registry = registryFilePath(projectCwd);
+		const cases: [command: string, file: string][] = [
+			["custom-writer .registry.json; custom-writer policy.json", registry],
+			["custom-writer .registry.json policy.json", policy],
+			["custom-writer --out=policy.json; cat input > .registry.json", registry],
+			["cat input > .registry.json; cat input > policy.json", policy],
+		];
+		for (const [command, file] of cases) {
+			const script = `touch ../../../outside/file a/f b/f c/f d/f; ${command}`;
+			const input = toolName === "bash"
+				? { command: `cd .pi/workspaces; ${script}` }
+				: { cwd: ".pi/workspaces", command: script };
+			const prompts: string[] = [];
+			const result = await toolCall({ toolName, input }, handlerContext("ui", prompts));
+			expectManagedFileBlock(result, file, command);
+			expect(prompts, command).toEqual([]);
+		}
+		expect(await readRegistry(projectCwd)).toEqual([]);
+	});
+
 	it("blocks bash commands that name either file or drop one into the directory, whatever the command", async () => {
 		const toolCall = loadToolCallHandler();
 		const wsDir = workspacesDir(projectCwd);

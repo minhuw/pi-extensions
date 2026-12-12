@@ -276,6 +276,18 @@ describe("removal is never a touch", () => {
 		]);
 	});
 
+	it("keeps the first target position when writes precede or follow deletions", () => {
+		const cwd = resolveCanonicalPath(projectCwd);
+		const command = "rm first; touch second; rm ./second gone > log 2>> errors; touch ./first; rm log; rmdir gone";
+		expect(inspectBashCommand(command, projectCwd).writeTargets).toEqual([
+			{ path: path.join(cwd, "first"), deletes: false },
+			{ path: path.join(cwd, "second"), deletes: false },
+			{ path: path.join(cwd, "log"), deletes: false },
+			{ path: path.join(cwd, "errors"), deletes: false },
+			{ path: path.join(cwd, "gone"), deletes: true },
+		]);
+	});
+
 	it("lets a session at quota rm -rf any workspace without registering it, while the write guard still sees the targets", async () => {
 		await touchWorkspace(projectCwd, { name: "unheld" }, agentDir);
 		await mkdir(path.join(workspacesDir(projectCwd), "unregistered", "sub"), { recursive: true });

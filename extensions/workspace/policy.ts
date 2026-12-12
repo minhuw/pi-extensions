@@ -683,25 +683,6 @@ function isLocalShell(node: SyntaxNode, baseCwd: string): boolean {
 	return verb !== undefined && LOCAL_SHELLS.has(path.basename(verb));
 }
 
-const MUTATING_VERBS = new Set([
-	"mkdir",
-	"touch",
-	"rm",
-	"rmdir",
-	"cp",
-	"mv",
-	"ln",
-	"install",
-	"tee",
-	"dd",
-	"tar",
-	"unzip",
-	"npm",
-	"pnpm",
-	"yarn",
-	"cargo",
-]);
-
 const GIT_CLONE_VALUE_FLAGS = new Set([
 	"-b",
 	"--branch",
@@ -1073,131 +1054,64 @@ export interface BashCommandInspection {
 /** Verbs that only delete what they name. */
 const DELETING_VERBS = new Set(["rm", "rmdir"]);
 
-function createBashWriteTargetCollector(canonicalCwd: string): {
-	visitor: BashWalkVisitor;
-	results: () => BashWriteTarget[];
-} {
-	const targets: string[] = [];
-	const written = new Set<string>();
-	let deleting = false;
-	const push = (target: string) => {
-		targets.push(target);
-		if (!deleting) written.add(target);
-	};
+/** Only known writers fall back to a changed working directory when they have no explicit target. */
+function extractCommandTargets(verb: string, args: string[], effectiveCwd: string, projectCwd: string): string[] {
+	if (verb === "git") return extractGitTargets(args, effectiveCwd);
 
-	const inspectCommand = (words: string[], effectiveCwd: string): void => {
-		const rawVerb = words[0];
-		const verb = rawVerb ? path.basename(rawVerb) : "";
-		deleting = DELETING_VERBS.has(verb);
-		inspectWords(verb, words.slice(1), effectiveCwd);
-		deleting = false;
-	};
-
-	const inspectWords = (verb: string, args: string[], effectiveCwd: string): void => {
-		if (!verb || verb === "cd" || verb === "pushd") return;
-
-		if (verb === "git") {
-			const gitTargets = extractGitTargets(args, effectiveCwd);
-			for (const target of gitTargets) push(target);
-			return;
+	const fallback = effectiveCwd === projectCwd ? [] : [effectiveCwd];
+	const resolve = (word: string) => resolveBashWord(word, effectiveCwd);
+	if (verb === "mkdir" || verb === "touch" || DELETING_VERBS.has(verb) || verb === "tee") {
+		const positionals: string[] = [];
+		for (let i = 0; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--") {
+				positionals.push(...args.slice(i + 1));
+				break;
+			}
+			if (arg === "-m" || arg === "--mode") {
+				i++;
+				continue;
+			}
+			if (arg.startsWith("-")) continue;
+			positionals.push(arg);
 		}
+		return positionals.length > 0 ? positionals.map(resolve) : fallback;
+	}
 
-		if (verb === "mkdir" || verb === "touch" || verb === "rm" || verb === "rmdir" || verb === "tee") {
-			const flagsWithValue = new Set(["-m", "--mode"]);
-			const positionals: string[] = [];
-			for (let i = 0; i < args.length; i++) {
-				const arg = args[i]!;
-				if (arg === "--") {
-					positionals.push(...args.slice(i + 1));
-					break;
-				}
-				if (flagsWithValue.has(arg)) {
-					i++;
-					continue;
-				}
-				if (arg.startsWith("-")) continue;
-				positionals.push(arg);
-			}
-			for (const p of positionals) {
-				push(resolveBashWord(p, effectiveCwd));
-			}
-			if (positionals.length === 0 && effectiveCwd !== canonicalCwd) {
-				push(effectiveCwd);
-			}
-			return;
-		}
-
-		if (verb === "cp" || verb === "ln" || verb === "install") {
-			const otherValueShort = verb === "install" ? INSTALL_OTHER_VALUE_SHORT : CP_LN_MV_OTHER_VALUE_SHORT;
-			const { targetDirs, positionals } = scanTargetDirArgs(args, otherValueShort);
-			if (targetDirs.length > 0) {
-				for (const targetDir of targetDirs) {
-					push(resolveBashWord(targetDir, effectiveCwd));
-				}
-			} else if (positionals.length >= 2) {
-				push(resolveBashWord(positionals[positionals.length - 1]!, effectiveCwd));
-			} else if (effectiveCwd !== canonicalCwd) {
-				push(effectiveCwd);
-			}
-			return;
-		}
-
+	if (verb === "cp" || verb === "ln" || verb === "install" || verb === "mv") {
+		const otherValueShort = verb === "install" ? INSTALL_OTHER_VALUE_SHORT : CP_LN_MV_OTHER_VALUE_SHORT;
+		const { targetDirs, positionals } = scanTargetDirArgs(args, otherValueShort);
 		if (verb === "mv") {
-			const { targetDirs, positionals } = scanTargetDirArgs(args, CP_LN_MV_OTHER_VALUE_SHORT);
-			for (const p of positionals) {
-				push(resolveBashWord(p, effectiveCwd));
-			}
-			for (const targetDir of targetDirs) {
-				push(resolveBashWord(targetDir, effectiveCwd));
-			}
-			if (positionals.length === 0 && targetDirs.length === 0 && effectiveCwd !== canonicalCwd) {
-				push(effectiveCwd);
-			}
-			return;
+			const targets = [...positionals, ...targetDirs];
+			return targets.length > 0 ? targets.map(resolve) : fallback;
 		}
+		if (targetDirs.length > 0) return targetDirs.map(resolve);
+		if (positionals.length >= 2) return [resolve(positionals[positionals.length - 1]!)];
+		return fallback;
+	}
 
-		if (verb === "cargo" && (args[0] === "new" || args[0] === "init")) {
-			const positionals = args.slice(1).filter((arg) => !arg.startsWith("-"));
-			if (positionals[0]) {
-				push(resolveBashWord(positionals[0], effectiveCwd));
-			} else {
-				push(effectiveCwd);
-			}
-			return;
-		}
+	if (verb === "cargo") {
+		if (args[0] !== "new" && args[0] !== "init") return fallback;
+		const target = args.slice(1).find((arg) => !arg.startsWith("-"));
+		return [target ? resolve(target) : effectiveCwd];
+	}
 
-		if (verb === "tar") {
-			const tarTargets = extractTarTargets(args, effectiveCwd);
-			if (tarTargets.length > 0) {
-				for (const target of tarTargets) push(target);
-				return;
-			}
-		}
+	if (verb === "tar") {
+		const targets = extractTarTargets(args, effectiveCwd);
+		return targets.length > 0 ? targets : fallback;
+	}
 
-		const explicitTarget =
-			verb === "dd" ? args.find((arg) => arg.startsWith("of="))?.slice("of=".length)
-			: verb === "unzip" ? optionValue(args, ["-d"]) ?? args.find((arg) => /^-d./.test(arg))?.slice(2)
-			: verb === "npm" || verb === "pnpm" || verb === "yarn" ? optionValue(args, ["--prefix", "-C", "--dir", "--cwd"])
-			: undefined;
-		if (explicitTarget) {
-			push(resolveBashWord(explicitTarget, effectiveCwd));
-			return;
-		}
-
-		if (MUTATING_VERBS.has(verb) && effectiveCwd !== canonicalCwd) {
-			push(effectiveCwd);
-		}
-	};
-
-	return {
-		visitor: {
-			command: inspectCommand,
-			writeRedirect: (target, effectiveCwd) => {
-				push(resolveBashWord(target, effectiveCwd));
-			},
-		},
-		results: () => [...new Set(targets)].map((target) => ({ path: target, deletes: !written.has(target) })),
-	};
+	let explicitTarget: string | undefined;
+	if (verb === "dd") {
+		explicitTarget = args.find((arg) => arg.startsWith("of="))?.slice("of=".length);
+	} else if (verb === "unzip") {
+		explicitTarget = optionValue(args, ["-d"]) ?? args.find((arg) => /^-d./.test(arg))?.slice(2);
+	} else if (verb === "npm" || verb === "pnpm" || verb === "yarn") {
+		explicitTarget = optionValue(args, ["--prefix", "-C", "--dir", "--cwd"]);
+	} else {
+		return [];
+	}
+	return explicitTarget ? [resolve(explicitTarget)] : fallback;
 }
 
 /** Verbs that only read the files they name. */
@@ -1216,39 +1130,33 @@ function wordPathForms(word: string): string[] {
 	return forms.filter((form) => form !== "");
 }
 
-function createBashStateFileFinder(stateFiles: readonly string[]): {
-	visitor: BashWalkVisitor;
-	result: () => string | undefined;
-} {
-	const states = stateFiles.map((file) => ({
-		file,
-		resolved: resolveCanonicalPath(file).toLowerCase(),
-		dir: resolveCanonicalPath(path.dirname(file)).toLowerCase(),
-		name: path.basename(file).toLowerCase(),
-	}));
-	let named: string | undefined;
+interface BashStateFile {
+	file: string;
+	resolved: string;
+	dir: string;
+	name: string;
+}
 
-	return {
-		visitor: {
-			command: (words, effectiveCwd) => {
-				if (named || states.length === 0 || READ_ONLY_VERBS.has(words[0]!)) return;
-				const resolved = words.map((word) =>
-					wordPathForms(word).map((form) => resolveBashWord(form, effectiveCwd).toLowerCase()),
-				);
-				named = states.find(
-					(state) =>
-						resolved.some((forms) => forms.includes(state.resolved)) ||
-						resolved.some(
-							(forms, index) =>
-								forms.includes(state.dir) &&
-								words.some((other, otherIndex) => otherIndex !== index && path.basename(other).toLowerCase() === state.name),
-						),
-				)?.file;
-			},
-			writeRedirect: () => {},
-		},
-		result: () => named,
-	};
+function findNamedStateFile(
+	words: string[],
+	effectiveCwd: string,
+	states: readonly BashStateFile[],
+): string | undefined {
+	if (states.length === 0 || READ_ONLY_VERBS.has(words[0]!)) return undefined;
+	const resolved = words.map((word) =>
+		wordPathForms(word).map((form) => resolveBashWord(form, effectiveCwd).toLowerCase()),
+	);
+	for (const state of states) {
+		if (resolved.some((forms) => forms.includes(state.resolved))) return state.file;
+		// A directory and a separate word with the file's name can also overwrite it (`cp /tmp/policy.json .`).
+		const dropsFile = resolved.some(
+			(forms, index) =>
+				forms.includes(state.dir) &&
+				words.some((other, otherIndex) => otherIndex !== index && path.basename(other).toLowerCase() === state.name),
+		);
+		if (dropsFile) return state.file;
+	}
+	return undefined;
 }
 
 /**
@@ -1265,23 +1173,35 @@ export function inspectBashCommand(
 ): BashCommandInspection {
 	const startCwd = resolveCanonicalPath(cwd);
 	const canonicalCwd = projectCwd !== undefined && projectCwd !== cwd ? resolveCanonicalPath(projectCwd) : startCwd;
-	const collector = createBashWriteTargetCollector(canonicalCwd);
-	const finder = stateFiles.length > 0 ? createBashStateFileFinder(stateFiles) : undefined;
+	const states = stateFiles.map((file) => ({
+		file,
+		resolved: resolveCanonicalPath(file).toLowerCase(),
+		dir: resolveCanonicalPath(path.dirname(file)).toLowerCase(),
+		name: path.basename(file).toLowerCase(),
+	}));
+	let namedStateFile: string | undefined;
+	const targets = new Map<string, BashWriteTarget>();
+	const recordTarget = (target: string, deletes: boolean) => {
+		// Replacing a deletion with a write keeps the path's first position in the map.
+		if (deletes && targets.has(target)) return;
+		targets.set(target, { path: target, deletes });
+	};
 
 	walkBashCommands(command, startCwd, {
 		command: (words, effectiveCwd) => {
-			collector.visitor.command(words, effectiveCwd);
-			finder?.visitor.command(words, effectiveCwd);
+			const verb = path.basename(words[0]!);
+			const deletes = DELETING_VERBS.has(verb);
+			for (const target of extractCommandTargets(verb, words.slice(1), effectiveCwd, canonicalCwd)) {
+				recordTarget(target, deletes);
+			}
+			if (!namedStateFile) namedStateFile = findNamedStateFile(words, effectiveCwd, states);
 		},
 		writeRedirect: (target, effectiveCwd) => {
-			collector.visitor.writeRedirect(target, effectiveCwd);
+			recordTarget(resolveBashWord(target, effectiveCwd), false);
 		},
 	});
 
-	return {
-		writeTargets: collector.results(),
-		namedStateFile: finder?.result(),
-	};
+	return { writeTargets: [...targets.values()], namedStateFile };
 }
 
 const EMPTY_FLAGS: ReadonlySet<string> = new Set();

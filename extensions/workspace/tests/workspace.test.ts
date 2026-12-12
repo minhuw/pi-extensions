@@ -322,6 +322,48 @@ describe("policy.ts — path canonicalization, access policy, and bash extractio
 		expect(bashExternalWritePaths(`ls -la ${outsideDir} && git -C ${outsideDir} status`, projectCwd)).toEqual([]);
 	});
 
+	it("uses the changed directory for known writers without targets, including deletion-only commands", () => {
+		const outside = resolveCanonicalPath(outsideDir);
+		for (const [command, deletes] of [
+			["mkdir -m 755", false],
+			["touch", false],
+			["rm -f", true],
+			["rmdir", true],
+			["tee -a", false],
+			["cp src", false],
+			["ln src", false],
+			["install src", false],
+			["mv -f", false],
+			["dd if=input", false],
+			["tar xf archive.tar", false],
+			["unzip archive.zip", false],
+			["npm install", false],
+			["pnpm install", false],
+			["yarn", false],
+			["cargo build", false],
+		] as const) {
+			expect(bashWritePaths(command, projectCwd), command).toEqual([]);
+			const inspected = inspectBashCommand(`cd ../outside && ${command}`, projectCwd);
+			expect(inspected.writeTargets, command).toEqual([{ path: outside, deletes }]);
+		}
+	});
+
+	it("distinguishes cargo creation, other cargo commands, read-only git and unknown writers", () => {
+		const project = resolveCanonicalPath(projectCwd);
+		const outside = resolveCanonicalPath(outsideDir);
+		for (const command of ["cargo init", "cargo new"]) {
+			expect(bashWritePaths(command, projectCwd), command).toEqual([project]);
+			expect(bashWritePaths(`${command} --lib crate`, outsideDir, projectCwd), command).toEqual([
+				path.join(outside, "crate"),
+			]);
+		}
+		expect(bashWritePaths("cargo check", projectCwd)).toEqual([]);
+		expect(bashWritePaths("cargo check", outsideDir, projectCwd)).toEqual([outside]);
+		for (const command of ["git status", "git -C repo diff", "rsync src dest", "custom-writer --out=file"]) {
+			expect(bashWritePaths(`cd ../outside && ${command}`, projectCwd), command).toEqual([]);
+		}
+	});
+
 	it("treats ssh remote commands and heredoc bodies as data unless a local shell reads them", () => {
 		const canonicalOutside = resolveCanonicalPath(outsideDir);
 		// Remote commands, remote heredoc scripts, script files written for later remote runs, and
@@ -1582,6 +1624,35 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 			expect(uiRes, command).toMatchObject({ block: true });
 			expect(uiPrompts).toEqual([`Allow write outside workspace (${expectedPath})?`]);
 		}
+	});
+
+	it.each(["bash", "process_start"])("%s prompts once per external path in first-seen order", async (toolName) => {
+		const toolCall = loadToolCallHandler();
+		const outside = resolveCanonicalPath(outsideDir);
+		const command = "rm first; rm old > log 2>> errors; touch ./first";
+		const input = toolName === "bash" ? { command: `cd ../outside && ${command}` } : { cwd: "../outside", command };
+		const prompts: string[] = [];
+		const result = await toolCall({ toolName, input }, makeCtx({ hasUI: true, prompts, choice: "Allow once" }));
+		expect(result).toBeUndefined();
+		const targets = ["first", "log", "errors", "old"].map((name) => path.join(outside, name));
+		if (toolName === "process_start") targets.unshift(outside);
+		expect(prompts).toEqual(targets.map((target) => `Allow write outside workspace (${target})?`));
+	});
+
+	it.each(["bash", "process_start"])("%s preserves registration order and checks quota first", async (toolName) => {
+		const toolCall = loadToolCallHandler();
+		const prompts: string[] = [];
+		const ctx = makeCtx({ hasUI: true, prompts, choice: "Allow once" });
+		const call = (command: string) => toolCall({ toolName, input: { command: `cd .pi/workspaces; ${command}` } }, ctx);
+		expect(await call("rm -rf z gone; touch a/file > m/log; mkdir z; rm a/file")).toBeUndefined();
+		expect((await readRegistry(projectCwd)).map((entry) => entry.name)).toEqual(["z", "m", "a"]);
+
+		expect(await call("rm -rf unheld; rmdir empty")).toBeUndefined();
+		const blocked = await call("touch ../../../outside/file; rm -rf fourth; mkdir fourth");
+		expect(blocked).toMatchObject({ block: true });
+		expect(blocked?.reason).toContain('cannot start holding "fourth"');
+		expect(prompts).toEqual([]);
+		expect((await readRegistry(projectCwd)).map((entry) => entry.name)).toEqual(["z", "m", "a"]);
 	});
 
 	it("guards process_start external write targets and external cwd while allowing in-project and /tmp writes", async () => {
