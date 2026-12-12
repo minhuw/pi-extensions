@@ -2,14 +2,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createEventBus, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import herderExtension from "../../index.ts";
 import { parseCommand, UsageError } from "../../src/adapter/commands.ts";
 import { FOLLOW_UP_TYPE } from "../../src/adapter/session.ts";
 import { runCheck } from "../../src/checks/runner.ts";
 import { ACTIVITY_REQUEST_EVENT, FOLLOWUP_RESULT_LIMIT, LOCK_STALE_MS, MAX_CLARIFYING_QUESTIONS, RUN_EVENT, STATUS_KEY } from "../../src/config.ts";
+import { journalFs } from "../../src/journal/journal.ts";
 import { readLock } from "../../src/run/lock.ts";
-import { activeRun, listRuns, openRun } from "../../src/run/store.ts";
+import { activeRun, createRun, listRuns, openRun } from "../../src/run/store.ts";
 import { useGitFixtures } from "../support/git-fixture.ts";
 import { harness, VALID_GOAL } from "./harness.ts";
 
@@ -986,24 +987,44 @@ describe("concurrent active runs across sessions", () => {
 		await expect(checkB).resolves.toMatchObject({ id: "b-live", passed: true, exitCode: 0, timedOut: false });
 	});
 
+	it.each(["explicit", "latest"])("reads each journal once for %s finished status in both entry points", async (selection) => {
+		const { fixture, h } = setup();
+		const init = { base: fixture.head(), repo: fixture.dir };
+		const first = createRun(fixture.commonDir, { ...init, runId: "20200101-000000-aaaa", title: "first" });
+		const latest = createRun(fixture.commonDir, { ...init, runId: "20200102-000000-bbbb", title: "latest" });
+		for (const run of [first, latest]) run.journal.append({ t: "run.finished", status: "abandoned", reason: "done" });
+		const runId = selection === "explicit" ? first.runId : undefined;
+		const selected = runId ?? latest.runId;
+		const reads = vi.spyOn(journalFs, "readFileSync");
+		onTestFinished(() => reads.mockRestore());
+		const expected = [first.paths.journal, latest.paths.journal];
+		await h.command(runId ? `status ${runId}` : "status");
+		expect(h.lastNotice()!.text).toContain(`Herder run ${selected}:`);
+		expect.soft(reads.mock.calls.map(([path]) => path).sort()).toEqual(expected);
+		reads.mockClear();
+		const status = await h.tool("herder_run", { action: "status", runId });
+		expect(status.content[0].text).toBe(h.lastNotice()!.text);
+		expect(status.details).toMatchObject({ runId: selected, status: "abandoned", parked: [] });
+		expect(reads.mock.calls.map(([path]) => path).sort()).toEqual(expected);
+	});
+
 	it("selects once per status request and reads plan changes without taking the run", async () => {
 		const { fixture, run, runId } = await started();
 		const viewer = harness({ cwd: fixture.dir, sessionId: "viewer" });
 		fixtures.cleanup(viewer.shutdown);
-		const peek = vi.spyOn(viewer.herder, "peek");
-		const unfinished = vi.spyOn(viewer.herder, "unfinished");
+		const reads = vi.spyOn(journalFs, "readFileSync");
+		onTestFinished(() => reads.mockRestore());
 		await viewer.command("status");
 		expect(viewer.lastNotice()!.text).toContain("Tasks: none planned");
 		expect(viewer.lastNotice()!.text).toContain("Lock: session session-a#");
-		expect(peek).toHaveBeenCalledTimes(1);
-		expect(unfinished).toHaveBeenCalledTimes(1);
+		expect(reads.mock.calls).toEqual([[run.paths.journal]]);
+		reads.mockClear();
 
 		writeFileSync(run.paths.plan, "- [ ] T1 (AC-1) Print greeting\n");
 		const status = await viewer.tool("herder_run", { action: "status" });
 		expect(status.content[0].text).toContain("Tasks: 0/1 integrated");
 		expect(status.details).toMatchObject({ runId, total: 1, done: 0 });
-		expect(peek).toHaveBeenCalledTimes(2);
-		expect(unfinished).toHaveBeenCalledTimes(2);
+		expect(reads.mock.calls).toEqual([[run.paths.journal]]);
 		expect(viewer.herder.session(viewer.ctx).held).toBeUndefined();
 	});
 

@@ -6,7 +6,7 @@ import { createPiAgentRunner, modelRuntimeOf } from "../agents/session.ts";
 import { hashGoal } from "../artifacts/goal.ts";
 import { ACTIVITY_EVENT, ACTIVITY_REQUEST_EVENT, LOCK_HEARTBEAT_MS, LOCK_STALE_MS, RUN_EVENT, RUN_EVENT_DEBOUNCE_MS, STATUS_KEY } from "../config.ts";
 import { acquireLock, type LockOptions, type RunLock } from "../run/lock.ts";
-import { activeRun, listRuns, openRun, unfinishedRuns, type RunStore } from "../run/store.ts";
+import { openRun, scanRuns, unfinishedRuns, type RunStore } from "../run/store.ts";
 import { releaseRunPoolWorktrees } from "../steps/worktrees.ts";
 import type { AgentRunner, Vcs } from "../types.ts";
 import { openVcs, repositoryName, savedProjectName } from "../vcs/git.ts";
@@ -67,17 +67,6 @@ export const message = (error: unknown) => (error instanceof Error ? error.messa
 
 export const unreadableRunError = (id: string, error: unknown) =>
 	new Error(`Herder run ${id} cannot be read: ${message(error)}. Update Herder if a newer version wrote its journal; otherwise delete the run with /herder clean ${id}.`, { cause: error });
-
-/**
- * The repository's unfinished run, or null. A run whose journal cannot be read is not "no run": without a readable
- * unfinished run, the latest such run is thrown with its journal error and what to do about it.
- */
-function unfinishedRun(commonDir: string): string | null {
-	const unreadable: Error[] = [];
-	const runId = activeRun(commonDir, (id, error) => unreadable.push(unreadableRunError(id, error)));
-	if (!runId && unreadable.length) throw unreadable[0];
-	return runId;
-}
 
 /** The folded state of a run whose goal is approved, unchanged on disk, and not finished. */
 export function requireApproved(held: Held): RunState {
@@ -223,11 +212,15 @@ export class Herder {
 	}
 
 	/** A run to describe, without locking: `runId`, else the held run, else the active or latest run. */
-	peek(s: Session, runId?: string): RunStore | undefined {
+	peek(s: Session, runId?: string, scan?: ReturnType<typeof scanRuns>): RunStore | undefined {
 		if (!runId && s.held) return s.held.run;
 		const commonDir = this.vcs(s).commonDir();
-		const id = runId ?? unfinishedRun(commonDir) ?? listRuns(commonDir).at(-1);
-		return id ? openRun(commonDir, id) : undefined;
+		if (runId !== undefined) return runId ? openRun(commonDir, runId) : undefined;
+		scan ??= scanRuns(commonDir);
+		const active = scan.unfinished.at(-1);
+		if (active) return openRun(commonDir, active.runId);
+		if (scan.latestError) throw unreadableRunError(scan.latestError.runId, scan.latestError.error);
+		return scan.fallbackId ? openRun(commonDir, scan.fallbackId) : undefined;
 	}
 
 	runtime(s: Session, held: Held): HerderRuntime {

@@ -128,32 +128,52 @@ export function listRuns(commonDir: string): string[] {
 	return readdirSync(dir).filter(isRunId).sort();
 }
 
-/** The run's folded state when it is started and not delivered, abandoned, or failed. */
-function unfinishedState(commonDir: string, runId: string, onError?: (runId: string, error: Error) => void): RunState | undefined {
+function readRunState(commonDir: string, runId: string, onError?: (runId: string, error: Error) => void): RunState | undefined {
 	const paths = runPaths(commonDir, runId);
 	if (!existsSync(paths.journal)) return undefined;
-	let state: RunState;
 	try {
-		state = fold(new Journal(paths.journal).read());
+		return fold(new Journal(paths.journal).read());
 	} catch (error) {
 		onError?.(runId, error instanceof Error ? error : new Error(String(error)));
 		return undefined;
 	}
-	return state.runId !== undefined && !FINISHED.has(state.status) ? state : undefined;
+}
+
+function isUnfinished(state: RunState): boolean {
+	return state.runId !== undefined && !FINISHED.has(state.status);
 }
 
 /** The latest started run that is not delivered, abandoned, or failed, or null. Runs whose journal cannot be read are skipped and passed to `onError`. */
 export function activeRun(commonDir: string, onError?: (runId: string, error: Error) => void): string | null {
-	for (const runId of listRuns(commonDir).reverse()) if (unfinishedState(commonDir, runId, onError)) return runId;
+	for (const runId of listRuns(commonDir).reverse()) {
+		const state = readRunState(commonDir, runId, onError);
+		if (state && isUnfinished(state)) return runId;
+	}
 	return null;
 }
 
 /** Every started run that is not delivered, abandoned, or failed, oldest first, with its state. Unreadable runs are skipped as in `activeRun`. */
 export function unfinishedRuns(commonDir: string, onError?: (runId: string, error: Error) => void): Array<{ runId: string; state: RunState }> {
-	const runs: Array<{ runId: string; state: RunState }> = [];
-	for (const runId of listRuns(commonDir)) {
-		const state = unfinishedState(commonDir, runId, onError);
-		if (state) runs.push({ runId, state });
+	return scanRuns(commonDir, undefined, onError).unfinished;
+}
+
+/** Keep only unfinished states and the requested run (or latest directory) for status fallback. */
+export function scanRuns(commonDir: string, requestedId?: string, onError?: (runId: string, error: Error) => void) {
+	const ids = listRuns(commonDir);
+	const fallbackId = requestedId ?? ids.at(-1);
+	const unfinished: Array<{ runId: string; state: RunState }> = [];
+	let fallbackState: RunState | undefined;
+	let fallbackError: Error | undefined;
+	let latestError: { runId: string; error: Error } | undefined;
+	function recordError(runId: string, error: Error): void {
+		if (runId === fallbackId) fallbackError = error;
+		latestError = { runId, error };
+		onError?.(runId, error);
 	}
-	return runs;
+	for (const runId of ids) {
+		const state = readRunState(commonDir, runId, recordError);
+		if (runId === fallbackId) fallbackState = state;
+		if (state && isUnfinished(state)) unfinished.push({ runId, state });
+	}
+	return { unfinished, fallbackId, fallbackState, fallbackError, latestError };
 }

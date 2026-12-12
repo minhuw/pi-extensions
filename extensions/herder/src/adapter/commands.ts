@@ -6,7 +6,7 @@ import { cleanupRun } from "../deliver/deliver.ts";
 import type { RunState } from "../journal/fold.ts";
 import { isStale, readLock } from "../run/lock.ts";
 import { isRunId, runPaths } from "../run/paths.ts";
-import { createRun, listRuns, openRun, type RunStore } from "../run/store.ts";
+import { createRun, listRuns, openRun, scanRuns, type RunStore } from "../run/store.ts";
 import type { DeliveryMode } from "../types.ts";
 import { activateHerderTools } from "./activation.ts";
 import { describeDelivery } from "./format.ts";
@@ -234,20 +234,22 @@ function clean(herder: Herder, s: Session, runId: string | undefined): string {
 
 /** `/herder status` and `herder_run { action: "status" }`: the run, then parked runs and any other unfinished runs. */
 export function statusReport(herder: Herder, s: Session, runId: string | undefined) {
-	const unfinished = herder.unfinished(s);
-	// Reuse the oldest-first scan for active selection. Let peek handle held runs and the no-active-run fallback.
-	const activeId = s.held ? undefined : unfinished.at(-1)?.runId;
-	const run = herder.peek(s, runId ?? activeId);
+	const commonDir = herder.vcs(s).commonDir();
+	const scan = scanRuns(commonDir, runId || s.held?.runId);
+	const run = herder.peek(s, runId, scan);
 	if (!run) return { text: "No Herder runs in this repository.", details: { runId: undefined } };
-	const state = unfinished.find((entry) => entry.runId === run.runId)?.state ?? run.state();
+	const fallback = run.runId === scan.fallbackId;
+	if (fallback && scan.fallbackError) throw scan.fallbackError;
+	const scanned = fallback ? scan.fallbackState : scan.unfinished.find((entry) => entry.runId === run.runId)?.state;
+	// A held run can be outside the current repository's scan.
+	const state = scanned ?? run.state();
 	const tasks = planTasks(run);
 	const parked: RunEntry[] = [];
 	const others: RunEntry[] = [];
-	for (const entry of unfinished) {
+	for (const entry of scan.unfinished) {
 		if (isParked(entry.state)) parked.push(entry);
 		else if (entry.runId !== run.runId) others.push(entry);
 	}
-	const commonDir = herder.vcs(s).commonDir();
 	const sessionId = herder.lockId(s);
 	const summary = describeRun(run, state, tasks, {
 		lock: readLock(run.paths.lock), sessionId,

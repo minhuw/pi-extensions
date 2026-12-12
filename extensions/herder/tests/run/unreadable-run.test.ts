@@ -1,6 +1,6 @@
 // A run whose journal cannot be read is still a run: it blocks a new one, is reported where "no run" would be, and goes
 // with `/herder clean <runId>`.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createRuntimeFactory } from "../../src/adapter/runtime.ts";
 import { JOURNAL_SCHEMA_VERSION } from "../../src/config.ts";
@@ -56,6 +56,36 @@ function expectReported(text: string | undefined, run: RunStore, error: RegExp):
 }
 
 const rejection = (call: Promise<unknown>) => call.then(() => undefined, (error: Error) => error.message);
+
+describe("status fallback", () => {
+	it("reports the newest unreadable run ahead of a finished run, but prefers a readable active run", async () => {
+		const fixture = repository();
+		const h = session(fixture);
+		const init = { base: fixture.head(), repo: fixture.dir, title: "goal" };
+		const older = createRun(fixture.commonDir, { ...init, runId: "20200101-000000-aaaa" });
+		const newer = createRun(fixture.commonDir, { ...init, runId: "20200102-000000-bbbb" });
+		const latest = createRun(fixture.commonDir, { ...init, runId: "20200103-000000-cccc" });
+		for (const run of [older, newer]) rewrite(run, (journal) => `{oops\n${journal}`);
+		await h.command("status");
+		expect(h.lastNotice()!.text).toContain(`Herder run ${latest.runId}: goal`);
+		latest.journal.append({ t: "run.finished", status: "abandoned", reason: "done" });
+		await h.command("status");
+		expectReported(h.lastNotice()!.text, newer, /invalid JSON/);
+		expectReported(await rejection(h.tool("herder_run", { action: "status" })), newer, /invalid JSON/);
+		await expect(h.tool("herder_run", { action: "status", runId: latest.runId })).resolves.toMatchObject({ details: { runId: latest.runId } });
+	});
+
+	it("keeps the missing journal error for the latest directory and explicit selection", async () => {
+		const fixture = repository();
+		const h = session(fixture);
+		const run = createRun(fixture.commonDir, { base: fixture.head(), repo: fixture.dir, title: "goal" });
+		rmSync(run.paths.journal);
+		const error = `nothing to resume: run ${run.runId} has no journal`;
+		await h.command("status");
+		expect(h.lastNotice()!.text).toContain(error);
+		await expect(h.tool("herder_run", { action: "status", runId: run.runId })).rejects.toThrow(error);
+	});
+});
 
 describe.each([
 	{
