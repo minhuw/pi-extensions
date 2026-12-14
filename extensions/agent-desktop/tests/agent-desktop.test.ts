@@ -24,7 +24,6 @@ import agentDesktopExtension, {
 	deriveDesktopSessionId,
 	formatDesktopStatus,
 	INSTALL_HINT,
-	MAX_RESULT_LINES,
 	META_SUBCOMMANDS,
 	parseAgentDesktopArgv,
 	PHYSICAL_SUBCOMMANDS,
@@ -32,6 +31,7 @@ import agentDesktopExtension, {
 	runAgentDesktop,
 	type ChildSessionHook,
 } from "../index.ts";
+import { MAX_RESULT_LINES } from "../../automation-sessions.ts";
 
 const extensionPath = fileURLToPath(new URL("../index.ts", import.meta.url));
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));

@@ -5,23 +5,33 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Type, type Static } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { runAutomationProcess } from "../automation-process.ts";
 import {
-	MAX_RESULT_BYTES,
-	MAX_RESULT_LINES,
-	runAutomationProcess,
-	truncateText,
-} from "../automation-process.ts";
+	CHILD_SESSION_HOOKS,
+	closeTrackedSessions,
+	deriveSessionId,
+	setChildSessionHook,
+	formatSessionStatus,
+	getSharedState,
+	renderSessionResult,
+} from "../automation-sessions.ts";
 
-export { MAX_RESULT_LINES };
+export { CHILD_SESSION_HOOKS };
+export type { ChildSessionHook } from "../automation-sessions.ts";
 
 export const AGENT_DESKTOP_STATUS_KEY = "agent-desktop";
 export const AGENT_DESKTOP_SHARED_KEY = Symbol.for("pi-extensions.agent-desktop");
-export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
 export const INSTALL_HINT =
 	"agent-desktop binary is unavailable. Run npm ci in pi-extensions or set AGENT_DESKTOP_BIN.";
+
+const CHILD_SESSION_HOOK_CONFIG = {
+	sharedKey: AGENT_DESKTOP_SHARED_KEY,
+	hookName: "agent-desktop",
+	extensionFactory: agentDesktopExtension,
+};
 
 export const PHYSICAL_SUBCOMMANDS: ReadonlySet<string> = new Set([
 	"double-click",
@@ -48,16 +58,6 @@ export const META_SUBCOMMANDS: ReadonlySet<string> = new Set([
 	"--version",
 	"-V",
 ]);
-
-export interface ChildSessionHook {
-	name: string;
-	extensionFactory: (pi: ExtensionAPI) => void;
-}
-
-interface AgentDesktopSharedState {
-	openInstances: Set<object>;
-	hook?: ChildSessionHook;
-}
 
 export type AgentDesktopRunStatus =
 	| "success"
@@ -196,73 +196,7 @@ function normalizeArgv(argv: readonly unknown[] | undefined): string[] {
 	return argv.filter((a): a is string => typeof a === "string" && a.trim().length > 0);
 }
 
-function getSharedState(): AgentDesktopSharedState {
-	const g = globalThis as Record<symbol, unknown>;
-	let state = g[AGENT_DESKTOP_SHARED_KEY] as AgentDesktopSharedState | undefined;
-	if (!state) {
-		state = {
-			openInstances: new Set<object>(),
-		};
-		g[AGENT_DESKTOP_SHARED_KEY] = state;
-	}
-	return state;
-}
-
-function getChildHooksSet(): Set<ChildSessionHook> {
-	const g = globalThis as Record<symbol, unknown>;
-	let hooks = g[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined;
-	if (!(hooks instanceof Set)) {
-		hooks = new Set<ChildSessionHook>();
-		g[CHILD_SESSION_HOOKS] = hooks;
-	}
-	return hooks;
-}
-
-function ensureChildSessionHook(active: boolean): void {
-	const state = getSharedState();
-	state.hook ??= { name: "agent-desktop", extensionFactory: agentDesktopExtension };
-	const hooks = getChildHooksSet();
-	if (active) {
-		for (const item of [...hooks]) {
-			if (item.name === "agent-desktop" && item !== state.hook) {
-				hooks.delete(item);
-			}
-		}
-		hooks.add(state.hook);
-	} else {
-		for (const item of [...hooks]) {
-			if (item.name === "agent-desktop") {
-				hooks.delete(item);
-			}
-		}
-	}
-}
-
-export function deriveDesktopSessionId(ctx?: {
-	sessionId?: string;
-	sessionManager?: {
-		getSessionId?: () => string | undefined;
-		getSessionFile?: () => string | undefined;
-	};
-}): string {
-	const fromManager = ctx?.sessionManager?.getSessionId?.();
-	const fromCtx = ctx?.sessionId;
-	const sessionFile = ctx?.sessionManager?.getSessionFile?.();
-	const fromFile = sessionFile ? path.basename(sessionFile, path.extname(sessionFile)) : undefined;
-
-	const raw = (fromManager || fromCtx || fromFile || "").trim();
-	if (!raw) return "pi-default";
-
-	const sanitized = raw
-		.replace(/[^a-zA-Z0-9_-]+/g, "-")
-		.replace(/-+/g, "-")
-		.replace(/^-+|-+$/g, "")
-		.slice(0, 48)
-		.replace(/-+$/g, "");
-
-	if (!sanitized) return "pi-default";
-	return `pi-${sanitized}`;
-}
+export const deriveDesktopSessionId = deriveSessionId;
 
 export function parseAgentDesktopArgv(argv: readonly string[]): ParsedAgentDesktopArgv {
 	let explicitSession: string | undefined;
@@ -390,10 +324,7 @@ function detectImageMimeType(filePath: string): string {
 }
 
 export function formatDesktopStatus(activeSessions: ReadonlySet<string>): string | undefined {
-	if (activeSessions.size === 0) return undefined;
-	const list = [...activeSessions];
-	if (list.length === 1) return `desktop: ${list[0]}`;
-	return `desktop: ${list[0]} (+${list.length - 1})`;
+	return formatSessionStatus("desktop", activeSessions);
 }
 
 function inspectJsonEnvelopeFailure(rawStdout: string): {
@@ -683,39 +614,6 @@ export async function runAgentDesktop(
 	}
 }
 
-function renderAgentDesktopResult(result: AgentDesktopRunResult): string {
-	if (result.status === "unavailable") {
-		return result.message ?? INSTALL_HINT;
-	}
-
-	const parts: string[] = [];
-	if (result.stdout.trim()) {
-		parts.push(result.stdout.trimEnd());
-	}
-	if (result.stderr.trim()) {
-		parts.push(result.stderr.trimEnd());
-	}
-	if (result.stdoutTruncated || result.stderrTruncated) {
-		parts.push(
-			`[Output truncated to ${MAX_RESULT_LINES} lines / ${Math.round(MAX_RESULT_BYTES / 1024)} KiB]`,
-		);
-	}
-	if (!result.ok && result.message && !parts.some((p) => p.includes(result.message!))) {
-		parts.push(result.message);
-	}
-	if (parts.length === 0) {
-		if (result.image) {
-			parts.push(`Captured screenshot (${result.image.mimeType}) in session ${result.session}.`);
-		} else {
-			parts.push(
-				`agent-desktop ${result.argv.join(" ")} completed (session: ${result.session}, exit: ${result.exitCode ?? 0}).`,
-			);
-		}
-	}
-
-	return truncateText(parts.join("\n\n")).text;
-}
-
 const AgentDesktopToolParameters = Type.Object({
 	argv: Type.Array(Type.String(), {
 		minItems: 1,
@@ -813,9 +711,9 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 	}
 
 	const instanceToken = {};
-	const state = getSharedState();
+	const state = getSharedState(AGENT_DESKTOP_SHARED_KEY);
 	state.openInstances.add(instanceToken);
-	ensureChildSessionHook(true);
+	setChildSessionHook(CHILD_SESSION_HOOK_CONFIG, true);
 
 	const activeByPiKey = new Map<string, Set<string>>();
 	let lastCtx: ExtensionContext | undefined;
@@ -844,53 +742,25 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 		ctx?: ExtensionContext,
 		explicitTargets?: readonly string[],
 	): Promise<string[]> {
-		const targetCtx = ctx ?? lastCtx;
-		const piKey = targetCtx ? deriveDesktopSessionId(targetCtx) : (lastPiKey ?? "pi-default");
-		const sessionsToClose = new Set<string>(explicitTargets ?? []);
-
-		const currentSet = activeByPiKey.get(piKey);
-		if (currentSet) {
-			for (const s of currentSet) sessionsToClose.add(s);
-			currentSet.clear();
-			activeByPiKey.delete(piKey);
-		}
-
-		if (lastPiKey && lastPiKey !== piKey) {
-			const prevSet = activeByPiKey.get(lastPiKey);
-			if (prevSet) {
-				for (const s of prevSet) sessionsToClose.add(s);
-				prevSet.clear();
-				activeByPiKey.delete(lastPiKey);
-			}
-		}
-
-		try {
-			targetCtx?.ui?.setStatus?.(AGENT_DESKTOP_STATUS_KEY, undefined);
-		} catch {
-			// Ignore UI errors in non-UI contexts.
-		}
-
-		const closed = [...sessionsToClose];
-		if (closed.length > 0) {
-			const runCwd = targetCtx?.cwd ?? process.cwd();
-			await Promise.all(
-				closed.map((s) =>
-					runAgentDesktop({
-						argv: ["--session", s, "session", "end"],
-						session: s,
-						cwd: runCwd,
-						timeoutMs: 15_000,
-					}).catch(() => undefined),
-				),
-			);
-		}
-		return closed;
+		return closeTrackedSessions({
+			activeByPiKey,
+			ctx,
+			lastCtx,
+			lastPiKey,
+			explicitTargets,
+			config: {
+				statusKey: AGENT_DESKTOP_STATUS_KEY,
+				closeArgv: (session) => ["--session", session, "session", "end"],
+				deriveSessionId: deriveDesktopSessionId,
+				run: runAgentDesktop,
+			},
+		});
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
 		inLoadPass = false;
 		state.openInstances.add(instanceToken);
-		ensureChildSessionHook(true);
+		setChildSessionHook(CHILD_SESSION_HOOK_CONFIG, true);
 		const nextPiKey = deriveDesktopSessionId(ctx);
 		if (lastPiKey && lastPiKey !== nextPiKey && (activeByPiKey.get(lastPiKey)?.size ?? 0) > 0) {
 			await closeTrackedDesktopSessions(ctx);
@@ -909,7 +779,7 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 		await closeTrackedDesktopSessions(ctx);
 		state.openInstances.delete(instanceToken);
 		if (state.openInstances.size === 0) {
-			ensureChildSessionHook(false);
+			setChildSessionHook(CHILD_SESSION_HOOK_CONFIG, false);
 		}
 	});
 
@@ -966,7 +836,10 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 				setUiStatus(ctx, piKey);
 			}
 
-			const text = renderAgentDesktopResult(result);
+			const text = renderSessionResult(result, {
+				name: "agent-desktop",
+				installHint: INSTALL_HINT,
+			});
 			const content: Array<
 				| { type: "text"; text: string }
 				| { type: "image"; data: string; mimeType: string }

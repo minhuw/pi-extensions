@@ -24,11 +24,11 @@ import agentBrowserExtension, {
 	deriveBrowserSessionId,
 	formatBrowserStatus,
 	INSTALL_HINT,
-	MAX_RESULT_LINES,
 	parseAgentBrowserArgv,
 	runAgentBrowser,
 	type ChildSessionHook,
 } from "../index.ts";
+import { MAX_RESULT_LINES } from "../../automation-sessions.ts";
 
 const extensionPath = fileURLToPath(new URL("../index.ts", import.meta.url));
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));

@@ -3,33 +3,33 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { runAutomationProcess } from "../automation-process.ts";
 import {
-	MAX_RESULT_BYTES,
-	MAX_RESULT_LINES,
-	runAutomationProcess,
-	truncateText,
-} from "../automation-process.ts";
+	CHILD_SESSION_HOOKS,
+	closeTrackedSessions,
+	deriveSessionId,
+	setChildSessionHook,
+	formatSessionStatus,
+	getSharedState,
+	renderSessionResult,
+} from "../automation-sessions.ts";
 
-export { MAX_RESULT_LINES };
+export { CHILD_SESSION_HOOKS };
+export type { ChildSessionHook } from "../automation-sessions.ts";
 
 export const AGENT_BROWSER_STATUS_KEY = "agent-browser";
 export const AGENT_BROWSER_SHARED_KEY = Symbol.for("pi-extensions.agent-browser");
-export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
 export const INSTALL_HINT =
 	"agent-browser CLI is not installed or not in PATH. Install it with: npm install -g agent-browser && agent-browser install";
 
-export interface ChildSessionHook {
-	name: string;
-	extensionFactory: (pi: ExtensionAPI) => void;
-}
-
-interface AgentBrowserSharedState {
-	openInstances: Set<object>;
-	hook?: ChildSessionHook;
-}
+const CHILD_SESSION_HOOK_CONFIG = {
+	sharedKey: AGENT_BROWSER_SHARED_KEY,
+	hookName: "agent-browser",
+	extensionFactory: agentBrowserExtension,
+};
 
 export type AgentBrowserRunStatus =
 	| "success"
@@ -129,73 +129,7 @@ const META_SUBCOMMANDS = new Set([
 
 const boundApis = new WeakSet<ExtensionAPI>();
 
-function getSharedState(): AgentBrowserSharedState {
-	const g = globalThis as Record<symbol, unknown>;
-	let state = g[AGENT_BROWSER_SHARED_KEY] as AgentBrowserSharedState | undefined;
-	if (!state) {
-		state = {
-			openInstances: new Set<object>(),
-		};
-		g[AGENT_BROWSER_SHARED_KEY] = state;
-	}
-	return state;
-}
-
-function getChildHooksSet(): Set<ChildSessionHook> {
-	const g = globalThis as Record<symbol, unknown>;
-	let hooks = g[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined;
-	if (!(hooks instanceof Set)) {
-		hooks = new Set<ChildSessionHook>();
-		g[CHILD_SESSION_HOOKS] = hooks;
-	}
-	return hooks;
-}
-
-function ensureChildSessionHook(active: boolean): void {
-	const state = getSharedState();
-	state.hook ??= { name: "agent-browser", extensionFactory: agentBrowserExtension };
-	const hooks = getChildHooksSet();
-	if (active) {
-		for (const item of [...hooks]) {
-			if (item.name === "agent-browser" && item !== state.hook) {
-				hooks.delete(item);
-			}
-		}
-		hooks.add(state.hook);
-	} else {
-		for (const item of [...hooks]) {
-			if (item.name === "agent-browser") {
-				hooks.delete(item);
-			}
-		}
-	}
-}
-
-export function deriveBrowserSessionId(ctx?: {
-	sessionId?: string;
-	sessionManager?: {
-		getSessionId?: () => string | undefined;
-		getSessionFile?: () => string | undefined;
-	};
-}): string {
-	const fromManager = ctx?.sessionManager?.getSessionId?.();
-	const fromCtx = ctx?.sessionId;
-	const sessionFile = ctx?.sessionManager?.getSessionFile?.();
-	const fromFile = sessionFile ? path.basename(sessionFile, path.extname(sessionFile)) : undefined;
-
-	const raw = (fromManager || fromCtx || fromFile || "").trim();
-	if (!raw) return "pi-default";
-
-	const sanitized = raw
-		.replace(/[^a-zA-Z0-9_-]+/g, "-")
-		.replace(/-+/g, "-")
-		.replace(/^-+|-+$/g, "")
-		.slice(0, 48)
-		.replace(/-+$/g, "");
-
-	if (!sanitized) return "pi-default";
-	return `pi-${sanitized}`;
-}
+export const deriveBrowserSessionId = deriveSessionId;
 
 export function parseAgentBrowserArgv(argv: readonly string[]): ParsedAgentBrowserArgv {
 	let explicitSession: string | undefined;
@@ -290,10 +224,7 @@ function detectImageMimeType(filePath: string): string {
 }
 
 export function formatBrowserStatus(activeSessions: ReadonlySet<string>): string | undefined {
-	if (activeSessions.size === 0) return undefined;
-	const list = [...activeSessions];
-	if (list.length === 1) return `browser: ${list[0]}`;
-	return `browser: ${list[0]} (+${list.length - 1})`;
+	return formatSessionStatus("browser", activeSessions);
 }
 
 export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<AgentBrowserRunResult> {
@@ -405,39 +336,6 @@ export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<
 	}
 }
 
-function renderAgentBrowserResult(result: AgentBrowserRunResult): string {
-	if (result.status === "unavailable") {
-		return result.message ?? INSTALL_HINT;
-	}
-
-	const parts: string[] = [];
-	if (result.stdout.trim()) {
-		parts.push(result.stdout.trimEnd());
-	}
-	if (result.stderr.trim()) {
-		parts.push(result.stderr.trimEnd());
-	}
-	if (result.stdoutTruncated || result.stderrTruncated) {
-		parts.push(
-			`[Output truncated to ${MAX_RESULT_LINES} lines / ${Math.round(MAX_RESULT_BYTES / 1024)} KiB]`,
-		);
-	}
-	if (!result.ok && result.message && !parts.some((p) => p.includes(result.message!))) {
-		parts.push(result.message);
-	}
-	if (parts.length === 0) {
-		if (result.image) {
-			parts.push(`Captured screenshot (${result.image.mimeType}) in session ${result.session}.`);
-		} else {
-			parts.push(
-				`agent-browser ${result.argv.join(" ")} completed (session: ${result.session}, exit: ${result.exitCode ?? 0}).`,
-			);
-		}
-	}
-
-	return truncateText(parts.join("\n\n")).text;
-}
-
 const AgentBrowserToolParameters = Type.Object({
 	argv: Type.Array(Type.String({ minLength: 1 }), {
 		minItems: 1,
@@ -483,9 +381,9 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 	}
 
 	const instanceToken = {};
-	const state = getSharedState();
+	const state = getSharedState(AGENT_BROWSER_SHARED_KEY);
 	state.openInstances.add(instanceToken);
-	ensureChildSessionHook(true);
+	setChildSessionHook(CHILD_SESSION_HOOK_CONFIG, true);
 
 	const activeByPiKey = new Map<string, Set<string>>();
 	let lastCtx: ExtensionContext | undefined;
@@ -514,53 +412,25 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 		ctx?: ExtensionContext,
 		explicitTargets?: readonly string[],
 	): Promise<string[]> {
-		const targetCtx = ctx ?? lastCtx;
-		const piKey = targetCtx ? deriveBrowserSessionId(targetCtx) : (lastPiKey ?? "pi-default");
-		const sessionsToClose = new Set<string>(explicitTargets ?? []);
-
-		const currentSet = activeByPiKey.get(piKey);
-		if (currentSet) {
-			for (const s of currentSet) sessionsToClose.add(s);
-			currentSet.clear();
-			activeByPiKey.delete(piKey);
-		}
-
-		if (lastPiKey && lastPiKey !== piKey) {
-			const prevSet = activeByPiKey.get(lastPiKey);
-			if (prevSet) {
-				for (const s of prevSet) sessionsToClose.add(s);
-				prevSet.clear();
-				activeByPiKey.delete(lastPiKey);
-			}
-		}
-
-		try {
-			targetCtx?.ui?.setStatus?.(AGENT_BROWSER_STATUS_KEY, undefined);
-		} catch {
-			// Ignore UI errors in non-UI contexts.
-		}
-
-		const closed = [...sessionsToClose];
-		if (closed.length > 0) {
-			const runCwd = targetCtx?.cwd ?? process.cwd();
-			await Promise.all(
-				closed.map((s) =>
-					runAgentBrowser({
-						argv: ["--session", s, "close"],
-						session: s,
-						cwd: runCwd,
-						timeoutMs: 15_000,
-					}).catch(() => undefined),
-				),
-			);
-		}
-		return closed;
+		return closeTrackedSessions({
+			activeByPiKey,
+			ctx,
+			lastCtx,
+			lastPiKey,
+			explicitTargets,
+			config: {
+				statusKey: AGENT_BROWSER_STATUS_KEY,
+				closeArgv: (session) => ["--session", session, "close"],
+				deriveSessionId: deriveBrowserSessionId,
+				run: runAgentBrowser,
+			},
+		});
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
 		inLoadPass = false;
 		state.openInstances.add(instanceToken);
-		ensureChildSessionHook(true);
+		setChildSessionHook(CHILD_SESSION_HOOK_CONFIG, true);
 		const nextPiKey = deriveBrowserSessionId(ctx);
 		if (lastPiKey && lastPiKey !== nextPiKey && (activeByPiKey.get(lastPiKey)?.size ?? 0) > 0) {
 			await closeTrackedBrowserSessions(ctx);
@@ -579,7 +449,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 		await closeTrackedBrowserSessions(ctx);
 		state.openInstances.delete(instanceToken);
 		if (state.openInstances.size === 0) {
-			ensureChildSessionHook(false);
+			setChildSessionHook(CHILD_SESSION_HOOK_CONFIG, false);
 		}
 	});
 
@@ -620,7 +490,10 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 				setUiStatus(ctx, piKey);
 			}
 
-			const text = renderAgentBrowserResult(result);
+			const text = renderSessionResult(result, {
+				name: "agent-browser",
+				installHint: INSTALL_HINT,
+			});
 			const content: Array<
 				| { type: "text"; text: string }
 				| { type: "image"; data: string; mimeType: string }
