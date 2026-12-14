@@ -519,6 +519,12 @@ export function heldWorkspaceNames(entries: readonly WorkspaceEntry[], sessionId
 	return entries.filter((entry) => isHeldBy(entry, sessionId)).map((entry) => entry.name);
 }
 
+/** Returns the pid of another running process that still owns `entry`, unless the pid check is disabled. */
+function liveOwnerPid(entry: WorkspaceEntry, checkPid = true): number | undefined {
+	if (!checkPid || entry.closedAt || entry.pid === undefined || entry.pid === process.pid) return undefined;
+	return isPidAlive(entry.pid) ? entry.pid : undefined;
+}
+
 /**
  * Whether a session other than `sessionId` holds `entry` and is still alive: open in this process, or recorded
  * with another process's pid that is still running. Such a workspace keeps its owner when `sessionId` touches it.
@@ -530,7 +536,7 @@ export function hasLiveOtherOwner(
 ): boolean {
 	if (!entry.sessionId || entry.sessionId === sessionId || !isHeldBy(entry, entry.sessionId)) return false;
 	if (activeSessionIds.has(entry.sessionId)) return true;
-	return !entry.closedAt && entry.pid !== undefined && entry.pid !== process.pid && isPidAlive(entry.pid);
+	return liveOwnerPid(entry) !== undefined;
 }
 
 export class WorkspaceQuotaError extends Error {
@@ -730,14 +736,9 @@ function liveOtherOwnerReason(entry: WorkspaceEntry, options?: ReleaseWorkspaceO
 	if (entry.sessionId && entry.sessionId !== sessionId && options.activeSessionIds?.has(entry.sessionId)) {
 		return `it is currently owned by another active session (${entry.sessionId})`;
 	}
-	if (
-		!entry.closedAt &&
-		entry.pid &&
-		entry.pid !== process.pid &&
-		options.checkPid !== false &&
-		isPidAlive(entry.pid)
-	) {
-		return `it is currently owned by another running process (pid ${entry.pid})`;
+	const ownerPid = liveOwnerPid(entry, options?.checkPid !== false);
+	if (ownerPid !== undefined) {
+		return `it is currently owned by another running process (pid ${ownerPid})`;
 	}
 	return undefined;
 }
@@ -818,7 +819,7 @@ export async function markSessionWorkspacesClosed(
 	});
 }
 
-export function isPidAlive(pid: number): boolean {
+export const isPidAlive = (pid: number): boolean => {
 	if (!Number.isInteger(pid) || pid <= 0) return false;
 	try {
 		process.kill(pid, 0);
@@ -826,7 +827,7 @@ export function isPidAlive(pid: number): boolean {
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "EPERM";
 	}
-}
+};
 
 async function computeDirectorySizeBytes(dirPath: string): Promise<number> {
 	let total = 0;
@@ -1005,17 +1006,12 @@ export async function inspectWorkspaceSafety(
 			};
 		}
 		// Another pi process may own the workspace. This process's own pid says nothing: its sessions are in activeSessionIds.
-		if (
-			!entry.closedAt &&
-			entry.pid &&
-			entry.pid !== process.pid &&
-			options?.checkPid !== false &&
-			isPidAlive(entry.pid)
-		) {
+		const ownerPid = liveOwnerPid(entry, options?.checkPid !== false);
+		if (ownerPid !== undefined) {
 			return {
 				...baseReport,
 				status: "ACTIVE",
-				reasons: [`owning process (pid ${entry.pid}) is still running`],
+				reasons: [`owning process (pid ${ownerPid}) is still running`],
 			};
 		}
 		const now = options?.now ?? Date.now();
