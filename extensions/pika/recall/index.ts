@@ -1,8 +1,8 @@
-import { basename } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { credentialsRegistry } from "../credentials.ts";
+import { timedRepository } from "../project-resolver.ts";
 import { sanitize } from "../relay/protocol.ts";
 import { current, get, timing } from "./client.ts";
 import {
@@ -38,17 +38,8 @@ function readMode(args: { seq?: number; fromTurn?: number }): "overview" | "entr
 }
 
 /** The current project as pika names it: the repository's name, else the cwd's basename. */
-async function currentProject(cwd: string): Promise<string> {
-	const resolver = credentialsRegistry().repository;
-	if (resolver) {
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const timeout = new Promise<void>((resolve) => { timer = setTimeout(resolve, timing.projectTimeoutMs); timer.unref?.(); });
-		try {
-			const info = await Promise.race([Promise.resolve().then(() => resolver(cwd)), timeout]);
-			if (typeof info?.project === "string" && info.project.trim()) return info.project;
-		} catch { /* the folder name stays */ } finally { clearTimeout(timer); }
-	}
-	return basename(cwd) || cwd;
+function currentProject(cwd: string): Promise<string> {
+	return timedRepository(cwd, timing.projectTimeoutMs, { resolver: credentialsRegistry().repository });
 }
 
 /** recall: search and read the user's past pi sessions and Herder runs on their pika server. */

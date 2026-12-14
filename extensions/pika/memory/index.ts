@@ -1,4 +1,5 @@
 import type { CustomEntry, ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { timedRepository } from "../project-resolver.ts";
 import { resolveRepository } from "../repository.ts";
 import { request, timing } from "./client.ts";
 import dreamExtension from "./dream/index.ts";
@@ -39,14 +40,8 @@ export default function memoryExtension(pi: ExtensionAPI): void {
 	async function fetchPin(cwd: string): Promise<MemoryPin> {
 		const fetchedAt = new Date().toISOString();
 		const deadline = Date.now() + timing.indexTimeoutMs;
-		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
-			const late = new Promise<never>((_resolve, reject) => {
-				timer = setTimeout(() => reject(new Error(`no repository within ${timing.indexTimeoutMs / 1000} s`)), timing.indexTimeoutMs);
-				timer.unref?.();
-			});
-			const repository = where(await Promise.race([resolveRepository(cwd), late]));
-			clearTimeout(timer);
+			const repository = where(await timedRepository(cwd, timing.indexTimeoutMs, { deadline, resolver: resolveRepository, full: true }));
 			const view = await request<MemoryView>(cwd, "GET", `memory?${new URLSearchParams({ view: "index", ...repository })}`, { timeoutMs: Math.max(1, deadline - Date.now()) });
 			const archivalCount = typeof view.archivalCount === "number" && view.archivalCount > 0 ? view.archivalCount : undefined;
 			return {
@@ -57,8 +52,6 @@ export default function memoryExtension(pi: ExtensionAPI): void {
 			};
 		} catch (error) {
 			return { index: null, fetchedAt, error: errorText(error) };
-		} finally {
-			clearTimeout(timer);
 		}
 	}
 

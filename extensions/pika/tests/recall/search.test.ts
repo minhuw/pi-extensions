@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { timing } from "../../recall/client.ts";
 import { PREAMBLE } from "../../recall/format.ts";
 import { FakePika, TOKEN } from "../support/pika-server.ts";
 import { callTool, type Harness, setCredentials, startSession, Workspace } from "./support/runtime.ts";
@@ -95,6 +96,20 @@ it("falls back to the cwd's basename without a resolver, when it fails, or when 
 	setCredentials(pika.url, { repository: async () => ({}) });
 	await callTool(h, "recall_search", { query: "x", scope: "project" });
 	expect(pika.requestsTo("search").map((request) => request.query.get("project"))).toEqual(["my-project", "my-project", "my-project"]);
+});
+
+it("falls back to the cwd's basename when the repository resolver times out", async () => {
+	pika.routes.set("search", { body: { items: [], nextCursor: null } });
+	const timeout = timing.projectTimeoutMs;
+	timing.projectTimeoutMs = 20;
+	try {
+		setCredentials(pika.url, { repository: () => new Promise(() => {}) });
+		const h = await session();
+		await callTool(h, "recall_search", { query: "x", scope: "project" });
+		expect(pika.requestsTo("search").map((request) => request.query.get("project"))).toEqual(["my-project"]);
+	} finally {
+		timing.projectTimeoutMs = timeout;
+	}
 });
 
 it("registers every tool in every mode, with prompt guidance, whatever the credentials", async () => {

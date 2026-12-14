@@ -1,7 +1,7 @@
 import { hostname } from "node:os";
-import { basename } from "node:path";
 import { VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { credentialsRegistry } from "../credentials.ts";
+import { projectName, timedRepository } from "../project-resolver.ts";
 import { registerRelayCommand } from "./commands.ts";
 import { type ConnectionState, RelayConnection } from "./connection.ts";
 import { createMessaging } from "./messaging.ts";
@@ -30,9 +30,9 @@ export default function relayExtension(pi: ExtensionAPI): void {
 	});
 
 	/** Asks pika's registry once per cwd for the repository name; without a resolver, the folder name stays. */
-	function prepare(): Promise<void> {
+	async function prepare(): Promise<void> {
 		const cwd = state.ctx ? cwdOf(state.ctx) : undefined;
-		if (cwd === undefined) return Promise.resolve();
+		if (cwd === undefined) return;
 		if (state.project?.cwd !== cwd) {
 			const entry: NonNullable<typeof state.project> = { cwd, pending: Promise.resolve() };
 			const resolver = credentialsRegistry().repository;
@@ -44,9 +44,9 @@ export default function relayExtension(pi: ExtensionAPI): void {
 			}
 			state.project = entry;
 		}
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const timeout = new Promise<void>((resolve) => { timer = setTimeout(resolve, timing.projectTimeoutMs); timer.unref?.(); });
-		return Promise.race([state.project.pending, timeout]).finally(() => clearTimeout(timer));
+		const project = state.project;
+		const name = await timedRepository(cwd, timing.projectTimeoutMs, { pending: project.pending });
+		if (project.name === undefined) project.name = name;
 	}
 
 	function hello(): HelloSession {
@@ -60,7 +60,7 @@ export default function relayExtension(pi: ExtensionAPI): void {
 		const info = describe(pi, state);
 		state.reported = info;
 		return {
-			id: state.sessionId!, ...info, cwd: cut(cwd, 1024)!, project: cut((state.project?.cwd === cwd ? state.project.name : undefined) || basename(cwd) || cwd, 255)!, host: cut(hostname(), 255)!,
+			id: state.sessionId!, ...info, cwd: cut(cwd, 1024)!, project: cut(projectName(cwd, state.project?.cwd === cwd ? state.project.name : undefined), 255)!, host: cut(hostname(), 255)!,
 			piVersion: VERSION, relayVersion: RELAY_VERSION,
 		};
 	}
