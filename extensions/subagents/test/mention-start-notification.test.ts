@@ -31,7 +31,6 @@ beforeEach(() => {
 
 afterEach(async () => {
   await booted?.get("session_shutdown")?.();
-  delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
   delete (globalThis as any)[Symbol.for("pi-subagents:host")];
   booted = undefined;
   hermetic?.restore();

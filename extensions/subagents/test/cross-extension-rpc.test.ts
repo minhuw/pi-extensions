@@ -719,7 +719,6 @@ describe("cross-extension RPC", () => {
       await lifecycle?.get("session_shutdown")?.({}, parentCtx);
       lifecycle = undefined;
       parentCtx = undefined;
-      delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
       delete (globalThis as any)[Symbol.for("pi-subagents:host")];
       hermetic?.restore();
       hermetic = undefined;

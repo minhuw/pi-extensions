@@ -115,7 +115,6 @@ describe("child-session hooks (real pi, faux model)", () => {
     run = await runPrintMode({
       prompt: "Spawn every mode.",
       cwd,
-      live: false,
       beforeRun: () => { registerAgents(loadCustomAgents(cwd)); },
       respond: (context): FauxReply => {
         if (!getCurrentTools(context.messages).some((t) => t.name === "Agent")) return "child done";
@@ -139,7 +138,6 @@ describe("child-session hooks (real pi, faux model)", () => {
     run = await runPrintMode({
       prompt: "Delegate the work.",
       cwd,
-      live: false,
       sessionManager: parentManager,
       beforeRun: () => { registerAgents(loadCustomAgents(cwd)); },
       respond: (context): FauxReply => {
@@ -232,7 +230,6 @@ describe("child-session hooks (real pi, faux model)", () => {
     run = await runPrintMode({
       prompt: "run the workflow",
       cwd,
-      live: false,
       respond: (context) => {
         if (!getCurrentTools(context.messages).some((t) => t.name === "SubagentWorkflow")) return fauxText("child done");
         return hasToolResult(context, "SubagentWorkflow")

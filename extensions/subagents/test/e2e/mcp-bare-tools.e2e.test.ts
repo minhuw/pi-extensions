@@ -53,7 +53,6 @@ describe("bare mcp__ entries in tools: (real pi MCP, stdio server, faux model)",
     run = await runPrintMode({
       prompt: "Delegate to mcp-test.",
       cwd,
-      live: false,
       // Globals are isolated by now: the agent dir is a temp dir pi's MCP reads.
       beforeRun: () => {
         const agentDir = process.env.PI_CODING_AGENT_DIR as string;

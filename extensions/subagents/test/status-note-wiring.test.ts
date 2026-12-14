@@ -65,7 +65,6 @@ const textOf = (r: any): string => r.content[0].text;
 
 describe("status note reaches the parent through the real handlers", () => {
   afterEach(() => {
-    delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
   delete (globalThis as any)[Symbol.for("pi-subagents:host")];
     vi.restoreAllMocks();
   });

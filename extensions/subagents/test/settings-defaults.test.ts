@@ -40,7 +40,6 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-  delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
   process.chdir(originalCwd);
   for (const [name, value] of [["PI_CODING_AGENT_DIR", originalEnv.agentDir], ["HOME", originalEnv.home]] as const) {
     if (value == null) delete process.env[name];

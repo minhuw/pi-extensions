@@ -8,9 +8,8 @@
  * session via the real `runAgent`, and waits for it through the real subagent
  * hold condition — then asserts on what actually flowed back.
  *
- * Deterministic by default: a scripted faux model drives both parent and child
- * (no network). The upstream live smoke cases are retained but always disabled
- * locally, regardless of ambient PI_E2E_LIVE.
+ * Deterministic: a scripted faux model drives both parent and child (no
+ * network); ambient PI_E2E_LIVE is ignored.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,10 +18,8 @@ import { type Context, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   agentCall,
-  agentToolCalls,
   agentToolResults,
   conversationText,
-  invokedToolNames,
   isSubagentContext,
   type PrintModeRun,
   routeBySession,
@@ -33,9 +30,7 @@ import {
 // run under full-suite CPU contention can exceed vitest's 5s default.
 vi.setConfig({ testTimeout: 30_000 });
 
-const LIVE = false; // This vendored suite is always offline, including with PI_E2E_LIVE=1.
-
-describe.skipIf(LIVE)("subagents print-mode e2e (scripted faux, real pi-mono)", () => {
+describe("subagents print-mode e2e (scripted faux, real pi-mono)", () => {
   let run: PrintModeRun | undefined;
   const tmpDirs: string[] = [];
 
@@ -282,145 +277,4 @@ describe.skipIf(LIVE)("subagents print-mode e2e (scripted faux, real pi-mono)", 
     expect(process.cwd()).toBe(prevCwd);
     expect((globalThis as Record<symbol, unknown>)[Symbol.for("pi-subagents:manager")]).toBeUndefined();
   });
-});
-
-// Opt-in real-LLM smoke tests — exercise the SAME runner against a live model
-// (auto-resolved from the local `pi` login). Always disabled here; see `LIVE` above.
-//
-// These are SMOKE tests, not strict assertions: a live model decides whether and
-// how to call the tool, so we cover the subset it can be reliably steered into
-// (foreground spawn, background spawn + get_subagent_result, an recon spawn)
-// and assert robust invariants (a real spawn happened and produced output).
-// Per-feature determinism lives in the faux suite above, which scripts exact calls.
-const LIVE_TIMEOUT = 150_000;
-// SELF-SMOKE chains three live spawns in one session; passing runs land ~145s,
-// but live variance (slow turns, provider retries, extra polling) has blown past
-// 2× that — give it 4× so the smoke doesn't flake on latency alone.
-const SELF_SMOKE_TIMEOUT = 600_000;
-// The vitest per-test timer starts before runPrintMode and should not fire
-// first: the runner's own timeoutMs guard produces a descriptive error and
-// aborts the live session + subagents, while a vitest timeout is generic and
-// leaks them. The slack covers live setup/teardown outside the runner's guard.
-const VITEST_SLACK = 30_000;
-const LIVE_VITEST_TIMEOUT = LIVE_TIMEOUT + VITEST_SLACK;
-const SELF_SMOKE_VITEST_TIMEOUT = SELF_SMOKE_TIMEOUT + VITEST_SLACK;
-
-describe.runIf(LIVE)("subagents print-mode e2e (live LLM, opt-in)", () => {
-  let run: PrintModeRun | undefined;
-  afterEach(async () => {
-    await run?.dispose();
-    run = undefined;
-  });
-
-  it(
-    "FOREGROUND spawn — real model spawns a subagent and reports its output",
-    async () => {
-      run = await runPrintMode({
-        prompt:
-          "Use the Agent tool to spawn a worker subagent (run_in_background: false) " +
-          "whose only task is to reply with the exact word PONG, then tell me what it replied.",
-        timeoutMs: LIVE_TIMEOUT,
-      });
-      expect(run.modelCalls).toBe(0); // live mode doesn't use the faux counter
-      expect(invokedToolNames(run.parentSession)).toContain("Agent");
-      // The child actually ran and its output came back through the tool result.
-      expect(agentToolResults(run.parentSession).join("\n")).toMatch(/PONG/i);
-      expect(run.responseText).toMatch(/PONG/i);
-    },
-    LIVE_VITEST_TIMEOUT,
-  );
-
-  it(
-    "BACKGROUND spawn + get_subagent_result — model backgrounds work then retrieves it",
-    async () => {
-      run = await runPrintMode({
-        prompt:
-          "Spawn a worker subagent IN THE BACKGROUND (run_in_background: true) whose " +
-          "only task is to reply with the exact word BGPONG. After it finishes, use the " +
-          "get_subagent_result tool to fetch its result, then tell me exactly what it said.",
-        timeoutMs: LIVE_TIMEOUT,
-      });
-      const calls = agentToolCalls(run.parentSession);
-      // The model used the background feature…
-      expect(calls.some((c) => c.run_in_background === true)).toBe(true);
-      // …and the spawn returned the "started in background" envelope…
-      expect(agentToolResults(run.parentSession).join("\n")).toMatch(/background/i);
-      // …and the background child genuinely ran (its result surfaced somewhere:
-      // via get_subagent_result and/or the held final answer).
-      expect(run.responseText).toMatch(/BGPONG/i);
-    },
-    LIVE_VITEST_TIMEOUT,
-  );
-
-  it(
-    "recon subagent_type — model dispatches a non-default agent type",
-    async () => {
-      run = await runPrintMode({
-        prompt:
-          "Use the Agent tool with subagent_type 'recon' to look at the current working " +
-          "directory and report a one-line summary of what's there.",
-        timeoutMs: LIVE_TIMEOUT,
-      });
-      const calls = agentToolCalls(run.parentSession);
-      // The non-default type was actually selected (case-insensitive per README).
-      expect(
-        calls.some((c) => String(c.subagent_type ?? "").toLowerCase() === "recon"),
-      ).toBe(true);
-      expect(run.responseText.length).toBeGreaterThan(0);
-    },
-    LIVE_VITEST_TIMEOUT,
-  );
-
-  it(
-    "SELF-SMOKE — the agent drives a multi-feature smoke of its own Agent toolset",
-    async () => {
-      // Agent-driven (not puppeted): one prompt, the model itself exercises three
-      // Agent capabilities in a single session and self-reports. We then assert it
-      // genuinely invoked each feature (not just that it claimed to in prose).
-      run = await runPrintMode({
-        prompt: [
-          "You are smoke-testing your own Agent toolset. Do these steps IN ORDER, then print a",
-          "final report with one PASS/FAIL line per step:",
-          "1) FOREGROUND: spawn a worker subagent (run_in_background: false) whose only",
-          "   task is to reply with the exact token FG_OK. Confirm you got FG_OK back.",
-          "2) BACKGROUND: spawn a worker subagent with run_in_background: true whose only",
-          "   task is to reply with the exact token BG_OK. After it finishes, call get_subagent_result",
-          "   to retrieve its output. Confirm you got BG_OK.",
-          "3) RECON: spawn a subagent with subagent_type 'recon' to summarize the current",
-          "   working directory in one line.",
-          "Finish with: 'SELF-SMOKE COMPLETE' followed by the PASS/FAIL lines.",
-        ].join("\n"),
-        timeoutMs: SELF_SMOKE_TIMEOUT,
-      });
-
-      const calls = agentToolCalls(run.parentSession);
-      const tools = invokedToolNames(run.parentSession);
-
-      // Each capability was actually exercised at the tool layer (not just narrated):
-      // — a foreground spawn (run_in_background not true on at least one Agent call)
-      expect(calls.some((c) => c.run_in_background !== true)).toBe(true);
-      // — a background spawn
-      expect(calls.some((c) => c.run_in_background === true)).toBe(true);
-      // — the result-retrieval tool was called
-      expect(tools).toContain("get_subagent_result");
-      // — the recon type was dispatched
-      expect(calls.some((c) => String(c.subagent_type ?? "").toLowerCase() === "recon")).toBe(true);
-      // — and the real child outputs materialized in the conversation (the
-      //   foreground tool result + the get_subagent_result result). We check the
-      //   whole transcript, not the final message: the agent's closing report
-      //   tends to summarize ("Step 1 PASS") rather than re-echo the raw tokens.
-      const transcript = conversationText(run.parentSession);
-      expect(transcript).toMatch(/FG_OK/i);
-      expect(transcript).toMatch(/BG_OK/i);
-      // The agent ran the whole script to completion and self-reported. Checked
-      // against the transcript, not `responseText`: step 2's background agent
-      // completes asynchronously, so its completion nudge can land AFTER the
-      // final report and draw one more turn out of the model ("Acknowledged, all
-      // three steps PASS"). The report is then the second-to-last message and a
-      // last-message assertion fails a run that did everything right.
-      expect(transcript).toMatch(/SELF-SMOKE COMPLETE/i);
-      expect(run.responseText.length).toBeGreaterThan(0);
-    },
-    SELF_SMOKE_VITEST_TIMEOUT,
-  );
 });

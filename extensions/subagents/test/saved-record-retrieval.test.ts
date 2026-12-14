@@ -32,9 +32,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  // Release the globalThis manager registry even when a test throws before its own shutdown.
   await booted?.get("session_shutdown")?.();
-  delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
   booted = undefined;
   hermetic?.restore();
   hermetic = undefined;

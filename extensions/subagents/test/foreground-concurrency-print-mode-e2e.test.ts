@@ -32,12 +32,10 @@ import {
 // Real pi-mono: loader, dynamic extension import, three live sessions.
 vi.setConfig({ testTimeout: 60_000 });
 
-const LIVE = false; // This vendored suite is always offline, including with PI_E2E_LIVE=1.
-
 /** How long each child holds the model call — long enough to overlap detectably. */
 const CHILD_HOLD_MS = 120;
 
-describe.skipIf(LIVE)("maxConcurrentForeground e2e (real pi agent loop)", () => {
+describe("maxConcurrentForeground e2e (real pi agent loop)", () => {
   let run: PrintModeRun | undefined;
   const tmpDirs: string[] = [];
 
@@ -71,7 +69,6 @@ describe.skipIf(LIVE)("maxConcurrentForeground e2e (real pi agent loop)", () => 
     run = await runPrintMode({
       prompt: "Delegate two independent jobs and report both.",
       cwd: projectDir(settings),
-      live: false, // scripted on purpose: a real model may not emit both calls
       respond: async (context: Context) => {
         const isParent = !isSubagentContext(context);
         if (isParent) {

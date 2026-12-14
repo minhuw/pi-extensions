@@ -72,7 +72,6 @@ afterAll(() => {
   for (const h of hermetics.reverse()) h.restore();
   for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
   registerAgents(new Map());
-  delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
   delete (globalThis as any)[Symbol.for("pi-subagents:host")];
 });
 
@@ -125,10 +124,9 @@ describe("Agent tool — background spawn", () => {
    * and inflated the mean 2.5x.
    *
    * So this is the cost of a spawn into a manager holding at most ~100 agents.
-   * A cleaner design would reset the manager between samples, but the handle
-   * published on `Symbol.for("pi-subagents:manager")` exposes no way to clear
-   * it, tinybench's per-sample hooks never run (vitest drops them — see
-   * `viewer.bench.ts`), and a pool of freshly booted extensions was tried and
+   * A cleaner design would reset the manager between samples, but the extension
+   * exposes no way to clear it, tinybench's per-sample hooks never run (vitest
+   * drops them — see `viewer.bench.ts`), and a pool of freshly booted extensions was tried and
    * was worse: 105 live managers and their timers produced a 64 ms outlier and
    * ±42% rme, replacing a known bias with unusable noise.
    */

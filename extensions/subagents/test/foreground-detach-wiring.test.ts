@@ -59,7 +59,6 @@ import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helper
 let hermetic: Hermetic | undefined;
 let booted: Map<string, any> | undefined;
 
-const MANAGER_KEY = Symbol.for("pi-subagents:manager");
 /** The narrow cross-extension façade — `getRecord` is all this file needs. */
 const registry = (): { getRecord(id: string): AgentRecord | undefined } =>
   rootManager()!;
@@ -72,7 +71,6 @@ beforeEach(() => {
 
 afterEach(async () => {
   await booted?.get("session_shutdown")?.();
-  delete (globalThis as any)[MANAGER_KEY];
   delete (globalThis as any)[Symbol.for("pi-subagents:host")];
   booted = undefined;
   hermetic?.restore();

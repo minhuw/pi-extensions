@@ -21,7 +21,6 @@ import { FleetList, type FleetUICtx } from "../src/ui/fleet-list.js";
 import { createWorkflowHost } from "../src/workflow/host.js";
 import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
-const MANAGER_KEY = Symbol.for("pi-subagents:manager");
 const HOST_KEY = Symbol.for("pi-subagents:host");
 
 let tempDir: string;
@@ -36,7 +35,6 @@ beforeEach(() => {
 
 afterEach(async () => {
   await booted?.get("session_shutdown")?.();
-  delete (globalThis as any)[MANAGER_KEY];
   delete (globalThis as any)[HOST_KEY];
   booted = undefined;
   hermetic?.restore();

@@ -43,12 +43,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  // The manager registry is a globalThis symbol claimed by the first activation
-  // that finds it free and released only on shutdown. A test that throws before
-  // its own shutdown would otherwise leave it pointing at a dead manager, and
-  // the NEXT test's `managerRegistry()` would silently read that one instead.
   await booted?.get("session_shutdown")?.();
-  delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
   delete (globalThis as any)[Symbol.for("pi-subagents:host")];
   booted = undefined;
   hermetic?.restore();

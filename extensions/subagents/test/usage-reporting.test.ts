@@ -61,7 +61,6 @@ describe("reporting subagent usage back to the parent session", () => {
   });
 
   afterEach(() => {
-    delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
     delete (globalThis as any)[Symbol.for("pi-subagents:host")];
     registerAgents(new Map());
     hermetic?.restore();

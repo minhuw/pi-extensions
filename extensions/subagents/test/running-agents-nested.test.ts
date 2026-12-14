@@ -20,15 +20,12 @@ import { ctx, flush, type Hermetic, hermeticDir, makePi } from "./helpers/boot-e
 let hermetic: Hermetic | undefined;
 let booted: Map<string, any> | undefined;
 
-const MANAGER_KEY = Symbol.for("pi-subagents:manager");
-
 beforeEach(() => {
   vi.mocked(runAgent).mockReset();
 });
 
 afterEach(async () => {
   await booted?.get("session_shutdown")?.();
-  delete (globalThis as any)[MANAGER_KEY];
   booted = undefined;
   hermetic?.restore();
   hermetic = undefined;

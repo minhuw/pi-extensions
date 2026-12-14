@@ -12,9 +12,8 @@
  * the main checkout → cleanup commits them to a branch the result names → the
  * copy is gone. Every link was tested; the chain was not.
  *
- * Deliberately faux, not live: a live model may decline to spawn at all, which
- * would look like a pass. Each run pins `live: false` rather than trusting the
- * env var to leave it alone — the pre-publish smoke sets PI_E2E_LIVE globally.
+ * Deliberately faux: a live model may decline to spawn at all, which would look
+ * like a pass. Ambient `PI_E2E_LIVE` is ignored.
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -127,7 +126,6 @@ describe("worktree isolation e2e (real git, real pi-mono, faux model)", () => {
       prompt: "Delegate the work.",
       cwd: repo,
       respond: respondSpawning("worktree"),
-      live: false,
     });
 
     // The child's own tools resolved against the copy — the main checkout never
@@ -171,7 +169,6 @@ describe("worktree isolation e2e (real git, real pi-mono, faux model)", () => {
       prompt: "Delegate the work.",
       cwd: repo,
       respond: respondSpawning("worktree"),
-      live: false,
     });
 
     const result = agentResultText(run.parentSession);

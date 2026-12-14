@@ -105,7 +105,6 @@ describe("subagents:rpc:consume", () => {
   afterEach(async () => {
     await shutdown?.();
     shutdown = undefined;
-    delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
   delete (globalThis as any)[Symbol.for("pi-subagents:host")];
     process.chdir(prevCwd);
     if (prevAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;

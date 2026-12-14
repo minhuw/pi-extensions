@@ -114,7 +114,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
   delete (globalThis as any)[Symbol.for("pi-subagents:host")];
   process.chdir(originalCwd);
   if (originalAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;

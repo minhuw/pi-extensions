@@ -71,7 +71,6 @@ describe("/agents model command & interactive Change model UI", () => {
 
   afterEach(() => {
     clearSessionModelOverrides(SESSION_ID);
-    delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
     delete (globalThis as any)[Symbol.for("pi-subagents:host")];
     registerAgents(new Map());
     hermetic.restore();

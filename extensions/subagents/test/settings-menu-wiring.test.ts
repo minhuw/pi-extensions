@@ -145,7 +145,6 @@ const typeSetting = (id: string, value: string) =>
 
 /** A fresh extension instance, as on the next pi start. */
 function restart(): (ctx: any) => Promise<void> {
-  delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
   return boot();
 }
 
@@ -163,7 +162,6 @@ describe("/agents → Settings writes only the changed setting", () => {
   });
 
   afterEach(() => {
-    delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
     process.chdir(originalCwd);
     if (originalAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
@@ -531,7 +529,6 @@ describe("/agents → Settings filter and height", () => {
   });
 
   afterEach(() => {
-    delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
     process.chdir(originalCwd);
     if (originalAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = originalAgentDir;

@@ -156,7 +156,6 @@ afterEach(async () => {
   await lifecycle?.get("session_shutdown")?.();
   lifecycle = undefined;
   setFallbackSubagent(undefined);
-  delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
   delete (globalThis as any)[Symbol.for("pi-subagents:host")];
   hermetic?.restore();
   hermetic = undefined;

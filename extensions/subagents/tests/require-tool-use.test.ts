@@ -83,7 +83,6 @@ describe("require_tool_use (real pi, faux model)", () => {
     run = await runPrintMode({
       prompt: "Delegate.",
       cwd,
-      live: false,
       respond: (context): FauxReply => {
         if (!isParent(context)) return child(context);
         if (parentToolResults(context, "Agent").length > 0) return "parent done";
@@ -152,7 +151,6 @@ describe("require_tool_use (real pi, faux model)", () => {
     run = await runPrintMode({
       prompt: "Delegate in the background.",
       cwd: tempDir(),
-      live: false,
       hold: false,
       respond: (context): FauxReply => {
         if (!isParent(context)) return NO_TOOLS_REPLY;
@@ -179,7 +177,6 @@ describe("require_tool_use (real pi, faux model)", () => {
     run = await runPrintMode({
       prompt: "Delegate, then follow up.",
       cwd: tempDir(),
-      live: false,
       hold: false,
       respond: (context): FauxReply => {
         if (!isParent(context)) {

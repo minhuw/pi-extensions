@@ -28,14 +28,11 @@ import subagentsExtension from "../src/index.js";
 import { createWorktree } from "../src/worktree.js";
 import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi } from "./helpers/boot-extension.js";
 
-const MANAGER_KEY = Symbol.for("pi-subagents:manager");
-
 let booted: BootedPi | undefined;
 let hermetic: Hermetic | undefined;
 
 afterEach(async () => {
   await booted?.lifecycle.get("session_shutdown")?.();
-  delete (globalThis as any)[MANAGER_KEY];
   delete (globalThis as any)[Symbol.for("pi-subagents:host")];
   booted = undefined;
   hermetic?.restore();

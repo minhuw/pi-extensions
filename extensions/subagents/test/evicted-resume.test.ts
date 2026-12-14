@@ -26,8 +26,6 @@ import type { AgentRecord } from "../src/types.js";
 import { createWorkflowHost } from "../src/workflow/host.js";
 import { ctx, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
-const MANAGER_KEY = Symbol.for("pi-subagents:manager");
-
 let hermetic: Hermetic | undefined;
 /** The most recently booted extension, so teardown runs even when a test throws. */
 let booted: Map<string, any> | undefined;
@@ -47,7 +45,6 @@ beforeEach(() => {
 afterEach(async () => {
   vi.useRealTimers();
   await booted?.get("session_shutdown")?.();
-  delete (globalThis as any)[MANAGER_KEY];
   booted = undefined;
   hermetic?.restore();
   hermetic = undefined;
@@ -90,7 +87,6 @@ async function finishedAgent(branch: any[], { inMemory = false } = {}): Promise<
   const { agent, lifecycle } = boot(branch);
   const res = await agent({ prompt: "Review the change.", run_in_background: false });
   await lifecycle.get("session_shutdown")?.();
-  delete (globalThis as any)[MANAGER_KEY];
   booted = undefined;
   return (res as any).details.agentId;
 }
@@ -152,7 +148,6 @@ describe("Agent({ resume }) once the live record is gone", () => {
     const id = (res as any).details.agentId;
     const transcript = first.manager.getRecord(id)!.outputFile!;
     await first.lifecycle.get("session_shutdown")?.();
-    delete (globalThis as any)[MANAGER_KEY];
 
     settleWith("RESUMED-RUN", sessionFile);
     const { agent } = boot(branch);
@@ -186,7 +181,6 @@ describe("Agent({ resume }) once the live record is gone", () => {
     const second = boot(branch);
     await second.agent({ prompt: "Continue.", resume: id, run_in_background: false });
     await second.lifecycle.get("session_shutdown")?.();
-    delete (globalThis as any)[MANAGER_KEY];
 
     settleWith("RESUMED-RUN", sessionFile);
     const { agent } = boot(branch);
