@@ -8,6 +8,7 @@ import {
 	blocked, errorText, guard, offlineReason, type RelayState, roomKey, type SendFn, sideSettings, SWARM,
 } from "./state.ts";
 import { logItems, showRelayLog } from "./viewer.ts";
+import { commandArgs, recordCommand, subcommandCompletions } from "../usage.ts";
 
 const USAGE = "Usage: /relay [status|send <sessionId> <text>|rooms|join <room> [topic]|leave <room>|represent <room>|represent off [<room>]|log|side [on|off]|off|on]";
 const SUBCOMMANDS = ["status", "send", "join", "leave", "represent", "rooms", "log", "side", "off", "on"];
@@ -100,18 +101,13 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 
 	pi.registerCommand("relay", {
 		description: "Show pika relay status, send a message to another pi session, join or represent you in chatrooms, browse this branch's relay messages, or turn side answers or relay off or on for this session",
-		getArgumentCompletions: (prefix) => {
-			// Nothing to offer for a subcommand typed in full: an open menu takes the Enter that should run it.
-			const typed = prefix.trim();
-			const items = SUBCOMMANDS.filter((name) => name.startsWith(typed) && name !== typed).map((name) => ({ value: name, label: name }));
-			return items.length ? items : null;
-		},
+		getArgumentCompletions: (prefix) => subcommandCompletions(SUBCOMMANDS, prefix),
 		handler: async (args, context) => {
-			pi.appendEntry("pi-extensions.command", { command: "relay", kind: "extension", extension: "pika" });
+			recordCommand(pi, "relay");
 			// A command runs only in a live session, so a replacement that was about to happen did not.
 			guard(deps.stay);
 			const trimmed = args.trim();
-			const [command = "status", ...rest] = trimmed.split(/\s+/).filter(Boolean);
+			const [command = "status", ...rest] = commandArgs(args);
 			if (command === "status" && !rest.length) await statusCommand(context);
 			else if (command === "send") await sendCommand(context, trimmed.slice(4));
 			else if (command === "log" && !rest.length) await logCommand(context);

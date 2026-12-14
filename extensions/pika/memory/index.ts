@@ -1,4 +1,5 @@
 import type { CustomEntry, ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { hasSessionLink } from "../protocol-constants.ts";
 import { timedRepository } from "../project-resolver.ts";
 import { resolveRepository } from "../repository.ts";
 import { request, timing } from "./client.ts";
@@ -6,8 +7,6 @@ import dreamExtension from "./dream/index.ts";
 import { type MemoryPin, PIN_ENTRY } from "./entries.ts";
 import { type MemoryView, sectionText } from "./format.ts";
 import { cwdOf, memoryForgetTool, memoryReadTool, memorySaveTool, where } from "./tools.ts";
-
-const SESSION_LINK_TYPE = "pi-extensions.session-link";
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -21,7 +20,7 @@ const isRequested = (entry: SessionEntry) => entry.type === "message"
 	: entry.type === "compaction" || entry.type === "branch_summary";
 
 /** Persisted children carry a session link when child-session hooks are registered; they never show a section. */
-const isChild = (ctx: ExtensionContext) => ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);
+const isChild = (ctx: ExtensionContext) => hasSessionLink(ctx.sessionManager.getEntries());
 /** Only top-level TUI and RPC sessions create a pin. Live children bind extensions with no mode, which Pi runs as print. */
 const mayPin = (ctx: ExtensionContext) => ctx.mode === "tui" || ctx.mode === "rpc";
 

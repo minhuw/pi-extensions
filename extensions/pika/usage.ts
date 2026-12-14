@@ -18,6 +18,23 @@ export function extensionDir(path: string | undefined): string | undefined {
 	return matches.at(-1)?.[1];
 }
 
+/** Subcommands matching `prefix`, except one typed in full so an open menu does not take its Enter. */
+export function subcommandCompletions(subcommands: readonly string[], prefix: string): { value: string; label: string }[] | null {
+	const typed = prefix.trim();
+	const items = subcommands.filter((name) => name.startsWith(typed) && name !== typed).map((name) => ({ value: name, label: name }));
+	return items.length ? items : null;
+}
+
+/** Splits command arguments on whitespace, dropping empty tokens. */
+export function commandArgs(args: string): string[] {
+	return args.trim().split(/\s+/).filter(Boolean);
+}
+
+/** Records that the user ran one of pika's extension commands. */
+export function recordCommand(pi: ExtensionAPI, command: string): void {
+	pi.appendEntry<CommandEntry>(COMMAND_ENTRY_TYPE, { command, kind: "extension", extension: "pika" });
+}
+
 /** The entry for typed text that runs a prompt template or skill, or undefined for anything else. */
 function commandEntry(text: string, commands: SlashCommandInfo[]): CommandEntry | undefined {
 	const name = /^\/(\S+)/.exec(text)?.[1];

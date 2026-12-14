@@ -1,11 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { CHILD_SESSION_HOOKS, type ChildSessionHook } from "../protocol-constants.ts";
 
-export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
-
-export interface ChildSessionHook {
-	name: string;
-	extensionFactory: (pi: ExtensionAPI) => void;
-}
+export { CHILD_SESSION_HOOKS, type ChildSessionHook };
 
 /** What a relay instance lets the child hook do to it. */
 export interface Member {

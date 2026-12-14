@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { ExtensionAPI, InputEvent, SlashCommandInfo } from "@earendil-works/pi-coding-agent";
-import { COMMAND_ENTRY_TYPE, extensionDir, usageExtension } from "../usage.ts";
+import { COMMAND_ENTRY_TYPE, commandArgs, extensionDir, recordCommand, subcommandCompletions, usageExtension } from "../usage.ts";
 
 const info = (name: string, source: SlashCommandInfo["source"], path?: string): SlashCommandInfo =>
 	({ name, source, ...(path ? { sourceInfo: { path, source: "local", scope: "user", origin: "package" } } : {}) }) as SlashCommandInfo;
@@ -61,6 +61,24 @@ it("never throws when the command list cannot be read", () => {
 	const { entries, input } = hook(null as never);
 	expect(input("/review")).toBeUndefined();
 	expect(entries).toEqual([]);
+});
+
+it("offers matching subcommands except one typed in full", () => {
+	const names = ["status", "login", "logout", "project"];
+	expect(subcommandCompletions(names, "lo")).toEqual([{ value: "login", label: "login" }, { value: "logout", label: "logout" }]);
+	expect(subcommandCompletions(names, "login")).toBeNull();
+	expect(subcommandCompletions(names, "x")).toBeNull();
+});
+
+it("splits command arguments on whitespace", () => {
+	expect(commandArgs("  status   login  url ")).toEqual(["status", "login", "url"]);
+	expect(commandArgs("   ")).toEqual([]);
+});
+
+it("records an extension command entry", () => {
+	const entries: Array<{ type: string; data: unknown }> = [];
+	recordCommand({ appendEntry: (type: string, data: unknown) => { entries.push({ type, data }); } } as unknown as ExtensionAPI, "pika");
+	expect(entries).toEqual([{ type: COMMAND_ENTRY_TYPE, data: { command: "pika", kind: "extension", extension: "pika" } }]);
 });
 
 it("takes the directory after the last extensions segment", () => {

@@ -2,13 +2,15 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ModelRuntim
 import { checkCredentials } from "../../agent-client.ts";
 import { loadMemorySettings, type MemorySettings } from "../../config.ts";
 import { credentialsRegistry } from "../../credentials.ts";
+import { hasSessionLink } from "../../protocol-constants.ts";
 import { resolveRepository } from "../../repository.ts";
+import { commandArgs, recordCommand, subcommandCompletions } from "../../usage.ts";
 import { MemoryServerError } from "../client.ts";
 import { DREAM_ENTRY, type DreamRecord } from "../entries.ts";
 import type { MemoryView, Note } from "../format.ts";
 import { memoryLogItems, showMemoryLog } from "../log.ts";
 import { cwdOf, where } from "../tools.ts";
-import { SESSION_LINK_TYPE, spawnDreamChild } from "./child.ts";
+import { spawnDreamChild } from "./child.ts";
 import { kickoffText } from "./prompt.ts";
 import { credentialsChange, type DreamChild, type DreamMode, DreamRun, dreamLimits, type Grant, type SpawnOptions } from "./run.ts";
 import { type LeaseServer, send } from "./server.ts";
@@ -57,7 +59,7 @@ async function within(promise: Promise<unknown> | undefined, ms: number): Promis
 /** A top-level TUI or RPC session: never a child, which runs without a mode or carries a session link. */
 function isTopLevel(ctx: ExtensionContext): boolean {
 	if (ctx.mode !== "tui" && ctx.mode !== "rpc") return false;
-	return !ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);
+	return !hasSessionLink(ctx.sessionManager.getEntries());
 }
 
 /** Why this session cannot dream, if it cannot: disabled, logged out, excluded, or URL credentials. */
@@ -326,14 +328,10 @@ export default function dreamExtension(pi: ExtensionAPI): void {
 
 	pi.registerCommand("memory", {
 		description: "Show memory dream status, start a dream now, stop the running one, or browse this branch's memory activity",
-		getArgumentCompletions: (prefix) => {
-			const typed = prefix.trim();
-			const items = SUBCOMMANDS.filter((name) => name.startsWith(typed) && name !== typed).map((name) => ({ value: name, label: name }));
-			return items.length ? items : null;
-		},
+		getArgumentCompletions: (prefix) => subcommandCompletions(SUBCOMMANDS, prefix),
 		handler: async (args, ctx) => {
-			pi.appendEntry("pi-extensions.command", { command: "memory", kind: "extension", extension: "pika" });
-			const [command = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
+			recordCommand(pi, "memory");
+			const [command = "status", ...rest] = commandArgs(args);
 			if (rest.length) { ctx.ui.notify(USAGE, "error"); return; }
 			if (command === "status") ctx.ui.notify(statusText(ctx), "info");
 			else if (command === "dream") {

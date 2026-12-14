@@ -3,9 +3,8 @@ import { dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { credentialsRegistry } from "./credentials.ts";
+import { hasSessionLink } from "./protocol-constants.ts";
 import { inspectRepository, PROJECT_CONFIG, type ProjectConfig, type RepositoryState, validProjectName } from "./repository.ts";
-
-const SESSION_LINK_TYPE = "pi-extensions.session-link";
 const NAME_CHOICE = "None of these: I'll type a project name";
 
 // Module copies loaded for other cwds share this state, so it lives on globalThis.
@@ -149,7 +148,7 @@ export function projectExtension(pi: ExtensionAPI, changed: IdentityChanged): vo
 	pi.on("session_start", (_event, ctx) => {
 		ended = false;
 		if (ctx.mode !== "tui") return;
-		if (ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE)) return;
+		if (hasSessionLink(ctx.sessionManager.getEntries())) return;
 		const cwd = ctx.sessionManager.getCwd() || ctx.cwd;
 		const credentials = credentialsRegistry().current;
 		if (!credentials || credentials.isExcluded(cwd)) return;

@@ -5,6 +5,7 @@ import { isAssistant, SessionCapture } from "./capture.ts";
 import { isExcluded, loadConfig, type ConfigResult } from "./config.ts";
 import { publishCredentials } from "./credentials.ts";
 import { projectCommand, projectExtension } from "./project.ts";
+import { CHILD_SESSION_HOOKS, SESSION_LINK_TYPE, type ChildSessionHook } from "./protocol-constants.ts";
 import { resolveRepository, type RepositoryInfo } from "./repository.ts";
 import { abortBinds, bindOnce } from "./device-key.ts";
 import { isPlainRemote, login, type LoginControl, readConfigFile, writeConfigFile } from "./login.ts";
@@ -12,18 +13,12 @@ import memoryExtension from "./memory/index.ts";
 import recallExtension from "./recall/index.ts";
 import relayExtension from "./relay/index.ts";
 import { acquireUploader, currentUploader, releaseUploader, type Uploader, type UploaderOptions } from "./uploader.ts";
-import { usageExtension } from "./usage.ts";
+import { commandArgs, recordCommand, subcommandCompletions, usageExtension } from "./usage.ts";
 
-export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
+export { CHILD_SESSION_HOOKS, SESSION_LINK_TYPE, type ChildSessionHook };
 const SHUTDOWN_FLUSH_MS = 2_000;
 /** How long the last session's shutdown waits for the binds it aborted. */
 const SHUTDOWN_BIND_MS = 1_000;
-export const SESSION_LINK_TYPE = "pi-extensions.session-link";
-
-export interface ChildSessionHook {
-	name: string;
-	extensionFactory: (pi: ExtensionAPI) => void;
-}
 
 // Module copies loaded for other cwds share this state, so it lives on globalThis.
 const SHARED = Symbol.for("pi-extensions.pika");
@@ -423,15 +418,10 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 
 	pi.registerCommand("pika", {
 		description: "Show pika upload status, or log in to or out of a pika server",
-		getArgumentCompletions: (prefix) => {
-			// Nothing to offer for a subcommand typed in full: an open menu takes the Enter that should run it.
-			const typed = prefix.trim();
-			const items = SUBCOMMANDS.filter((name) => name.startsWith(typed) && name !== typed).map((name) => ({ value: name, label: name }));
-			return items.length ? items : null;
-		},
+		getArgumentCompletions: (prefix) => subcommandCompletions(SUBCOMMANDS, prefix),
 		handler: async (args, ctx) => {
-			pi.appendEntry("pi-extensions.command", { command: "pika", kind: "extension", extension: "pika" });
-			const [command = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
+			recordCommand(pi, "pika");
+			const [command = "status", ...rest] = commandArgs(args);
 			if (command === "status" && !rest.length) ctx.ui.notify(statusText(config ?? loadConfig(getAgentDir()), joined, sessionId, skipped), "info");
 			else if (command === "login" && rest.length <= 1) await loginCommand(ctx, rest[0]);
 			else if (command === "logout" && !rest.length) await logoutCommand(ctx);
