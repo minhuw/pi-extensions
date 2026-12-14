@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { SessionManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionCommandContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { LogViewer } from "../../log-viewer.ts";
 import { currentDream } from "../../memory/dream/index.ts";
 import { DREAM_ENTRY, type DreamRecord, PIN_ENTRY } from "../../memory/entries.ts";
-import { indexNotes, type MemoryLogItem, memoryLogItems, memoryView } from "../../memory/log.ts";
+import { memoryLogItems, showMemoryLog } from "../../memory/log.ts";
 import { colorTheme, LOG_KEYS, LogUI, plainTheme, stripAnsi } from "../support/ui.ts";
 import { dream, LEASE_ID, RecordingUI, releases, SAVE, until, useDreamEnv } from "./support/dream.ts";
 import { callTool, note, PROJECT, REPOSITORY } from "./support/runtime.ts";
@@ -12,6 +12,7 @@ import { callTool, note, PROJECT, REPOSITORY } from "./support/runtime.ts";
 /** A line without its frame, its clock as HH:MM. */
 const inside = (line: string) => stripAnsi(line).replace(/^│ /, "").replace(/\s*│$/, "").replace(/\b\d\d:\d\d\b/, "HH:MM");
 
+type MemoryLogItem = ReturnType<typeof memoryLogItems>[number];
 const INDEX = "# User memory\n## feedback\n- Tabs — use tabs [abc]\n# Project memory: my-project\n## project\n- Pitfall — run npm ci first [def]\n- Flaky — retry upload.test [ghi]\n";
 const SAVE_ARGS = { expectedRevision: 0, scope: "project", category: "project", title: "Pitfall", hook: "run npm ci first", body: "Tests need node_modules.\nWhy: CI failed.", reason: "found it" };
 const DREAM: DreamRecord = {
@@ -86,19 +87,33 @@ describe("memoryLogItems", () => {
 		]);
 	});
 
-	it("counts one note for every `- ` line of the index, not its headings", () => {
-		expect(indexNotes(INDEX)).toBe(3);
-		expect(indexNotes("")).toBe(0);
-		expect(indexNotes("# User memory\n## user\n-not a note\n- Role — who [a]")).toBe(1);
-	});
 });
 
 describe("the memory log view", () => {
 	function viewer(items: readonly MemoryLogItem[], { rows = 60, mode = "regular" as "regular" | "fullscreen", theme = plainTheme } = {}) {
 		const done = vi.fn();
-		const view = new LogViewer({ mode, terminal: { rows }, requestRender: vi.fn() }, theme, undefined, memoryView(theme, items), done);
-		return { view, done, press: (...input: string[]) => { for (const key of input) view.handleInput(key); }, text: (width = 100) => view.render(width).map(inside) };
+		const tui = { mode, terminal: { rows }, requestRender: vi.fn() };
+		let view: LogViewer | undefined;
+		const context = {
+			ui: {
+				custom: (factory: (tuiArg: { mode: "regular" | "fullscreen"; terminal: { rows: number }; requestRender: () => void }, theme: typeof plainTheme, keys: unknown, finish: (value: undefined) => void) => LogViewer) =>
+					new Promise<undefined>((resolve) => {
+						view = factory(tui, theme, undefined, (value) => { done(value); resolve(value); });
+					}),
+			},
+		} as unknown as ExtensionCommandContext;
+		void showMemoryLog(context, items);
+		return { view: view!, done, press: (...input: string[]) => { for (const key of input) view!.handleInput(key); }, text: (width = 100) => view!.render(width).map(inside) };
 	}
+	it("counts one note for every `- ` line of the index, not its headings", () => {
+		const summary = (index: string) => {
+			const { text } = viewer(memoryLogItems([custom(PIN_ENTRY, { index, fetchedAt: "2026-11-10T09:00:00.000Z" })]));
+			return text()[3];
+		};
+		expect(summary(INDEX)).toContain("· 3 notes");
+		expect(summary("")).toContain("empty index, no memory section");
+		expect(summary("# User memory\n## user\n-not a note\n- Role — who [a]")).toContain("· 1 note");
+	});
 	/** The opened item's lines between its title and its footer. */
 	const page = (text: string[]) => text.slice(3, -3);
 

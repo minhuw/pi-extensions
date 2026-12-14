@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { credentialsRegistry } from "../credentials.ts";
-import pikaExtension, { CHILD_SESSION_HOOKS, type ChildSessionHook } from "../index.ts";
+import pikaExtension from "../index.ts";
+import { CHILD_SESSION_HOOKS, type ChildSessionHook } from "../protocol-constants.ts";
 import {
 	decideRepository, inspectRepository, listRemotes, normalizeRemoteUrl, parseProjectConfig, PROJECT_CONFIG, projectFromCommonDir, type RepositoryFacts,
 	resolveRepository, validProjectName,

@@ -1,7 +1,7 @@
 import type { ExtensionAPI, SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 
 /** Session entry, never sent to the model, recording that the user ran a command, template, or skill. */
-export const COMMAND_ENTRY_TYPE = "pi-extensions.command";
+const COMMAND_ENTRY_TYPE = "pi-extensions.command";
 
 interface CommandEntry {
 	/** The name without its leading slash; a skill's name without `skill:`. */
@@ -12,7 +12,7 @@ interface CommandEntry {
 }
 
 /** The `<dir>` of the last `/extensions/<dir>/` in a path, if any. */
-export function extensionDir(path: string | undefined): string | undefined {
+function extensionDir(path: string | undefined): string | undefined {
 	if (!path) return undefined;
 	const matches = [...path.matchAll(/[\\/]extensions[\\/]([^\\/]+)[\\/]/g)];
 	return matches.at(-1)?.[1];

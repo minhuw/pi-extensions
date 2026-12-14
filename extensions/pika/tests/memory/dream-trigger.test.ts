@@ -4,7 +4,6 @@ import { describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { currentDream } from "../../memory/dream/index.ts";
-import { DREAM_TOOLS } from "../../memory/dream/tools.ts";
 import { dream, fakeTimers, leaseRequests, releases, serveDreams, settle, until, useDreamEnv } from "./support/dream.ts";
 import { PROJECT, REPOSITORY, setCredentials } from "./support/runtime.ts";
 
@@ -247,6 +246,8 @@ describe("preemption", () => {
 		expect(child.shutdowns).toBe(1);
 	});
 });
+
+const DREAM_TOOLS = ["dream_save", "dream_forget", "dream_commit"];
 
 it("top-level sessions have /memory but none of the dream tools", async () => {
 	const h = await env.start();

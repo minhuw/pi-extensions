@@ -1,11 +1,17 @@
 import { afterEach, beforeEach, vi } from "vitest";
 import { currentDream, dreamRuntime } from "../../../memory/dream/index.ts";
-import { type Batch, type ChildEvent, type DreamChild, dreamLimits, type DreamSession, type Grant, type Lease, type SpawnOptions } from "../../../memory/dream/run.ts";
+import { type DreamChild, type DreamRun, dreamLimits, type Grant, type SpawnOptions } from "../../../memory/dream/run.ts";
 import { type Answer, FakePika, type Route } from "../../support/pika-server.ts";
 import { RecordingUI } from "../../support/runtime.ts";
 import { type Harness, PROJECT, PROJECT_SCOPE, setCredentials, startSession, USER_SCOPE, Workspace } from "./runtime.ts";
 
 export { RecordingUI };
+
+type Lease = DreamRun["lease"];
+type DreamSession = DreamRun["sessions"][number];
+type Batch = DreamRun["batches"][number];
+type ChildEvent = Parameters<Parameters<DreamChild["subscribe"]>[0]>[0];
+export const WRAP_UP = "This dream is close to one of its limits (turns, tokens, context, or time): wrap up now. Commit what you have with dream_commit, naming the sessions you finished, and finish with a short summary; changes still staged when the dream ends are discarded.";
 
 const DEFAULT_LIMITS = { ...dreamLimits };
 const DEFAULT_SPAWN = dreamRuntime.spawn;

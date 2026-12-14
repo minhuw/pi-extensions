@@ -1,6 +1,8 @@
 import { expect, it } from "vitest";
 import type { ExtensionAPI, InputEvent, SlashCommandInfo } from "@earendil-works/pi-coding-agent";
-import { COMMAND_ENTRY_TYPE, commandArgs, extensionDir, recordCommand, subcommandCompletions, usageExtension } from "../usage.ts";
+import { commandArgs, recordCommand, subcommandCompletions, usageExtension } from "../usage.ts";
+
+const COMMAND_ENTRY_TYPE = "pi-extensions.command";
 
 const info = (name: string, source: SlashCommandInfo["source"], path?: string): SlashCommandInfo =>
 	({ name, source, ...(path ? { sourceInfo: { path, source: "local", scope: "user", origin: "package" } } : {}) }) as SlashCommandInfo;
@@ -82,10 +84,16 @@ it("records an extension command entry", () => {
 });
 
 it("takes the directory after the last extensions segment", () => {
-	expect(extensionDir("/a/extensions/writer/prompts/x.md")).toBe("writer");
-	expect(extensionDir("C:\\a\\extensions\\quality\\prompts\\x.md")).toBe("quality");
-	expect(extensionDir("/a/node_modules/pkg/extensions/goal/index.ts")).toBe("goal");
-	expect(extensionDir("/home/u/.pi/agent/extensions/file.ts")).toBeUndefined();
-	expect(extensionDir("/a/pi-extensions/prompts/x.md")).toBeUndefined();
-	expect(extensionDir(undefined)).toBeUndefined();
+	for (const [path, extension] of [
+		["/a/extensions/writer/prompts/x.md", "writer"],
+		["C:\\a\\extensions\\quality\\prompts\\x.md", "quality"],
+		["/a/node_modules/pkg/extensions/goal/index.ts", "goal"],
+		["/home/u/.pi/agent/extensions/file.ts", undefined],
+		["/a/pi-extensions/prompts/x.md", undefined],
+		[undefined, undefined],
+	] as const) {
+		const { entries, input } = hook([info("probe", "prompt", path)]);
+		expect(input("/probe")).toBeUndefined();
+		expect(entries).toEqual([{ type: COMMAND_ENTRY_TYPE, data: { command: "probe", kind: "template", ...(extension ? { extension } : {}) } }]);
+	}
 });

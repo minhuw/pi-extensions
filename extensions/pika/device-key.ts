@@ -6,16 +6,16 @@ import { sha256 } from "./blocks.ts";
 import { normalizeUrl } from "./config.ts";
 import { type MachineSource, machineSource } from "./uploader.ts";
 
-export const BIND_TIMEOUT_MS = 5_000;
+const BIND_TIMEOUT_MS = 5_000;
 const HEX64 = /^[0-9a-f]{64}$/;
 
 /**
- * Test seams: `afterWrite` runs between writing the key file and reading it back, where another
+ * Test seam: `afterWrite` runs between writing the key file and reading it back, where another
  * process may replace it; `machine` stands in for `machineSource()`.
  */
 export const deviceKeyHooks: { afterWrite?: (file: string) => Promise<void> | void; machine?: () => Promise<MachineSource> } = {};
 
-export const deviceKeyFile = (dir: string) => join(dir, "device-key.json");
+const deviceKeyFile = (dir: string) => join(dir, "device-key.json");
 
 /** This machine's fingerprint: the hash of its id, or null when the id is only the hostname fallback. */
 async function fingerprint(): Promise<string | null> {

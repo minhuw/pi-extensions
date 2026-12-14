@@ -7,7 +7,11 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/provid
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import pikaExtension, { statusText } from "../index.ts";
 import { loadConfig } from "../config.ts";
-import { BUDGET_RECOVERY_STEP, BUDGET_RECOVERY_STREAK, currentUploader, MAX_BATCH_BYTES, Uploader } from "../uploader.ts";
+import { currentUploader, Uploader } from "../uploader.ts";
+
+const MAX_BATCH_BYTES = 8 * 1024 * 1024 - 64 * 1024;
+const BUDGET_RECOVERY_STREAK = 10;
+const BUDGET_RECOVERY_STEP = 1024 * 1024;
 import { MockIngest, TOKEN } from "./support/ingest-server.ts";
 import { readText, startSession, waitFor, Workspace } from "./support/runtime.ts";
 

@@ -16,7 +16,7 @@ import { credentialsChange, type DreamChild, type DreamMode, DreamRun, dreamLimi
 import { type LeaseServer, send } from "./server.ts";
 import { dreamTools } from "./tools.ts";
 
-/** How dreams spawn their child; tests replace it. */
+/** Test seam: tests replace how dreams spawn their child. */
 export const dreamRuntime: { spawn: (options: SpawnOptions) => Promise<DreamChild> } = { spawn: spawnDreamChild };
 
 /** How long the kickoff's index fetch may take. */
@@ -43,7 +43,7 @@ interface Shared {
 }
 const shared = (): Shared => (globalThis as { [SHARED]?: Shared })[SHARED] ??= {};
 
-/** The running dream, or the last one; for tests and `/memory status`. */
+/** Test seam: tests inspect the running or last dream directly; also backs `/memory status`. */
 export const currentDream = (): DreamRun | undefined => shared().running ?? shared().last;
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);

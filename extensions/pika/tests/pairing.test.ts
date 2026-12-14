@@ -12,8 +12,8 @@ import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { loadConfig } from "../config.ts";
 import pikaExtension, { statusText } from "../index.ts";
-import { BIND_TIMEOUT_MS, bindOnce, deviceKey, deviceKeyFile, deviceKeyHooks } from "../device-key.ts";
-import { login, nameTitle, PAIR, PASTE } from "../login.ts";
+import { bindOnce, deviceKey, deviceKeyHooks } from "../device-key.ts";
+import { login } from "../login.ts";
 import { defaultDeviceName, PairingView, pairingLimits, startPairing, validDeviceName } from "../pairing.ts";
 import { currentUploader, PIKA_VERSION } from "../uploader.ts";
 import { MockIngest, TOKEN } from "./support/ingest-server.ts";
@@ -21,6 +21,11 @@ import { readText, startSession, waitFor, Workspace, type Harness } from "./supp
 import { plainTheme, ScriptedUI } from "./support/ui.ts";
 
 const ESC = "\x1b";
+const BIND_TIMEOUT_MS = 5_000;
+const PAIR = "Pair with the pika web UI (recommended)";
+const PASTE = "Paste a token";
+const nameTitle = (suggested: string) => `Name for this machine in pika (any text up to 64 characters; blank uses ${suggested})`;
+const deviceKeyFile = (dir: string) => join(dir, "device-key.json");
 const limits = { ...pairingLimits };
 
 let workspace: Workspace;

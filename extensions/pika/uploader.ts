@@ -12,12 +12,12 @@ import { MAX_ACKED, Store, type RequestRecord, type SpooledRequest, type StreamK
 
 export const PIKA_VERSION = "0.4.0";
 /** Uncompressed batch body limit; the server accepts 32 MiB by default. */
-export const MAX_BATCH_BYTES = 8 * 1024 * 1024 - 64 * 1024;
+const MAX_BATCH_BYTES = 8 * 1024 * 1024 - 64 * 1024;
 const MIN_BATCH_BYTES = 256 * 1024;
 /** Consecutive accepted batches required before a reduced batch budget grows by one step. */
-export const BUDGET_RECOVERY_STREAK = 10;
+const BUDGET_RECOVERY_STREAK = 10;
 /** Additive increase to a reduced batch budget after each recovery streak. */
-export const BUDGET_RECOVERY_STEP = 1024 * 1024;
+const BUDGET_RECOVERY_STEP = 1024 * 1024;
 const BATCH_OVERHEAD = 512;
 const STREAM_OVERHEAD = 256;
 const BLOB_OVERHEAD = 90;
@@ -60,7 +60,7 @@ export interface UploaderOptions {
 }
 
 /** A process that holds requests: its pid, machine, and start time as `processStart` reports it, when known. */
-export interface OwnerProcess {
+interface OwnerProcess {
 	pid: number;
 	machine?: string;
 	/** What earlier versions recorded instead of `machine`. */
@@ -144,7 +144,10 @@ type Outcome = "progress" | "retry" | "stop";
 /** What can be told from here about the process holding a request; `unverified` holds are capped by age. */
 type Holder = "alive" | "dead" | "unverified";
 
-/** The complete lines between `offset` and `end`, or none when the file ends before a newline. */
+/**
+ * Test seam: upload tests check line reads against truncated files directly.
+ * The complete lines between `offset` and `end`, or none when the file ends before a newline.
+ */
 export async function readLines(path: string, offset: number, end: number, maxBytes: number): Promise<string[]> {
 	const handle = await open(path, "r");
 	try {
@@ -181,6 +184,7 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const LSTART = /^\w{3}\s+(\w{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+(\d{4})$/;
 
 /**
+ * Test seam: held-request tests fingerprint the current and child processes directly.
  * When `pid` started, so a reused pid does not pass for an exited process; undefined if unknown.
  * Linux: boot id and clock ticks; other platforms with `ps`: epoch seconds; Windows: unknown.
  */
@@ -230,7 +234,10 @@ export function machineSource(): Promise<MachineSource> {
 	})();
 }
 
-/** A stable id of this machine: Linux's machine-id, macOS's IOPlatformUUID, otherwise the hostname. */
+/**
+ * Test seam: held-request tests record this machine's id directly.
+ * A stable id of this machine: Linux's machine-id, macOS's IOPlatformUUID, otherwise the hostname.
+ */
 export function machineId(): Promise<string> {
 	return machineSource().then((source) => source.id);
 }

@@ -14,12 +14,12 @@ export type Outcome = "completed" | "aborted" | "failed";
 type Ending = "stopped" | "limit" | "failed" | "finished";
 
 /** A dream lease as the server returns it. */
-export interface Lease {
+interface Lease {
 	id: string; scope: Scope; mode: DreamMode; deviceId: string; sessionId: string | null;
 	grantedAt: string; expiresAt: string; releasedAt: string | null; outcome: Outcome | null;
 }
 /** A session the lease gives the dream, with the entries it has not consolidated yet. */
-export interface DreamSession { id: string; title: string | null; project: string | null; fromSeq: number; toSeq: number; lastAt: string }
+interface DreamSession { id: string; title: string | null; project: string | null; fromSeq: number; toSeq: number; lastAt: string }
 /** `POST memory/dream/lease`. */
 export interface Grant { lease: Lease; sessions: DreamSession[] }
 
@@ -27,7 +27,7 @@ export interface Source { sessionId: string; seq: number }
 export type Change =
 	| { op: "save"; id?: string; expectedRevision: number; scope: ScopeKind; category: Category; tier?: Tier; title: string; hook: string; body: string; reason?: string; sources: Source[] }
 	| { op: "forget"; id: string; expectedRevision: number; reason?: string; sources?: Source[] };
-export interface Batch {
+interface Batch {
 	id: string; leaseId: string; scope: Scope; mode: DreamMode; at: string; deviceId: string; sessionId: string | null; dreamSessionId: string | null;
 	summary: string | null; sessions: string[]; changes: { noteId: string; revision: number; action: "save" | "forget"; title: string; created: boolean }[]; revertedAt: string | null;
 }
@@ -39,7 +39,7 @@ export interface CommitAnswer { batch: Batch; index: string; indexBytes: number;
 interface PendingCommit { body: CommitBody }
 
 /** The token counts of one answer, or of several summed. */
-export interface Usage { input: number; output: number; cacheRead: number; cacheWrite: number }
+interface Usage { input: number; output: number; cacheRead: number; cacheWrite: number }
 /**
  * What an answer costs against a dream's token budget: input, output, and cache writes in full, and cache reads at a
  * tenth, about their price. Every call re-reads the whole cached context, so a plain sum would grow with the square
@@ -71,7 +71,7 @@ export const dreamLimits = {
 
 export const MAX_CHANGES = 50;
 export const MAX_SOURCES = 20;
-export const WRAP_UP = "This dream is close to one of its limits (turns, tokens, context, or time): wrap up now. Commit what you have with dream_commit, naming the sessions you finished, and finish with a short summary; changes still staged when the dream ends are discarded.";
+const WRAP_UP = "This dream is close to one of its limits (turns, tokens, context, or time): wrap up now. Commit what you have with dream_commit, naming the sessions you finished, and finish with a short summary; changes still staged when the dream ends are discarded.";
 
 /** What a dream needs of its child session; `spawnDreamChild` makes the real one. */
 export interface DreamChild {
@@ -93,7 +93,7 @@ export interface DreamChild {
  * A turn's end says whether its answer called tools, so the child goes on, and whether the answer failed (an error,
  * which Pi may retry, or an abort): a failed answer is no turn of work.
  */
-export type ChildEvent = { type: "turn_start" } | { type: "turn_end"; toolCalls: boolean; failed?: boolean } | { type: "usage"; usage: Usage };
+type ChildEvent = { type: "turn_start" } | { type: "turn_end"; toolCalls: boolean; failed?: boolean } | { type: "usage"; usage: Usage };
 
 export interface SpawnOptions {
 	cwd: string;
@@ -147,6 +147,7 @@ export function credentialsChange(current: PikaCredentials | undefined, server: 
 }
 
 /**
+ * Test seam: dream outcome tests cover its truth table directly.
  * How a dream's end is released: `aborted` when it was stopped, or hit a cap after writing a batch; `failed` when its
  * model or session failed, it hit a cap before writing one, or it finished with a failed commit and none written;
  * `completed` when it finished with no failed commit left (one failed commit after a written batch is `aborted`).

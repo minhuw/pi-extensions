@@ -50,6 +50,7 @@ export interface LogView {
 
 const CHROME = 6;
 
+/** Test seam: log tests mount the viewer directly to exercise rendering and keys. */
 export class LogViewer implements Component {
 	private readonly tui: Pick<TUI, "mode" | "requestRender"> & { terminal: { rows: number } };
 	private readonly theme: Theme;
@@ -146,7 +147,7 @@ export class LogViewer implements Component {
 	}
 }
 
-export function overlayOptions(tui: Pick<TUI, "mode">): OverlayOptions {
+function overlayOptions(tui: Pick<TUI, "mode">): OverlayOptions {
 	return tui.mode === "fullscreen"
 		? { anchor: "top-left", width: "100%", maxHeight: "100%", margin: 0 }
 		: { anchor: "center", width: "90%", maxHeight: "70%" };

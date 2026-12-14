@@ -5,7 +5,7 @@ import { resolveRepository, type RepositoryInfo } from "./repository.ts";
  * The process-global registry through which pika shares its active server credentials with its relay
  * and recall parts, including module copies loaded for other cwds. Either side may create it first.
  */
-export const CREDENTIALS = Symbol.for("pi-extensions.pika.credentials");
+const CREDENTIALS = Symbol.for("pi-extensions.pika.credentials");
 
 export interface PikaCredentials {
 	url: string;
@@ -14,7 +14,7 @@ export interface PikaCredentials {
 	isExcluded(cwd: string): boolean;
 }
 
-export interface CredentialsRegistry {
+interface CredentialsRegistry {
 	/** Set while pika is enabled with a URL and token; undefined when it is disabled, logged out, or unconfigured. */
 	current: PikaCredentials | undefined;
 	/** Called after every change of `current`. */

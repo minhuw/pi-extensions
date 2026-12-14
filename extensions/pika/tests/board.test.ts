@@ -1,13 +1,31 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { BoardSync, SWARM_BOARDS, swarmBoards, type SwarmBoard, type SwarmCard } from "../board.ts";
-import { CREDENTIALS, publishCredentials } from "../credentials.ts";
+import { BoardSync } from "../board.ts";
+import { publishCredentials } from "../credentials.ts";
 import pikaExtension from "../index.ts";
 import { currentUploader } from "../uploader.ts";
 import { MockIngest, TOKEN } from "./support/ingest-server.ts";
 import { startSession, waitFor, Workspace, type Harness } from "./support/runtime.ts";
 
 const SYNC = Symbol.for("pi-extensions.pika.boards");
+const CREDENTIALS = Symbol.for("pi-extensions.pika.credentials");
+const SWARM_BOARDS = Symbol.for("pi-extensions.swarm-boards");
 const slots = globalThis as Record<symbol, unknown>;
+
+type CardStatus = "todo" | "doing" | "blocked" | "done" | "failed" | "dropped";
+interface SwarmCard {
+	id: string;
+	title: string;
+	status: CardStatus;
+	agentId?: string;
+	agent?: string;
+	note?: string;
+	createdBy: string;
+	updatedBy: string;
+	createdAt: number;
+	updatedAt: number;
+}
+interface SwarmBoard { version: 1; sessionId: string; updatedAt: number; cards: SwarmCard[] }
+interface SwarmBoards { version: 1; boards: Map<string, SwarmBoard>; listeners: Set<(board: SwarmBoard) => void> }
 
 let workspace: Workspace;
 let ingest: MockIngest;
@@ -36,7 +54,7 @@ const card = (id: string, status: SwarmCard["status"], note?: string): SwarmCard
 
 /** Publishes a board as the delegation extension does: into the map, then to every listener. */
 function publish(sessionId: string, updatedAt: number, cards: SwarmCard[]): SwarmBoard {
-	const registry = swarmBoards() as ReturnType<typeof swarmBoards> & { members?: unknown };
+	const registry = slots[SWARM_BOARDS] as SwarmBoards & { members?: unknown };
 	registry.members ??= new Map();
 	const board: SwarmBoard & { extra?: string } = { version: 1, sessionId, updatedAt, cards, extra: "not uploaded" };
 	registry.boards.set(sessionId, board);
@@ -141,7 +159,7 @@ it("sends the last snapshot when the session ends", async () => {
 	publish(id, 3, [card("c1", "failed")]);
 	await sleep(200);
 	expect(ingest.boardUploads.length).toBe(2);
-	expect(swarmBoards().listeners.size).toBe(0);
+	expect((slots[SWARM_BOARDS] as SwarmBoards).listeners.size).toBe(0);
 });
 
 /** Holds the first board PUT response after the server handles it until the returned `release()` is called. */

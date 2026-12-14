@@ -2,7 +2,15 @@ import { expect, it } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { timing, UNANSWERED } from "../../relay/protocol.ts";
-import { endedText, memberText, representativeText, ROLE_TYPE } from "../../relay/roles.ts";
+import { ROLE_TYPE } from "../../relay/roles.ts";
+
+const representativeText = (name: string) => `You represent your user in #${name}: its members report to you and do not talk to them. `
+	+ "Pass their results, questions, and decisions on to your user, merged and without repeats, and send your user's answers back to the members concerned.";
+const memberText = (name: string, label: string) => `Your user does not read this session; ${label} represents them in #${name}. `
+	+ `Post what they need to know or decide in #${name}, mentioning it, and end your turns with a one-line status. If your user writes here directly, answer them.`;
+const endedText = (name: string, was: "representative" | "member") => was === "representative"
+	? `You no longer represent your user in #${name}.`
+	: `You no longer report to a representative in #${name}: your user reads this session again.`;
 import type { FakeRelay } from "./support/relay-server.ts";
 import { type Harness, Notes, type OpenOptions, relayStatus, relaySuite, setModes, sleep, texts, waitFor } from "./support/runtime.ts";
 

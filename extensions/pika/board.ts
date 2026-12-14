@@ -5,11 +5,11 @@ import { credentialsRegistry, type PikaCredentials } from "./credentials.ts";
  * The process-global registry of swarm boards that a coordinator's extension publishes. Extensions never import each
  * other, so whoever needs it first creates it.
  */
-export const SWARM_BOARDS = Symbol.for("pi-extensions.swarm-boards");
+const SWARM_BOARDS = Symbol.for("pi-extensions.swarm-boards");
 
 type CardStatus = "todo" | "doing" | "blocked" | "done" | "failed" | "dropped";
 
-export interface SwarmCard {
+interface SwarmCard {
 	id: string;
 	title: string;
 	status: CardStatus;
@@ -22,7 +22,7 @@ export interface SwarmCard {
 	updatedAt: number;
 }
 
-export interface SwarmBoard {
+interface SwarmBoard {
 	version: 1;
 	/** The coordinator session. */
 	sessionId: string;
@@ -38,7 +38,7 @@ interface SwarmBoards {
 }
 
 const global = globalThis as { [SWARM_BOARDS]?: SwarmBoards; [SYNC]?: BoardSync };
-export const swarmBoards = (): SwarmBoards => global[SWARM_BOARDS] ??= { version: 1, boards: new Map(), listeners: new Set() };
+const swarmBoards = (): SwarmBoards => global[SWARM_BOARDS] ??= { version: 1, boards: new Map(), listeners: new Set() };
 
 /** At most one upload per board in this time. */
 const BOARD_INTERVAL_MS = 1_000;
@@ -74,6 +74,7 @@ interface BoardState {
 }
 
 /**
+ * Test seam: tests construct a sync with short intervals and install it on the process-global slot.
  * Uploads the boards of tracked sessions to pika, coalesced: at most one request per board per interval, always with
  * the board's latest snapshot. One per process, on `globalThis`, so module copies loaded for other cwds share it.
  */

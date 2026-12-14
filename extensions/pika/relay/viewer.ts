@@ -24,7 +24,7 @@ export function peerLabel(peer: { sessionId?: unknown; name?: unknown; title?: u
 export const senderLabel = (sender: { kind?: unknown } | undefined): string =>
 	sender?.kind === "web" ? "your user, from the pika web UI" : peerLabel(sender as Parameters<typeof peerLabel>[0]);
 
-export interface LogItem { incoming: boolean; id: string; at: string; peer: string; room?: string; mentions?: string[]; replyTo?: string; urgent: boolean; status?: string; text: string }
+interface LogItem { incoming: boolean; id: string; at: string; peer: string; room?: string; mentions?: string[]; replyTo?: string; urgent: boolean; status?: string; text: string }
 
 /** The relay messages of `entries` in order; `live` gives a sent message's latest status in this process. */
 export function logItems(entries: readonly SessionEntry[], live: (id: string) => string | undefined = () => undefined): LogItem[] {
@@ -51,7 +51,7 @@ export function logItems(entries: readonly SessionEntry[], live: (id: string) =>
 const STATUS_COLOR: Record<string, "success" | "warning" | "error"> = { delivered: "success", queued: "warning", expired: "error" };
 
 /** The relay log's items as the log viewer shows them. */
-export function relayView(theme: Theme, items: readonly LogItem[]): LogView {
+function relayView(theme: Theme, items: readonly LogItem[]): LogView {
 	const who = (item: LogItem) => [item.peer && theme.bold(item.peer), item.room && theme.fg("accent", `#${item.room}`)].filter(Boolean).join(" ");
 	const status = (item: LogItem) => item.status ? theme.fg(STATUS_COLOR[item.status] ?? "muted", item.status) : "";
 	return {

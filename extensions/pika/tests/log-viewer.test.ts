@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { localTime, type LogView, type LogViewItem, LogViewer, overlayOptions, showLog } from "../log-viewer.ts";
+import { localTime, type LogView, type LogViewItem, LogViewer, showLog } from "../log-viewer.ts";
 import { colorTheme, LOG_KEYS, plainTheme, stripAnsi } from "./support/ui.ts";
 
 /** A line without its frame. */
@@ -97,7 +97,7 @@ describe("showLog", () => {
 			ui: {
 				custom: (factory: (...args: unknown[]) => LogViewer, given: typeof options) => new Promise((resolve) => {
 					options = given;
-					expect(options?.overlayOptions?.()).toEqual(overlayOptions({ mode: "regular" }));
+					expect(options?.overlayOptions?.()).toEqual({ anchor: "center", width: "90%", maxHeight: "70%" });
 					viewerOf = factory(tui, plainTheme, undefined, resolve);
 				}),
 			},
@@ -111,8 +111,19 @@ describe("showLog", () => {
 		await expect(opened).resolves.toBeUndefined();
 	});
 
-	it("sizes the overlay for the regular and the fullscreen TUI", () => {
-		expect(overlayOptions({ mode: "regular" })).toEqual({ anchor: "center", width: "90%", maxHeight: "70%" });
-		expect(overlayOptions({ mode: "fullscreen" })).toEqual({ anchor: "top-left", width: "100%", maxHeight: "100%", margin: 0 });
+	it("sizes the overlay for a regular TUI", async () => {
+		let options: { overlay?: boolean; overlayOptions?: () => unknown } | undefined;
+		const tui = { mode: "regular" as const, terminal: { rows: 30 }, requestRender: vi.fn() };
+		const context = {
+			ui: {
+				custom: (factory: (...args: unknown[]) => LogViewer, given: typeof options) => new Promise((resolve) => {
+					options = given;
+					const viewer = factory(tui, plainTheme, undefined, resolve);
+					viewer.handleInput("q");
+				}),
+			},
+		} as unknown as ExtensionCommandContext;
+		await showLog(context, () => ({ title: "built", noun: ["entry", "entries"], items: [] }));
+		expect(options?.overlayOptions?.()).toEqual({ anchor: "center", width: "90%", maxHeight: "70%" });
 	});
 });

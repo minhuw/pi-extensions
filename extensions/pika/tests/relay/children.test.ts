@@ -5,7 +5,8 @@ import { expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { timing } from "../../relay/protocol.ts";
-import { CHILD_SESSION_HOOKS, type ChildSessionHook, shared } from "../../relay/shared.ts";
+import { CHILD_SESSION_HOOKS, type ChildSessionHook } from "../../protocol-constants.ts";
+import { shared } from "../../relay/shared.ts";
 import type { FakeRelay } from "./support/relay-server.ts";
 import { relaySuite, setCredentials, sleep, texts, waitFor, type Workspace } from "./support/runtime.ts";
 

@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { currentDream, dreamRuntime } from "../../memory/dream/index.ts";
-import { dreamLimits, type Usage, WRAP_UP } from "../../memory/dream/run.ts";
-import { batch, commits, dream, fakeTimers, LEASE_ID, releases, renewals, SAVE, serveDreams, settle, until, useDreamEnv } from "./support/dream.ts";
+import { type DreamRun, dreamLimits } from "../../memory/dream/run.ts";
+import { batch, commits, dream, fakeTimers, LEASE_ID, releases, renewals, SAVE, serveDreams, settle, until, useDreamEnv, WRAP_UP } from "./support/dream.ts";
 import { note } from "./support/runtime.ts";
 
 const MINUTE = 60_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+type Usage = DreamRun["usage"];
 const usage = (fields: Partial<Usage>): Usage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ...fields });
 
 const env = useDreamEnv({ session: true, spawner: true });
@@ -244,7 +245,7 @@ describe("caps and the lease", () => {
 		expect(child.steers).toEqual([]);
 		child.emit(turn);
 		expect(child.steers).toEqual([WRAP_UP]);
-		expect(WRAP_UP).toContain("dream_commit");
+		expect(child.steers[0]).toContain("dream_commit");
 		child.emit(turn);
 		child.emit(turn);
 		expect(currentDream()!.ended).toBe(false);

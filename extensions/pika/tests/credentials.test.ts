@@ -1,11 +1,14 @@
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { CREDENTIALS, type CredentialsRegistry } from "../credentials.ts";
+import { credentialsRegistry } from "../credentials.ts";
 import pikaExtension from "../index.ts";
-import { PASTE } from "../login.ts";
 import { MockIngest, TOKEN } from "./support/ingest-server.ts";
 import { startSession, Workspace } from "./support/runtime.ts";
 import { ScriptedUI } from "./support/ui.ts";
+
+const CREDENTIALS = Symbol.for("pi-extensions.pika.credentials");
+const PASTE = "Paste a token";
+type CredentialsRegistry = ReturnType<typeof credentialsRegistry>;
 
 let workspace: Workspace;
 let ingest: MockIngest;

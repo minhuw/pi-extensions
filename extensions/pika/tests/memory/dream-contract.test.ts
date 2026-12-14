@@ -3,13 +3,13 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
-import { dreamSessionDir } from "../../memory/dream/child.ts";
 import { currentDream } from "../../memory/dream/index.ts";
-import { dreamLimits, WRAP_UP } from "../../memory/dream/run.ts";
-import { commits, dream, fakeSpawner, fakeTimers, LEASE_ID, leaseRequests, releases, SAVE, serveDreams, settle, until, useDreamEnv } from "./support/dream.ts";
+import { dreamLimits } from "../../memory/dream/run.ts";
+import { commits, dream, fakeSpawner, fakeTimers, LEASE_ID, leaseRequests, releases, SAVE, serveDreams, settle, until, useDreamEnv, WRAP_UP } from "./support/dream.ts";
 import { PROJECT_SCOPE } from "./support/runtime.ts";
 
 const MINUTE = 60_000;
+const dreamSessionDir = (cwd: string) => join(cwd, ".pi", "pika", "dreams");
 const ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
 
 const env = useDreamEnv();

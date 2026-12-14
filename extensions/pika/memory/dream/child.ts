@@ -10,10 +10,9 @@ import { CHILD_SESSION_HOOKS, SESSION_LINK_TYPE } from "../../protocol-constants
 import { DREAM_PROMPT } from "./prompt.ts";
 import { type DreamChild, dreamLimits, type SpawnOptions } from "./run.ts";
 
-export { CHILD_SESSION_HOOKS };
 const DREAM_AGENT_TYPE = "memory-dream";
 /** The built-in tools a dream gets: reading the code, never changing it. */
-export const READ_TOOLS = ["read", "grep", "find", "ls"];
+const READ_TOOLS = ["read", "grep", "find", "ls"];
 
 type Settings = ReturnType<SettingsManager["getGlobalSettings"]>;
 // No packages, extensions, or resource paths, which the loader would resolve and install.
@@ -22,7 +21,7 @@ const KEPT_SETTINGS: (keyof Settings)[] = ["transport", "retry", "compaction", "
 /** pika's folder in the project: `<cwd>/.pi/pika/`, kept out of git by its own `.gitignore`. */
 const projectPikaDir = (cwd: string) => join(cwd, ".pi", "pika");
 /** Where dream sessions are kept: in the project, away from the user's sessions, so `/resume` does not list them. */
-export const dreamSessionDir = (cwd: string) => join(projectPikaDir(cwd), "dreams");
+const dreamSessionDir = (cwd: string) => join(projectPikaDir(cwd), "dreams");
 
 const within = (dir: string, path: string) => {
 	const rest = relative(dir, path);
@@ -61,7 +60,10 @@ function toolPath(cwd: string, path: string, tool?: string): string | undefined 
 	return [target, target.replace(/ (AM|PM)\./gi, "\u202F$1."), nfd, curly(target), curly(nfd)].find((spelling) => existsSync(spelling)) ?? target;
 }
 
-/** Whether `path`, as `read`, `ls`, `grep`, and `find` take it in `cwd`, names `<cwd>/.pi/pika/` or something in it. */
+/**
+ * Test seam: read-scope tests characterize path resolution against `.pi/pika/` directly.
+ * Whether `path`, as `read`, `ls`, `grep`, and `find` take it in `cwd`, names `<cwd>/.pi/pika/` or something in it.
+ */
 export function inProjectPikaDir(cwd: string, path: string, tool?: string): boolean {
 	const target = toolPath(cwd, path, tool);
 	if (target === undefined) return false;
@@ -69,7 +71,10 @@ export function inProjectPikaDir(cwd: string, path: string, tool?: string): bool
 	return within(dir, target) || within(real(dir), real(target));
 }
 
-/** Whether `path`, as `tool` takes it in `cwd`, leads out of `cwd`: by itself or through a symlink. Real paths are compared, so a `cwd` reached through a symlink holds its own files. */
+/**
+ * Test seam: read-scope tests characterize path resolution outside the project directly.
+ * Whether `path`, as `tool` takes it in `cwd`, leads out of `cwd`: by itself or through a symlink. Real paths are compared, so a `cwd` reached through a symlink holds its own files.
+ */
 export function outsideProject(cwd: string, path: string, tool?: string): boolean {
 	const target = toolPath(cwd, path, tool);
 	return target === undefined || !within(real(cwd), real(target));
@@ -267,6 +272,7 @@ function pikaRelativeToSearchRoot(cwd: string, searchPath?: string): string | un
 }
 
 /**
+ * Test seam: read-scope tests cover the grep glob matcher's edge cases directly.
  * Whether a `grep` call rooted at `searchPath` (or `cwd` when omitted) can reach `<cwd>/.pi/pika/` and its `glob`
  * targets, negates, or overrides `.pi/pika/` (bypassing `.pi/pika/.gitignore`).
  */

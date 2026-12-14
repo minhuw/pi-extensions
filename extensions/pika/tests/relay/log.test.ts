@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { LogViewer, size } from "../../log-viewer.ts";
 import { RECEIVED_TYPE, timing } from "../../relay/protocol.ts";
-import { type LogItem, logItems, relayView, SENT_TYPE } from "../../relay/viewer.ts";
+import { logItems, showRelayLog, SENT_TYPE } from "../../relay/viewer.ts";
 import { colorTheme, LOG_KEYS, LogUI, plainTheme, stripAnsi } from "../support/ui.ts";
 import type { FakeRelay } from "./support/relay-server.ts";
 import { Notes, queueToolCall as callTool, relaySuite, sleep, texts, waitFor, type Harness } from "./support/runtime.ts";
@@ -14,6 +14,7 @@ const BINDINGS: Record<string, string> = {
 	"tui.select.confirm": LOG_KEYS.enter, "tui.select.cancel": LOG_KEYS.esc,
 };
 const keybindings = { matches: (data: string, binding: string) => BINDINGS[binding] === data };
+type LogItem = ReturnType<typeof logItems>[number];
 
 let relay: FakeRelay;
 const { online } = relaySuite({ beforeEach: (s) => { relay = s.relay; } });
@@ -205,8 +206,17 @@ describe("the relay log view", () => {
 	function viewer(items: LogItem[], { rows = 20, mode = "regular" as "regular" | "fullscreen", keys = keybindings as typeof keybindings | undefined } = {}) {
 		const done = vi.fn();
 		const tui = { mode, terminal: { rows }, requestRender: vi.fn() };
-		const log = new LogViewer(tui, colorTheme, keys, relayView(colorTheme, items), done);
-		return { log, done, tui, press: (...input: string[]) => { for (const key of input) log.handleInput(key); }, text: (width = 80) => log.render(width).map(stripAnsi) };
+		let log: LogViewer | undefined;
+		const context = {
+			ui: {
+				custom: (factory: (tuiArg: { mode: "regular" | "fullscreen"; terminal: { rows: number }; requestRender: () => void }, theme: typeof colorTheme, keys: unknown, finish: (value: undefined) => void) => LogViewer) =>
+					new Promise<undefined>((resolve) => {
+						log = factory(tui, colorTheme, keys, (value) => { done(value); resolve(value); });
+					}),
+			},
+		} as unknown as ExtensionCommandContext;
+		void showRelayLog(context, items);
+		return { log: log!, done, tui, press: (...input: string[]) => { for (const key of input) log!.handleInput(key); }, text: (width = 80) => log!.render(width).map(stripAnsi) };
 	}
 	const selected = (lines: string[]) => lines.find((line) => line.startsWith("│ ▸"));
 

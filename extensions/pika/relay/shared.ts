@@ -1,8 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { CHILD_SESSION_HOOKS, type ChildSessionHook } from "../protocol-constants.ts";
 
-export { CHILD_SESSION_HOOKS, type ChildSessionHook };
-
 /** What a relay instance lets the child hook do to it. */
 interface Member {
 	/** The hook saw this session start as a child: it must stay offline. */

@@ -9,9 +9,6 @@ import { failure, FORGET_NOTE_FIELDS, memoryReadTool, noteId, renderForgetCall, 
 import { type Change, type CommitAnswer, type CommitBody, type DreamRun, MAX_CHANGES, MAX_SOURCES, type Source } from "./run.ts";
 import { outcomeUnknown, send } from "./server.ts";
 
-/** The tools only dream children get; never registered in top-level sessions. */
-export const DREAM_TOOLS = ["dream_save", "dream_forget", "dream_commit"];
-
 interface StageDetails { position?: number; staged: number; error?: string }
 /** `unknown`: the commit got no definite answer, so the server may have written it; its changes stay staged. */
 interface CommitDetails { batchId?: string; changes?: number; discarded?: number; unknown?: boolean; note?: Note; error?: string }

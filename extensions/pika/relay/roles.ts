@@ -14,13 +14,13 @@ interface RoleDetails { rooms: Record<string, RoomRole> }
 
 const room = (name: string) => `#${headerField(name)}`;
 
-export const representativeText = (name: string) => `You represent your user in ${room(name)}: its members report to you and do not talk to them. `
+const representativeText = (name: string) => `You represent your user in ${room(name)}: its members report to you and do not talk to them. `
 	+ "Pass their results, questions, and decisions on to your user, merged and without repeats, and send your user's answers back to the members concerned.";
 
-export const memberText = (name: string, label: string) => `Your user does not read this session; ${label} represents them in ${room(name)}. `
+const memberText = (name: string, label: string) => `Your user does not read this session; ${label} represents them in ${room(name)}. `
 	+ `Post what they need to know or decide in ${room(name)}, mentioning it, and end your turns with a one-line status. If your user writes here directly, answer them.`;
 
-export const endedText = (name: string, was: RoomRole["role"]) => was === "representative"
+const endedText = (name: string, was: RoomRole["role"]) => was === "representative"
 	? `You no longer represent your user in ${room(name)}.`
 	: `You no longer report to a representative in ${room(name)}: your user reads this session again.`;
 
@@ -52,6 +52,7 @@ function rolesOf(rooms: Iterable<RelayRoom>, sessionId: string): Map<string, Roo
 }
 
 /**
+ * Test seam: role tests characterize branch compaction visibility directly.
  * The entries of a branch the model sees, as pi builds its context: after the latest compaction, the entries before
  * its `firstKeptEntryId` are replaced by its summary.
  */
@@ -70,7 +71,10 @@ const isRole = (value: unknown): value is RoomRole => {
 	return role === "representative" || role === "none";
 };
 
-/** What the role messages the model can still see say of each room, the latest one per room. */
+/**
+ * Test seam: role tests characterize what role messages remain visible directly.
+ * What the role messages the model can still see say of each room, the latest one per room.
+ */
 export function toldRoles(branch: readonly SessionEntry[]): Map<string, RoomRole> {
 	const told = new Map<string, RoomRole>();
 	for (const entry of visibleEntries(branch)) {

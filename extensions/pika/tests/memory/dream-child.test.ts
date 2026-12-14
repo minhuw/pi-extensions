@@ -6,14 +6,16 @@ import { expect, it } from "vitest";
 import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { CHILD_SESSION_HOOKS, dreamSessionDir, inProjectPikaDir } from "../../memory/dream/child.ts";
+import { inProjectPikaDir } from "../../memory/dream/child.ts";
 import { currentDream } from "../../memory/dream/index.ts";
+import { CHILD_SESSION_HOOKS } from "../../protocol-constants.ts";
 import { DREAM_PROMPT } from "../../memory/dream/prompt.ts";
 import { waitFor } from "../support/runtime.ts";
 import { commits, releases, SAVE, useDreamEnv } from "./support/dream.ts";
 import { callTool, memorySection, note, PROJECT_SCOPE, USER_SCOPE } from "./support/runtime.ts";
 
 const INDEX = "# Project memory: my-project\n## project\n- Pitfall — run npm ci first [bbbbbbbbbbbb]\n";
+const dreamSessionDir = (cwd: string) => join(cwd, ".pi", "pika", "dreams");
 
 const hooks = () => (globalThis as Record<symbol, Set<{ name: string; extensionFactory: (pi: ExtensionAPI) => void }> | undefined>)[CHILD_SESSION_HOOKS] ??= new Set();
 const probeEvents: string[] = [];

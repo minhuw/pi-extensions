@@ -10,11 +10,11 @@ import { clientInfo } from "./uploader.ts";
 
 const VALIDATE_TIMEOUT_MS = 5_000;
 const METHOD_TITLE = "How should this machine log in?";
-export const PAIR = "Pair with the pika web UI (recommended)";
-export const PASTE = "Paste a token";
-export const URL_TITLE = "pika server URL: the address you open the pika web UI at, e.g. https://pika.example.com or http://192.168.1.10:7171";
+const PAIR = "Pair with the pika web UI (recommended)";
+const PASTE = "Paste a token";
+const URL_TITLE = "pika server URL: the address you open the pika web UI at, e.g. https://pika.example.com or http://192.168.1.10:7171";
 const URL_PLACEHOLDER = "https://pika.example.com";
-export const nameTitle = (suggested: string) => `Name for this machine in pika (any text up to 64 characters; blank uses ${suggested})`;
+const nameTitle = (suggested: string) => `Name for this machine in pika (any text up to 64 characters; blank uses ${suggested})`;
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -96,6 +96,7 @@ export async function writeConfigFile(file: string, fields: Record<string, unkno
 }
 
 /**
+ * Test seam: login tests render and drive the masked input component directly.
  * A single-line secret input: pi-tui's `Input` does the editing, including bracketed paste, but
  * only one `•` per character is ever rendered.
  */
@@ -168,6 +169,7 @@ export interface LoginControl {
 /** A control for a lone login: only the command's signal, when pi gives one, cancels it. */
 const lone = (ctx: ExtensionCommandContext): LoginControl => ({ signal: ctx.signal ?? new AbortController().signal, isCurrent: () => true, isOpen: () => true });
 
+/** Test seam: login tests exercise the TUI token prompt abort handling directly. */
 export async function promptToken(ctx: ExtensionCommandContext, url: string, signal?: AbortSignal): Promise<string | undefined> {
 	if (signal?.aborted) return undefined;
 	const title = `pika token for ${url}`;

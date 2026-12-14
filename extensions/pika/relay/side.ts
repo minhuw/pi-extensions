@@ -90,6 +90,7 @@ export function sideRequest(job: SideJob, earlier: readonly SideAnswer[], now = 
 		+ "- Otherwise the answer itself, written to the sender and as short as it can be. Use only what this conversation shows, say what is still uncertain or in progress, and promise no work on behalf of your turn.";
 }
 
+/** Test seam: side tests cover the reply grammar directly. */
 export function parseSide(text: string): SideOutcome {
 	const trimmed = text.trim();
 	if (/^NO_REPLY\b/.test(trimmed)) return { kind: "none" };

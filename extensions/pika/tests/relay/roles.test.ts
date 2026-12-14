@@ -1,8 +1,18 @@
 import { afterEach, expect, it } from "vitest";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { hasMode, SESSION_MODES, sessionModes, type SessionModesRegistry } from "../../relay/modes.ts";
+import { hasMode, sessionModes } from "../../relay/modes.ts";
 import type { RelayRoom, RoomMember } from "../../relay/protocol.ts";
-import { endedText, memberText, representativeLabel, representativeText, ROLE_TYPE, roleStatus, roleUpdate, toldRoles, visibleEntries } from "../../relay/roles.ts";
+import { representativeLabel, ROLE_TYPE, roleStatus, roleUpdate, toldRoles, visibleEntries } from "../../relay/roles.ts";
+
+const SESSION_MODES = Symbol.for("pi-extensions.session-modes");
+type SessionModesRegistry = ReturnType<typeof sessionModes>;
+const representativeText = (name: string) => `You represent your user in #${name}: its members report to you and do not talk to them. `
+	+ "Pass their results, questions, and decisions on to your user, merged and without repeats, and send your user's answers back to the members concerned.";
+const memberText = (name: string, label: string) => `Your user does not read this session; ${label} represents them in #${name}. `
+	+ `Post what they need to know or decide in #${name}, mentioning it, and end your turns with a one-line status. If your user writes here directly, answer them.`;
+const endedText = (name: string, was: "representative" | "member") => was === "representative"
+	? `You no longer represent your user in #${name}.`
+	: `You no longer report to a representative in #${name}: your user reads this session again.`;
 
 const global = globalThis as { [SESSION_MODES]?: SessionModesRegistry };
 afterEach(() => { delete global[SESSION_MODES]; });

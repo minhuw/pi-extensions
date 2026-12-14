@@ -16,7 +16,7 @@ const TOOLS: ReadonlySet<string> = new Set<MemoryTool>(["memory_read", "memory_s
 interface CallResult { text: string; isError: boolean; details?: unknown }
 /** A dream entry as read; a change may carry the note's title, which the entries pika writes leave out. */
 type DreamItem = Omit<DreamRecord, "changes"> & { changes: (DreamRecord["changes"][number] & { title?: string })[] };
-export type MemoryLogItem =
+type MemoryLogItem =
 	| { kind: "pin"; at: string; pin: MemoryPin }
 	/** A tool call; `result` is missing while it runs, or when it was aborted before it had one. */
 	| { kind: "call"; at: string; tool: MemoryTool; id: string; args: Record<string, unknown>; result?: CallResult }
@@ -92,7 +92,7 @@ export function memoryLogItems(entries: readonly SessionEntry[]): MemoryLogItem[
 }
 
 /** How many notes an index lists: the server writes one `- title — hook [id]` line per note, under `#` and `##` headings. */
-export const indexNotes = (index: string): number => index.split("\n").filter((line) => line.startsWith("- ")).length;
+const indexNotes = (index: string): number => index.split("\n").filter((line) => line.startsWith("- ")).length;
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const OUTCOME_COLOR: Record<string, "success" | "warning" | "error"> = { completed: "success", aborted: "warning", failed: "error" };
@@ -220,7 +220,7 @@ function dreamView(theme: Theme, at: string, dream: DreamItem): LogViewItem {
 }
 
 /** The memory log's items as the log viewer shows them. */
-export function memoryView(theme: Theme, items: readonly MemoryLogItem[]): LogView {
+function memoryView(theme: Theme, items: readonly MemoryLogItem[]): LogView {
 	return {
 		title: "memory log",
 		noun: ["event", "events"],

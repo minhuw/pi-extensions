@@ -3,10 +3,12 @@ import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { dreamSessionDir, grepGlobTargetsPikaDir, inProjectPikaDir, outsideProject, READ_TOOLS } from "../../memory/dream/child.ts";
+import { grepGlobTargetsPikaDir, inProjectPikaDir, outsideProject } from "../../memory/dream/child.ts";
 import { waitFor } from "../support/runtime.ts";
 import { releases, useDreamEnv } from "./support/dream.ts";
 
+const READ_TOOLS = ["read", "grep", "find", "ls"];
+const dreamSessionDir = (cwd: string) => join(cwd, ".pi", "pika", "dreams");
 const OUTSIDE = "A dream reads only inside the project";
 const PIKA_DIR = ".pi/pika/ holds earlier dreams' own sessions";
 const SECRET = "the user's notes outside the project";

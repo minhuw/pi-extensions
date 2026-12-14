@@ -15,7 +15,6 @@ import relayExtension from "./relay/index.ts";
 import { acquireUploader, currentUploader, releaseUploader, type Uploader, type UploaderOptions } from "./uploader.ts";
 import { commandArgs, recordCommand, subcommandCompletions, usageExtension } from "./usage.ts";
 
-export { CHILD_SESSION_HOOKS, SESSION_LINK_TYPE, type ChildSessionHook };
 const SHUTDOWN_FLUSH_MS = 2_000;
 /** How long the last session's shutdown waits for the binds it aborted. */
 const SHUTDOWN_BIND_MS = 1_000;
@@ -79,7 +78,10 @@ interface Capture {
 	refresh(ctx: ExtensionContext): Promise<void>;
 }
 
-/** Uploads every session entry and model request; the only part child sessions get through the hook. */
+/**
+ * Test seam: child-session tests load capture alone to mimic the hook's partial extension.
+ * Uploads every session entry and model request; the only part child sessions get through the hook.
+ */
 export function captureExtension(pi: ExtensionAPI): Capture {
 	const self = {};
 	let config: ConfigResult | undefined;
@@ -439,6 +441,7 @@ function bytes(value: number): string {
 	return `${(value / 1024 / 1024).toFixed(1)} MiB`;
 }
 
+/** Test seam: config and session tests assert `/pika status` output without opening the UI. */
 export function statusText(config: ConfigResult, joined: boolean, sessionId: string | undefined, skipped: string | undefined): string {
 	if (!config.enabled) return `pika is disabled: ${config.reason}.${config.unconfigured ? " Run /pika login to set it up." : ""}`;
 	const uploader = currentUploader();

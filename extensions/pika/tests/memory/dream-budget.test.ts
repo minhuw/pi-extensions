@@ -3,10 +3,11 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { currentDream } from "../../memory/dream/index.ts";
-import { dreamLimits, type Usage, WRAP_UP } from "../../memory/dream/run.ts";
-import { dream, fakeTimers, LEASE_ID, releases, SAVE, until, useDreamEnv } from "./support/dream.ts";
+import { type DreamRun, dreamLimits } from "../../memory/dream/run.ts";
+import { dream, fakeTimers, LEASE_ID, releases, SAVE, until, useDreamEnv, WRAP_UP } from "./support/dream.ts";
 
 const MINUTE = 60_000;
+type Usage = DreamRun["usage"];
 const usage = (fields: Partial<Usage>): Usage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ...fields });
 const TOOL_TURN = { type: "turn_end", toolCalls: true } as const;
 
@@ -48,7 +49,7 @@ describe("the token budget", () => {
 		child.emit({ type: "usage", usage: usage({ output: 10 }) });
 		child.emit(TOOL_TURN);
 		expect(child.steers).toEqual([WRAP_UP]);
-		expect(WRAP_UP).toMatch(/limits \(turns, tokens, context, or time\)/);
+		expect(child.steers[0]).toMatch(/limits \(turns, tokens, context, or time\)/);
 	});
 
 	it("does not steer a final answer, which ends the dream anyway", async () => {

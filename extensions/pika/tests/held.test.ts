@@ -5,7 +5,9 @@ import { readdir, utimes } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { acquireUploader, currentUploader, machineId, processStart, releaseUploader, Uploader, type OwnerProcess, type RequestInput } from "../uploader.ts";
+import { acquireUploader, currentUploader, machineId, processStart, releaseUploader, Uploader, type RequestInput, type UploaderOptions } from "../uploader.ts";
+
+type OwnerProcess = NonNullable<UploaderOptions["owner"]>;
 import { MockIngest, TOKEN } from "./support/ingest-server.ts";
 import { exitedPid, waitFor, Workspace } from "./support/runtime.ts";
 

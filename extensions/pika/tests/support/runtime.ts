@@ -10,7 +10,7 @@ import {
 	type AgentSession, type AgentSessionRuntime, type CreateAgentSessionRuntimeFactory, type ExtensionContext, type ExtensionFactory, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { isExcluded } from "../../config.ts";
-import { type CredentialsRegistry, credentialsRegistry } from "../../credentials.ts";
+import { credentialsRegistry } from "../../credentials.ts";
 import { TOKEN as INGEST_TOKEN } from "./ingest-server.ts";
 import { TOKEN as PIKA_TOKEN } from "./pika-server.ts";
 
@@ -69,7 +69,7 @@ export interface CredentialsOptions {
 	token?: string;
 	excluded?: boolean | ((cwd: string) => boolean);
 	exclude?: readonly string[];
-	repository?: CredentialsRegistry["repository"];
+	repository?: ReturnType<typeof credentialsRegistry>["repository"];
 }
 
 /** Publishes credentials as pika would, notifying every listener. */

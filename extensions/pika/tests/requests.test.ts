@@ -6,7 +6,8 @@ import { fauxAssistantMessage, fauxProvider, fauxText, fauxThinking, fauxToolCal
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { splitPayload } from "../blocks.ts";
 import { SessionCapture } from "../capture.ts";
-import pikaExtension, { CHILD_SESSION_HOOKS, type ChildSessionHook } from "../index.ts";
+import pikaExtension from "../index.ts";
+import { CHILD_SESSION_HOOKS, type ChildSessionHook } from "../protocol-constants.ts";
 import { currentUploader, releaseUploader, Uploader } from "../uploader.ts";
 import { MockIngest, TOKEN } from "./support/ingest-server.ts";
 import { MockProvider } from "./support/provider-server.ts";
