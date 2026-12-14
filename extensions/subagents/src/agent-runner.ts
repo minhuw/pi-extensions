@@ -1223,10 +1223,9 @@ export async function runAgent(
     }
   }
 
-  // Resolve model through the shared spawn resolver. Explicit options.model
-  // still outranks binding/config on non-council agents; council advisors stay
-  // pinned. Scope was already checked by the spawn entry point, so the runner
-  // only presents resolution refusals (as thrown errors).
+  // Direct mentions and RPC spawns without an override leave model selection
+  // to the runner. Use the configured pair or inherit, and check that choice
+  // here. A launcher that supplied a model already checked its scope.
   const modelResolution = resolveSpawnModel({
     agentType: type,
     sessionId,
@@ -1235,10 +1234,13 @@ export async function runAgent(
     modelRegistry: ctx.modelRegistry,
     cwd: ctx.cwd,
     explicitModel: options.model,
-    skipScope: true,
+    configMatch: continuesConversation ? "lenient" : "exact",
+    skipScope: continuesConversation || options.model != null,
   });
   if (!modelResolution.ok) throw new Error(modelResolution.message);
-  const model = modelResolution.model;
+  const { model, scope } = modelResolution;
+  if (scope.kind === "error") throw new Error(scope.message);
+  if (scope.kind === "warn") ctx.ui.notify(scope.message, "warning");
 
   // Resolve thinking level: session pin > explicit option > agent config >
   // parent session level. The pin is read on its own because the explicit

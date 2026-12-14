@@ -10,8 +10,9 @@
  *      whether the choice is caller-supplied for scope policy.
  *   2. Session binding — `getSessionModelPair`; resolves only its exact verified
  *      pair or refuses. No fuzzy, cross-provider, or parent fallback.
- *   3. Configured model — `resolveModel` leniently; an unresolvable/unavailable
- *      value silently falls back to the parent model.
+ *   3. Configured model — launchers use `resolveModel` leniently. A fresh
+ *      choice left to the runner requires an exact pair. Both fall back to
+ *      the parent model if the configured model cannot be resolved.
  *   4. Parent model default.
  *
  * Council advisors resolve only their pinned `config.model` and never fall back
@@ -19,10 +20,8 @@
  * pair; otherwise the spawn is refused with the council override error.
  *
  * The effective model is then checked against `enabledModels` with
- * `checkModelScope` unless `skipScope` is set (the runner's final resolution:
- * spawn entry points already checked and the runner no longer knows whether the
- * model was configured, bound, or inherited). The returned scope verdict is the
- * `ok` / `warn` / `error` object each entry point presents in its own way.
+ * `checkModelScope` once, at the point that selects it. A continuation keeps
+ * its saved model. Each entry point presents the returned scope verdict.
  *
  * Trusted cross-extension RPC overrides (`cross-extension-rpc.ts`) stay a
  * distinct explicit-model entry point with their own resolution and hard scope
@@ -32,6 +31,7 @@
  */
 
 import type { Model } from "@earendil-works/pi-ai";
+import type { ModelRegistryRef } from "./enabled-models.js";
 import { checkModelScope, type ModelScopeVerdict } from "./model-scope.js";
 import { getSessionModelPair, isCouncilAgentName } from "./model-overrides.js";
 import {
@@ -42,8 +42,7 @@ import {
 } from "./model-resolver.js";
 
 /**
- * Try to find the right model for an agent type.
- * Priority: explicit option > config.model > parent model.
+ * An unresolved runner config may select only its exact pair or the parent.
  */
 export function resolveDefaultModel(
   parentModel: Model<any> | undefined,
@@ -130,18 +129,22 @@ export interface ResolveSpawnModelInput {
   sessionId?: string;
   /** Effective agent configuration: configured model and display name. */
   config?: SpawnModelConfig;
-  /** Parent session model used as the default and lenient-config fallback. */
+  /** Fresh runner-only choices require the configured provider and id. */
+  configMatch?: "exact" | "lenient";
+  /** Parent session model used as the default and configured-model fallback. */
   parentModel: Model<any> | undefined;
   modelRegistry: SessionModelRegistry | undefined;
+  /** A shared foreground host enforces its own scope on the caller's model. */
+  scopeModelRegistry?: ModelRegistryRef;
   /** Directory whose `enabledModels` scope check applies. */
   cwd: string;
   /** Explicit model supplied by an explicit-model entry point. */
   explicitModel?: Model<any>;
   /** True when the explicit model is an orchestrator/caller choice for scope policy. */
   callerSupplied?: boolean;
-  /** Label for the raw model string in scope messages; defaults to config.model. */
+  /** Raw model input for a caller-supplied scope refusal. */
   modelInput?: string;
-  /** Skip scope checking (runner final resolution has no caller/configured provenance). */
+  /** The model was checked earlier, or this run continues a saved conversation. */
   skipScope?: boolean;
 }
 
@@ -199,7 +202,9 @@ export function resolveSpawnModel(input: ResolveSpawnModelInput): ResolveSpawnMo
       }
     } else if (configuredModel) {
       if (input.modelRegistry && typeof input.modelRegistry.find === "function") {
-        const resolved = resolveModel(configuredModel, input.modelRegistry as ModelRegistry);
+        const resolved = input.configMatch === "exact"
+          ? resolveDefaultModel(input.parentModel, input.modelRegistry, configuredModel)
+          : resolveModel(configuredModel, input.modelRegistry as ModelRegistry);
         if (typeof resolved !== "string") model = resolved;
       }
       if (model === undefined) model = input.parentModel;
@@ -213,7 +218,7 @@ export function resolveSpawnModel(input: ResolveSpawnModelInput): ResolveSpawnMo
     : checkModelScope({
         model,
         cwd: input.cwd,
-        modelRegistry: input.modelRegistry as Parameters<typeof checkModelScope>[0]["modelRegistry"],
+        modelRegistry: input.scopeModelRegistry ?? (input.modelRegistry as ModelRegistryRef),
         callerSupplied: input.callerSupplied ?? false,
         agentLabel,
         modelInput: input.modelInput ?? configuredModel,

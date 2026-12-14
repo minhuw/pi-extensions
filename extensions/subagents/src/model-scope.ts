@@ -62,9 +62,9 @@ export function checkModelScope(args: {
       message: `Model not in scope: "${modelInput}".\n\nAllowed models (from enabledModels):\n${list}`,
     };
   }
-  const modelLabel = modelInput ?? `${model.provider}/${model.id}`;
+  // A configured name may have matched another provider or fallen back to the parent.
   return {
     kind: "warn",
-    message: `Agent "${agentLabel}" using out-of-scope model "${modelLabel}"`,
+    message: `Agent "${agentLabel}" using out-of-scope model "${model.provider}/${model.id}"`,
   };
 }

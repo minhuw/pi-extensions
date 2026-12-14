@@ -23,7 +23,7 @@ import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryDat
 import { resolveChildSessionRoot } from "./agent-runner.js";
 import { validateReopenSessionFile } from "./reopen.js";
 import { validateLinkData } from "./child-session-hooks.js";
-import { getDefaultMaxTurns, getGraceTurns, getRememberAgents, normalizeMaxTurns, resolveEffectiveMaxTurns, resolvePinnedCouncilModel, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, steerAgent } from "./agent-runner.js";
+import { getDefaultMaxTurns, getGraceTurns, getRememberAgents, normalizeMaxTurns, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, steerAgent } from "./agent-runner.js";
 import { getRecordConversation, openViewerSession } from "./session-transcript.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAgentRegistrySnapshot, getAllTypes, getAvailableTypes, getConfig, getEnabledTypes, getFallbackSubagent, isDefaultsDisabled, isModelVisible, NO_FALLBACK, registerAgents, resolveEnabledType, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
 import { inChildSessionContext } from "./child-context.js";
@@ -929,7 +929,8 @@ export default function (pi: ExtensionAPI) {
         sessionId,
         config: { model: config?.model, displayName: descriptor.displayName },
         parentModel: ctx.model,
-        modelRegistry: scopeCtx.modelRegistry,
+        modelRegistry: ctx.modelRegistry,
+        scopeModelRegistry: scopeCtx.modelRegistry,
         cwd: scopeCtx.cwd,
         explicitModel: request.resolvedModel,
         callerSupplied: Boolean(request.resolvedModel),
@@ -1009,24 +1010,21 @@ export default function (pi: ExtensionAPI) {
     if (!dispatch.ok) throw new Error(dispatch.message);
     let resolvedOptions = options;
     if (isCouncilAgentName(dispatch.type)) {
-      const councilCfg = getAgentConfig(dispatch.type);
-      if (options?.model != null) {
-        const suppliedId =
-          typeof options.model === "string"
-            ? options.model
-            : `${options.model.provider}/${options.model.id}`;
-        if (suppliedId !== councilCfg?.model) {
-          throw new Error(
-            `Council advisor "${dispatch.type}" has pinned model "${councilCfg?.model}" and cannot be overridden.`,
-          );
-        }
-      }
-      const pinnedModel = resolvePinnedCouncilModel(
-        ctxRef?.modelRegistry,
-        councilCfg?.model,
-        dispatch.type,
-      );
-      resolvedOptions = { ...options, model: pinnedModel };
+      // Validate the pin before acknowledging the RPC. Only explicit RPC
+      // overrides have already passed the caller-supplied scope check.
+      const resolution = resolveSpawnModel({
+        agentType: dispatch.type,
+        config: getAgentConfig(dispatch.type),
+        parentModel: ctxRef.model,
+        modelRegistry: ctxRef.modelRegistry,
+        cwd: ctxRef.cwd,
+        explicitModel: options?.model,
+        skipScope: options?.model != null || options?.resumeSessionFile !== undefined,
+      });
+      if (!resolution.ok) throw new Error(resolution.message);
+      if (resolution.scope.kind === "error") throw new Error(resolution.scope.message);
+      if (resolution.scope.kind === "warn") ctxRef.ui.notify(resolution.scope.message, "warning");
+      resolvedOptions = { ...options, model: resolution.model };
     }
     // Every programmatic spawn lands here — cross-extension RPC and both `@handle`
     // mention paths — and
