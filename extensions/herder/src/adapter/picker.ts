@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, Key, type KeybindingsManager, matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
+import { recordToolNames } from "./activation.ts";
 import type { StandingApproval } from "./standing.ts";
 
 const optional = (description: string) => Type.Optional(Type.String({ description }));
@@ -256,9 +257,10 @@ async function pickInEditor(ctx: ExtensionContext, title: string, findings: read
 }
 
 /** `standing` finds the user's standing authorization for the session's repository; with one, nobody is asked. */
-export function registerPickerTool(pi: ExtensionAPI, standing: (ctx: ExtensionContext) => StandingApproval | undefined = () => undefined): void {
+export function registerPickerTool(pi: ExtensionAPI, standing: (ctx: ExtensionContext) => StandingApproval | undefined = () => undefined): string {
+	const name = "herder_pick_findings";
 	pi.registerTool({
-		name: "herder_pick_findings", label: "Herder Pick Findings", defaultActive: false, executionMode: "sequential",
+		name, label: "Herder Pick Findings", defaultActive: false, executionMode: "sequential",
 		description: "Let the user pick which audit findings to resolve. Post the findings table and explanations in chat first, then pass the same findings in table order; recommended ones start selected. Returns the selected ids and an optional note: build the Herder run from exactly that selection, and start no run if none is selected or the user cancels. Needs no run.",
 		parameters: PickParameters,
 		async execute(_id, params, signal, _update, ctx) {
@@ -281,4 +283,6 @@ export function registerPickerTool(pi: ExtensionAPI, standing: (ctx: ExtensionCo
 			return new Text(theme.fg(color, line), 0, 0);
 		},
 	});
+	recordToolNames(pi, [name]);
+	return name;
 }

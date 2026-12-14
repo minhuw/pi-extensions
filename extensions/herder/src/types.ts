@@ -155,7 +155,13 @@ export type StepCompletedStatus = "ok" | "no_changes" | "gate_failed";
 export type LaunchStatus = "completed" | "failed" | "stopped";
 export type CriterionStatus = "met" | "not_met" | "cant_tell";
 export type Verdict = "met" | "not_met" | "blocked";
-export type DeliveryMode = "series" | "branch" | "squash" | "uncommitted";
+export const DELIVERY_MODES = [
+	"series",
+	"branch",
+	"squash",
+	"uncommitted",
+] as const;
+export type DeliveryMode = (typeof DELIVERY_MODES)[number];
 export type RunStatus = "delivered" | "abandoned" | "failed";
 export type CheckPurpose = "gate" | "integrate" | "verify" | "deliver" | "manual";
 export interface CriterionResult { id: string; status: CriterionStatus; evidence: string }

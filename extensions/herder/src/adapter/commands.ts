@@ -7,14 +7,13 @@ import type { RunState } from "../journal/fold.ts";
 import { isStale, readLock } from "../run/lock.ts";
 import { isRunId, runPaths } from "../run/paths.ts";
 import { createRun, listRuns, openRun, scanRuns, type RunStore } from "../run/store.ts";
-import type { DeliveryMode } from "../types.ts";
+import { DELIVERY_MODES, type DeliveryMode } from "../types.ts";
 import { activateHerderTools } from "./activation.ts";
 import { describeDelivery } from "./format.ts";
 import { auditPrompt, auditSkillDir, PROMPT_TYPE, resumePrompt, skillText, startPrompt, type AuditInvocation, type AuditKind } from "./prompts.ts";
 import { busy, message, unreadableRunError, type Herder, type Held, type Session } from "./session.ts";
 import { describeRun, isBlocked, isFinished, isParked, otherUnfinishedLines, parkedLines, planTasks, runDetails, type RunEntry } from "./status.ts";
 
-export const DELIVERY_MODES: readonly DeliveryMode[] = ["series", "branch", "squash", "uncommitted"];
 const SUBCOMMANDS = ["status", "resume", "deliver", "abort", "clean", "help"] as const;
 
 const USAGE = [

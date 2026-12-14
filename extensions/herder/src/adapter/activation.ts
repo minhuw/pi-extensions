@@ -4,16 +4,16 @@ import { auditSkillDir, PROMPT_TYPE, SKILL_PATH, SKILLS_DIR } from "./prompts.ts
 import { FOLLOW_UP_TYPE } from "./session.ts";
 import { hasStandingGrants } from "./standing.ts";
 
-export const HERDER_TOOL_NAMES = [
-	"herder_run",
-	"herder_workflow",
-	"herder_step",
-	"herder_integrate",
-	"herder_check",
-	"herder_verify",
-	"herder_deliver",
-	"herder_pick_findings",
-] as const;
+const REGISTERED_TOOL_NAMES = new WeakMap<object, string[]>();
+
+/** Records the names of tools registered on `pi`, so activation needs no hardcoded list. */
+export function recordToolNames(pi: object, names: readonly string[]): void {
+	const registered = REGISTERED_TOOL_NAMES.get(pi);
+	if (registered) registered.push(...names);
+	else REGISTERED_TOOL_NAMES.set(pi, [...names]);
+}
+
+const toolNamesFor = (pi: object, toolNames?: readonly string[]) => toolNames ?? REGISTERED_TOOL_NAMES.get(pi) ?? [];
 
 export const SKILL_LOCATIONS_MESSAGE = "herder:skill-locations";
 export const HERDER_MENTION_RE = /\bherder(?:[-_][a-z_]+)?\b/i;
@@ -33,11 +33,12 @@ function skillLocationsContent(): string {
 	].join("\n");
 }
 
-export function activateHerderTools(pi: Pick<ExtensionAPI, "getActiveTools" | "setActiveTools">): void {
+export function activateHerderTools(pi: Pick<ExtensionAPI, "getActiveTools" | "setActiveTools">, toolNames?: readonly string[]): void {
 	if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+	const names = toolNamesFor(pi, toolNames);
 	const active = pi.getActiveTools();
-	if (HERDER_TOOL_NAMES.every((name) => active.includes(name))) return;
-	pi.setActiveTools([...new Set([...active, ...HERDER_TOOL_NAMES])]);
+	if (names.every((name) => active.includes(name))) return;
+	pi.setActiveTools([...new Set([...active, ...names])]);
 }
 
 function isHerderCommandEntry(entry: SessionEntry): boolean {
@@ -75,12 +76,13 @@ function hasSkillLocationsSinceCompaction(branch: readonly SessionEntry[] | unde
 }
 
 /** Activates `herder_*` tools on Herder branches, standing grants, or explicit `herder` mentions. Zero git or FS calls. */
-export function registerActivation(pi: ExtensionAPI): void {
+export function registerActivation(pi: ExtensionAPI, toolNames?: readonly string[]): void {
 	if (typeof pi.on !== "function") return;
+	const activate = () => activateHerderTools(pi, toolNames);
 
 	const restoreFromBranch = (_event: unknown, ctx: { sessionManager?: { getBranch?: () => SessionEntry[] } }) => {
 		if (hasStandingGrants() || hasHerderBranchState(ctx.sessionManager?.getBranch?.())) {
-			activateHerderTools(pi);
+			activate();
 		}
 	};
 
@@ -90,11 +92,11 @@ export function registerActivation(pi: ExtensionAPI): void {
 	pi.on("before_agent_start", (event, ctx) => {
 		if (event.messageType === "custom") {
 			if (event.message.customType === PROMPT_TYPE || event.message.customType === FOLLOW_UP_TYPE) {
-				activateHerderTools(pi);
+				activate();
 				return undefined;
 			}
 			if (hasStandingGrants() || (typeof event.message.content === "string" && HERDER_MENTION_RE.test(event.message.content))) {
-				activateHerderTools(pi);
+				activate();
 				if (hasSkillLocationsSinceCompaction(ctx.sessionManager?.getBranch?.())) return undefined;
 				return {
 					message: {
@@ -107,7 +109,7 @@ export function registerActivation(pi: ExtensionAPI): void {
 			return undefined;
 		}
 		if (event.messageType === "user" && typeof event.prompt === "string" && HERDER_MENTION_RE.test(event.prompt)) {
-			activateHerderTools(pi);
+			activate();
 			if (event.prompt.includes(SKILLS_DIR)) return undefined;
 			if (hasSkillLocationsSinceCompaction(ctx.sessionManager?.getBranch?.())) return undefined;
 			return {

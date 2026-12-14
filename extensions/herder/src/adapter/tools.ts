@@ -6,9 +6,10 @@ import { GoalError, hashGoal, parseGoal } from "../artifacts/goal.ts";
 import { THINKING_LEVELS } from "../config.ts";
 import { findGateFailedCommit, type RunState } from "../journal/fold.ts";
 import { readLock } from "../run/lock.ts";
-import { AGENT_OPTION_KEYS, type AgentOptions, type DeliveryMode } from "../types.ts";
+import { AGENT_OPTION_KEYS, DELIVERY_MODES, type AgentOptions, type DeliveryMode } from "../types.ts";
 import { validateScript } from "../workflow/validate.ts";
-import { DELIVERY_MODES, startRun, statusReport } from "./commands.ts";
+import { recordToolNames } from "./activation.ts";
+import { startRun, statusReport } from "./commands.ts";
 import { confirmLong, reviewGoal } from "./confirm.ts";
 import { describeChecks, describeDelivery, describeIntegration, describeStep, describeVerification } from "./format.ts";
 import { requireApproved, requireIdle, type Herder, type Held, type Session } from "./session.ts";
@@ -186,8 +187,13 @@ const gateFailedError = (key: string, failedChecks: readonly string[] = [], comm
 	return new Error(`Step ${key} is gate_failed${at}${checks}: its gates did not pass, so it cannot be integrated. Base a fix step on its commit and integrate that step.`);
 };
 
-export function registerTools(pi: ExtensionAPI, herder: Herder): void {
-	pi.registerTool({
+export function registerTools(pi: ExtensionAPI, herder: Herder): string[] {
+	const toolNames: string[] = [];
+	const register: ExtensionAPI["registerTool"] = (tool) => {
+		pi.registerTool(tool);
+		toolNames.push(tool.name);
+	};
+	register({
 		name: "herder_run", label: "Herder Run", defaultActive: false, executionMode: "sequential",
 		description: "Herder run control. start: create a run for goal at HEAD, as /herder <goal> does, and return its instructions. status: show the run and unfinished runs. approve_goal: validate goal.md and ask the user to approve it (or apply their standing authorization). record_decision: journal a user decision (question, answer) made between launches. abort: stop and abandon the run after user confirmation.",
 		parameters: RunParameters,
@@ -216,7 +222,7 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): void {
 		},
 	});
 
-	pi.registerTool({
+	register({
 		name: "herder_workflow", label: "Herder Workflow", defaultActive: false, executionMode: "sequential",
 		description: "Herder workflow scripts. validate: compile and dry-run a script without agents. run: launch it in the background; returns the launch number at once and a follow-up message reports the result (do not poll). stop: stop the running launch. Requires an approved goal.",
 		parameters: WorkflowParameters,
@@ -246,7 +252,7 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): void {
 		},
 	});
 
-	pi.registerTool({
+	register({
 		name: "herder_step", label: "Herder Step", defaultActive: false, executionMode: "sequential",
 		description: "Run one Herder agent() step directly, in its own worktree (for runs that need no script). Writing steps return a commit to pass to herder_integrate. Requires an approved goal.",
 		parameters: StepParameters,
@@ -264,7 +270,7 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): void {
 		},
 	});
 
-	pi.registerTool({
+	register({
 		name: "herder_integrate", label: "Herder Integrate", defaultActive: false, executionMode: "sequential",
 		description: "Integrate a step's commit onto the run's integration line (one commit per task). A gate_failed step is refused. Runs integration checks first; conflicts and failing checks are returned, the head does not move. Requires an approved goal.",
 		parameters: IntegrateParameters,
@@ -295,7 +301,7 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): void {
 		},
 	});
 
-	pi.registerTool({
+	register({
 		name: "herder_check", label: "Herder Check", defaultActive: false, executionMode: "sequential",
 		description: "Run goal.md checks at the integration head or a given commit. Requires an approved goal.",
 		parameters: CheckParameters,
@@ -311,7 +317,7 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): void {
 		},
 	});
 
-	pi.registerTool({
+	register({
 		name: "herder_verify", label: "Herder Verify", defaultActive: false, executionMode: "sequential",
 		description: "Verify the run at its integration head: every check, plus a fresh verifier for non-trivial runs. The runtime computes the verdict (met, not_met, blocked); gaps are appended to plan.md. Requires an approved goal.",
 		parameters: VerifyParameters,
@@ -326,7 +332,7 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): void {
 		},
 	});
 
-	pi.registerTool({
+	register({
 		name: "herder_deliver", label: "Herder Deliver", defaultActive: false, executionMode: "sequential",
 		description: "Deliver a verified run (verdict met at the current head) to the user after their confirmation. runId picks the run, e.g. a parked one. Modes: series (default), branch, squash, uncommitted; curate regroups commits first. Interactive only; refused under a standing authorization.",
 		parameters: DeliverParameters,
@@ -341,4 +347,6 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): void {
 			return reply(describeDelivery(outcome), outcome);
 		},
 	});
+	recordToolNames(pi, toolNames);
+	return toolNames;
 }

@@ -4,7 +4,7 @@ import { LIMITS } from "../config.ts";
 import { integrationRef, refPrefix, runPaths, worktreePath } from "../run/paths.ts";
 import type { RunStore } from "../run/store.ts";
 import { clearRunWorktreeState } from "../steps/worktrees.ts";
-import type { AgentRunner, CheckResult, CheckSpec, DeliveryCompletedEvent, DeliveryMode, DeliveryStartedEvent, JournalInput, RoleDefinition, Vcs } from "../types.ts";
+import { DELIVERY_MODES, type AgentRunner, type CheckResult, type CheckSpec, type DeliveryCompletedEvent, type DeliveryMode, type DeliveryStartedEvent, type JournalInput, type RoleDefinition, type Vcs } from "../types.ts";
 import { GitError, hasHerderTrailer, RefConflictError } from "../vcs/git.ts";
 import { acceptCuration } from "./curate.ts";
 
@@ -24,7 +24,6 @@ export interface DeliveryOutcome {
 	rebasedOnto?: string; curated?: boolean; curation?: string; conflicts?: string[]; checks?: CheckResult[]; warning?: string;
 }
 
-const MODES: readonly DeliveryMode[] = ["series", "branch", "squash", "uncommitted"];
 const CURATE_SLOT = "curate";
 const DELIVER_SLOT = "deliver";
 export const curatedRef = (runId: string) => `${refPrefix(runId)}/curated`;
@@ -178,7 +177,7 @@ function interrupted(deps: DeliverDeps, started: DeliveryStartedEvent): { done?:
 export async function deliver(deps: DeliverDeps, request: DeliveryRequest): Promise<DeliveryOutcome> {
 	const { runId, store, vcs } = deps;
 	const mode = request.mode;
-	if (!MODES.includes(mode)) throw new Error(`unknown delivery mode ${JSON.stringify(mode)}; expected one of ${MODES.join(", ")}`);
+	if (!DELIVERY_MODES.includes(mode)) throw new Error(`unknown delivery mode ${JSON.stringify(mode)}; expected one of ${DELIVERY_MODES.join(", ")}`);
 	const signal = deps.signal ?? new AbortController().signal;
 	const refuse = (reason: string, extra: Partial<DeliveryOutcome> = {}): DeliveryOutcome => ({ ...extra, status: "refused", reason, mode });
 

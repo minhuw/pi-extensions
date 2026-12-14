@@ -16,7 +16,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import herderExtension from "../../index.ts";
-import { HERDER_MENTION_RE, HERDER_TOOL_NAMES, SKILL_LOCATIONS_MESSAGE } from "../../src/adapter/activation.ts";
+import { HERDER_MENTION_RE, SKILL_LOCATIONS_MESSAGE } from "../../src/adapter/activation.ts";
 import { SKILL_PATH, SKILLS_DIR } from "../../src/adapter/prompts.ts";
 import { createGitFixture } from "../support/git-fixture.ts";
 import { standingRegistry } from "../../src/adapter/standing.ts";
@@ -70,18 +70,20 @@ async function sessionAt(directory: string, manager = SessionManager.inMemory(di
 	});
 	const run = async (text: string) => { const done = settled(); await session.prompt(text); await done; };
 	const locations = () => session.sessionManager.getBranch().filter((entry) => entry.type === "custom_message" && entry.customType === SKILL_LOCATIONS_MESSAGE);
+	const toolNames = api.getAllTools().map((tool) => tool.name).filter((name) => name.startsWith("herder_"));
+	expect(toolNames).toHaveLength(8);
 	const dispose = async () => {
 		await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 		session.dispose();
 	};
-	return { session, api, faux, errors, notes, requests, inspect, run, locations, dispose };
+	return { session, api, faux, errors, notes, requests, inspect, run, locations, toolNames, dispose };
 }
 
-function expectHerderInactive(tools: readonly string[]) {
-	for (const name of HERDER_TOOL_NAMES) expect(tools).not.toContain(name);
+function expectHerderInactive(tools: readonly string[], names: readonly string[]) {
+	for (const name of names) expect(tools).not.toContain(name);
 }
-function expectHerderActive(tools: readonly string[]) {
-	for (const name of HERDER_TOOL_NAMES) expect(tools).toContain(name);
+function expectHerderActive(tools: readonly string[], names: readonly string[]) {
+	for (const name of names) expect(tools).toContain(name);
 }
 
 const sessionDirs: string[] = [];
@@ -129,15 +131,15 @@ describe("Herder explicit-mention activation", () => {
 		sessionDirs.push(directory);
 		const h = await sessionAt(directory);
 		try {
-			expectHerderInactive(h.session.getActiveToolNames());
+			expectHerderInactive(h.session.getActiveToolNames(), h.toolNames);
 			h.faux.setResponses([h.inspect(fauxAssistantMessage("Improved the parser."))]);
 			await h.run("Improve error messages and simplify the config parser");
 			expect(h.requests).toHaveLength(1);
-			expectHerderInactive(h.requests[0]!.tools);
+			expectHerderInactive(h.requests[0]!.tools, h.toolNames);
 			expect(h.requests[0]!.systemPrompt).not.toContain("<name>herder");
 			expect(h.requests[0]!.systemPrompt).not.toContain(SKILLS_DIR);
 			expect(h.locations()).toEqual([]);
-			expectHerderInactive(h.session.getActiveToolNames());
+			expectHerderInactive(h.session.getActiveToolNames(), h.toolNames);
 			expect(h.notes).toEqual([]);
 			expect(h.errors).toEqual([]);
 		} finally { await h.dispose(); }
@@ -151,14 +153,14 @@ describe("Herder explicit-mention activation", () => {
 		sessionDirs.push(directory);
 		const h = await sessionAt(directory);
 		try {
-			expectHerderInactive(h.session.getActiveToolNames());
+			expectHerderInactive(h.session.getActiveToolNames(), h.toolNames);
 			h.faux.setResponses([
 				h.inspect(fauxAssistantMessage("Herder is ready.")),
 				fauxAssistantMessage("Still ready."),
 			]);
 			await h.run(input);
-			expectHerderActive(h.requests[0]!.tools);
-			expectHerderActive(h.session.getActiveToolNames());
+			expectHerderActive(h.requests[0]!.tools, h.toolNames);
+			expectHerderActive(h.session.getActiveToolNames(), h.toolNames);
 			expect(h.requests[0]!.raw).toContain(SKILLS_DIR.replaceAll("\\", "\\\\"));
 			expect(h.locations()).toHaveLength(expectLocations);
 			if (expectLocations) {
@@ -179,11 +181,11 @@ describe("Herder explicit-mention activation", () => {
 		sessionDirs.push(fixture.dir);
 		const h = await sessionAt(fixture.dir);
 		try {
-			expectHerderInactive(h.session.getActiveToolNames());
+			expectHerderInactive(h.session.getActiveToolNames(), h.toolNames);
 			h.faux.setResponses([h.inspect(fauxAssistantMessage("Draft the goal."))]);
 			await h.run("/herder add a greeting");
 			expect(h.requests).toHaveLength(1);
-			expectHerderActive(h.requests[0]!.tools);
+			expectHerderActive(h.requests[0]!.tools, h.toolNames);
 			expect(h.requests[0]!.raw).toContain("Herder instructions:");
 			expect(h.requests[0]!.raw).toContain("# Herder");
 			expect(h.locations()).toEqual([]);
@@ -199,7 +201,7 @@ describe("Herder explicit-mention activation", () => {
 		try {
 			h.faux.setResponses([h.inspect(fauxAssistantMessage("Audit started."))]);
 			await h.run("/herder-improve quick");
-			expectHerderActive(h.requests[0]!.tools);
+			expectHerderActive(h.requests[0]!.tools, h.toolNames);
 			expect(h.requests[0]!.raw).toContain("herder-improve instructions:");
 			expect(h.locations()).toEqual([]);
 			expect(h.errors).toEqual([]);
@@ -211,7 +213,7 @@ describe("Herder explicit-mention activation", () => {
 		sessionDirs.push(directory);
 		const h = await sessionAt(directory);
 		try {
-			expectHerderInactive(h.session.getActiveToolNames());
+			expectHerderInactive(h.session.getActiveToolNames(), h.toolNames);
 			h.faux.setResponses([h.inspect(fauxAssistantMessage("Selfdrive continuing."))]);
 			const done = new Promise<void>((resolve) => {
 				const unsubscribe = h.session.subscribe((event) => { if (event.type === "agent_settled") { unsubscribe(); resolve(); } });
@@ -231,7 +233,7 @@ describe("Herder explicit-mention activation", () => {
 			);
 			await done;
 			expect(h.requests).toHaveLength(1);
-			expectHerderActive(h.requests[0]!.tools);
+			expectHerderActive(h.requests[0]!.tools, h.toolNames);
 			expect(h.locations()).toHaveLength(1);
 			expect(h.errors).toEqual([]);
 		} finally { await h.dispose(); }
@@ -246,25 +248,25 @@ describe("Herder explicit-mention activation", () => {
 			h.faux.setResponses([fauxAssistantMessage("Before Herder.")]);
 			await h.run("Improve error messages and simplify the config parser");
 			const beforeLeaf = manager.getLeafId()!;
-			expectHerderInactive(h.session.getActiveToolNames());
+			expectHerderInactive(h.session.getActiveToolNames(), h.toolNames);
 			h.faux.setResponses([fauxAssistantMessage("Herder mentioned.")]);
 			await h.run("Use herder to add a greeting");
 			const herderLeaf = manager.getLeafId()!;
-			expectHerderActive(h.session.getActiveToolNames());
+			expectHerderActive(h.session.getActiveToolNames(), h.toolNames);
 			await h.session.navigateTree(beforeLeaf);
-			expectHerderInactive(h.session.getActiveToolNames());
+			expectHerderInactive(h.session.getActiveToolNames(), h.toolNames);
 			await h.session.navigateTree(herderLeaf);
-			expectHerderActive(h.session.getActiveToolNames());
+			expectHerderActive(h.session.getActiveToolNames(), h.toolNames);
 			h.session.setActiveToolsByName(["read", "bash", "edit", "write"]);
 			await h.session.reload();
-			expectHerderActive(h.session.getActiveToolNames());
+			expectHerderActive(h.session.getActiveToolNames(), h.toolNames);
 			expect(h.errors).toEqual([]);
 		} finally { await h.dispose(); }
 
 		const reopenedManager = SessionManager.open(manager.getSessionFile()!, directory);
 		const reopened = await sessionAt(directory, reopenedManager);
 		try {
-			expectHerderActive(reopened.session.getActiveToolNames());
+			expectHerderActive(reopened.session.getActiveToolNames(), reopened.toolNames);
 			expect(reopened.errors).toEqual([]);
 		} finally { await reopened.dispose(); }
 	});
