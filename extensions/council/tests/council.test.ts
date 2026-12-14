@@ -651,15 +651,38 @@ describe("pure council helpers", () => {
 		expect(r2).not.toContain(bareMelchiorModel);
 	});
 
-	it("derives member labels and council tool description from COUNCIL_MEMBERS", () => {
+	it("derives member labels, schema, usage, mention regex, and tool text from COUNCIL_MEMBERS", async () => {
 		expect(COUNCIL_MEMBERS.caspar.label).toBe(`Caspar (${COUNCIL_MEMBERS.caspar.model})`);
 		expect(COUNCIL_MEMBERS.melchior.label).toBe(`Melchior (${COUNCIL_MEMBERS.melchior.model})`);
 		expect(COUNCIL_MEMBERS.balthasar.label).toBe(`Balthasar (${COUNCIL_MEMBERS.balthasar.model})`);
 
 		const harness = bootCouncilHarness();
+		const members = Object.values(COUNCIL_MEMBERS);
 		expect(harness.tool.description).toContain(
 			`(Caspar on ${COUNCIL_MEMBERS.caspar.model}, Melchior on ${COUNCIL_MEMBERS.melchior.model}, Balthasar on ${COUNCIL_MEMBERS.balthasar.model})`,
 		);
+		expect(harness.tool.promptSnippet).toContain(`(${members.map((member) => member.displayName).join(", ")})`);
+
+		const membersSchema = harness.tool.parameters.properties.members;
+		expect(membersSchema.minItems).toBe(2);
+		expect(membersSchema.maxItems).toBe(3);
+		expect(membersSchema.items.anyOf.map((literal: { const: string }) => literal.const)).toEqual(
+			members.map((member) => member.id),
+		);
+
+		const notify = vi.fn();
+		await harness.command.handler("help", {
+			ui: { notify },
+			isIdle: () => true,
+		} as unknown as ExtensionContext);
+		const usage = notify.mock.calls[0]![0] as string;
+		for (const [index, member] of members.entries()) {
+			const gap = index === members.length - 1 ? "  " : " ";
+			expect(usage).toContain(
+				`  - ${member.id}:${gap}${member.agentType} (${member.model}, thinking: ${member.thinking})`,
+			);
+			expect(COUNCIL_MENTION_RE.test(`council-${member.id}`)).toBe(true);
+		}
 	});
 });
 

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { Type } from "typebox";
+import { Type, type TLiteral } from "typebox";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 const COUNCIL_MEMBER_IDS = ["caspar", "melchior", "balthasar"] as const;
@@ -8,6 +8,7 @@ export const COUNCIL_REPORT_MESSAGE_TYPE = "council-report";
 
 interface CouncilMemberSpec {
 	id: CouncilMemberId;
+	displayName: string;
 	agentType: `council-${CouncilMemberId}`;
 	model: string;
 	thinking: "high" | "xhigh";
@@ -22,6 +23,7 @@ function defineCouncilMember(
 ): CouncilMemberSpec {
 	return {
 		id,
+		displayName,
 		agentType: `council-${id}`,
 		model,
 		thinking,
@@ -29,13 +31,15 @@ function defineCouncilMember(
 	};
 }
 
+type CouncilMemberLiteralTuple<Ids extends readonly CouncilMemberId[]> = {
+	-readonly [K in keyof Ids]: Ids[K] extends CouncilMemberId ? TLiteral<Ids[K]> : never;
+};
+
 export const COUNCIL_MEMBERS: Record<CouncilMemberId, CouncilMemberSpec> = {
 	caspar: defineCouncilMember("caspar", "Caspar", "magpie/gemini-4-carbon", "high"),
 	melchior: defineCouncilMember("melchior", "Melchior", "magpie/gpt-6.2-astra", "xhigh"),
 	balthasar: defineCouncilMember("balthasar", "Balthasar", "magpie/claude-fable-5-2", "high"),
 };
-
-const COUNCIL_AGENT_TYPES = new Set<string>(Object.values(COUNCIL_MEMBERS).map((m) => m.agentType));
 
 type PeerLabel = "Peer A" | "Peer B";
 
@@ -104,11 +108,18 @@ const CouncilParameters = Type.Object({
 		}),
 	),
 	members: Type.Optional(
-		Type.Array(Type.Union([Type.Literal("caspar"), Type.Literal("melchior"), Type.Literal("balthasar")]), {
-			minItems: 2,
-			maxItems: 3,
-			description: "Distinct council members to convene (minimum 2). Defaults to all three: caspar, melchior, balthasar.",
-		}),
+		Type.Array(
+			Type.Union(
+				COUNCIL_MEMBER_IDS.map((id) => Type.Literal(id)) as unknown as CouncilMemberLiteralTuple<
+					typeof COUNCIL_MEMBER_IDS
+				>,
+			),
+			{
+				minItems: 2,
+				maxItems: COUNCIL_MEMBER_IDS.length,
+				description: `Distinct council members to convene (minimum 2). Defaults to all three: ${COUNCIL_MEMBER_IDS.join(", ")}.`,
+			},
+		),
 	),
 });
 
@@ -161,14 +172,18 @@ export function assertCouncilModelsAvailable(
 export function resolveCouncilMembers(members?: readonly string[]): CouncilMemberSpec[] {
 	const rawList = members === undefined ? [...COUNCIL_MEMBER_IDS] : members;
 	if (!Array.isArray(rawList)) {
-		throw new Error("Council members must be an array of at least 2 distinct member IDs (caspar, melchior, balthasar).");
+		throw new Error(
+			`Council members must be an array of at least 2 distinct member IDs (${COUNCIL_MEMBER_IDS.join(", ")}).`,
+		);
 	}
 	const seen = new Set<CouncilMemberId>();
 	const resolved: CouncilMemberSpec[] = [];
 	for (const raw of rawList) {
 		const id = typeof raw === "string" ? raw.trim() : "";
 		if (!Object.prototype.hasOwnProperty.call(COUNCIL_MEMBERS, id)) {
-			throw new Error(`Unknown council member "${String(raw)}". Valid members: caspar, melchior, balthasar.`);
+			throw new Error(
+				`Unknown council member "${String(raw)}". Valid members: ${COUNCIL_MEMBER_IDS.join(", ")}.`,
+			);
 		}
 		const memberId = id as CouncilMemberId;
 		if (seen.has(memberId)) {
@@ -180,8 +195,10 @@ export function resolveCouncilMembers(members?: readonly string[]): CouncilMembe
 	if (resolved.length < 2) {
 		throw new Error(`Council deliberation requires at least 2 distinct members (received ${resolved.length}).`);
 	}
-	if (resolved.length > 3) {
-		throw new Error(`Council deliberation supports at most 3 members (received ${resolved.length}).`);
+	if (resolved.length > COUNCIL_MEMBER_IDS.length) {
+		throw new Error(
+			`Council deliberation supports at most ${COUNCIL_MEMBER_IDS.length} members (received ${resolved.length}).`,
+		);
 	}
 	return resolved;
 }
@@ -468,18 +485,33 @@ function formatPhaseProgress(run: ActiveCouncilRun): string {
 	return `R${run.phase} (${run.phaseSettledIds.size}/${run.totalInPhase})`;
 }
 
+function createRound1QuorumError(
+	succeededCount: number,
+	failures: readonly CouncilMemberFailure[],
+): Error {
+	const detail = failures.map((f) => `${f.member} (${f.error})`).join("; ");
+	return new Error(
+		`Council deliberation failed: at least 2 members must succeed in Round 1, but only ${succeededCount} succeeded. Failures: ${detail}`,
+	);
+}
+
 const COUNCIL_USAGE = [
 	"Usage:",
 	"  /council <topic or design question>   start a background council deliberation",
 	"  /council status                        show active council deliberations",
 	"  /council stop [councilId]              cancel active council deliberation(s)",
 	"Pinned council members:",
-	`  - caspar: ${COUNCIL_MEMBERS.caspar.agentType} (${COUNCIL_MEMBERS.caspar.model}, thinking: ${COUNCIL_MEMBERS.caspar.thinking})`,
-	`  - melchior: ${COUNCIL_MEMBERS.melchior.agentType} (${COUNCIL_MEMBERS.melchior.model}, thinking: ${COUNCIL_MEMBERS.melchior.thinking})`,
-	`  - balthasar:  ${COUNCIL_MEMBERS.balthasar.agentType} (${COUNCIL_MEMBERS.balthasar.model}, thinking: ${COUNCIL_MEMBERS.balthasar.thinking})`,
+	...COUNCIL_MEMBER_IDS.map((id, index) => {
+		const member = COUNCIL_MEMBERS[id];
+		const gap = index === COUNCIL_MEMBER_IDS.length - 1 ? "  " : " ";
+		return `  - ${id}:${gap}${member.agentType} (${member.model}, thinking: ${member.thinking})`;
+	}),
 ].join("\n");
 
-export const COUNCIL_MENTION_RE = /\bcouncil(?:-(?:caspar|melchior|balthasar))?\b/i;
+export const COUNCIL_MENTION_RE = new RegExp(
+	`\\bcouncil(?:-(?:${COUNCIL_MEMBER_IDS.map((id) => escapeRegExp(id)).join("|")}))?\\b`,
+	"i",
+);
 
 function hasCouncilBranchState(branch: readonly SessionEntry[] | undefined): boolean {
 	if (!branch) return false;
@@ -600,9 +632,8 @@ export default function councilExtension(pi: ExtensionAPI): void {
 		name: "council",
 		label: "Council",
 		defaultActive: false,
-		description: `Convene a 3-model read-only technical council (Caspar on ${COUNCIL_MEMBERS.caspar.model}, Melchior on ${COUNCIL_MEMBERS.melchior.model}, Balthasar on ${COUNCIL_MEMBERS.balthasar.model}) asynchronously for a 2-round deliberation on difficult architecture, design, or tradeoff questions. Returns immediately with a launch receipt once Round 1 advisors are spawned; Round 1 independent proposals and Round 2 anonymized, position-swapped peer cross-examination (Peer A, Peer B) run in the background, and the completed report arrives automatically as a follow-up message for stake-free synthesis. After calling this tool, end your turn and wait for the follow-up report — do not poll, sleep, or re-invoke council to wait for it.`,
-		promptSnippet:
-			"Convene the 3-model read-only technical council (Caspar, Melchior, Balthasar) asynchronously for 2-round architectural deliberation (returns immediately; report arrives as a follow-up message)",
+		description: `Convene a ${COUNCIL_MEMBER_IDS.length}-model read-only technical council (${COUNCIL_MEMBER_IDS.map((id) => `${COUNCIL_MEMBERS[id].displayName} on ${COUNCIL_MEMBERS[id].model}`).join(", ")}) asynchronously for a 2-round deliberation on difficult architecture, design, or tradeoff questions. Returns immediately with a launch receipt once Round 1 advisors are spawned; Round 1 independent proposals and Round 2 anonymized, position-swapped peer cross-examination (Peer A, Peer B) run in the background, and the completed report arrives automatically as a follow-up message for stake-free synthesis. After calling this tool, end your turn and wait for the follow-up report — do not poll, sleep, or re-invoke council to wait for it.`,
+		promptSnippet: `Convene the ${COUNCIL_MEMBER_IDS.length}-model read-only technical council (${COUNCIL_MEMBER_IDS.map((id) => COUNCIL_MEMBERS[id].displayName).join(", ")}) asynchronously for 2-round architectural deliberation (returns immediately; report arrives as a follow-up message)`,
 		promptGuidelines: [
 			"Use `council` when the user invokes `/council`, asks for the council, or faces a high-stakes architectural or design tradeoff that benefits from multi-model deliberation.",
 			"Never pass a `model` override to `council`; council advisors are pinned to their dedicated agent definitions.",
@@ -776,7 +807,6 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				inFlightSpawns > 0 &&
 				typeof data.type === "string" &&
 				selectedAgentTypes.has(data.type) &&
-				COUNCIL_AGENT_TYPES.has(data.type) &&
 				(!data.description || expectedSpawnDescriptions.has(data.description));
 
 			const handleSettle = (event: "completed" | "failed", raw: unknown) => {
@@ -959,10 +989,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				}
 
 				if (spawned.length < 2) {
-					const detail = launchFailures.map((f) => `${f.member} (${f.error})`).join("; ");
-					throw new Error(
-						`Council deliberation failed: at least 2 members must succeed in Round 1, but only ${spawned.length} succeeded. Failures: ${detail}`,
-					);
+					throw createRound1QuorumError(spawned.length, launchFailures);
 				}
 			} catch (err) {
 				cleanup();
@@ -1087,9 +1114,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 					}
 
 					if (round1.length < 2) {
-						const detail = failures.map((f) => `${f.member} (${f.error})`).join("; ");
-						const errorMessage = `Council deliberation failed: at least 2 members must succeed in Round 1, but only ${round1.length} succeeded. Failures: ${detail}`;
-						throw new Error(errorMessage);
+						throw createRound1QuorumError(round1.length, failures);
 					}
 
 					if (rounds === 2) {
@@ -1304,8 +1329,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("council", {
-		description:
-			"Convene the 3-model technical council (caspar, melchior, balthasar) asynchronously: /council <topic>, /council status, or /council stop [councilId]",
+		description: `Convene the ${COUNCIL_MEMBER_IDS.length}-model technical council (${COUNCIL_MEMBER_IDS.join(", ")}) asynchronously: /council <topic>, /council status, or /council stop [councilId]`,
 		handler: async (args, ctx) => {
 			pi.appendEntry("pi-extensions.command", { command: "council", kind: "extension", extension: "council" });
 			const trimmed = (args ?? "").trim();
