@@ -699,7 +699,7 @@ function findHistoryDivergence(prev: readonly string[], curr: readonly string[])
 	return null;
 }
 
-export function formatWarmthCountdown(remainingMs: number): string {
+export function formatWarmthCountdown(remainingMs: number, style: "padded" | "compact" = "padded"): string {
 	const clampedMs = Number.isFinite(remainingMs) ? Math.max(0, remainingMs) : 0;
 	const totalSec = Math.ceil(clampedMs / 1000);
 	if (totalSec < 60) {
@@ -708,10 +708,12 @@ export function formatWarmthCountdown(remainingMs: number): string {
 	if (totalSec < 3600) {
 		const m = Math.floor(totalSec / 60);
 		const s = totalSec % 60;
+		if (style === "compact" && s === 0) return `${m}m`;
 		return `${m}m${String(s).padStart(2, "0")}s`;
 	}
 	const h = Math.floor(totalSec / 3600);
 	const m = Math.floor((totalSec % 3600) / 60);
+	if (style === "compact") return m === 0 ? `${h}h` : `${h}h${m}m`;
 	return `${h}h${String(m).padStart(2, "0")}m`;
 }
 

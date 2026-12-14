@@ -296,6 +296,40 @@ describe("CacheOverlay", () => {
 		expect(lines[idx1]).not.toContain("((cold))");
 	});
 
+	it("fits the full warm 23h summary in the regular overlay on an 80-column terminal", () => {
+		const source = makeSource({
+			records: [
+				makeRecord({ callIndex: 1, cacheRead: 0, totalPromptTokens: 5_000, hitPct: 0, cause: "cold_start" }),
+				makeRecord({ callIndex: 2, cacheRead: 4_100, totalPromptTokens: 5_000, hitPct: 82 }),
+			],
+			warmth: { active: true, remainingMs: 23 * 3_600_000 },
+		});
+		const overlay = new CacheOverlay({
+			tui: { mode: "regular", requestRender: vi.fn() },
+			theme: ansiTheme,
+			source,
+			onClose: vi.fn(),
+		});
+
+		expect(cacheOverlayOptions(false).width).toBe("90%");
+		const lines = overlay.render(Math.floor(80 * 0.9));
+		expect(lines.map(stripAnsi)).toContain("│ 41% hit · 4.1k/10k read · 0 write · 2 calls · 0 anomalies · warm 23h │");
+	});
+
+	it.each([
+		[60_000, "1m"],
+		[65_000, "1m05s"],
+		[3_900_000, "1h5m"],
+	])("renders %i ms as a compact warm %s countdown", (remainingMs, expected) => {
+		const overlay = new CacheOverlay({
+			tui: { mode: "regular", requestRender: vi.fn() },
+			theme: ansiTheme,
+			source: makeSource({ warmth: { active: true, remainingMs } }),
+			onClose: vi.fn(),
+		});
+		expect(overlay.render(100).join("\n")).toContain(`\x1b[32mwarm ${expected}\x1b[0m`);
+	});
+
 	it("colors warmth as success (>= 60s), warning (< 60s), and dim (cold)", () => {
 		const tui = { mode: "regular" as const, terminal: { rows: 24 }, requestRender: vi.fn() };
 		const records = [makeRecord()];

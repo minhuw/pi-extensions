@@ -228,7 +228,7 @@ export class CacheOverlay implements Component {
 		if (warmth !== null) {
 			if (warmth.active && warmth.remainingMs > 0) {
 				const token = warmth.remainingMs < WARMTH_WARNING_MS ? "warning" : "success";
-				parts.push(th.fg(token, `warm ${formatWarmthCountdown(warmth.remainingMs)}`));
+				parts.push(th.fg(token, `warm ${formatWarmthCountdown(warmth.remainingMs, "compact")}`));
 			} else {
 				parts.push(th.fg("dim", "cold"));
 			}
