@@ -8,7 +8,11 @@ import { check, journalOf, sampleJournal, started } from "./sample.ts";
 describe("fold", () => {
 	it("derives run, goal, launches, steps, integrations, and tasks", () => {
 		const state = fold(sampleJournal());
-		expect(state).toMatchObject({ runId: "20260101-000000-abcd", title: "Add | feature", base: "b0", repo: "/repo", runtime: "0.1.0", status: "approved", planSha256: "p1", integrationHead: "h1", liveAgentStarts: 3 });
+		expect(state).toMatchObject({ runId: "20260101-000000-abcd", title: "Add | feature", base: "b0", repo: "/repo", status: "approved", planSha256: "p1", integrationHead: "h1", liveAgentStarts: 3 });
+		expect(state).not.toHaveProperty("runtime");
+		expect(state).not.toHaveProperty("sessionId");
+		expect(state).not.toHaveProperty("integrationFailures");
+		expect(state).not.toHaveProperty("checks");
 		expect(state.goal).toMatchObject({ sha256: "g1", checks: [{ id: "unit" }] });
 		expect(state.launches.get(1)).toMatchObject({ launched: { head: "b0" }, settled: { status: "completed", new: 3 } });
 		expect(state.steps.get("impl1-0")).toMatchObject({ status: "ok", started: { attempt: 1 }, completed: { commit: "c1" }, task: "T1" });
@@ -21,8 +25,8 @@ describe("fold", () => {
 		expect(findGateFailedCommit(state, "c1")).toBeUndefined();
 		expect(findIntegration(state, "i1")?.head).toBe("h1");
 		expect(state.integrations.map((event) => event.key)).toEqual(["i1"]);
-		expect(state.integrationFailures.map((event) => event.reason)).toEqual(["conflict"]);
-		expect(state.checks).toHaveLength(1);
+		expect(state.history.flatMap((event) => event.t === "integrate.failed" ? [event.reason] : [])).toEqual(["conflict"]);
+		expect(state.history.filter((event) => event.t === "check.completed")).toHaveLength(1);
 		expect(state.verification?.verdict).toBe("not_met");
 		expect(state.decisions.map((event) => event.answer)).toEqual(["yes"]);
 		expect([...state.tasks.values()].map(({ id, status, lastStep, integratedCommit }) => ({ id, status, lastStep, integratedCommit }))).toEqual([
@@ -88,8 +92,8 @@ describe("fold", () => {
 		expect(fold([]).status).toBe("drafting");
 	});
 
-	it("records the orchestrating session and each step's latest session", () => {
-		const state = fold(journalOf([
+	it("records each step's latest session and leaves the run.started event unchanged", () => {
+		const events = journalOf([
 			{ t: "run.started", runId: "r", title: "t", base: "b0", runtime: "0.1.0", repo: "/r", sessionId: "main" },
 			started("s-0", "f1", 1),
 			{ t: "step.failed", key: "s-0", fingerprint: "f1", attempt: 1, errorClass: "transient", message: "net", final: false, sessionId: "a1", sessionFile: "/s/a1.jsonl" },
@@ -97,8 +101,10 @@ describe("fold", () => {
 			{ t: "step.completed", key: "s-0", fingerprint: "f1", status: "ok", sessionId: "a2", sessionFile: "/s/a2.jsonl" },
 			{ ...started("r-0", "f2", 1), sessionId: "b1", sessionFile: "/s/b1.jsonl" } as JournalInput,
 			{ t: "step.completed", key: "r-0", fingerprint: "f2", status: "ok" },
-		]));
-		expect(state.sessionId).toBe("main");
+		]);
+		const state = fold(events);
+		expect(events[0]).toMatchObject({ t: "run.started", runtime: "0.1.0", sessionId: "main" });
+		expect(state).not.toHaveProperty("sessionId");
 		expect(state.steps.get("s-0")).toMatchObject({ status: "ok", sessionId: "a2", sessionFile: "/s/a2.jsonl" });
 		expect(state.steps.get("r-0")).toMatchObject({ status: "ok", sessionId: "b1", sessionFile: "/s/b1.jsonl" });
 	});
@@ -114,8 +120,8 @@ describe("fold", () => {
 		const events = lines.map((line) => JSON.parse(line) as JournalEvent);
 		expect(events.every(isKnownEvent)).toBe(true);
 		const state = fold(events);
-		expect(state).toMatchObject({ runId: "20260101-000000-abcd", title: "old", liveAgentStarts: 1 });
-		expect(state.sessionId).toBeUndefined();
+		expect(state).toMatchObject({ runId: "20260101-000000-abcd", title: "old", repo: "/repo", liveAgentStarts: 1 });
+		expect(state).not.toHaveProperty("sessionId");
 		const step = state.steps.get("impl-0")!;
 		expect(step).toMatchObject({ status: "ok", started: { attempt: 2 }, completed: { commit: "c1" } });
 		expect(step).not.toHaveProperty("sessionId");

@@ -23,9 +23,7 @@ export type HistoryEvent =
 	| IntegrateFailedEvent | VerifyCompletedEvent | DecisionRecordedEvent | DeliveryCompletedEvent | RunFinishedEvent;
 
 export interface RunState {
-	runId?: string; title?: string; base?: string; repo?: string; runtime?: string;
-	/** The orchestrating Pi session, when the run was started from one. */
-	sessionId?: string;
+	runId?: string; title?: string; base?: string; repo?: string;
 	status: RunOverallStatus;
 	goal?: { sha256: string; checks: CheckSpec[]; event: GoalApprovedEvent };
 	planSha256?: string;
@@ -38,10 +36,8 @@ export interface RunState {
 	/** Count of `step.started` with `attempt === 1` (the per-run agent cap). */
 	liveAgentStarts: number;
 	integrations: IntegrateCompletedEvent[];
-	integrationFailures: IntegrateFailedEvent[];
 	/** Last `integrate.completed.head`, else the run base. */
 	integrationHead?: string;
-	checks: CheckCompletedEvent[];
 	verification?: VerifyCompletedEvent;
 	decisions: DecisionRecordedEvent[];
 	/** The latest `delivery.started`; a delivery that started but has no later `delivery.completed` was interrupted. */
@@ -78,7 +74,7 @@ export function findIntegration(state: RunState, key: string): IntegrateComplete
 export function fold(events: readonly JournalEvent[]): RunState {
 	const state: RunState = {
 		status: "drafting", launches: new Map(), steps: new Map(), completions: new Map(), gateFailedCommits: new Map(), liveAgentStarts: 0,
-		integrations: [], integrationFailures: [], checks: [], decisions: [], tasks: new Map(), history: [],
+		integrations: [], decisions: [], tasks: new Map(), history: [],
 	};
 	// Per task: the latest settled outcome of its steps or integrations (true = success).
 	const outcomes = new Map<string, boolean>();
@@ -95,8 +91,7 @@ export function fold(events: readonly JournalEvent[]): RunState {
 		switch (event.t) {
 			case "run.started":
 				if (state.runId === undefined) {
-					Object.assign(state, { runId: event.runId, title: event.title, base: event.base, repo: event.repo, runtime: event.runtime });
-					if (event.sessionId !== undefined) state.sessionId = event.sessionId;
+					Object.assign(state, { runId: event.runId, title: event.title, base: event.base, repo: event.repo });
 				}
 				break;
 			case "goal.approved": state.goal = { sha256: event.sha256, checks: event.checks, event }; break;
@@ -142,7 +137,7 @@ export function fold(events: readonly JournalEvent[]): RunState {
 				state.history.push(event);
 				break;
 			}
-			case "check.completed": state.checks.push(event); state.history.push(event); break;
+			case "check.completed": state.history.push(event); break;
 			case "integrate.completed":
 				state.integrations.push(event);
 				state.integrationHead = event.head;
@@ -154,7 +149,6 @@ export function fold(events: readonly JournalEvent[]): RunState {
 				state.history.push(event);
 				break;
 			case "integrate.failed":
-				state.integrationFailures.push(event);
 				if (event.task !== undefined) { task(event.task); outcomes.set(event.task, false); }
 				state.history.push(event);
 				break;

@@ -8,9 +8,9 @@ import { createRuntimeFactory } from "../../src/adapter/runtime.ts";
 import { MAX_CLARIFYING_QUESTIONS, STATUS_KEY } from "../../src/config.ts";
 import { readLock } from "../../src/run/lock.ts";
 import { refPrefix } from "../../src/run/paths.ts";
-import { activeRun, listRuns, openRun } from "../../src/run/store.ts";
+import { listRuns, openRun } from "../../src/run/store.ts";
 import { useGitFixtures } from "../support/git-fixture.ts";
-import { builtinRoles } from "../support/helpers.ts";
+import { activeRun, builtinRoles } from "../support/helpers.ts";
 import { FakeRuntime, harness, VALID_GOAL } from "./harness.ts";
 
 const fixtures = useGitFixtures();

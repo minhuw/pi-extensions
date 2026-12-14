@@ -5,14 +5,14 @@ import { createRuntimeFactory } from "../../src/adapter/runtime.ts";
 import type { HerderOptions } from "../../src/adapter/session.ts";
 import { createIntegrator } from "../../src/integrate/integrate.ts";
 import { integrationRef, refPrefix, stepRef } from "../../src/run/paths.ts";
-import { activeRun, openRun, type RunStore } from "../../src/run/store.ts";
+import { openRun, type RunStore } from "../../src/run/store.ts";
 import { createStepExecutor } from "../../src/steps/executor.ts";
 import { launchScript } from "../../src/steps/launch.ts";
 import { harness } from "../adapter/harness.ts";
 import { isolateGitConfig } from "../support/env.ts";
 import { FakeRunner, fakeRole, type FakeRule } from "../support/fake-runner.ts";
 import { type GitFixture, useGitFixtures, withGitFixture } from "../support/git-fixture.ts";
-import { builtinRoles, check, events, type Run, setupRun, show, stepCommit } from "../support/helpers.ts";
+import { activeRun, builtinRoles, check, events, type Run, setupRun, show, stepCommit } from "../support/helpers.ts";
 
 isolateGitConfig();
 

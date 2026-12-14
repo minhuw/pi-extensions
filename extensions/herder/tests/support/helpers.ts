@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadRoles } from "../../src/agents/roles.ts";
 import { baseRef, integrationRef, worktreePath } from "../../src/run/paths.ts";
-import { createRun, type RunStore } from "../../src/run/store.ts";
+import { createRun, unfinishedRuns, type RunStore } from "../../src/run/store.ts";
 import type { CheckSpec, JournalEvent, JournalEventType, OutputStore, RoleDefinition, Vcs } from "../../src/types.ts";
 import { openVcs } from "../../src/vcs/git.ts";
 import type { GitFixture } from "./git-fixture.ts";
@@ -58,6 +58,11 @@ const NO_ROLE_OVERRIDES = join(tmpdir(), "herder-no-overrides");
 /** Built-in roles only, keeping user override files out of tests without creating temp dirs. */
 export function builtinRoles(): Map<string, RoleDefinition> {
 	return loadRoles({ overrideDir: NO_ROLE_OVERRIDES });
+}
+
+/** The latest started run that is not delivered, abandoned, or failed, or null. */
+export function activeRun(commonDir: string, onError?: (runId: string, error: Error) => void): string | null {
+	return unfinishedRuns(commonDir, onError).at(-1)?.runId ?? null;
 }
 
 export const RUN_ID = "20260101-000000-abcd";

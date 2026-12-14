@@ -5,9 +5,10 @@ import { describe, expect, it } from "vitest";
 import { LOCK_STALE_MS } from "../../src/config.ts";
 import { readLock } from "../../src/run/lock.ts";
 import { integrationRef } from "../../src/run/paths.ts";
-import { activeRun, listRuns } from "../../src/run/store.ts";
+import { listRuns } from "../../src/run/store.ts";
 import { FakeRunner } from "../support/fake-runner.ts";
 import { useGitFixtures } from "../support/git-fixture.ts";
+import { activeRun } from "../support/helpers.ts";
 import {
 	approve, checkout, deferred, expectCleanedUp, expectRuntimeViews, expectUntouched, followUps, launchAndWait, openSession, PLAN, refsOf, rules, SCRIPT,
 	startRun, until, worktrees, type Session,

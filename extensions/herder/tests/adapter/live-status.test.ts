@@ -4,10 +4,10 @@ import { describe, expect, it, vi } from "vitest";
 import { externalAgents } from "../../src/adapter/external-agents.ts";
 import { createRuntimeFactory } from "../../src/adapter/runtime.ts";
 import { STATUS_KEY } from "../../src/config.ts";
-import { activeRun, openRun } from "../../src/run/store.ts";
+import { openRun } from "../../src/run/store.ts";
 import { FakeRunner } from "../support/fake-runner.ts";
 import { useGitFixtures } from "../support/git-fixture.ts";
-import { builtinRoles, deferred, until } from "../support/helpers.ts";
+import { activeRun, builtinRoles, deferred, until } from "../support/helpers.ts";
 import { harness, VALID_GOAL } from "./harness.ts";
 
 const fixtures = useGitFixtures();

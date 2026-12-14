@@ -3,7 +3,7 @@ import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "no
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { acceptCuration } from "../../src/deliver/curate.ts";
-import { cleanupRun, curatedRef, deliver, type DeliverDeps, type DeliveryRequest } from "../../src/deliver/deliver.ts";
+import { cleanupRun, deliver, type DeliverDeps, type DeliveryRequest } from "../../src/deliver/deliver.ts";
 import { createIntegrator } from "../../src/integrate/integrate.ts";
 import { integrationRef, runPaths, worktreePath } from "../../src/run/paths.ts";
 import { openRun } from "../../src/run/store.ts";
@@ -503,17 +503,16 @@ describe("deliver", () => {
 		it("delivers an accepted curated series with the same tree", () => withGitFixture(async (fixture) => {
 			const run = await verifiedRun(fixture);
 			const runner = new FakeRunner([curator()]);
-			let pinned: string | null = null;
-			const { outcome, summaries } = await run_(run, { mode: "series", curate: true }, { runner, confirm: () => { pinned = run.vcs.readRef(curatedRef(run.runId)); return true; } });
-			expect(pinned).toBe(fixture.head());
+			const { outcome, summaries } = await run_(run, { mode: "series", curate: true }, { runner });
 			expect(runner.calls).toHaveLength(1);
 			expect(runner.calls[0]!.prompt).toMatch(/feat: add a[\s\S]*feat: add b/);
 			expect(summaries[0]).toMatch(/curated series/);
-			expect(outcome).toMatchObject({ status: "delivered", curated: true });
+			expect(outcome).toMatchObject({ status: "delivered", curated: true, tip: fixture.head() });
 			const delivered = run.vcs.revList(`${run.base}..HEAD`);
 			expect(delivered.map((c) => run.vcs.message(c).trim())).toEqual(["feat: add a and b"]);
 			expect(run.vcs.treeOf("HEAD")).toBe(run.vcs.treeOf(run.head));
-			expect(events(run.store, "delivery.completed")[0]).toMatchObject({ curated: true, commits: delivered });
+			expect(events(run.store, "delivery.started")).toMatchObject([{ curated: true, tip: delivered[0], commits: delivered }]);
+			expect(events(run.store, "delivery.completed")[0]).toMatchObject({ curated: true, tip: delivered[0], commits: delivered });
 			expectCleanedUp(run);
 		}));
 
@@ -545,9 +544,9 @@ describe("deliver", () => {
 		controller.abort();
 		await expect(pending).rejects.toThrow("aborted");
 		expect(existsSync(worktreePath(fixture.commonDir, run.runId, "curate"))).toBe(false);
-		expect(run.vcs.readRef(curatedRef(run.runId))).toBeNull();
 		expect(fixture.head()).toBe(run.base);
 		expect(events(run.store, "delivery.started")).toEqual([]);
+		expect(events(run.store, "delivery.completed")).toEqual([]);
 	}));
 
 	it("acceptCuration checks tree, linearity, and trailers", () => withGitFixture(async (fixture) => {

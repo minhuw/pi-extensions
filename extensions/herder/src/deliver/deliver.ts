@@ -26,7 +26,6 @@ export interface DeliveryOutcome {
 
 const CURATE_SLOT = "curate";
 const DELIVER_SLOT = "deliver";
-export const curatedRef = (runId: string) => `${refPrefix(runId)}/curated`;
 const reviewBranch = (runId: string) => `herder/${runId}`;
 const short = (sha: string) => sha.slice(0, 12);
 const subject = (message: string) => message.split("\n", 1)[0]!;
@@ -92,7 +91,6 @@ async function curate(deps: DeliverDeps, base: string, head: string, signal: Abo
 		const tip = vcs.worktreeHead(path);
 		const verdict = acceptCuration(vcs, base, head, tip);
 		if (!verdict.ok) return { reason: `curation rejected: ${verdict.reason}` };
-		vcs.updateRef(curatedRef(runId), tip);
 		return { tip };
 	} catch (error) {
 		if (signal.aborted) throw error;

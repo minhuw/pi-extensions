@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { BUILTIN_ROLES } from "../../src/config.ts";
 import { validateScript } from "../../src/workflow/validate.ts";
 import { CHECKS, ROLE_NAMES, template } from "./support.ts";
 import type { TemplateName } from "./support.ts";
+import { builtinRoles } from "../support/helpers.ts";
 
 const validate = (name: TemplateName, args: unknown) => validateScript(template(name), { roles: ROLE_NAMES, checks: CHECKS, args });
 const errors = (report: Awaited<ReturnType<typeof validate>>) => report.problems.filter(problem => problem.severity === "error").map(problem => problem.message);
@@ -14,7 +14,7 @@ const exploreArgs = { task: "T4", prompt: "Make the cache faster.", variants: 3,
 
 describe("templates validate against the real runtime", () => {
 	it("sees the built-in roles", () => {
-		expect([...ROLE_NAMES].sort()).toEqual([...BUILTIN_ROLES].sort());
+		expect([...ROLE_NAMES].sort()).toEqual([...builtinRoles().keys()].sort());
 	});
 
 	it.each([

@@ -6,11 +6,11 @@ import { CHECK_SLOT, createRuntimeFactory } from "../../src/adapter/runtime.ts";
 import { FOLLOW_UP_TYPE } from "../../src/adapter/session.ts";
 import { readLock } from "../../src/run/lock.ts";
 import { refPrefix } from "../../src/run/paths.ts";
-import { activeRun, openRun } from "../../src/run/store.ts";
+import { openRun } from "../../src/run/store.ts";
 import type { Vcs } from "../../src/types.ts";
 import { FakeRunner } from "../support/fake-runner.ts";
 import { type GitFixture, useGitFixtures } from "../support/git-fixture.ts";
-import { builtinRoles } from "../support/helpers.ts";
+import { activeRun, builtinRoles } from "../support/helpers.ts";
 import { harness } from "./harness.ts";
 
 const GOAL = `# Goal: Create done.txt

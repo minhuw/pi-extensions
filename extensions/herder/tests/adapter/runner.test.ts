@@ -7,10 +7,10 @@ import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/provid
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { beforeEach, describe, expect, it } from "vitest";
 import { createRuntimeFactory } from "../../src/adapter/runtime.ts";
-import { activeRun, openRun } from "../../src/run/store.ts";
+import { openRun } from "../../src/run/store.ts";
 import type { StepCompletedEvent, StepFailedEvent } from "../../src/types.ts";
 import { useGitFixtures } from "../support/git-fixture.ts";
-import { builtinRoles } from "../support/helpers.ts";
+import { activeRun, builtinRoles } from "../support/helpers.ts";
 import { harness } from "./harness.ts";
 
 const GOAL = `# Goal: Look around

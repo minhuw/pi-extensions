@@ -10,8 +10,9 @@ import { runCheck } from "../../src/checks/runner.ts";
 import { ACTIVITY_REQUEST_EVENT, FOLLOWUP_RESULT_LIMIT, LOCK_STALE_MS, MAX_CLARIFYING_QUESTIONS, RUN_EVENT, STATUS_KEY } from "../../src/config.ts";
 import { journalFs } from "../../src/journal/journal.ts";
 import { readLock } from "../../src/run/lock.ts";
-import { activeRun, createRun, listRuns, openRun } from "../../src/run/store.ts";
+import { createRun, listRuns, openRun } from "../../src/run/store.ts";
 import { useGitFixtures } from "../support/git-fixture.ts";
+import { activeRun } from "../support/helpers.ts";
 import { harness, VALID_GOAL } from "./harness.ts";
 
 const fixtures = useGitFixtures();
@@ -804,7 +805,6 @@ describe("herder:run events", () => {
 		};
 		expect(announced).toEqual([expected]);
 		expect(run.journal.read()[0]).toMatchObject({ t: "run.started", sessionId: "session-a" });
-		expect(run.state().sessionId).toBe("session-a");
 		const journal = h.runtime().env.run.journal;
 		journal.append({ t: "decision.recorded", question: "q1", answer: "a1" });
 		journal.append({ t: "decision.recorded", question: "q2", answer: "a2" });

@@ -143,16 +143,7 @@ function isUnfinished(state: RunState): boolean {
 	return state.runId !== undefined && !FINISHED.has(state.status);
 }
 
-/** The latest started run that is not delivered, abandoned, or failed, or null. Runs whose journal cannot be read are skipped and passed to `onError`. */
-export function activeRun(commonDir: string, onError?: (runId: string, error: Error) => void): string | null {
-	for (const runId of listRuns(commonDir).reverse()) {
-		const state = readRunState(commonDir, runId, onError);
-		if (state && isUnfinished(state)) return runId;
-	}
-	return null;
-}
-
-/** Every started run that is not delivered, abandoned, or failed, oldest first, with its state. Unreadable runs are skipped as in `activeRun`. */
+/** Every started run that is not delivered, abandoned, or failed, oldest first, with its state. Unreadable runs are skipped and passed to `onError`. */
 export function unfinishedRuns(commonDir: string, onError?: (runId: string, error: Error) => void): Array<{ runId: string; state: RunState }> {
 	return scanRuns(commonDir, undefined, onError).unfinished;
 }

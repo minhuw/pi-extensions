@@ -3,8 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadRoles, parseRole, roleSha256 } from "../../src/agents/roles.ts";
-import { BUILTIN_ROLES } from "../../src/config.ts";
 import { fakeRole } from "../support/fake-runner.ts";
+
+const BUILTIN_ROLES = ["worker", "tester", "verifier", "resolver", "curator", "explorer"] as const;
 
 let dir: string;
 let builtinDir: string;

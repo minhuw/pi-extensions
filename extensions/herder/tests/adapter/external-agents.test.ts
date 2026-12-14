@@ -2,8 +2,9 @@ import { writeFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EXTERNAL_AGENTS, externalAgents, StepAgents, type ExternalAgent, type ExternalAgentRegistry } from "../../src/adapter/external-agents.ts";
 import { EXTERNAL_AGENT_TTL_MS } from "../../src/config.ts";
-import { activeRun, openRun } from "../../src/run/store.ts";
+import { openRun } from "../../src/run/store.ts";
 import { useGitFixtures } from "../support/git-fixture.ts";
+import { activeRun } from "../support/helpers.ts";
 import { harness, VALID_GOAL } from "./harness.ts";
 
 const SCOPE = { ownerSessionId: "session-a", runId: "run-1", launch: 2 };

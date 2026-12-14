@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { HERDER_VERSION } from "../../src/config.ts";
 import { sha256Hex } from "../../src/journal/keys.ts";
 import { fileFs, writeAtomic } from "../../src/run/files.ts";
-import { activeRun, createOutputStore, createRun, listRuns, openRun, storeFs } from "../../src/run/store.ts";
+import { createOutputStore, createRun, listRuns, openRun, storeFs } from "../../src/run/store.ts";
+import { activeRun } from "../support/helpers.ts";
 
 const dirs: string[] = [];
 const commonDir = () => {
