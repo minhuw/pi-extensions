@@ -32,7 +32,6 @@ export interface WorkspaceEntry {
 	path: string;
 	purpose?: string;
 	sessionId?: string;
-	sessionTitle?: string;
 	pid?: number;
 	createdAt: string;
 	lastAccessedAt: string;
@@ -48,7 +47,6 @@ export interface WorkspaceSafetyReport {
 	entry: WorkspaceEntry;
 	status: WorkspaceSafetyStatus;
 	reasons: string[];
-	isGitRepo: boolean;
 	isWorktree: boolean;
 	worktreeMainRepo?: string;
 	sizeBytes: number;
@@ -58,7 +56,6 @@ export interface CreateOrTouchWorkspaceInput {
 	name: string;
 	purpose?: string;
 	sessionId?: string;
-	sessionTitle?: string;
 	pid?: number;
 	ttlMs?: number;
 	pinned?: boolean;
@@ -478,7 +475,6 @@ export async function readRegistryState(cwd: string): Promise<RegistryState> {
 				path: entryPath,
 				...(typeof record.purpose === "string" ? { purpose: record.purpose } : {}),
 				...(typeof record.sessionId === "string" ? { sessionId: record.sessionId } : {}),
-				...(typeof record.sessionTitle === "string" ? { sessionTitle: record.sessionTitle } : {}),
 				...(typeof record.pid === "number" && Number.isInteger(record.pid) ? { pid: record.pid } : {}),
 				createdAt,
 				lastAccessedAt,
@@ -619,7 +615,6 @@ export async function touchWorkspace(
 				path: wsPath,
 				...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
 				...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
-				...(input.sessionTitle !== undefined ? { sessionTitle: input.sessionTitle } : {}),
 				...(input.pid !== undefined ? { pid: input.pid } : {}),
 				lastAccessedAt: nowIso,
 				pinned: input.pinned ?? prev.pinned,
@@ -634,7 +629,6 @@ export async function touchWorkspace(
 				path: wsPath,
 				...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
 				...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
-				...(input.sessionTitle !== undefined ? { sessionTitle: input.sessionTitle } : {}),
 				...(input.pid !== undefined ? { pid: input.pid } : {}),
 				createdAt: nowIso,
 				lastAccessedAt: nowIso,
@@ -982,13 +976,11 @@ export async function inspectWorkspaceSafety(
 	const exists = fs.existsSync(entry.path);
 	const sizeBytes = exists ? await computeDirectorySizeBytes(entry.path) : 0;
 	const gitRoots = exists ? await findGitRoots(entry.path, 2) : [];
-	const isGitRepo = gitRoots.length > 0;
 	const isWorktree = gitRoots.some((g) => g.isWorktree);
 	const worktreeMainRepo = gitRoots.find((g) => g.worktreeMainRepo)?.worktreeMainRepo;
 
 	const baseReport = {
 		entry,
-		isGitRepo,
 		isWorktree,
 		...(worktreeMainRepo ? { worktreeMainRepo } : {}),
 		sizeBytes,

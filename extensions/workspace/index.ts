@@ -606,7 +606,6 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			const result = await touchWorkspace(ctx.cwd, {
 				name: wsName,
 				sessionId,
-				sessionTitle: typeof pi.getSessionName === "function" ? pi.getSessionName() : undefined,
 				pid: process.pid,
 				activeSessionIds: state.activeSessionIds,
 			});
@@ -625,7 +624,6 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 		parameters: WorkspaceToolParameters,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const sessionId = ctx.sessionManager?.getSessionId?.();
-			const sessionTitle = typeof pi.getSessionName === "function" ? pi.getSessionName() : undefined;
 
 			if (params.action === "create") {
 				if (!params.name) {
@@ -638,7 +636,6 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 						name: params.name,
 						purpose: params.purpose,
 						sessionId,
-						sessionTitle,
 						pid: process.pid,
 						ttlMs,
 						maxHeld: WORKSPACE_LIMITS.maxHeldPerSession,

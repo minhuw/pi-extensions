@@ -23,7 +23,6 @@ export interface PathAccessOptions {
 export interface PathAccessEvaluation {
 	allowed: boolean;
 	resolvedPath: string;
-	matchedRoot?: string;
 	reason?: string;
 }
 
@@ -341,18 +340,18 @@ export function evaluatePathAccess(options: PathAccessOptions): PathAccessEvalua
 	const isInside = (root: string): boolean => containsPath(root, resolvedPath);
 
 	if (resolvedPath === "/dev/null") {
-		return { allowed: true, resolvedPath, matchedRoot: "/dev/null" };
+		return { allowed: true, resolvedPath };
 	}
 
 	// 1. Always allow paths inside <cwd> (including <cwd>/.pi/workspaces).
 	if (isInside(canonicalCwd)) {
-		return { allowed: true, resolvedPath, matchedRoot: canonicalCwd };
+		return { allowed: true, resolvedPath };
 	}
 
 	// 2. Always allow git common dir of <cwd> when <cwd> is a git repo/worktree.
 	for (const gitDir of resolveGitCommonDirsFromCanonical(canonicalCwd)) {
 		if (isInside(gitDir)) {
-			return { allowed: true, resolvedPath, matchedRoot: gitDir };
+			return { allowed: true, resolvedPath };
 		}
 	}
 
@@ -362,7 +361,7 @@ export function evaluatePathAccess(options: PathAccessOptions): PathAccessEvalua
 		for (const allowedEntry of group) {
 			const canonicalAllowed = resolveLiteralPath(allowedEntry, canonicalCwd);
 			if (containsPath(canonicalAllowed, resolvedPath)) {
-				return { allowed: true, resolvedPath, matchedRoot: canonicalAllowed };
+				return { allowed: true, resolvedPath };
 			}
 		}
 	}
@@ -387,7 +386,7 @@ export function evaluatePathAccess(options: PathAccessOptions): PathAccessEvalua
 					}
 				}
 			}
-			return { allowed: true, resolvedPath, matchedRoot: tmpRoot };
+			return { allowed: true, resolvedPath };
 		}
 	}
 
