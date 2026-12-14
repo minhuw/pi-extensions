@@ -111,7 +111,6 @@ describe("the memory log view", () => {
 			return text()[3];
 		};
 		expect(summary(INDEX)).toContain("· 3 notes");
-		expect(summary("")).toContain("empty index, no memory section");
 		expect(summary("# User memory\n## user\n-not a note\n- Role — who [a]")).toContain("· 1 note");
 	});
 	/** The opened item's lines between its title and its footer. */
@@ -161,6 +160,8 @@ describe("the memory log view", () => {
 		]);
 		const empty = viewer(memoryLogItems([custom(PIN_ENTRY, { index: "", fetchedAt: "2026-11-10T09:00:00.000Z" })]));
 		expect(empty.text()[3]).toBe("▸ HH:MM  session start · empty index, no memory section");
+		empty.press(LOG_KEYS.enter);
+		expect(page(empty.text())).toContain("Notes: 0");
 	});
 
 	it("opens a call with every argument, its outcome, and its whole result; a save with its body; a call without a result as such", () => {

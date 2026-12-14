@@ -6,13 +6,10 @@ import { representativeLabel, ROLE_TYPE, roleStatus, roleUpdate, toldRoles, visi
 
 const SESSION_MODES = Symbol.for("pi-extensions.session-modes");
 type SessionModesRegistry = ReturnType<typeof sessionModes>;
-const representativeText = (name: string) => `You represent your user in #${name}: its members report to you and do not talk to them. `
+const expectedRepresentative = (name: string) => `You represent your user in #${name}: its members report to you and do not talk to them. `
 	+ "Pass their results, questions, and decisions on to your user, merged and without repeats, and send your user's answers back to the members concerned.";
-const memberText = (name: string, label: string) => `Your user does not read this session; ${label} represents them in #${name}. `
+const expectedMember = (name: string, label: string) => `Your user does not read this session; ${label} represents them in #${name}. `
 	+ `Post what they need to know or decide in #${name}, mentioning it, and end your turns with a one-line status. If your user writes here directly, answer them.`;
-const endedText = (name: string, was: "representative" | "member") => was === "representative"
-	? `You no longer represent your user in #${name}.`
-	: `You no longer report to a representative in #${name}: your user reads this session again.`;
 
 const global = globalThis as { [SESSION_MODES]?: SessionModesRegistry };
 afterEach(() => { delete global[SESSION_MODES]; });
@@ -68,7 +65,7 @@ it("tells each room's role once, follows a new representative, and ends a role o
 	const joined = rooms(room("auth", ME, [member(ME), member(LEAD, "Lead")]), room("ops", LEAD, [member(ME), member(LEAD, "Lead")]), room("misc", undefined, [member(ME)]));
 	const first = roleUpdate(joined, ME, [message()])!;
 	expect(first.details).toEqual({ rooms: { auth: { role: "representative" }, ops: { role: "member", representative: LEAD } } });
-	expect(first.content).toBe(`${representativeText("auth")}\n\n${memberText("ops", `pi session ${LEAD} ("Lead")`)}`);
+	expect(first.content).toBe(`${expectedRepresentative("auth")}\n\n${expectedMember("ops", `pi session ${LEAD} ("Lead")`)}`);
 
 	const told = [message(), role(first.details)];
 	expect(roleUpdate(joined, ME, told)).toBeUndefined();
@@ -76,11 +73,13 @@ it("tells each room's role once, follows a new representative, and ends a role o
 	expect(roleUpdate(undefined, ME, told)).toBeUndefined();
 
 	const moved = rooms(room("auth", LEAD, [member(ME), member(LEAD)]), room("ops", LEAD, [member(ME), member(LEAD, "Lead")]));
-	expect(roleUpdate(moved, ME, told)).toEqual({ content: memberText("auth", `pi session ${LEAD}`), details: { rooms: { auth: { role: "member", representative: LEAD } } } });
+	expect(roleUpdate(moved, ME, told)).toEqual({ content: expectedMember("auth", `pi session ${LEAD}`), details: { rooms: { auth: { role: "member", representative: LEAD } } } });
 
 	const ended = roleUpdate(rooms(), ME, told)!;
-	expect(ended).toEqual({ content: `${endedText("auth", "representative")}\n\n${endedText("ops", "member")}`, details: { rooms: { auth: { role: "none" }, ops: { role: "none" } } } });
-	expect(ended.content).toBe("You no longer represent your user in #auth.\n\nYou no longer report to a representative in #ops: your user reads this session again.");
+	expect(ended).toEqual({
+		content: "You no longer represent your user in #auth.\n\nYou no longer report to a representative in #ops: your user reads this session again.",
+		details: { rooms: { auth: { role: "none" }, ops: { role: "none" } } },
+	});
 	expect(roleUpdate(rooms(), ME, [...told, role(ended.details)])).toBeUndefined();
 
 	// A compaction that drops the message tells it again; malformed details count for nothing.
@@ -96,12 +95,12 @@ it("keeps each role message under 400 bytes and every name on one line", () => {
 		expect(Buffer.byteLength(content)).toBeLessThan(400);
 		expect(content).not.toContain("\n");
 	}
-	expect(memberText("auth-sync", "pi session x")).toBe(
-		"Your user does not read this session; pi session x represents them in #auth-sync. Post what they need to know or decide in #auth-sync, mentioning it, and end your turns with a one-line status. If your user writes here directly, answer them.",
-	);
-	expect(representativeText("auth-sync")).toBe(
-		"You represent your user in #auth-sync: its members report to you and do not talk to them. Pass their results, questions, and decisions on to your user, merged and without repeats, and send your user's answers back to the members concerned.",
-	);
+});
+
+it("tells the member and representative their roles in #auth-sync", () => {
+	const joined = rooms(room("auth-sync", "x", [member(ME), member("x")]));
+	expect(roleUpdate(joined, ME, [])!.content).toBe(expectedMember("auth-sync", "pi session x"));
+	expect(roleUpdate(joined, "x", [])!.content).toBe(expectedRepresentative("auth-sync"));
 });
 
 it("shows the representative status in the representative and in the other members", () => {
