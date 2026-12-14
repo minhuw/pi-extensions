@@ -34,7 +34,7 @@ export interface EnsureRootResult {
 	dbFallbackError?: string;
 }
 
-export type FffHealth = HealthCheck & { pid?: number; sharedRoots?: number };
+export type FffHealth = HealthCheck & { pid: number; sharedRoots: number };
 
 export interface FffBackend {
 	ensureRoot(options: EnsureRootOptions, signal?: AbortSignal): Promise<EnsureRootResult>;

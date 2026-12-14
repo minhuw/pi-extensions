@@ -366,18 +366,16 @@ function formatFindOutput(
 	}
 
 	// NO CUSTOM SORTING — trust native frecency order from the engine.
-	const reordered = result.items.map((item) => ({ item }));
-
 	// Peek at the top native score to decide whether results are scattered
 	// fuzzy noise (query length-scaled threshold from score.rs).
 	const topScore = result.scores[0]?.total ?? 0;
 	const weak = topScore < weakScoreThreshold(pattern);
 	const effective = weak ? Math.min(FIND_WEAK_SAMPLE_SIZE, limit) : limit;
-	const shown = reordered.slice(0, effective);
+	const shown = result.items.slice(0, effective);
 
 	return {
 		output: shown
-			.map((p) => `${p.item.relativePath}${fffFileAnnotation(p.item)}`)
+			.map((item) => `${item.relativePath}${fffFileAnnotation(item)}`)
 			.join("\n"),
 		weak,
 		shownCount: shown.length,
@@ -1018,9 +1016,13 @@ export function createFffExtension(
 			exclude: string | string[] | undefined,
 			cwd: string,
 			signal?: AbortSignal,
-		): Promise<{ root: string; query: string } | null> {
+		): Promise<{ root: string; query: string; auxRoot?: string }> {
 			const route = routePathConstraint(pathParam, cwd);
-			if (!route) return null;
+			if (!route) {
+				const root = await ensureWorkspaceRoot(cwd, signal);
+				const query = buildQuery(pathParam, pattern, exclude, cwd);
+				return { root, query };
+			}
 
 			const canonRouteRoot = canonicalRoot(route.root);
 			const aux = await ensureConfiguredRoot(route.root, "aux", signal);
@@ -1040,7 +1042,7 @@ export function createFffExtension(
 				.replaceAll(nodePath.sep, "/");
 			const suffix = [rebase, route.suffix].filter(Boolean).join("/");
 			const query = buildQuery(suffix || undefined, pattern, exclude, aux.root);
-			return { root: aux.root, query };
+			return { root: aux.root, query, auxRoot: aux.root };
 		}
 
 		async function getMentionItems(
@@ -1406,7 +1408,7 @@ export function createFffExtension(
 
 				const toolCwd = ctx?.cwd || activeCwd;
 				const pattern = params.pattern;
-				const aux = await resolveFinderForPath(
+				const { root, query } = await resolveFinderForPath(
 					params.path,
 					pattern,
 					params.exclude,
@@ -1414,18 +1416,12 @@ export function createFffExtension(
 					signal,
 				);
 
-				const root = aux
-					? aux.root
-					: await ensureWorkspaceRoot(toolCwd, signal);
 				const effectiveLimit = Math.max(1, params.limit ?? DEFAULT_GREP_LIMIT);
 				// pageSize caps TOTAL matches across all files (soft cap: the current file
 				// is always finished first). maxMatchesPerFile stays decoupled at the engine
 				// default so same-file overflow remains reachable via cursor (#825).
 				const pageSize = Math.min(effectiveLimit, GREP_PAGE_SIZE_MAX);
 				const context = clampContext(params.context);
-				const query = aux
-					? aux.query
-					: buildQuery(params.path, pattern, params.exclude, toolCwd);
 
 				// Auto-detect: regex if the pattern has regex metacharacters AND parses
 				// as a valid regex, otherwise plain literal. The fuzzy fallback below
@@ -1627,26 +1623,19 @@ export function createFffExtension(
 					pageIndex = resumed.nextPageIndex;
 					auxRoot = resumed.auxRoot;
 				} else {
-					const aux = await resolveFinderForPath(
+					const routed = await resolveFinderForPath(
 						params.path,
 						params.pattern,
 						params.exclude,
 						toolCwd,
 						signal,
 					);
-					root = aux ? aux.root : await ensureWorkspaceRoot(toolCwd, signal);
+					root = routed.root;
 					effectiveLimit = Math.max(1, params.limit ?? DEFAULT_FIND_LIMIT);
-					query = aux
-						? aux.query
-						: buildQuery(
-								params.path,
-								params.pattern,
-								params.exclude,
-								toolCwd,
-							);
+					query = routed.query;
 					pattern = params.pattern;
 					pageIndex = 0;
-					auxRoot = aux?.root;
+					auxRoot = routed.auxRoot;
 				}
 
 				const searchResult = await backend.fileSearch(
@@ -1932,7 +1921,7 @@ export function createFffExtension(
 				const lines = [
 					`FFF v${health.value.version}`,
 					`Mode: ${getMode()}`,
-					`Sidecar PID: ${health.value.pid ?? "in-process"} (${health.value.sharedRoots ?? 1} shared root(s))`,
+					`Sidecar PID: ${health.value.pid} (${health.value.sharedRoots} shared root(s))`,
 					`Git: ${health.value.git.repositoryFound ? `yes (${health.value.git.workdir ?? "unknown"})` : "no"}`,
 					`Picker: ${health.value.filePicker.initialized ? `${health.value.filePicker.indexedFiles ?? 0} files` : "not initialized"}`,
 					`Frecency: ${health.value.frecency.initialized ? "active" : "disabled"}`,
