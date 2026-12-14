@@ -32,8 +32,9 @@ import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
 import { normalizeOptionalString } from "./invocation-config.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
-import { getSessionModelPair, getSessionThinking, isCouncilAgentName } from "./model-overrides.js";
-import { resolveSessionModel } from "./model-resolver.js";
+import { getSessionThinking, isCouncilAgentName } from "./model-overrides.js";
+import { resolveSpawnModel } from "./spawn-model.js";
+export { resolveDefaultModel, resolvePinnedCouncilModel } from "./spawn-model.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { applyServiceTier, modelSupportsServiceTier, type ServiceTierInput } from "./service-tier.js";
@@ -485,85 +486,6 @@ let graceTurns = 5;
 export function getGraceTurns(): number { return graceTurns; }
 /** Set the grace turns value (minimum 1). */
 export function setGraceTurns(n: number): void { graceTurns = Math.max(1, n); }
-
-/**
- * Try to find the right model for an agent type.
- * Priority: explicit option > config.model > parent model.
- */
-export function resolveDefaultModel(
-  parentModel: Model<any> | undefined,
-  registry: { find(provider: string, modelId: string): Model<any> | undefined; getAvailable?(): Model<any>[] },
-  configModel?: string,
-): Model<any> | undefined {
-  if (configModel) {
-    const slashIdx = configModel.indexOf("/");
-    if (slashIdx !== -1) {
-      const provider = configModel.slice(0, slashIdx);
-      const modelId = configModel.slice(slashIdx + 1);
-
-      // Build a set of available model keys for fast lookup
-      const available = registry.getAvailable?.();
-      const availableKeys = available
-        ? new Set(available.map((m: any) => `${m.provider}/${m.id}`))
-        : undefined;
-      const isAvailable = (p: string, id: string) =>
-        !availableKeys || availableKeys.has(`${p}/${id}`);
-
-      const found = registry.find(provider, modelId);
-      if (found && isAvailable(provider, modelId)) return found;
-    }
-  }
-
-  return parentModel;
-}
-
-/**
- * Resolve a pinned model for a council advisor (`council-caspar`,
- * `council-melchior`, `council-balthasar`). Never falls back to `parentModel`:
- * throws when `configModel` is missing, `registry` cannot verify it, the model
- * is unregistered, or auth/availability checks reject it.
- */
-export function resolvePinnedCouncilModel(
-  registry:
-    | {
-        find(provider: string, modelId: string): Model<any> | undefined;
-        getAvailable?(): Model<any>[];
-        hasConfiguredAuth?(model: Model<any>): boolean;
-      }
-    | undefined,
-  configModel: string | undefined,
-  agentType: string,
-): Model<any> {
-  if (!configModel) {
-    throw new Error(`Council advisor "${agentType}" has no pinned model configured.`);
-  }
-  if (!registry || typeof registry.find !== "function") {
-    throw new Error(
-      `Pinned model "${configModel}" for council advisor "${agentType}" cannot be verified because modelRegistry is unavailable.`,
-    );
-  }
-  const slashIdx = configModel.indexOf("/");
-  const provider = slashIdx > 0 ? configModel.slice(0, slashIdx) : "";
-  const modelId = slashIdx > 0 ? configModel.slice(slashIdx + 1) : "";
-  const found = provider && modelId ? registry.find(provider, modelId) : undefined;
-  if (!found) {
-    throw new Error(
-      `Pinned model "${configModel}" for council advisor "${agentType}" is not registered.`,
-    );
-  }
-  const available = typeof registry.getAvailable === "function" ? registry.getAvailable() : undefined;
-  const inAvailable = available
-    ? available.some((m: any) => m.provider === provider && m.id === modelId)
-    : undefined;
-  const hasAuth =
-    typeof registry.hasConfiguredAuth === "function" ? registry.hasConfiguredAuth(found) : undefined;
-  if (hasAuth === false || inAvailable === false) {
-    throw new Error(
-      `Pinned model "${configModel}" for council advisor "${agentType}" is not available (missing credentials or unavailable provider).`,
-    );
-  }
-  return found;
-}
 
 /** Info about a tool event in the subagent. */
 export interface ToolActivity {
@@ -1301,23 +1223,22 @@ export async function runAgent(
     }
   }
 
-  // Resolve model: council advisors require their pinned model and never fall
-  // back to the parent session model; other agents use explicit option >
-  // session binding (its exact pair, or a refusal) > config.model > parent model.
-  let model: Model<any> | undefined;
-  if (isCouncilAgentName(type)) {
-    if (options.model && `${options.model.provider}/${options.model.id}` !== agentConfig?.model) {
-      throw new Error(
-        `Council advisor "${type}" has pinned model "${agentConfig?.model}" and cannot be overridden.`,
-      );
-    }
-    model = resolvePinnedCouncilModel(ctx.modelRegistry, agentConfig?.model, type);
-  } else {
-    const boundPair = getSessionModelPair(type, sessionId);
-    model = options.model ?? (boundPair
-      ? resolveSessionModel(boundPair, ctx.modelRegistry, type)
-      : resolveDefaultModel(ctx.model, ctx.modelRegistry, agentConfig?.model));
-  }
+  // Resolve model through the shared spawn resolver. Explicit options.model
+  // still outranks binding/config on non-council agents; council advisors stay
+  // pinned. Scope was already checked by the spawn entry point, so the runner
+  // only presents resolution refusals (as thrown errors).
+  const modelResolution = resolveSpawnModel({
+    agentType: type,
+    sessionId,
+    config: { model: agentConfig?.model, displayName: agentConfig?.displayName },
+    parentModel: ctx.model,
+    modelRegistry: ctx.modelRegistry,
+    cwd: ctx.cwd,
+    explicitModel: options.model,
+    skipScope: true,
+  });
+  if (!modelResolution.ok) throw new Error(modelResolution.message);
+  const model = modelResolution.model;
 
   // Resolve thinking level: session pin > explicit option > agent config >
   // parent session level. The pin is read on its own because the explicit

@@ -23,8 +23,7 @@ import { getAgentConfig } from "./agent-types.js";
 import { normalizeMaxTurns } from "./agent-runner.js";
 import { resolveSpawnType } from "./agent-types.js";
 import { MODEL_OVERRIDE_ERROR } from "./invocation-config.js";
-import { getSessionModelPair } from "./model-overrides.js";
-import { resolveModel, resolveSessionModel } from "./model-resolver.js";
+import { resolveSpawnModel } from "./spawn-model.js";
 import { modelSupportsServiceTier } from "./service-tier.js";
 import type { ScheduleStore } from "./schedule-store.js";
 import type { IsolationMode, ScheduledSubagent, ServiceTierInput, SubagentType, ThinkingLevel } from "./types.js";
@@ -301,22 +300,26 @@ export class SubagentScheduler {
       if (!dispatch.ok) throw new Error(dispatch.message);
       // Jobs stored before model overrides were removed may still name one.
       if (job.model !== undefined) throw new Error(MODEL_OVERRIDE_ERROR);
-      // Resolve model at fire time — registry contents may have changed since the
-      // job was created (auth added/removed). Fall back silently to spawn-default
-      // if resolution fails; the spawn path handles undefined model gracefully.
-      // A session binding is the exception: it resolves to its exact pair, or
-      // throws into the catch below and records the job as an error.
+      // Resolve model and apply scope at fire time — settings, registry and
+      // bindings may all have changed since the job was created (auth added or
+      // removed, enabledModels narrowed). The shared spawn resolver applies the
+      // same precedence and scope policy as every other spawn; a binding refusal
+      // or scope error throws into the catch below and records the job as error.
       const sessionId = ctx.sessionManager?.getSessionId?.();
       const config = getAgentConfig(dispatch.type, sessionId);
-      const configuredModel = config?.model;
-      const boundPair = getSessionModelPair(dispatch.type, sessionId);
-      let resolvedModel: any | undefined;
-      if (boundPair) {
-        resolvedModel = resolveSessionModel(boundPair, ctx.modelRegistry, dispatch.type);
-      } else if (configuredModel) {
-        const r = resolveModel(configuredModel, ctx.modelRegistry);
-        if (typeof r !== "string") resolvedModel = r;
-      }
+      const modelResolution = resolveSpawnModel({
+        agentType: dispatch.type,
+        sessionId,
+        config: { model: config?.model, displayName: config?.displayName },
+        parentModel: ctx.model,
+        modelRegistry: ctx.modelRegistry,
+        cwd: ctx.cwd,
+      });
+      if (!modelResolution.ok) throw new Error(modelResolution.message);
+      const resolvedModel = modelResolution.model;
+      const scopeVerdict = modelResolution.scope;
+      if (scopeVerdict.kind === "error") throw new Error(scopeVerdict.message);
+      if (scopeVerdict.kind === "warn") ctx.ui?.notify(scopeVerdict.message, "warning");
       const effectiveThinking = config?.thinking ?? job.thinking;
       let effectiveServiceTier = config?.serviceTier ?? job.service_tier;
       if (effectiveServiceTier && resolvedModel && !modelSupportsServiceTier(resolvedModel)) effectiveServiceTier = undefined;

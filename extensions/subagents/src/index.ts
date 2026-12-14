@@ -31,7 +31,7 @@ import { CompletionOutbox } from "./completion-outbox.js";
 import { type RpcHandle, registerRpcHandlers, type SendDelivery } from "./cross-extension-rpc.js";
 import { loadCustomAgents } from "./custom-agents.js";
 import { completionKey, GroupJoinManager, type GroupMember } from "./group-join.js";
-import { registerSubagentHost, releaseSubagentHost, resolveSubagentHostModel, type SubagentHost, type SubagentTelemetry, type SubagentTypeDescriptor } from "./host-registry.js";
+import { registerSubagentHost, releaseSubagentHost, type SubagentHost, type SubagentTelemetry, type SubagentTypeDescriptor } from "./host-registry.js";
 import {
   isolationParam,
   maxTurnsParam,
@@ -51,20 +51,20 @@ import {
   clearAgentModelOverride,
   clearSessionModelOverrides,
   getActiveModelOverride,
-  getSessionModelPair,
   isCouncilAgentName,
   type ModelOverrideScope,
   setAgentModelOverride,
   writeSessionOverride,
 } from "./model-overrides.js";
-import { describeModel, type ModelRegistry, resolveModel, resolveSessionModel, verifySessionModel } from "./model-resolver.js";
+import { describeModel, type ModelRegistry, resolveModel, verifySessionModel } from "./model-resolver.js";
 import { claimSession, releaseSession, type SessionOwner, sessionOwner } from "./session-override-hook.js";
-import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./model-scope.js";
+import { isScopeModelsEnabled, setScopeModelsEnabled } from "./model-scope.js";
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { awaitAgentStartup, startupWaiterFor, waitForAgent } from "./wait-for-agent.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
 import { getPackageAgentsGate, getPackageWorkflowsGate, invalidatePackageCache, seedProjectTrust, setPackageAgentsGate, setPackageWorkflowsGate, setProjectTrusted } from "./package-resources.js";
 import { SubagentScheduler } from "./schedule.js";
+import { resolveSpawnModel } from "./spawn-model.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import {
   applyAndEmitLoaded,
@@ -921,20 +921,23 @@ export default function (pi: ExtensionAPI) {
       if (config?.isolated === false) {
         throw new Error(`Agent "${descriptor.name}" declares isolated: false and cannot satisfy the host's mandatory isolation.`);
       }
-      // A host-supplied model still wins over a session binding.
-      const boundPair = getSessionModelPair(descriptor.name, sessionId);
-      const effectiveModel = boundPair && !request.resolvedModel
-        ? resolveSessionModel(boundPair, ctx.modelRegistry, descriptor.name)
-        : resolveSubagentHostModel(request.resolvedModel, config?.model, ctx.model, ctx.modelRegistry, resolveModel);
+      // A host-supplied model still wins over a session binding; otherwise the
+      // shared spawn resolver applies the standard precedence and scope rule.
       const scopeCtx = currentCtx ?? ctx;
-      const scopeVerdict = checkModelScope({
-        model: effectiveModel,
-        cwd: scopeCtx.cwd,
+      const modelResolution = resolveSpawnModel({
+        agentType: descriptor.name,
+        sessionId,
+        config: { model: config?.model, displayName: descriptor.displayName },
+        parentModel: ctx.model,
         modelRegistry: scopeCtx.modelRegistry,
+        cwd: scopeCtx.cwd,
+        explicitModel: request.resolvedModel,
         callerSupplied: Boolean(request.resolvedModel),
-        agentLabel: descriptor.displayName,
         modelInput: request.resolvedModel ? `${request.resolvedModel.provider}/${request.resolvedModel.id}` : config?.model,
       });
+      if (!modelResolution.ok) throw new Error(modelResolution.message);
+      const effectiveModel = modelResolution.model;
+      const scopeVerdict = modelResolution.scope;
       if (scopeVerdict.kind === "error") throw new Error(scopeVerdict.message);
       if (scopeVerdict.kind === "warn") scopeCtx.ui.notify(scopeVerdict.message, "warning");
       const effectiveThinking = config?.thinking ?? request.thinking;
@@ -2533,41 +2536,23 @@ Terse command-style prompts produce shallow, generic work.
 
       // Only the selected agent definition can choose a model; otherwise inherit
       // (except council advisors, whose pinned models never fall back to parent).
-      let model = ctx.model;
-      const boundPair = getSessionModelPair(subagentType, sessionId);
-      if (isCouncilAgentName(subagentType)) {
-        try {
-          model = resolvePinnedCouncilModel(ctx.modelRegistry, customConfig?.model, subagentType);
-        } catch (err) {
-          return textResult(err instanceof Error ? err.message : String(err));
-        }
-      } else if (boundPair) {
-        // Its exact pair or a refusal: never another provider, never the parent.
-        try {
-          model = resolveSessionModel(boundPair, ctx.modelRegistry, subagentType);
-        } catch (err) {
-          return { ...textResult(err instanceof Error ? err.message : String(err)), isError: true };
-        }
-      } else if (resolvedConfig.modelInput) {
-        const resolved = resolveModel(resolvedConfig.modelInput, ctx.modelRegistry);
-        if (typeof resolved === "string") {
-          // config-specified: silent fallback to parent
-        } else {
-          model = resolved;
-        }
-      }
-
-      // Scope validation: the effective resolved model is checked against the
-      // user's enabledModels list. Policy (hard error vs warn-and-proceed) lives
-      // in model-scope.ts so the nested delegation tools apply the same rule.
-      const scopeVerdict = checkModelScope({
-        model,
-        cwd: ctx.cwd,
+      // The shared spawn resolver owns precedence and scope policy; this surface
+      // only presents its refusal/warning in its own tool-result shape.
+      const modelResolution = resolveSpawnModel({
+        agentType: subagentType,
+        sessionId,
+        config: { model: resolvedConfig.modelInput, displayName: customConfig?.displayName },
+        parentModel: ctx.model,
         modelRegistry: ctx.modelRegistry,
-        callerSupplied: false,
-        agentLabel: customConfig?.displayName ?? subagentType,
-        modelInput: resolvedConfig.modelInput,
+        cwd: ctx.cwd,
       });
+      if (!modelResolution.ok) {
+        return modelResolution.reason === "session"
+          ? { ...textResult(modelResolution.message), isError: true }
+          : textResult(modelResolution.message);
+      }
+      const model = modelResolution.model;
+      const scopeVerdict = modelResolution.scope;
       if (scopeVerdict.kind === "error") return textResult(scopeVerdict.message);
       if (scopeVerdict.kind === "warn") ctx.ui.notify(scopeVerdict.message, "warning");
 

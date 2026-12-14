@@ -24,9 +24,7 @@ import {
   resolveAgentInvocationConfig,
   thinkingParam,
 } from "./invocation-config.js";
-import { getSessionModelPair } from "./model-overrides.js";
-import { resolveModel, resolveSessionModel } from "./model-resolver.js";
-import { checkModelScope } from "./model-scope.js";
+import { resolveSpawnModel } from "./spawn-model.js";
 import {
   createOutputFilePath,
   getOutputTranscriptDefault,
@@ -292,34 +290,20 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         worktreeAllowed: isWorktreeIsolationEnabled(),
         defaultRunInBackground: false,
       });
-      let model = ctx.model;
-      const boundPair = getSessionModelPair(resolvedType, rootSessionId);
-      if (boundPair) {
-        try {
-          model = resolveSessionModel(boundPair, ctx.modelRegistry, resolvedType);
-        } catch (err) {
-          return textResult(err instanceof Error ? err.message : String(err), true);
-        }
-      } else if (invocation.modelInput) {
-        const resolvedModel = resolveModel(invocation.modelInput, ctx.modelRegistry);
-        if (typeof resolvedModel === "string") {
-          // Preserve the existing fallback for an unavailable configured model.
-        } else {
-          model = resolvedModel;
-        }
-      }
-
-      // Same scopeModels policy as the top-level Agent tool — a nested spawn
-      // must not escape the allowlist. A "warn" verdict proceeds silently:
-      // child sessions have no UI surface to toast to.
-      const scopeVerdict = checkModelScope({
-        model,
-        cwd: context.configCwd,
+      // Shared spawn resolution + scope policy, same as the top-level Agent
+      // tool. A "warn" verdict proceeds silently: child sessions have no UI
+      // surface to toast to; refusals are returned as tool errors.
+      const modelResolution = resolveSpawnModel({
+        agentType: resolvedType,
+        sessionId: rootSessionId,
+        config: { model: invocation.modelInput, displayName: config?.displayName },
+        parentModel: ctx.model,
         modelRegistry: ctx.modelRegistry,
-        callerSupplied: false,
-        agentLabel: config?.displayName ?? resolvedType,
-        modelInput: invocation.modelInput,
+        cwd: context.configCwd,
       });
+      if (!modelResolution.ok) return textResult(modelResolution.message, true);
+      const model = modelResolution.model;
+      const scopeVerdict = modelResolution.scope;
       if (scopeVerdict.kind === "error") return textResult(scopeVerdict.message, true);
 
       const childDepth = context.depth + 1;

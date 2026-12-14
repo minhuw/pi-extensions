@@ -14,9 +14,7 @@ import { reopenTarget, worktreeLost } from "../agent-record-entry.js";
 import type { ToolActivity } from "../agent-runner.js";
 import { getAgentConfig, resolveSpawnType } from "../agent-types.js";
 import { MODEL_OVERRIDE_ERROR } from "../invocation-config.js";
-import { getSessionModelPair } from "../model-overrides.js";
-import { resolveModel, resolveSessionModel } from "../model-resolver.js";
-import { checkModelScope } from "../model-scope.js";
+import { resolveSpawnModel } from "../spawn-model.js";
 import type { AgentRecord, ThinkingLevel } from "../types.js";
 import { getLifetimeTotal } from "../usage.js";
 import type { WorkflowGateResult, WorkflowHost, WorkflowSpawnRequest, WorkflowSpawnResult } from "./runtime.js";
@@ -308,35 +306,24 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       const dispatch = resolveSpawnType(request.agentType);
       if (!dispatch.ok) return { ok: false, error: dispatch.message };
 
-      // The selected agent's configuration is authoritative; otherwise inherit.
-      // A session binding resolves to its exact pair or fails this agent alone.
-      let model = ctx.model;
+      // Shared spawn resolution + scope policy. A session binding resolves to
+      // its exact pair or fails this agent alone; user-authored configuration
+      // retains the warn-and-proceed scope policy.
       const config = getAgentConfig(dispatch.type, deps.rootSessionId);
-      const modelInput = config?.model;
-      const boundPair = getSessionModelPair(dispatch.type, deps.rootSessionId);
-      if (boundPair) {
-        try {
-          model = resolveSessionModel(boundPair, ctx.modelRegistry, dispatch.type);
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      } else if (modelInput !== undefined) {
-        const resolved = resolveModel(modelInput, ctx.modelRegistry);
-        if (typeof resolved !== "string") model = resolved;
-      }
-
-      // User-authored configuration retains scopeModels warn-and-proceed policy.
-      const scopeVerdict = checkModelScope({
-        model,
-        cwd: ctx.cwd,
+      const modelResolution = resolveSpawnModel({
+        agentType: dispatch.type,
+        sessionId: deps.rootSessionId,
+        config: { model: config?.model, displayName: config?.displayName },
+        parentModel: ctx.model,
         modelRegistry: ctx.modelRegistry,
-        callerSupplied: false,
-        agentLabel: config?.displayName ?? dispatch.type,
-        modelInput,
+        cwd: ctx.cwd,
       });
       // This agent's failure, not the run's — the same shape a bad agent type
       // takes above. The script sees `null` and its siblings carry on, which is
       // the difference between one refused model and a discarded fan-out.
+      if (!modelResolution.ok) return { ok: false, error: modelResolution.message };
+      const model = modelResolution.model;
+      const scopeVerdict = modelResolution.scope;
       if (scopeVerdict.kind === "error") return { ok: false, error: scopeVerdict.message };
       if (scopeVerdict.kind === "warn" && !warnedScopeMessages.has(scopeVerdict.message)) {
         warnedScopeMessages.add(scopeVerdict.message);
