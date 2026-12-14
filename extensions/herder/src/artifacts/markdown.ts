@@ -33,19 +33,25 @@ export function criterionId(text: string): string | undefined {
 
 /** Splits a Markdown table row on unescaped pipes outside code spans; `\|` becomes a literal pipe inside a cell. */
 export function splitTableRow(line: string): string[] {
-	const cells: string[] = [];
-	let cell = "";
-	let inCode = false;
 	const row = line.trim();
-	for (let i = 0; i < row.length; i++) {
-		const ch = row[i]!;
-		if (ch === "`") { inCode = !inCode; cell += ch; }
-		else if (ch === "\\" && row[i + 1] === "|") { cell += "|"; i++; }
-		else if (ch === "|" && !inCode) { cells.push(cell); cell = ""; }
-		else cell += ch;
+	// A backtick run can open a span only if another run of exactly that length can close it.
+	const lastRun = new Map<string, number>();
+	for (const run of row.matchAll(/`+/g)) lastRun.set(run[0], run.index);
+
+	const cells: string[] = [];
+	let delimiter = "";
+	let start = 0;
+	for (const match of row.matchAll(/`+|\|/g)) {
+		const token = match[0];
+		if (token === "|") {
+			if (delimiter || row[match.index - 1] === "\\") continue;
+			cells.push(row.slice(start, match.index));
+			start = match.index + 1;
+		} else if (token === delimiter) delimiter = "";
+		else if (!delimiter && lastRun.get(token) !== match.index) delimiter = token;
 	}
-	cells.push(cell);
+	cells.push(row.slice(start));
 	if (row.startsWith("|")) cells.shift();
 	if (row.endsWith("|") && !row.endsWith("\\|")) cells.pop();
-	return cells.map((value) => value.trim());
+	return cells.map((value) => value.trim().replaceAll("\\|", "|"));
 }

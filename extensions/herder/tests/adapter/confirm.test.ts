@@ -321,6 +321,20 @@ describe("GoalReviewDialog & reviewGoal", () => {
 		}
 	});
 
+	it("keeps unmatched backticks literal and pairs equal-length runs in preview tables", () => {
+		const markdown = [
+			"| id | command | timeout | integrate |",
+			"| --- | --- | --- | --- |",
+			"| docs | grep -Fq '```ts' README.md | 30s | true |",
+			"| pipe | ``grep -E 'a|`b' f`` | 10m | yes |",
+		].join("\n");
+		const lines = renderGoalMarkdown(markdown, undefined, 120, theme).map(plain);
+		expect(lines.slice(2).map((line) => line.split("│").map((cell) => cell.trim()))).toEqual([
+			["", "docs", "grep -Fq '```ts' README.md", "30s", "true", ""],
+			["", "pipe", "``grep -E 'a|`b' f``", "10m", "yes", ""],
+		]);
+	});
+
 	it("renders pipes inside code spans and escaped pipes in one preview table cell", () => {
 		const markdown = [
 			"# Goal: t",

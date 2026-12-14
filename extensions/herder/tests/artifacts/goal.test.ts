@@ -87,6 +87,22 @@ describe("parseGoal", () => {
 		expect(goal.budget).toEqual({ maxFixAttempts: 2 });
 	});
 
+	it.each(["", " |"])("preserves check columns after an unmatched backtick run (row suffix %j)", (suffix) => {
+		const command = "grep -Fq '```ts' README.md";
+		const text = withCriteria("- AC-1: x. verify: check:docs", `| docs | ${command} | 30s | true${suffix}`);
+		expect(parseGoal(text).checks).toEqual([{ id: "docs", command, timeoutMs: 30_000, integrate: true }]);
+	});
+
+	it("does not pair a literal run with shorter code delimiters in later cells", () => {
+		const text = withCriteria(
+			"- AC-1: x. verify: check:docs",
+			"| docs | grep -F '```ts' README.md \\| wc -l | `30s` | `true` |",
+		);
+		expect(parseGoal(text).checks).toEqual([
+			{ id: "docs", command: "grep -F '```ts' README.md | wc -l", timeoutMs: 30_000, integrate: true },
+		]);
+	});
+
 	it("keeps a pipe inside a code span within one Checks command cell", () => {
 		const text = withCriteria(
 			"- AC-1: x. verify: check:pipe-test",
