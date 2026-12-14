@@ -1,7 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getAgentDir, type CustomEntry, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { readJsonDefault, writeJsonDefault } from "../json-default.ts";
 
 const ENTRY = "soul";
 export const SESSION_LINK_TYPE = "pi-extensions.session-link";
@@ -223,29 +222,19 @@ function notify(ctx: ExtensionContext, message: string, type: "info" | "warning"
 
 /** The default for new sessions (`true` when unconfigured). Invalid files warn and fall back to `true`. */
 async function readDefault(ctx?: ExtensionContext, warn = false): Promise<boolean> {
-	const path = configPath();
-	try {
-		const parsed = JSON.parse(await readFile(path, "utf8")) as { default?: unknown } | null;
-		if (typeof parsed?.default === "boolean") return parsed.default;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-	}
-	if (warn && ctx) {
-		notify(ctx, `Ignoring ${path}: expected { "default": true } or { "default": false }. Using on.`, "warning");
-	}
-	return true;
-}
-
-async function writeDefault(enabled: boolean): Promise<void> {
-	const path = configPath();
-	const temporary = `${path}.${randomUUID()}.tmp`;
-	await mkdir(getAgentDir(), { recursive: true });
-	try {
-		await writeFile(temporary, `${JSON.stringify({ default: enabled })}\n`, { flag: "wx", mode: 0o600 });
-		await rename(temporary, path);
-	} finally {
-		await rm(temporary, { force: true });
-	}
+	return readJsonDefault({
+		path: configPath(),
+		parse: (parsed) => {
+			const value = (parsed as { default?: unknown } | null)?.default;
+			return typeof value === "boolean" ? value : undefined;
+		},
+		fallback: true,
+		onInvalid: (path) => {
+			if (warn && ctx) {
+				notify(ctx, `Ignoring ${path}: expected { "default": true } or { "default": false }. Using on.`, "warning");
+			}
+		},
+	});
 }
 
 function readBranch(ctx: ExtensionContext): SoulBranchState {
@@ -432,7 +421,7 @@ export default function soulExtension(pi: ExtensionAPI): void {
 					notify(ctx, "Usage: /soul default [on | off]", "warning");
 					return;
 				}
-				await writeDefault(nextDefault);
+				await writeJsonDefault(configPath(), { default: nextDefault });
 				const updated = readBranch(ctx);
 				const active = await effectiveTopLevelActive(updated, ctx, false);
 				recordSessionState(ctx, active, instanceToken);

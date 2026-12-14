@@ -1,5 +1,3 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	getAgentDir,
@@ -8,6 +6,7 @@ import {
 	type ExtensionContext,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
+import { readJsonDefault, writeJsonDefault } from "../json-default.ts";
 import { formatBoard, isConversation, isCoordinator, pruneSettled, sessionModes, swarmBoards, type SwarmBoard } from "./board.ts";
 
 const NAME = "swarm";
@@ -165,27 +164,17 @@ const configPath = () => join(getAgentDir(), "swarm.json");
 
 /** The default for fresh sessions (`true` when unconfigured). An invalid file falls back to `true`, with a warning when `ctx` is given. */
 async function readDefault(ctx?: ExtensionContext): Promise<boolean> {
-	const path = configPath();
-	try {
-		const parsed = JSON.parse(await readFile(path, "utf8")) as { default?: unknown } | null;
-		if (typeof parsed?.default === "boolean") return parsed.default;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-	}
-	try { ctx?.ui.notify(`Ignoring ${path}: expected { "default": true } or { "default": false }. Using on.`, "warning"); } catch {}
-	return true;
-}
-
-async function writeDefault(enabled: boolean): Promise<void> {
-	const path = configPath();
-	const temporary = `${path}.${randomUUID()}.tmp`;
-	await mkdir(getAgentDir(), { recursive: true });
-	try {
-		await writeFile(temporary, `${JSON.stringify({ default: enabled })}\n`, { flag: "wx", mode: 0o600 });
-		await rename(temporary, path);
-	} finally {
-		await rm(temporary, { force: true });
-	}
+	return readJsonDefault({
+		path: configPath(),
+		parse: (parsed) => {
+			const value = (parsed as { default?: unknown } | null)?.default;
+			return typeof value === "boolean" ? value : undefined;
+		},
+		fallback: true,
+		onInvalid: (path) => {
+			try { ctx?.ui.notify(`Ignoring ${path}: expected { "default": true } or { "default": false }. Using on.`, "warning"); } catch {}
+		},
+	});
 }
 
 /** Keep "swarm" in the session's set exactly while the mode is on, and tell every listener about a change. */
@@ -354,7 +343,7 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 					ctx.ui.notify(USAGE, "warning");
 					return;
 				}
-				await writeDefault(value === "on");
+				await writeJsonDefault(configPath(), { default: value === "on" });
 				configured = value === "on";
 				// A session before its first run follows the new default unless switched.
 				showBranch(ctx);

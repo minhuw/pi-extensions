@@ -2148,5 +2148,5 @@ describe("a Pi without session projections", () => {
 it("leaves the system prompt to Pi and imports no other extension", async () => {
 	const source = await readFile(extensionPath, "utf8");
 	expect(source).not.toMatch(/forceSystemPrompt|\bsystemPrompt\s*:/);
-	expect([...source.matchAll(/from "([^"]+)"/g)].map(([, from]) => from).filter((from) => from!.startsWith("."))).toEqual([]);
+	expect([...source.matchAll(/from "([^"]+)"/g)].map(([, from]) => from).filter((from) => from!.startsWith("."))).toEqual(["../json-default.ts"]);
 });

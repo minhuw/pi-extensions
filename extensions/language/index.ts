@@ -1,7 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getAgentDir, type AgentBeforeSettleEvent, type CustomEntry, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { readJsonDefault, removeJsonDefault, writeJsonDefault } from "../json-default.ts";
 
 const ENTRY = "language";
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
@@ -181,26 +180,17 @@ function isEligible(ctx: ExtensionContext): boolean {
 
 /** The default for new sessions. A missing file means none; a bad one means none and a warning. */
 async function readDefault(ctx: ExtensionContext): Promise<string | undefined> {
-	const path = configPath();
-	try {
-		const value = (JSON.parse(await readFile(path, "utf8")) as { default?: unknown } | null)?.default;
-		const name = typeof value === "string" ? validName(value) : undefined;
-		if (name) return name;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-	}
-	ctx.ui.notify(`Ignoring ${path}: expected { "default": "<language>" } with a valid language name.`, "warning");
-	return undefined;
-}
-
-async function writeDefault(name: string): Promise<void> {
-	const path = configPath();
-	const temporary = `${path}.${randomUUID()}.tmp`;
-	await mkdir(getAgentDir(), { recursive: true });
-	try {
-		await writeFile(temporary, `${JSON.stringify({ default: name })}\n`, { flag: "wx", mode: 0o600 });
-		await rename(temporary, path);
-	} finally { await rm(temporary, { force: true }); }
+	return readJsonDefault<string | undefined>({
+		path: configPath(),
+		parse: (parsed) => {
+			const value = (parsed as { default?: unknown } | null)?.default;
+			return typeof value === "string" ? validName(value) : undefined;
+		},
+		fallback: undefined,
+		onInvalid: (path) => {
+			ctx.ui.notify(`Ignoring ${path}: expected { "default": "<language>" } with a valid language name.`, "warning");
+		},
+	});
 }
 
 /** The text of the run's final assistant message, when it finished normally: not aborted, failed, or cut off at its length limit. */
@@ -222,7 +212,7 @@ function warnInvalidName(ctx: ExtensionContext): void {
 async function changeDefault(value: string, ctx: ExtensionContext): Promise<string | undefined> {
 	const keeps = "Sessions that have had a first run keep their language.";
 	if (value.trim().toLowerCase() === "off") {
-		await rm(configPath(), { force: true });
+		await removeJsonDefault(configPath());
 		ctx.ui.notify(`Removed the default for new sessions. ${keeps}`, "info");
 		return undefined;
 	}
@@ -231,7 +221,7 @@ async function changeDefault(value: string, ctx: ExtensionContext): Promise<stri
 		warnInvalidName(ctx);
 		return readDefault(ctx);
 	}
-	await writeDefault(name);
+	await writeJsonDefault(configPath(), { default: name });
 	ctx.ui.notify(`Default for new sessions: ${name}. ${keeps}`, "info");
 	return name;
 }
