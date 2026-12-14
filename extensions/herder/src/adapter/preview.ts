@@ -1,6 +1,6 @@
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { stripBom } from "../artifacts/markdown.ts";
+import { splitTableRow, stripBom } from "../artifacts/markdown.ts";
 
 const TAB_REPLACEMENT = "    ";
 
@@ -72,32 +72,6 @@ function wrapHanging(prefix: string, body: string, width: number): string[] {
 	return (chunks.length ? chunks : [""]).map((chunk, idx) => `${idx === 0 ? prefix : pad}${chunk}`);
 }
 
-function splitTableCells(line: string): string[] {
-	const cells: string[] = [];
-	let cur = "";
-	let inCode = false;
-	const row = line.trim();
-	for (let i = 0; i < row.length; i++) {
-		const ch = row[i]!;
-		if (ch === "`") {
-			inCode = !inCode;
-			cur += ch;
-		} else if (ch === "\\" && row[i + 1] === "|") {
-			cur += "|";
-			i++;
-		} else if (ch === "|" && !inCode) {
-			cells.push(cur);
-			cur = "";
-		} else {
-			cur += ch;
-		}
-	}
-	cells.push(cur);
-	if (row.startsWith("|")) cells.shift();
-	if (row.endsWith("|") && !row.endsWith("\\|")) cells.pop();
-	return cells.map((cell) => cleanLine(cell).trim());
-}
-
 function allocateColumnWidths(natural: readonly number[], budget: number): number[] {
 	const widths = [...natural];
 	let sum = widths.reduce((acc, n) => acc + n, 0);
@@ -118,8 +92,8 @@ function allocateColumnWidths(natural: readonly number[], budget: number): numbe
 }
 
 function renderMarkdownTable(tableLines: readonly string[], innerWidth: number, theme: Theme): string[] {
-	const headerCells = splitTableCells(tableLines[0]!);
-	const bodyRows = tableLines.slice(2).map(splitTableCells);
+	const headerCells = splitTableRow(tableLines[0]!).map((cell) => cleanLine(cell).trim());
+	const bodyRows = tableLines.slice(2).map((line) => splitTableRow(line).map((cell) => cleanLine(cell).trim()));
 	const colCount = Math.max(1, headerCells.length, ...bodyRows.map((r) => r.length));
 	const borderOverhead = colCount * 3 + 1;
 

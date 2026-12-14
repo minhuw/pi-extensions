@@ -30,3 +30,22 @@ export function criterionId(text: string): string | undefined {
 	const match = /^AC-(\d+)$/i.exec(text.trim());
 	return match ? `AC-${match[1].replace(/^0+(?=\d)/, "")}` : undefined;
 }
+
+/** Splits a Markdown table row on unescaped pipes outside code spans; `\|` becomes a literal pipe inside a cell. */
+export function splitTableRow(line: string): string[] {
+	const cells: string[] = [];
+	let cell = "";
+	let inCode = false;
+	const row = line.trim();
+	for (let i = 0; i < row.length; i++) {
+		const ch = row[i]!;
+		if (ch === "`") { inCode = !inCode; cell += ch; }
+		else if (ch === "\\" && row[i + 1] === "|") { cell += "|"; i++; }
+		else if (ch === "|" && !inCode) { cells.push(cell); cell = ""; }
+		else cell += ch;
+	}
+	cells.push(cell);
+	if (row.startsWith("|")) cells.shift();
+	if (row.endsWith("|") && !row.endsWith("\\|")) cells.pop();
+	return cells.map((value) => value.trim());
+}

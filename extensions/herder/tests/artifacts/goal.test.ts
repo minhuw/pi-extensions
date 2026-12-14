@@ -87,6 +87,38 @@ describe("parseGoal", () => {
 		expect(goal.budget).toEqual({ maxFixAttempts: 2 });
 	});
 
+	it("keeps a pipe inside a code span within one Checks command cell", () => {
+		const text = withCriteria(
+			"- AC-1: x. verify: check:pipe-test",
+			"| pipe-test | `grep -E 'a|b' f` | 10m | yes |",
+		);
+		expect(parseGoal(text).checks).toEqual([
+			{ id: "pipe-test", command: "grep -E 'a|b' f", timeoutMs: 600_000, integrate: true },
+		]);
+	});
+
+	it("keeps escaped-pipe and code-span command cells unchanged", () => {
+		const text = withCriteria(
+			"- AC-1: x. verify: check:escaped, check:code-span",
+			"| escaped | `grep -c x \\| wc -l` | 1h30m | true |\n| code-span | `grep -E 'a|b' f` | 30s | no |",
+		);
+		expect(parseGoal(text).checks).toEqual([
+			{ id: "escaped", command: "grep -c x | wc -l", timeoutMs: 90 * 60_000, integrate: true },
+			{ id: "code-span", command: "grep -E 'a|b' f", timeoutMs: 30_000, integrate: false },
+		]);
+	});
+
+	it("reports invalid check rows on the same line when commands contain code-span pipes", () => {
+		const problems = problemsOf(withCriteria(
+			"- AC-1: x. verify: check:pipe-test",
+			"| pipe-test | `grep -E 'a|b' f` | ten minutes | maybe |",
+		));
+		expect(problems).toEqual([
+			"line 9: check pipe-test: invalid timeout \"ten minutes\"; use a duration such as 30s, 10m, 1h, or 1h30m",
+			"line 9: check pipe-test: integrate must be yes or no, got \"maybe\"",
+		]);
+	});
+
 	it("rejects a missing or empty title", () => {
 		expect(problemsOf(withCriteria("- AC-1: x. verify: check:unit-tests").replace("# Goal: t", "# Something"))).toEqual([
 			"missing title: the first heading must be `# Goal: <one line>`",

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { DEFAULT_CHECK_TIMEOUT_MS, DEFAULT_FIX_ATTEMPTS } from "../config.ts";
 import type { CheckSpec } from "../types.ts";
-import { criterionId, fences, stripBom } from "./markdown.ts";
+import { criterionId, fences, splitTableRow, stripBom } from "./markdown.ts";
 
 export interface Criterion { id: string; text: string; verify: { kind: "check"; checks: string[] } | { kind: "judge"; rubric: string } }
 export interface Goal { title: string; intent: string; criteria: Criterion[]; checks: CheckSpec[]; constraints: string[]; outOfScope: string[]; budget: { maxAgents?: number; maxFixAttempts?: number } }
@@ -208,7 +208,7 @@ function parseChecks(lines: Line[], problems: string[]): { checks: CheckSpec[]; 
 	const checks: CheckSpec[] = [];
 	const declared = new Set<string>();
 	if (!rows.length) return { checks, declared };
-	const normalize = (text: string) => splitRow(text).map((cell) => cell.toLowerCase().replace(/[^a-z]/g, "")).join("|");
+	const normalize = (text: string) => splitTableRow(text).map((cell) => cell.toLowerCase().replace(/[^a-z]/g, "")).join("|");
 	const separator = (row?: Line) => !!row && /^[\s|:-]*$/.test(row.text) && row.text.includes("-");
 	const header = normalize(rows[0].text).split("|");
 	const column = (name: string) => header.indexOf(name);
@@ -225,7 +225,7 @@ function parseChecks(lines: Line[], problems: string[]): { checks: CheckSpec[]; 
 			problems.push(`line ${row.n}: second table header in Checks (the table starts on line ${rows[0].n}); keep every check in one table`);
 			continue;
 		}
-		const cells = splitRow(row.text).map(stripCode);
+		const cells = splitTableRow(row.text).map(stripCode);
 		const cell = (index: number) => (index < 0 ? "" : cells[index] ?? "");
 		if (cells.every((value) => !value)) continue;
 		const check = { id: cell(id), command: cell(command), timeoutMs: DEFAULT_CHECK_TIMEOUT_MS, integrate: false };
@@ -245,22 +245,6 @@ function parseChecks(lines: Line[], problems: string[]): { checks: CheckSpec[]; 
 		if (problems.length === before) checks.push(check);
 	}
 	return { checks, declared };
-}
-
-// Splits a Markdown table row on unescaped pipes; `\|` becomes a literal pipe inside a cell.
-function splitRow(text: string): string[] {
-	const cells: string[] = [];
-	let cell = "";
-	const row = text.trim();
-	for (let i = 0; i < row.length; i++) {
-		if (row[i] === "\\" && row[i + 1] === "|") { cell += "|"; i++; }
-		else if (row[i] === "|") { cells.push(cell); cell = ""; }
-		else cell += row[i];
-	}
-	cells.push(cell);
-	if (row.startsWith("|")) cells.shift();
-	if (row.endsWith("|") && !row.endsWith("\\|")) cells.pop();
-	return cells.map((value) => value.trim());
 }
 
 function stripCode(cell: string): string {

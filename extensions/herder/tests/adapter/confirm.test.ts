@@ -321,6 +321,23 @@ describe("GoalReviewDialog & reviewGoal", () => {
 		}
 	});
 
+	it("renders pipes inside code spans and escaped pipes in one preview table cell", () => {
+		const markdown = [
+			"# Goal: t",
+			"",
+			"## Checks",
+			"| id | command | timeout | integrate |",
+			"| --- | --- | --- | --- |",
+			"| code-span | `grep -E 'a|b' f` | 10m | yes |",
+			"| escaped | `grep -c x \\| wc -l` | 1h30m | true |",
+		].join("\n");
+		const lines = renderGoalMarkdown(markdown, undefined, 120, theme).map(plain);
+		const codeRow = lines.find((line) => line.includes("code-span"));
+		const escapedRow = lines.find((line) => line.includes("escaped"));
+		expect(codeRow?.split("│").map((cell) => cell.trim())).toEqual(["", "code-span", "`grep -E 'a|b' f`", "10m", "yes", ""]);
+		expect(escapedRow?.split("│").map((cell) => cell.trim())).toEqual(["", "escaped", "`grep -c x | wc -l`", "1h30m", "true", ""]);
+	});
+
 	it("supports Approve, Reject, and Reject with a note via arrows/tab + enter, quick keys, esc, and scrolling", () => {
 		const nav = goalDialog(`${SAMPLE_GOAL}\n${LONG}`, 24);
 		nav.press(KEYS.down, "j", KEYS.pageDown, " ", "G", KEYS.up, "k", KEYS.pageUp, "g");
