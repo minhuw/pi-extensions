@@ -15,21 +15,17 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import type { CacheCallRecord } from "./cache-lens.ts";
+import {
+	formatWarmthCountdown,
+	fmtCompactTokens,
+	shortModelName,
+	type CacheCallRecord,
+	type CacheSessionStats,
+	type CacheWarmth,
+} from "./cache-lens.ts";
 
-export interface CacheWarmthSnapshot {
-	active: boolean;
-	remainingMs: number;
-}
-
-export interface CacheSessionStats {
-	calls: number;
-	promptTotal: number;
-	cacheRead: number;
-	cacheWrite: number;
-	hitPct: number | null;
-	anomalyCount: number;
-}
+export type { CacheSessionStats };
+export type CacheWarmthSnapshot = CacheWarmth;
 
 /**
  * Structural subset of `CacheLensTracker` consumed by the `/cache` overlay.
@@ -83,31 +79,10 @@ function sanitizeInline(text: string): string {
 		.trim();
 }
 
-function fmtCompactTokens(n: number): string {
-	if (n < 1000) return `${n}`;
-	if (n < 10_000) return `${(n / 1000).toFixed(1)}k`;
-	if (n < 1_000_000) return `${Math.round(n / 1000)}k`;
-	return `${(n / 1_000_000).toFixed(1)}M`;
-}
-
-function shortModelName(model: string | null): string {
-	if (!model) return "-";
+function cleanModelName(model: string | null): string {
+	if (!model) return shortModelName(model);
 	const clean = sanitizeInline(model);
-	if (!clean) return "-";
-	const slash = clean.lastIndexOf("/");
-	return slash >= 0 ? clean.slice(slash + 1) : clean;
-}
-
-function formatWarmthDuration(remainingMs: number): string {
-	const totalSec = Math.max(0, Math.ceil(remainingMs / 1000));
-	if (totalSec < 60) return `${totalSec}s`;
-	const hours = Math.floor(totalSec / 3600);
-	const minutes = Math.floor((totalSec % 3600) / 60);
-	const seconds = totalSec % 60;
-	if (hours > 0) {
-		return minutes > 0 ? `${hours}h${minutes}m` : `${hours}h`;
-	}
-	return seconds > 0 ? `${minutes}m${String(seconds).padStart(2, "0")}s` : `${minutes}m`;
+	return clean ? shortModelName(clean) : "-";
 }
 
 function formatTag(tag: string | null): string {
@@ -253,7 +228,7 @@ export class CacheOverlay implements Component {
 		if (warmth !== null) {
 			if (warmth.active && warmth.remainingMs > 0) {
 				const token = warmth.remainingMs < WARMTH_WARNING_MS ? "warning" : "success";
-				parts.push(th.fg(token, `warm ${formatWarmthDuration(warmth.remainingMs)}`));
+				parts.push(th.fg(token, `warm ${formatWarmthCountdown(warmth.remainingMs)}`));
 			} else {
 				parts.push(th.fg("dim", "cold"));
 			}
@@ -280,7 +255,7 @@ export class CacheOverlay implements Component {
 		);
 		const modelWidth = Math.min(
 			MAX_MODEL_COL_WIDTH,
-			Math.max(5, ...ordered.map((rec) => shortModelName(rec.model).length)),
+			Math.max(5, ...ordered.map((rec) => cleanModelName(rec.model).length)),
 		);
 		const tokensWidth = Math.max(
 			5,
@@ -296,7 +271,7 @@ export class CacheOverlay implements Component {
 
 		for (const rec of ordered) {
 			const idxStr = th.fg("dim", `#${rec.callIndex}`.padStart(idxWidth));
-			const modelLabel = truncateToWidth(shortModelName(rec.model), modelWidth, "…");
+			const modelLabel = truncateToWidth(cleanModelName(rec.model), modelWidth, "…");
 			const modelPad = " ".repeat(Math.max(0, modelWidth - visibleWidth(modelLabel)));
 			const modelStr = `${modelLabel}${modelPad}`;
 

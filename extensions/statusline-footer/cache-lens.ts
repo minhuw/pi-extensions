@@ -68,6 +68,15 @@ export interface CacheWarmth {
 	remainingMs: number;
 }
 
+export interface CacheSessionStats {
+	calls: number;
+	promptTotal: number;
+	cacheRead: number;
+	cacheWrite: number;
+	hitPct: number | null;
+	anomalyCount: number;
+}
+
 export interface CacheLensReloadSnapshot {
 	calls: number;
 	sessionPromptTotal: number;
@@ -706,14 +715,14 @@ export function formatWarmthCountdown(remainingMs: number): string {
 	return `${h}h${String(m).padStart(2, "0")}m`;
 }
 
-function fmtCompactTokens(n: number): string {
+export function fmtCompactTokens(n: number): string {
 	if (n < 1000) return `${n}`;
 	if (n < 10_000) return `${(n / 1000).toFixed(1)}k`;
 	if (n < 1_000_000) return `${Math.round(n / 1000)}k`;
 	return `${(n / 1_000_000).toFixed(1)}M`;
 }
 
-function shortModelName(model: string | null): string {
+export function shortModelName(model: string | null): string {
 	if (!model) return "-";
 	const slash = model.lastIndexOf("/");
 	return slash >= 0 ? model.slice(slash + 1) : model;
@@ -1040,7 +1049,7 @@ export class CacheLensTracker {
 		return this.anomalies;
 	}
 
-	sessionStats(): { calls: number; promptTotal: number; cacheRead: number; cacheWrite: number; hitPct: number | null; anomalyCount: number } {
+	sessionStats(): CacheSessionStats {
 		const hitPct = this.sessionPromptTotal > 0
 			? Math.round((this.sessionCacheRead / this.sessionPromptTotal) * 100)
 			: null;
