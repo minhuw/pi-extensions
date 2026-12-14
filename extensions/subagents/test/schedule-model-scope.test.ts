@@ -120,6 +120,31 @@ describe("SubagentScheduler — model scope at fire time", () => {
     );
   });
 
+  it("does not warn when an enabled model becomes available between runs", async () => {
+    setEnabledModels(["anthropic/parent", "anthropic/configured"]);
+    setScopeModelsEnabled(true);
+    ctx.modelRegistry.getAvailable.mockReturnValue([PARENT]);
+    scheduler.addJob({
+      name: "provider-recovery",
+      description: "retry when available",
+      schedule: "1s",
+      subagent_type: "pinned",
+      prompt: "go",
+    });
+
+    // The first run resolves the allowlist while only the parent is available.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(manager.spawn).toHaveBeenCalledTimes(1);
+    expect(manager.spawn.mock.calls[0][4].model).toEqual(PARENT);
+
+    // The same registry now offers the configured model. Settings are unchanged.
+    ctx.modelRegistry.getAvailable.mockReturnValue([PARENT, CONFIGURED]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(manager.spawn).toHaveBeenCalledTimes(2);
+    expect(manager.spawn.mock.calls[1][4].model).toEqual(CONFIGURED);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
   it("re-resolves a changed parent model and applies scope at fire time", () => {
     // No configured model: the job inherits the parent at fire time.
     setEnabledModels(["anthropic/configured"]);

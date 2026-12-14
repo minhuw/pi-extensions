@@ -31,18 +31,13 @@ const OPUS = { provider: "anthropic", id: "claude-opus-4-6" };
 
 describe("checkModelScope", () => {
   let projectDir: string;
-  let agentDir: string;
   let prevAgentDir: string | undefined;
   let prevEnabled: boolean;
 
   beforeEach(() => {
-    // resolveEnabledModels memoizes on (patterns, mtime+size of both settings
-    // files). A fresh project dir per test keeps one case's allowlist from
-    // being served to the next.
     projectDir = mkdtempSync(join(tmpdir(), "pi-scope-project-"));
-    agentDir = mkdtempSync(join(tmpdir(), "pi-scope-global-"));
     prevAgentDir = process.env.PI_CODING_AGENT_DIR;
-    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.PI_CODING_AGENT_DIR = projectDir;
     prevEnabled = isScopeModelsEnabled();
   });
 
@@ -51,7 +46,6 @@ describe("checkModelScope", () => {
     if (prevAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     rmSync(projectDir, { recursive: true, force: true });
-    rmSync(agentDir, { recursive: true, force: true });
   });
 
   function setEnabledModels(models: string[]) {

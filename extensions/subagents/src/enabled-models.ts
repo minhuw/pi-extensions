@@ -26,7 +26,7 @@
  *   → resolves to { "anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-6" }
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ModelEntry } from "./model-resolver.js";
@@ -75,50 +75,17 @@ export function readEnabledModels(cwd: string): string[] | undefined {
  * Patterns without a slash, with glob characters, or with a `:thinking`
  * suffix are silently dropped. See module-level docstring for rationale.
  *
- * Cache: keyed on JSON.stringify(patterns) + mtime/size of *both*
- * project and global settings.json files. Re-resolves when either file
- * changes or the patterns argument differs.
+ * Resolve on every check because the registry's available models can
+ * change even when the settings files and patterns stay the same.
  *
  * Returns undefined when no patterns are provided or no patterns match
  * (scope check becomes a no-op at the call site).
  */
-
-// Module-level cache — invalidated when either settings.json changes or patterns differ.
-let cachedAllowed: Set<string> | undefined;
-let cachedHash = "";
-let cachedPatternsKey = "";
-
-/** mtime+size hash of one file, or "missing" if absent. */
-function hashOf(path: string): string {
-  try {
-    const s = statSync(path);
-    return `${s.mtimeMs}-${s.size}`;
-  } catch {
-    return "missing";
-  }
-}
-
 export function resolveEnabledModels(
   patterns: string[] | undefined,
   registry: ModelRegistryRef,
-  cwd: string = process.cwd(),
 ): Set<string> | undefined {
-  // Fast path: check cache (stat both project and global settings.json files)
-  const patternsKey = JSON.stringify(patterns);
-  const [project, global] = settingsPaths(cwd);
-  const fileHash = `${hashOf(project)};${hashOf(global)}`;
-
-  if (fileHash === cachedHash && patternsKey === cachedPatternsKey) {
-    return cachedAllowed;
-  }
-
-  // Cache miss — resolve
-  if (!patterns || patterns.length === 0) {
-    cachedHash = fileHash;
-    cachedPatternsKey = patternsKey;
-    cachedAllowed = undefined;
-    return undefined;
-  }
+  if (!patterns?.length) return undefined;
 
   const available = (registry.getAvailable?.() ?? registry.getAll()) as ModelEntry[];
   const allowed = new Set<string>();
@@ -129,14 +96,8 @@ export function resolveEnabledModels(
     resolveExact(trimmed, available, allowed);
   }
 
-  const result = allowed.size > 0 ? allowed : undefined;
-  cachedHash = fileHash;
-  cachedPatternsKey = patternsKey;
-  cachedAllowed = result;
-  return result;
+  return allowed.size > 0 ? allowed : undefined;
 }
-
-
 
 /**
  * True when `model` is in the allowed set. Centralizes the key format

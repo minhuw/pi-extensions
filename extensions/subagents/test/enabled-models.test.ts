@@ -126,12 +126,14 @@ describe("resolveEnabledModels", () => {
     expect(result).toEqual(new Set(["google/gemma-4-31b-it"]));
   });
 
-  it("returns undefined when getAvailable returns empty array", () => {
-    const result = resolveEnabledModels(
-      ["anthropic/claude-haiku-4-5"],
-      makeRegistry(MODELS, []),
-    );
-    expect(result).toBeUndefined();
+  it("returns undefined while no models are available and rechecks when one returns", () => {
+    const patterns = ["anthropic/claude-haiku-4-5"];
+    const available: typeof MODELS = [];
+    const registry = makeRegistry(MODELS, available);
+    expect(resolveEnabledModels(patterns, registry)).toBeUndefined();
+
+    available.push(MODELS[3]);
+    expect(resolveEnabledModels(patterns, registry)).toEqual(new Set(patterns));
   });
 
   it("deduplicates duplicate patterns", () => {
