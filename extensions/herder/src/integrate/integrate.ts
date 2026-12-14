@@ -1,6 +1,6 @@
 // Serial integration onto the run's hidden integration ref (§11).
 import { runChecksInWorktree } from "../checks/runner.ts";
-import { findGateFailedCommit, findIntegration } from "../journal/fold.ts";
+import { findGateFailedCommit, findIntegration, type RunState } from "../journal/fold.ts";
 import { integrationKey } from "../journal/keys.ts";
 import { integrationRef } from "../run/paths.ts";
 import type { RunStore } from "../run/store.ts";
@@ -49,11 +49,50 @@ function selectChecks(checks: readonly CheckSpec[], ids: readonly string[] | und
 
 const sameMessage = (a: string, b: string) => a.trimEnd() === b.trimEnd();
 const failedCheckIds = (checks: readonly CheckResult[] | undefined) => (checks ?? []).filter((check) => !check.passed).map((check) => check.id);
-const gateFailed = (key: string, failedChecks: readonly string[] = [], commit?: string) => {
+export interface GateFailedStep {
+	key: string;
+	commit?: string;
+	failedChecks?: readonly string[];
+	/** The live attempt's checks take priority over the journaled completion's (a fresh step result). */
+	preferInputChecks?: boolean;
+}
+
+/**
+ * The refusal for a gate_failed step or commit, or undefined when the input is not one.
+ * A string is a commit-ish (full or abbreviated SHA, ref), looked up after optional `resolve`.
+ * A step input names the step and uses its failing checks, falling back to the journaled completion.
+ */
+export function gateFailedRefusal(state: RunState, input: string, resolve?: (source: string) => string): Error | undefined;
+export function gateFailedRefusal(state: RunState, input: GateFailedStep, resolve?: (source: string) => string): Error;
+export function gateFailedRefusal(state: RunState, input: string | GateFailedStep, resolve?: (source: string) => string): Error | undefined {
+	let key: string;
+	let commit: string | undefined;
+	let failedChecks: readonly string[];
+	const lookup = (source: string) => {
+		let resolved = source;
+		if (resolve) {
+			try { resolved = resolve(source); } catch {}
+		}
+		return findGateFailedCommit(state, resolved) ?? findGateFailedCommit(state, source);
+	};
+	if (typeof input === "string") {
+		if (state.gateFailedCommits.size === 0) return undefined;
+		const recorded = lookup(input);
+		if (!recorded) return undefined;
+		({ key, commit, failedChecks } = recorded);
+	} else {
+		key = input.key;
+		commit = input.commit;
+		const recorded = commit !== undefined && state.gateFailedCommits.size > 0 ? lookup(commit) : undefined;
+		const inputChecks = input.failedChecks ?? [];
+		failedChecks = input.preferInputChecks
+			? (inputChecks.length ? inputChecks : recorded?.failedChecks ?? [])
+			: (recorded?.failedChecks.length ? recorded.failedChecks : inputChecks);
+	}
 	const at = commit ? ` at ${commit.slice(0, 12)}` : "";
 	const checks = failedChecks.length ? ` (failed gates: ${failedChecks.join(", ")})` : "";
 	return new Error(`integrate: step ${key} gate_failed${at}${checks}; its gates did not pass, so it cannot be integrated (base a fix step on its commit and integrate that step)`);
-};
+}
 
 export function createIntegrator(deps: IntegrateDeps): Integrator {
 	const { runId, store, vcs } = deps;
@@ -125,16 +164,19 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 			else if (source === null || typeof source !== "object") throw new Error("integrate: source must be a step result or a commit");
 			else if (source.status === "failed" || source.status === "stopped") throw new Error(`integrate: step ${source.key} ${source.status}; only completed steps can be integrated`);
 			else if (source.status === "gate_failed") {
-				const recorded = source.commit ? findGateFailedCommit(store.state(), source.commit) : undefined;
-				const failed = failedCheckIds(source.checks);
-				throw gateFailed(source.key, failed.length ? failed : recorded?.failedChecks, source.commit);
+				throw gateFailedRefusal(store.state(), {
+					key: source.key,
+					...(source.commit !== undefined ? { commit: source.commit } : {}),
+					failedChecks: failedCheckIds(source.checks),
+					preferInputChecks: true,
+				});
 			}
 			else if (source.commit !== undefined) commit = vcs.resolve(source.commit);
 			else if (source.status === "no_changes") return { status: "integrated", head: ctx.from ?? realHead() };
 			else throw new Error(`integrate: step ${source.key} has no commit (read-only steps cannot be integrated)`);
 			// A gate_failed step keeps its commit for a fix to build on; the journal, not the caller, says whose commit this is.
-			const refused = findGateFailedCommit(store.state(), commit);
-			if (refused) throw gateFailed(refused.key, refused.failedChecks, refused.commit);
+			const refused = gateFailedRefusal(store.state(), commit);
+			if (refused) throw refused;
 			const signal = deps.signal && ctx.signal ? AbortSignal.any([deps.signal, ctx.signal]) : ctx.signal ?? deps.signal;
 			return serialize(store.paths.dir, () => integrateLocked(commit, opts, specs, ctx.from ?? realHead(), signal, ctx.onCheck));
 		},
