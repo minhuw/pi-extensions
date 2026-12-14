@@ -5,6 +5,7 @@ import type { AgentConfig, AgentRecord } from "../src/types.js";
 import { type AgentActivity, AgentWidget } from "../src/ui/agent-widget.js";
 import { ConversationViewer } from "../src/ui/conversation-viewer.js";
 import { FleetList, type FleetUICtx } from "../src/ui/fleet-list.js";
+import { makePi } from "./helpers/boot-extension.js";
 
 const TYPE = "colored-reviewer";
 const DISPLAY_NAME = "Code Reviewer";
@@ -33,7 +34,6 @@ type WidgetFactory = (
   tui: { terminal: { columns: number; rows?: number }; requestRender: ReturnType<typeof vi.fn> },
   activeTheme: typeof theme,
 ) => RenderedComponent;
-type SessionHandler = (...args: unknown[]) => unknown;
 
 interface RegisteredTool {
   name: string;
@@ -78,27 +78,6 @@ function makeActivity(): AgentActivity {
   };
 }
 
-function makePi() {
-  const tools = new Map<string, RegisteredTool>();
-  const handlers = new Map<string, SessionHandler>();
-  const pi = {
-    registerMessageRenderer: vi.fn(),
-    registerTool: vi.fn((tool: unknown) => {
-      const registered = tool as RegisteredTool;
-      tools.set(registered.name, registered);
-    }),
-    registerCommand: vi.fn(),
-    registerEntryRenderer: vi.fn(),
-    registerFlag: vi.fn(),
-    getFlag: vi.fn(),
-    on: vi.fn((event: string, handler: unknown) => handlers.set(event, handler as SessionHandler)),
-    events: { emit: vi.fn(), on: vi.fn(() => vi.fn()) },
-    appendEntry: vi.fn(),
-    sendMessage: vi.fn(),
-  } as unknown as Parameters<typeof subagentsExtension>[0];
-  return { pi, tools, handlers };
-}
-
 beforeEach(() => {
   registerColoredReviewer();
 });
@@ -109,7 +88,7 @@ afterEach(() => {
 
 describe("custom agent color runtime surfaces", () => {
   it("renders the registered Agent tool call header with the display name and color", async () => {
-    const { pi, tools, handlers } = makePi();
+    const { pi, tools, lifecycle } = makePi();
     subagentsExtension(pi);
     registerColoredReviewer();
 
@@ -149,7 +128,7 @@ describe("custom agent color runtime surfaces", () => {
       const uncolored = render({ isPartial: false, isError: false });
       expect(uncolored.trimEnd()).toBe(`▸ <toolTitle>*${DISPLAY_NAME}*</toolTitle>  <muted>Review this change</muted>`);
     } finally {
-      await handlers.get("session_shutdown")?.({}, { hasUI: false, ui: {} });
+      await lifecycle.get("session_shutdown")?.({}, { hasUI: false, ui: {} });
     }
   });
 

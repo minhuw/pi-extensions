@@ -9,24 +9,19 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type ExternalAgent, externalAgents } from "../src/external-agents.js";
 import subagentsExtension from "../src/index.js";
-
-function makePi() {
-  const lifecycle = new Map<string, any>();
-  const pi = {
-    registerMessageRenderer: vi.fn(), registerTool: vi.fn(), registerCommand: vi.fn(), registerEntryRenderer: vi.fn(),
-    registerFlag: vi.fn(), getFlag: vi.fn(), on: vi.fn((event: string, handler: any) => lifecycle.set(event, handler)),
-    events: { emit: vi.fn(), on: vi.fn(() => vi.fn()) }, appendEntry: vi.fn(), sendMessage: vi.fn(),
-  } as any;
-  return { pi, lifecycle };
-}
+import { ctx, makePi } from "../test/helpers/boot-extension.js";
 
 function ctxWith(sessionId: string) {
   const ui = { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn(), onTerminalInput: vi.fn(() => vi.fn()), getEditorText: vi.fn(() => ""), custom: vi.fn() };
-  const ctx = {
-    hasUI: true, ui, cwd: process.cwd(), model: undefined, modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []) },
-    sessionManager: { getSessionId: () => sessionId, getBranch: () => [] }, getSystemPrompt: () => "parent",
-  } as any;
-  return { ctx, ui };
+  return {
+    ctx: ctx({
+      mode: undefined,
+      hasUI: true,
+      ui,
+      sessionManager: { getSessionId: () => sessionId, getBranch: () => [] },
+    }),
+    ui,
+  };
 }
 
 const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s };

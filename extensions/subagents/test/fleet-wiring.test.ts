@@ -21,24 +21,7 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
-
-function makePi() {
-  const tools = new Map<string, any>();
-  const lifecycle = new Map<string, any>();
-  const pi = {
-    registerMessageRenderer: vi.fn(),
-    registerTool: vi.fn((t: any) => tools.set(t.name, t)),
-    registerCommand: vi.fn(),
-    registerEntryRenderer: vi.fn(),
-    registerFlag: vi.fn(),
-    getFlag: vi.fn(),
-    on: vi.fn((event: string, handler: any) => lifecycle.set(event, handler)),
-    events: { emit: vi.fn(), on: vi.fn(() => vi.fn()) },
-    appendEntry: vi.fn(),
-    sendMessage: vi.fn(),
-  } as any;
-  return { pi, tools, lifecycle };
-}
+import { ctx, flush, makePi, textOf } from "./helpers/boot-extension.js";
 
 /** A UI context with the surfaces the widget + fleet touch; setWidget is spied. */
 function uiCtx() {
@@ -51,24 +34,6 @@ function uiCtx() {
     custom: vi.fn(),
   };
 }
-
-function ctxWith(ui: ReturnType<typeof uiCtx>) {
-  return {
-    hasUI: true,
-    ui,
-    cwd: process.cwd(),
-    model: undefined,
-    modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []) },
-    sessionManager: { getSessionId: () => "s1", getBranch: () => [] },
-    getSystemPrompt: () => "parent",
-  } as any;
-}
-
-const textOf = (r: any): string => r.content[0].text;
-const flush = async () => {
-  await new Promise((r) => setImmediate(r));
-  await new Promise((r) => setImmediate(r));
-};
 
 describe("FleetView wiring (real extension lifecycle)", () => {
   let tmpDir: string;
@@ -107,7 +72,7 @@ describe("FleetView wiring (real extension lifecycle)", () => {
     const { pi, lifecycle } = makePi();
     subagentsExtension(pi);
     const ui = uiCtx();
-    await lifecycle.get("tool_execution_start")?.({}, ctxWith(ui));
+    await lifecycle.get("tool_execution_start")?.({}, ctx({ hasUI: true, ui }));
     expect(ui.onTerminalInput).toHaveBeenCalled();
   });
 
@@ -123,14 +88,14 @@ describe("FleetView wiring (real extension lifecycle)", () => {
     subagentsExtension(pi);
 
     const ui = uiCtx();
-    await lifecycle.get("tool_execution_start")?.({}, ctxWith(ui)); // fleet captures THIS ui
+    await lifecycle.get("tool_execution_start")?.({}, ctx({ hasUI: true, ui })); // fleet captures THIS ui
 
     const spawn = await tools.get("Agent").execute(
       "tc",
       { prompt: "go", description: "live one", subagent_type: "worker", run_in_background: true },
       undefined,
       undefined,
-      ctxWith(uiCtx()),
+      ctx({ hasUI: true, ui: uiCtx() }),
     );
     expect(textOf(spawn)).toMatch(/Agent ID:/);
     await flush(); // completion → fleet.onAgentFinished → update → widget registers
@@ -138,7 +103,7 @@ describe("FleetView wiring (real extension lifecycle)", () => {
     const fleetRegs = ui.setWidget.mock.calls.filter(c => c[0] === "fleet" && typeof c[1] === "function");
     expect(fleetRegs.length, "fleet widget should register with a render factory").toBeGreaterThan(0);
 
-    await lifecycle.get("session_shutdown")?.({}, ctxWith(uiCtx()));
+    await lifecycle.get("session_shutdown")?.({}, ctx({ hasUI: true, ui: uiCtx() }));
     expect(ui.setWidget).toHaveBeenCalledWith("fleet", undefined); // dispose cleared it
   });
 });

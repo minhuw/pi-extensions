@@ -28,6 +28,7 @@ vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => ({
 
 import subagentsExtension from "../src/index.js";
 import { loadSettings } from "../src/settings.js";
+import { ctx as baseCtx, makePi } from "./helpers/boot-extension.js";
 
 let cwd: string;
 let agentDir: string;
@@ -46,19 +47,7 @@ function writeJson(path: string, obj: unknown): void {
 
 /** Boot the extension and return the `/agents` command handler. */
 function boot(): (ctx: any) => Promise<void> {
-  const commands = new Map<string, any>();
-  const pi = {
-    registerMessageRenderer: vi.fn(),
-    registerTool: vi.fn(),
-    registerCommand: vi.fn((name: string, cmd: any) => commands.set(name, cmd)),
-    registerEntryRenderer: vi.fn(),
-    registerFlag: vi.fn(),
-    getFlag: vi.fn(),
-    on: vi.fn(),
-    events: { emit: vi.fn(), on: vi.fn(() => vi.fn()) },
-    appendEntry: vi.fn(),
-    sendMessage: vi.fn(),
-  } as any;
+  const { pi, commands } = makePi();
   subagentsExtension(pi);
   return (ctx) => commands.get("agents").handler("", ctx);
 }
@@ -125,7 +114,8 @@ function drivePage(keys: string[], { rows = 200 }: { rows?: number } = {}) {
       }),
   );
   const notify = vi.fn();
-  const ctx = {
+  const context = baseCtx({
+    mode: undefined,
     hasUI: true,
     cwd,
     ui: {
@@ -135,8 +125,8 @@ function drivePage(keys: string[], { rows = 200 }: { rows?: number } = {}) {
       setStatus: vi.fn(),
       setWidget: vi.fn(),
     },
-  };
-  return { ctx, notify, custom, page };
+  });
+  return { ctx: context, notify, custom, page };
 }
 
 /** `/agents` → Settings that types `value` into the number row `id`. */

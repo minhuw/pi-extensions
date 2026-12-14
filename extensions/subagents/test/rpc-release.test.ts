@@ -22,6 +22,7 @@ vi.mock("../src/worktree.js", async () => {
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
+import { ctx as baseCtx, makePi } from "./helpers/boot-extension.js";
 
 function persistedSession(file: string) {
   return {
@@ -48,10 +49,9 @@ function inMemorySession() {
   } as any;
 }
 
-function makePi() {
-  const lifecycle = new Map<string, any>();
+function makeBus() {
   const handlers = new Map<string, ((data: unknown) => void)[]>();
-  const bus = {
+  return {
     emit: vi.fn((event: string, data: unknown) => {
       for (const h of [...(handlers.get(event) ?? [])]) h(data);
     }),
@@ -60,34 +60,9 @@ function makePi() {
       return () => handlers.set(event, (handlers.get(event) ?? []).filter((h) => h !== handler));
     }),
   };
-  const pi = {
-    registerMessageRenderer: vi.fn(),
-    registerEntryRenderer: vi.fn(),
-    registerTool: vi.fn(),
-    registerCommand: vi.fn(),
-    registerFlag: vi.fn(),
-    getFlag: vi.fn(),
-    getAllTools: vi.fn(() => [] as any[]),
-    setActiveTools: vi.fn(),
-    on: vi.fn((event: string, handler: any) => lifecycle.set(event, handler)),
-    events: bus,
-    appendEntry: vi.fn(),
-    sendMessage: vi.fn(),
-  } as any;
-  return { pi, lifecycle, bus };
 }
 
-function ctx() {
-  return {
-    hasUI: false,
-    ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn(), addAutocompleteProvider: vi.fn() },
-    cwd: process.cwd(),
-    model: undefined,
-    modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []) },
-    sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => []) },
-    getSystemPrompt: vi.fn(() => "parent"),
-  } as any;
-}
+const ctx = () => baseCtx({ mode: undefined });
 
 describe("subagents:rpc:release", () => {
   let tmpDir: string;
@@ -128,15 +103,16 @@ describe("subagents:rpc:release", () => {
   });
 
   async function boot() {
-    const booted = makePi();
+    const bus = makeBus();
+    const booted = makePi({}, { events: bus });
     subagentsExtension(booted.pi);
     await booted.lifecycle.get("session_start")({}, ctx());
     shutdown = () => booted.lifecycle.get("session_shutdown")();
-    return booted;
+    return { ...booted, bus };
   }
 
   async function rpcCall<T = void>(
-    bus: ReturnType<typeof makePi>["bus"],
+    bus: ReturnType<typeof makeBus>,
     channel: string,
     payload: Record<string, unknown>,
   ): Promise<{ success: boolean; data?: T; error?: string }> {

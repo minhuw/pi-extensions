@@ -18,21 +18,10 @@ vi.mock("../src/worktree.js", async () => {
 });
 
 import subagentsExtension from "../src/index.js";
+import { ctx as baseCtx, makePi } from "./helpers/boot-extension.js";
 
 function boot() {
-  const tools = new Map<string, any>();
-  const pi = {
-    registerMessageRenderer: vi.fn(),
-    registerTool: vi.fn((t: any) => tools.set(t.name, t)),
-    registerCommand: vi.fn(),
-    registerEntryRenderer: vi.fn(),
-    registerFlag: vi.fn(),
-    getFlag: vi.fn(),
-    on: vi.fn(),
-    events: { emit: vi.fn(), on: vi.fn(() => vi.fn()) },
-    appendEntry: vi.fn(),
-    sendMessage: vi.fn(),
-  } as any;
+  const { pi, tools } = makePi();
   subagentsExtension(pi);
   return tools;
 }
@@ -42,17 +31,7 @@ let originalCwd: string;
 let originalAgentDir: string | undefined;
 let originalHome: string | undefined;
 
-function ctx() {
-  return {
-    hasUI: false,
-    ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() },
-    cwd,
-    model: undefined,
-    modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []) },
-    sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => []) },
-    getSystemPrompt: vi.fn(() => "parent"),
-  } as any;
-}
+const ctx = () => baseCtx({ mode: undefined, cwd });
 
 describe("Agent startup failures fail the tool call (#179)", () => {
   beforeEach(() => {

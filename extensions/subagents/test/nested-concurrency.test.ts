@@ -19,6 +19,7 @@ vi.mock("../src/worktree.js", () => ({
 }));
 
 import { runAgent } from "../src/agent-runner.js";
+import { flush } from "./helpers/boot-extension.js";
 
 const mockPi = {} as any;
 const mockCtx = { cwd: "/tmp" } as any;
@@ -39,8 +40,6 @@ function controllableRuns() {
   );
   return resolvers;
 }
-
-const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
 const top = (manager: AgentManager, prompt: string) =>
   manager.spawn(mockPi, mockCtx, "worker", prompt, { description: prompt, isBackground: true });

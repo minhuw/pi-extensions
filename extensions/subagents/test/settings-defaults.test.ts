@@ -26,6 +26,7 @@ vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => ({
 
 import subagentsExtension from "../src/index.js";
 import { SETTING_DEFAULTS } from "../src/settings.js";
+import { makePi } from "./helpers/boot-extension.js";
 
 let cwd: string;
 let originalCwd: string;
@@ -49,20 +50,9 @@ afterAll(() => {
 });
 
 it("lists every setting at the value a boot with no settings files runs with", async () => {
-  const commands = new Map<string, any>();
-  const emit = vi.fn();
-  subagentsExtension({
-    registerMessageRenderer: vi.fn(),
-    registerTool: vi.fn(),
-    registerCommand: vi.fn((name: string, cmd: any) => commands.set(name, cmd)),
-    registerEntryRenderer: vi.fn(),
-    registerFlag: vi.fn(),
-    getFlag: vi.fn(),
-    on: vi.fn(),
-    events: { emit, on: vi.fn(() => vi.fn()) },
-    appendEntry: vi.fn(),
-    sendMessage: vi.fn(),
-  } as any);
+  const { pi, commands } = makePi();
+  const emit = pi.events.emit;
+  subagentsExtension(pi);
 
   // Any change emits the full in-memory snapshot. Tab to Global is a no-op
   // here; Down×7 (the first leaves the filter) + Enter cycles Join mode, the
@@ -84,6 +74,6 @@ it("lists every setting at the value a boot with no settings files runs with", a
     },
   });
 
-  const [, payload] = emit.mock.calls.find(([event]) => event === "subagents:settings_changed")!;
+  const [, payload] = emit.mock.calls.find((call: any[]) => call[0] === "subagents:settings_changed")!;
   expect(payload.settings).toEqual({ ...SETTING_DEFAULTS, defaultJoinMode: "group" });
 });

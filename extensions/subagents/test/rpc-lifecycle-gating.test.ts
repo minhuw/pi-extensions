@@ -27,36 +27,13 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
+import { ctx as baseCtx, makePi } from "./helpers/boot-extension.js";
 
 const RPC_CHANNELS = ["subagents:rpc:ping", "subagents:rpc:spawn", "subagents:rpc:stop", "subagents:rpc:consume", "subagents:rpc:steer"] as const;
 
-function makePi() {
-  const tools = new Map<string, any>();
-  const lifecycle = new Map<string, any>(); // pi.on(...) — session_start, session_shutdown, …
-  const busHandlers = new Map<string, (raw: any) => unknown>(); // pi.events.on(...) — rpc channels
-  const pi = {
-    registerMessageRenderer: vi.fn(),
-    registerTool: vi.fn((t: any) => tools.set(t.name, t)),
-    registerCommand: vi.fn(),
-    registerEntryRenderer: vi.fn(),
-    registerFlag: vi.fn(),
-    getFlag: vi.fn(),
-    on: vi.fn((event: string, handler: any) => lifecycle.set(event, handler)),
-    events: {
-      emit: vi.fn(),
-      on: vi.fn((event: string, handler: any) => {
-        busHandlers.set(event, handler);
-        return vi.fn();
-      }),
-    },
-    appendEntry: vi.fn(),
-    sendMessage: vi.fn(),
-  } as any;
-  return { pi, tools, lifecycle, busHandlers };
-}
-
-function ctx(hasUI = false, setWidget = vi.fn()) {
-  return {
+const ctx = (hasUI = false, setWidget = vi.fn()) =>
+  baseCtx({
+    mode: undefined,
     hasUI,
     ui: {
       setStatus: vi.fn(),
@@ -66,13 +43,7 @@ function ctx(hasUI = false, setWidget = vi.fn()) {
       getEditorText: vi.fn(() => ""),
       custom: vi.fn(),
     },
-    cwd: process.cwd(),
-    model: undefined,
-    modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []) },
-    sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => []) },
-    getSystemPrompt: vi.fn(() => "parent"),
-  } as any;
-}
+  });
 
 const readyEmits = (pi: any): unknown[] =>
   pi.events.emit.mock.calls.filter((c: any[]) => c[0] === "subagents:ready");
@@ -113,7 +84,7 @@ describe("issue #142: RPC handlers + subagents:ready are gated on session_start"
   });
 
   it("does NOT advertise or register RPC at factory time (the filtered-out case)", () => {
-    const { pi, busHandlers } = makePi();
+    const { pi, eventHandlers: busHandlers } = makePi();
 
     // A filtered-out activation only ever gets the factory run — its
     // session_start never fires. So after the factory alone, nothing should
@@ -127,7 +98,7 @@ describe("issue #142: RPC handlers + subagents:ready are gated on session_start"
   });
 
   it("advertises and registers RPC on session_start, and spawn works once bound", async () => {
-    const { pi, lifecycle, busHandlers } = makePi();
+    const { pi, lifecycle, eventHandlers: busHandlers } = makePi();
     subagentsExtension(pi);
 
     await lifecycle.get("session_start")({}, ctx());
@@ -160,7 +131,7 @@ describe("issue #142: RPC handlers + subagents:ready are gated on session_start"
   // onSteered callback wired in src/index.ts. This pins that the bus path
   // reaches it, so observers do not miss bus-originated steers.
   it("subagents:rpc:steer emits subagents:steered for an RPC-spawned agent", async () => {
-    const { pi, lifecycle, busHandlers } = makePi();
+    const { pi, lifecycle, eventHandlers: busHandlers } = makePi();
     subagentsExtension(pi);
 
     await lifecycle.get("session_start")({}, ctx());
@@ -191,7 +162,7 @@ describe("issue #142: RPC handlers + subagents:ready are gated on session_start"
   });
 
   it("renders an RPC-spawned agent in the native widget while it is running", async () => {
-    const { pi, lifecycle, busHandlers } = makePi();
+    const { pi, lifecycle, eventHandlers: busHandlers } = makePi();
     const activeCtx = ctx(true);
     subagentsExtension(pi);
 
@@ -220,7 +191,7 @@ describe("issue #142: RPC handlers + subagents:ready are gated on session_start"
   });
 
   it("shows live tool activity for an RPC-spawned background agent", async () => {
-    const { pi, lifecycle, busHandlers } = makePi();
+    const { pi, lifecycle, eventHandlers: busHandlers } = makePi();
     let widgetFactory: any;
     const setWidget = vi.fn((key: string, content: any) => {
       if (key === "agents" && content) widgetFactory = content;

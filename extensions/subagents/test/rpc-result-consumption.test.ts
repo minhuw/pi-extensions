@@ -26,18 +26,15 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
+import { ctx as baseCtx, makePi } from "./helpers/boot-extension.js";
 
 /** pi-subagents holds a completion notification for NUDGE_HOLD_MS (200ms). */
 const PAST_THE_HOLD_MS = 400;
 
-/**
- * Like `boot-extension.ts`'s `makePi`, but with a bus that actually dispatches:
- * these tests are about what a second extension sees and sends on it.
- */
-function makePi() {
-  const lifecycle = new Map<string, any>();
+/** A dispatching bus for tests about what a second extension sees and sends. */
+function makeBus() {
   const handlers = new Map<string, ((data: unknown) => void)[]>();
-  const bus = {
+  return {
     emit: vi.fn((event: string, data: unknown) => {
       for (const h of [...(handlers.get(event) ?? [])]) h(data);
     }),
@@ -46,34 +43,9 @@ function makePi() {
       return () => handlers.set(event, (handlers.get(event) ?? []).filter(h => h !== handler));
     }),
   };
-  const pi = {
-    registerMessageRenderer: vi.fn(),
-    registerEntryRenderer: vi.fn(),
-    registerTool: vi.fn(),
-    registerCommand: vi.fn(),
-    registerFlag: vi.fn(),
-    getFlag: vi.fn(),
-    getAllTools: vi.fn(() => [] as any[]),
-    setActiveTools: vi.fn(),
-    on: vi.fn((event: string, handler: any) => lifecycle.set(event, handler)),
-    events: bus,
-    appendEntry: vi.fn(),
-    sendMessage: vi.fn(),
-  } as any;
-  return { pi, lifecycle, bus };
 }
 
-function ctx() {
-  return {
-    hasUI: false,
-    ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn(), addAutocompleteProvider: vi.fn() },
-    cwd: process.cwd(),
-    model: undefined,
-    modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []) },
-    sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => []) },
-    getSystemPrompt: vi.fn(() => "parent"),
-  } as any;
-}
+const ctx = () => baseCtx({ mode: undefined });
 
 const notifications = (pi: any): unknown[] =>
   pi.sendMessage.mock.calls.filter((c: any[]) => c[0]?.customType === "subagent-notification");
@@ -118,15 +90,16 @@ describe("subagents:rpc:consume", () => {
 
   /** Boot the real extension with its RPC handlers bound, as session_start does. */
   async function boot() {
-    const booted = makePi();
+    const bus = makeBus();
+    const booted = makePi({}, { events: bus });
     subagentsExtension(booted.pi);
     await booted.lifecycle.get("session_start")({}, ctx());
     shutdown = () => booted.lifecycle.get("session_shutdown")();
-    return booted;
+    return { ...booted, bus };
   }
 
   /** Spawn a background agent over the bus, the way pi-tasks' TaskExecute does. */
-  async function spawnOverRpc(bus: ReturnType<typeof makePi>["bus"], requestId: string): Promise<string> {
+  async function spawnOverRpc(bus: ReturnType<typeof makeBus>, requestId: string): Promise<string> {
     let id = "";
     bus.on(`subagents:rpc:spawn:reply:${requestId}`, (reply: any) => { id = reply.data.id; });
     bus.emit("subagents:rpc:spawn", {

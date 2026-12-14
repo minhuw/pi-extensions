@@ -20,43 +20,25 @@ vi.mock("../src/agent-runner.js", async () => {
 import { resumeAgent, runAgent } from "../src/agent-runner.js";
 import { registerAgents } from "../src/agent-types.js";
 import subagentsExtension from "../src/index.js";
+import { ctx as baseCtx, makePi } from "./helpers/boot-extension.js";
 
 function agentTool() {
-  const tools = new Map<string, any>();
-  const pi = {
-    registerMessageRenderer: vi.fn(),
-    registerEntryRenderer: vi.fn(),
-    registerTool: vi.fn((tool: any) => tools.set(tool.name, tool)),
-    registerCommand: vi.fn(),
-    registerFlag: vi.fn(),
-    getFlag: vi.fn(),
-    getAllTools: vi.fn(() => [] as any[]),
-    setActiveTools: vi.fn(),
-    on: vi.fn(),
-    events: { emit: vi.fn(), on: vi.fn(() => vi.fn()) },
-    appendEntry: vi.fn(),
-    sendMessage: vi.fn(),
-  } as any;
+  const { pi, tools } = makePi();
   subagentsExtension(pi);
   return tools.get("Agent");
 }
 
 /** A parent session on a model of its own, so "inherited" is a real case. */
-function ctx() {
-  return {
-    hasUI: false,
-    ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() },
-    cwd: "/tmp",
-    model: { provider: "anthropic", id: "claude-opus-4-6", name: "Claude Opus 4.6" },
-    modelRegistry: {
-      find: vi.fn((provider: string, id: string) =>
-        MODELS.find(m => m.provider === provider && m.id === id)),
-      getAvailable: vi.fn(() => MODELS),
-    },
-    sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => []) },
-    getSystemPrompt: vi.fn(() => "parent"),
-  } as any;
-}
+const ctx = () => baseCtx({
+  mode: undefined,
+  cwd: "/tmp",
+  model: { provider: "anthropic", id: "claude-opus-4-6", name: "Claude Opus 4.6" },
+  modelRegistry: {
+    find: vi.fn((provider: string, id: string) =>
+      MODELS.find(m => m.provider === provider && m.id === id)),
+    getAvailable: vi.fn(() => MODELS),
+  },
+});
 
 /** What a child session reports about itself once pi has resolved it. */
 function session(provider: string, id: string, thinkingLevel: string, name?: string) {

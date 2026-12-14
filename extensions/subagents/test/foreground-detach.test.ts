@@ -33,6 +33,7 @@ vi.mock("../src/worktree.js", () => ({
 }));
 
 import { resumeAgent, runAgent } from "../src/agent-runner.js";
+import { flush } from "./helpers/boot-extension.js";
 
 const mockPi = {} as any;
 const mockCtx = { cwd: "/tmp" } as any;
@@ -56,9 +57,6 @@ function controllableRuns() {
   );
   return { resolvers };
 }
-
-/** Let queued microtasks (gate resolution, settle handlers) run. */
-const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
 const fg = (manager: AgentManager, prompt: string, options: any = {}) =>
   manager.spawnAndWait(mockPi, mockCtx, "worker", prompt, {

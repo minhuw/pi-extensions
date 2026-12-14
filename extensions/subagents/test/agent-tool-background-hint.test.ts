@@ -1,20 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import subagentsExtension from "../src/index.js";
+import { makePi } from "./helpers/boot-extension.js";
 
 function agentTool() {
-  const tools = new Map<string, any>();
-  const pi = {
-    registerMessageRenderer: vi.fn(),
-    registerTool: vi.fn((tool: any) => tools.set(tool.name, tool)),
-    registerCommand: vi.fn(),
-    registerEntryRenderer: vi.fn(),
-    registerFlag: vi.fn(),
-    getFlag: vi.fn(),
-    on: vi.fn(),
-    events: { emit: vi.fn(), on: vi.fn(() => vi.fn()) },
-    appendEntry: vi.fn(),
-    sendMessage: vi.fn(),
-  } as any;
+  const { pi, tools } = makePi();
   subagentsExtension(pi);
   return tools.get("Agent");
 }

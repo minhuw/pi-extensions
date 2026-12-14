@@ -10,61 +10,17 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
-
-function makePi() {
-  const tools = new Map<string, any>();
-  const handlers = new Map<string, any>();
-  const eventHandlers = new Map<string, any>();
-
-  return {
-    pi: {
-      registerMessageRenderer: vi.fn(),
-      registerTool: vi.fn((tool: any) => {
-        tools.set(tool.name, tool);
-      }),
-      registerCommand: vi.fn(),
-      registerEntryRenderer: vi.fn(),
-      registerFlag: vi.fn(),
-      getFlag: vi.fn(),
-      on: vi.fn((event: string, handler: any) => {
-        handlers.set(event, handler);
-      }),
-      events: {
-        emit: vi.fn(),
-        on: vi.fn((event: string, handler: any) => {
-          eventHandlers.set(event, handler);
-          return vi.fn();
-        }),
-      },
-      appendEntry: vi.fn(),
-      sendMessage: vi.fn(() => {
-        throw new Error("stale extension context");
-      }),
-    } as any,
-    tools,
-    handlers,
-  };
-}
+import { ctx, makePi } from "./helpers/boot-extension.js";
 
 function makeHeadlessCtx() {
-  return {
-    hasUI: false,
-    ui: {
-      setStatus: vi.fn(),
-      setWidget: vi.fn(),
-    },
+  return ctx({
     cwd: "/tmp",
-    model: undefined,
-    modelRegistry: {
-      find: vi.fn(),
-      getAvailable: vi.fn(() => []),
-    },
     sessionManager: {
       getSessionId: vi.fn(() => "session-1"),
       getBranch: vi.fn(() => []),
     },
     getSystemPrompt: vi.fn(() => "parent prompt"),
-  } as any;
+  });
 }
 
 describe("print mode background notifications", () => {
@@ -81,7 +37,11 @@ describe("print mode background notifications", () => {
       steered: false,
     });
 
-    const { pi, tools, handlers } = makePi();
+    const { pi, tools, lifecycle } = makePi({}, {
+      sendMessage: vi.fn(() => {
+        throw new Error("stale extension context");
+      }),
+    });
     subagentsExtension(pi);
     vi.useFakeTimers();
 
@@ -104,6 +64,6 @@ describe("print mode background notifications", () => {
 
     expect(pi.sendMessage).toHaveBeenCalled();
 
-    await handlers.get("session_shutdown")?.({}, makeHeadlessCtx());
+    await lifecycle.get("session_shutdown")?.({}, makeHeadlessCtx());
   });
 });

@@ -35,6 +35,7 @@ import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
 import { createNestedSubagentTools } from "../src/nested-tools.js";
 import { cleanupWorktree, createWorktree, type WorktreeInfo } from "../src/worktree.js";
+import { ctx, flush, makePi, textOf } from "./helpers/boot-extension.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -46,44 +47,12 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-const flush = async () => {
-  await new Promise((r) => setImmediate(r));
-  await new Promise((r) => setImmediate(r));
-};
-
-const textOf = (r: any): string => r.content[0].text;
-
-function makePi() {
-  const tools = new Map<string, any>();
-  const lifecycle = new Map<string, any>();
-  const pi = {
-    registerMessageRenderer: vi.fn(),
-    registerTool: vi.fn((t: any) => tools.set(t.name, t)),
-    registerCommand: vi.fn(),
-    registerEntryRenderer: vi.fn(),
-    registerFlag: vi.fn(),
-    getFlag: vi.fn(),
-    on: vi.fn((event: string, handler: any) => lifecycle.set(event, handler)),
-    events: {
-      emit: vi.fn(),
-      on: vi.fn(() => vi.fn()),
-    },
-    appendEntry: vi.fn(),
-    sendMessage: vi.fn(),
-  } as any;
-  return { pi, tools, lifecycle };
-}
-
 function makeCtx(cwd: string) {
-  return {
-    hasUI: false,
-    ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() },
+  return ctx({
     cwd,
-    model: undefined,
     modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []), getAll: vi.fn(() => []) },
     sessionManager: { getSessionId: vi.fn(() => "s-wt"), getBranch: vi.fn(() => []) },
-    getSystemPrompt: vi.fn(() => "parent"),
-  } as any;
+  });
 }
 
 function fakeWorktree(baseDir: string, id: string): WorktreeInfo {

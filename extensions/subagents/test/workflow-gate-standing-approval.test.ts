@@ -23,7 +23,7 @@ import { registerAgents } from "../src/agent-types.js";
 import { createWorkflowHost } from "../src/workflow/host.js";
 import type { WorkflowAgentEntry, WorkflowEntry } from "../src/workflow/progress.js";
 import { runWorkflow, type WorkflowSpawnRequest } from "../src/workflow/runtime.js";
-import { ctx } from "./helpers/boot-extension.js";
+import { ctx, makePi } from "./helpers/boot-extension.js";
 
 const STANDING_APPROVAL_KEY = Symbol.for("pi-extensions.standing-approval");
 
@@ -56,7 +56,7 @@ interface ExecResult {
 const execOk = (stdout = ""): ExecResult => ({ stdout, stderr: "", code: 0, killed: false });
 const execFail = (stderr: string): ExecResult => ({ stdout: "", stderr, code: 1, killed: false });
 
-function makePi(gate: (command: string, cwd: string) => ExecResult | Promise<ExecResult> = () => execOk("ok")) {
+function makeGatePi(gate: (command: string, cwd: string) => ExecResult | Promise<ExecResult> = () => execOk("ok")) {
   const gateRuns: Array<{ command: string; cwd: string }> = [];
   const exec = vi.fn(
     async (command: string, args: string[], options?: { cwd?: string; timeout?: number }) => {
@@ -78,7 +78,7 @@ function makePi(gate: (command: string, cwd: string) => ExecResult | Promise<Exe
       return await gate(shellCommand, cwd);
     },
   );
-  return { pi: { exec } as any, gateRuns, exec };
+  return { pi: makePi({}, { exec }).pi, gateRuns, exec };
 }
 
 function initRepo(): string {
@@ -152,7 +152,7 @@ describe("WorkflowHost executeGate standing-approval guard", () => {
       { id: "grant-1", commonDir: join(repo, ".git"), toplevel: repo, checkCommand },
     ]);
 
-    const { pi, gateRuns, exec } = makePi();
+    const { pi, gateRuns, exec } = makeGatePi();
     const host = createWorkflowHost({ pi, ctx: ctx({ cwd: repo }), manager });
 
     const command = "git push origin main";
@@ -173,7 +173,7 @@ describe("WorkflowHost executeGate standing-approval guard", () => {
       { id: "grant-1", commonDir: join(repo, ".git"), toplevel: repo, checkCommand },
     ]);
 
-    const { pi, gateRuns } = makePi();
+    const { pi, gateRuns } = makeGatePi();
     const host = createWorkflowHost({ pi, ctx: ctx({ cwd: repo }), manager });
 
     const command = "git push origin main";
@@ -196,7 +196,7 @@ describe("WorkflowHost executeGate standing-approval guard", () => {
       { id: "grant-1", commonDir: join(repo, ".git"), toplevel: repo, checkCommand },
     ]);
 
-    const { pi, gateRuns } = makePi();
+    const { pi, gateRuns } = makeGatePi();
     const host = createWorkflowHost({ pi, ctx: ctx({ cwd: repo }), manager });
 
     const result = await runWorkflow({
@@ -220,7 +220,7 @@ describe("WorkflowHost executeGate standing-approval guard", () => {
       { id: "grant-1", commonDir: join(repo, ".git"), toplevel: repo, checkCommand },
     ]);
 
-    const { pi, gateRuns } = makePi(() => execOk("42 passing"));
+    const { pi, gateRuns } = makeGatePi(() => execOk("42 passing"));
     const host = createWorkflowHost({ pi, ctx: ctx({ cwd: repo }), manager });
 
     const result = await host.runGate!("npm test", { agentId: "agent-1" });
@@ -240,7 +240,7 @@ describe("WorkflowHost executeGate standing-approval guard", () => {
       { id: "grant-block", commonDir: join(repo, ".git"), toplevel: repo, checkCommand: blockCheck },
     ]);
 
-    const { pi, gateRuns, exec } = makePi();
+    const { pi, gateRuns, exec } = makeGatePi();
     const host = createWorkflowHost({ pi, ctx: ctx({ cwd: repo }), manager });
 
     const result = await host.runGate!("git push origin main", { agentId: "agent-1" });
@@ -264,7 +264,7 @@ describe("WorkflowHost executeGate standing-approval guard", () => {
       },
     ]);
 
-    const { pi, gateRuns, exec } = makePi();
+    const { pi, gateRuns, exec } = makeGatePi();
     const host = createWorkflowHost({ pi, ctx: ctx({ cwd: repo }), manager });
 
     const result = await host.runGate!("echo ok", { agentId: "agent-1" });
@@ -276,7 +276,7 @@ describe("WorkflowHost executeGate standing-approval guard", () => {
   });
 
   it("preserves normal gate execution when no standing-approval grant is active", async () => {
-    const { pi, gateRuns } = makePi((command) =>
+    const { pi, gateRuns } = makeGatePi((command) =>
       command === "fail-cmd" ? execFail("test failed") : execOk("all green"),
     );
     const host = createWorkflowHost({ pi, ctx: ctx({ cwd: repo }), manager });
@@ -297,7 +297,7 @@ describe("WorkflowHost executeGate standing-approval guard", () => {
   it("preserves normal gate execution when the standing-approval registry has an empty grants map", async () => {
     setStandingGrants([]);
 
-    const { pi, gateRuns } = makePi(() => execOk("ran"));
+    const { pi, gateRuns } = makeGatePi(() => execOk("ran"));
     const host = createWorkflowHost({ pi, ctx: ctx({ cwd: repo }), manager });
 
     const result = await host.runGate!("git push origin main", { agentId: "agent-1" });

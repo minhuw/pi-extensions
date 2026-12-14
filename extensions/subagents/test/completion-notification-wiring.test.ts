@@ -11,6 +11,7 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
+import { ctx as bootCtx, makePi } from "./helpers/boot-extension.js";
 
 interface RegisteredTool {
   name: string;
@@ -19,59 +20,19 @@ interface RegisteredTool {
     params: Record<string, unknown>,
     signal: AbortSignal | undefined,
     onUpdate: undefined,
-    ctx: ReturnType<typeof makeHeadlessCtx>,
+    ctx: ReturnType<typeof bootCtx>,
   ) => Promise<unknown>;
 }
 
-function makePi() {
-  const tools = new Map<string, RegisteredTool>();
-  const handlers = new Map<string, (...args: never[]) => unknown>();
-
-  return {
-    pi: {
-      registerMessageRenderer: vi.fn(),
-      registerTool: vi.fn((tool: RegisteredTool) => {
-        tools.set(tool.name, tool);
-      }),
-      registerCommand: vi.fn(),
-      registerEntryRenderer: vi.fn(),
-      registerFlag: vi.fn(),
-      getFlag: vi.fn(),
-      on: vi.fn((event: string, handler: (...args: never[]) => unknown) => {
-        handlers.set(event, handler);
-      }),
-      events: {
-        emit: vi.fn(),
-        on: vi.fn(() => vi.fn()),
-      },
-      appendEntry: vi.fn(),
-      sendMessage: vi.fn(),
-    },
-    tools,
-    handlers,
-  };
-}
-
 function makeHeadlessCtx() {
-  return {
-    hasUI: false,
-    ui: {
-      setStatus: vi.fn(),
-      setWidget: vi.fn(),
-      notify: vi.fn(),
-    },
+  return bootCtx({
     cwd: "/tmp",
-    model: undefined,
-    modelRegistry: {
-      find: vi.fn(),
-      getAvailable: vi.fn(() => []),
-    },
     sessionManager: {
       getSessionId: vi.fn(() => "session-1"),
       getBranch: vi.fn(() => []),
     },
     getSystemPrompt: vi.fn(() => "parent prompt"),
-  } as never;
+  });
 }
 
 function completedRun() {
@@ -112,7 +73,7 @@ describe("background completion notification wiring", () => {
     vi.useFakeTimers();
     vi.mocked(runAgent).mockResolvedValue(completedRun());
 
-    const { pi, tools, handlers } = makePi();
+    const { pi, tools, lifecycle } = makePi();
     subagentsExtension(pi as never);
 
     await spawnBackground(tools.get("Agent")!, "individual-call", "individual child");
@@ -127,7 +88,7 @@ describe("background completion notification wiring", () => {
       { deliverAs: "steer", triggerTurn: true },
     );
 
-    await handlers.get("session_shutdown")?.();
+    await lifecycle.get("session_shutdown")?.();
   });
 
   it("sends completions that land together as one steering message, not a message each", async () => {
@@ -140,7 +101,7 @@ describe("background completion notification wiring", () => {
       return completedRun();
     });
 
-    const { pi, tools, handlers } = makePi();
+    const { pi, tools, lifecycle } = makePi();
     subagentsExtension(pi as never);
     const agentTool = tools.get("Agent")!;
 
@@ -164,7 +125,7 @@ describe("background completion notification wiring", () => {
       { deliverAs: "steer", triggerTurn: true },
     );
 
-    await handlers.get("session_shutdown")?.();
+    await lifecycle.get("session_shutdown")?.();
   });
 
   it("delivers runs that settle while their Agent calls start up exactly once", async () => {
@@ -173,7 +134,7 @@ describe("background completion notification wiring", () => {
     // used to notify each alone, then again in their group.
     vi.mocked(runAgent).mockResolvedValue(completedRun());
 
-    const { pi, tools, handlers } = makePi();
+    const { pi, tools, lifecycle } = makePi();
     subagentsExtension(pi as never);
     const agentTool = tools.get("Agent")!;
 
@@ -185,6 +146,6 @@ describe("background completion notification wiring", () => {
 
     expect(pi.sendMessage).toHaveBeenCalledTimes(1);
 
-    await handlers.get("session_shutdown")?.();
+    await lifecycle.get("session_shutdown")?.();
   });
 });

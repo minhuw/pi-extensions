@@ -12,16 +12,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runAgent, type ToolActivity } from "../src/agent-runner.js";
 import { registerAgents, setDefaultsDisabled } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
+import { makePi } from "./helpers/boot-extension.js";
 import { fauxModelBackend } from "./helpers/faux-model-backend.js";
 import { registerFauxProvider } from "./helpers/pi-ai.js";
 
 vi.setConfig({ testTimeout: 30_000 });
 
 const HOOKS_KEY = Symbol.for("pi-extensions.child-session-hooks");
-
-function makePi() {
-  return { exec: async () => ({ code: 1, stdout: "", stderr: "" }) } as unknown as ExtensionAPI;
-}
 
 function writeExtension(cwd: string, relFile: string, body: string): void {
   const fullPath = join(cwd, ".pi", "extensions", relFile);
@@ -139,7 +136,7 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
       const { ctx, model } = makeCtx();
 
       const result = await runAgent(ctx, "recon", "Inspect directory", {
-        pi: makePi(),
+        pi: makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi,
         model,
         onToolActivity: (activity) => activities.push(activity),
         onSessionCreated: (session) => {
@@ -211,7 +208,7 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
     const { ctx, model } = makeCtx();
 
     const result = await runAgent(ctx, "recon", "Search repository", {
-      pi: makePi(),
+      pi: makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi,
       model,
       onToolActivity: (activity) => activities.push(activity),
       onSessionCreated: (session) => {
@@ -304,7 +301,7 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
       const { ctx, model } = makeCtx();
 
       const result = await runAgent(ctx, "worker", "Lint context files", {
-        pi: makePi(),
+        pi: makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi,
         model,
         onToolActivity: (activity) => activities.push(activity),
         onSessionCreated: (session) => {
@@ -372,7 +369,7 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
     const { ctx, model } = makeCtx();
 
     const result = await runAgent(ctx, "recon", "Read note", {
-      pi: makePi(),
+      pi: makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi,
       model,
       onToolActivity: (activity) => activities.push(activity),
       onSessionCreated: (session) => openSessions.push(session),
@@ -446,7 +443,7 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
     const { ctx, model } = makeCtx();
     let reconActiveTools: string[] = [];
     const reconRes = await runAgent(ctx, "recon", "Find files", {
-      pi: makePi(),
+      pi: makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi,
       model,
       onSessionCreated: (session) => {
         openSessions.push(session);
@@ -459,7 +456,7 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
 
     let linterActiveTools: string[] = [];
     const linterRes = await runAgent(ctx, "docs-linter", "Lint", {
-      pi: makePi(),
+      pi: makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi,
       model,
       onSessionCreated: (session) => {
         openSessions.push(session);

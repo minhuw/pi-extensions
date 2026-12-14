@@ -33,6 +33,7 @@ import { extensionCanonicalName, runAgent } from "../src/agent-runner.js";
 import { registerAgents } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
 import type { AgentConfig } from "../src/types.js";
+import { makePi } from "./helpers/boot-extension.js";
 import { registerFauxProvider } from "./helpers/pi-ai.js";
 
 // These tests spin up the REAL pi-mono runtime (loader + dynamic extension
@@ -47,11 +48,6 @@ const LAZY_MCP_FIXTURE = resolve(fileURLToPath(new URL("./fixtures/e2e-lazy-mcp-
 /** The fixture registers exactly this tool. */
 const EXT_TOOL = "e2e_probe";
 const BUILTINS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
-
-/** Minimal `pi` stub — `detectEnv` only needs `exec` (returns non-git). */
-function makePi() {
-  return { exec: async () => ({ code: 1, stdout: "", stderr: "" }) } as any;
-}
 
 describe("agent-runner end-to-end (real pi-mono session + real extension)", () => {
   let cwd: string;
@@ -118,7 +114,7 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
     try {
       await runAgent(ctx, "e2e", "go", {
         ...runOpts,
-        pi: makePi(),
+        pi: makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi,
         model,
         onSessionCreated: (s) => {
           active = s.getActiveToolNames();
@@ -333,7 +329,7 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
       let prompt = "";
       try {
         await runAgent(ctx, "twin", "go", {
-          pi: makePi(),
+          pi: makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi,
           model,
           onSessionCreated: (s) => {
             prompt = s.systemPrompt;

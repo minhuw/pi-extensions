@@ -14,22 +14,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerAgents } from "../src/agent-types.js";
 import subagentsExtension from "../src/index.js";
-
-function makePi() {
-  const tools = new Map<string, any>();
-  return {
-    registerMessageRenderer: vi.fn(),
-    registerTool: vi.fn((t: any) => tools.set(t.name, t)),
-    registerCommand: vi.fn(),
-    registerEntryRenderer: vi.fn(),
-    registerFlag: vi.fn(),
-    getFlag: vi.fn(),
-    on: vi.fn(),
-    events: { emit: vi.fn(), on: vi.fn(() => vi.fn()) },
-    appendEntry: vi.fn(),
-    sendMessage: vi.fn(),
-  } as any;
-}
+import { ctx, makePi } from "./helpers/boot-extension.js";
 
 const BROKEN = "---\nname: broken\ndescription: Use this: that\n---\n\nBroken.\n";
 
@@ -84,13 +69,13 @@ describe("strictAgentFiles gates extension activation", () => {
     const path = writeBrokenAgent();
     writeSettings({ strictAgentFiles: true });
 
-    expect(() => subagentsExtension(makePi())).toThrow(path);
+    expect(() => subagentsExtension(makePi().pi)).toThrow(path);
   });
 
   it("skips the file and activates when disabled (the default)", () => {
     writeBrokenAgent();
 
-    expect(() => subagentsExtension(makePi())).not.toThrow();
+    expect(() => subagentsExtension(makePi().pi)).not.toThrow();
     expect(String(warn.mock.calls[0]?.[0])).toContain("Skipping agent file");
   });
 
@@ -100,7 +85,7 @@ describe("strictAgentFiles gates extension activation", () => {
 
     // Start clean, so the session exists — then break the file underneath it.
     writeFileSync(path, "---\ndescription: Fixed\n---\n\nFixed.\n");
-    const pi = makePi();
+    const { pi } = makePi();
     expect(() => subagentsExtension(pi)).not.toThrow();
     writeFileSync(path, BROKEN);
 
@@ -111,15 +96,7 @@ describe("strictAgentFiles gates extension activation", () => {
 
     // The Agent tool reloads the registry per call. That reload must be
     // non-strict: it returns a normal "unknown type" result, not a YAML throw.
-    const uiCtx = {
-      hasUI: false,
-      ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() },
-      cwd,
-      model: undefined,
-      modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []) },
-      sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => []) },
-      getSystemPrompt: vi.fn(() => "parent"),
-    } as any;
+    const uiCtx = ctx({ mode: undefined, cwd });
 
     const result = await agentTool.execute("call-1", { subagent_type: "nope", prompt: "x" }, undefined, vi.fn(), uiCtx);
     expect(JSON.stringify(result)).not.toContain("Nested mappings");

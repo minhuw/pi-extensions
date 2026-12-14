@@ -2,10 +2,10 @@
  * boot-extension.ts — the mock `pi` / `ctx` pair the wiring tests use to boot the
  * REAL extension (src/index.ts) and drive its registered tools directly.
  *
- * The 14 pre-existing wiring tests each inline their own near-identical copy of
- * this. They are deliberately NOT migrated: `test/` is outside the tsconfig
- * `include`, so that churn would be unchecked by `tsc`, and those copies have
- * small divergences that would have to be reconciled blind. New files use this.
+ * `extensions/subagents/tsconfig.json` includes both the `test/` and `tests/`
+ * trees, so these helpers are typechecked with the extension. Tests
+ * pass small per-case overrides for differing defaults (flags, exec results,
+ * hasUI/mode, custom ui methods) instead of carrying local copies.
  */
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -23,6 +23,10 @@ export interface BootedPi {
   registeredFlags: Map<string, any>;
   /** Slash commands the extension registered, by name. */
   commands: Map<string, any>;
+  /** `pi.events.on(...)` handlers, by event name. */
+  eventHandlers: Map<string, any>;
+  /** Every `pi.events.emit(...)` call, in order. */
+  emitted: Array<{ event: string; payload: any }>;
 }
 
 /**
@@ -33,12 +37,17 @@ export interface BootedPi {
  * extension has activated, so a test that seeds them here and reads them from
  * `session_start` reproduces the real ordering.
  */
-export function makePi(flags: Record<string, boolean | string> = {}): BootedPi {
+export function makePi(
+  flags: Record<string, boolean | string> = {},
+  overrides: Record<string, unknown> = {},
+): BootedPi {
   const tools = new Map<string, any>();
   const lifecycle = new Map<string, any>();
   const entryRenderers = new Map<string, any>();
   const registeredFlags = new Map<string, any>();
   const commands = new Map<string, any>();
+  const eventHandlers = new Map<string, any>();
+  const emitted: Array<{ event: string; payload: any }> = [];
   const activeTools: string[] = [];
   const pi = {
     registerMessageRenderer: vi.fn(),
@@ -52,8 +61,13 @@ export function makePi(flags: Record<string, boolean | string> = {}): BootedPi {
     getFlag: vi.fn((name: string) => flags[name]),
     on: vi.fn((event: string, handler: any) => lifecycle.set(event, handler)),
     events: {
-      emit: vi.fn(),
-      on: vi.fn(() => vi.fn()),
+      emit: vi.fn((event: string, payload: any) => {
+        emitted.push({ event, payload });
+      }),
+      on: vi.fn((event: string, handler: any) => {
+        eventHandlers.set(event, handler);
+        return vi.fn();
+      }),
     },
     // Only bound after the session exists in real pi — the extension calls these
     // from `session_start` for exactly that reason. Default to "nothing else is
@@ -73,8 +87,9 @@ export function makePi(flags: Record<string, boolean | string> = {}): BootedPi {
     appendEntry: vi.fn(),
     sendMessage: vi.fn(),
     exec: vi.fn(async () => ({ stdout: "", stderr: "", code: 0, killed: false })),
+    ...overrides,
   } as any;
-  return { pi, tools, lifecycle, entryRenderers, registeredFlags, commands };
+  return { pi, tools, lifecycle, entryRenderers, registeredFlags, commands, eventHandlers, emitted };
 }
 
 /** A mock ExtensionContext — the second half of what a tool's `execute` receives. */

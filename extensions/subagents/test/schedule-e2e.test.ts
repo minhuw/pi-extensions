@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SubagentScheduler } from "../src/schedule.js";
 import { ScheduleStore } from "../src/schedule-store.js";
+import { ctx, makePi } from "./helpers/boot-extension.js";
 
 type FakeRecord = { status: string; promise: Promise<string>; resolve: () => void };
 
@@ -47,16 +48,13 @@ function makeFaithfulManager(initialStatus = "completed") {
   } as any;
 }
 
-function makePi() {
-  return { events: { emit: vi.fn() } } as any;
-}
-
 function makeCtx() {
-  return {
+  return ctx({
+    mode: undefined,
     cwd: "/tmp",
     modelRegistry: { find: vi.fn(), getAll: () => [], getAvailable: () => [] },
     sessionManager: { getSessionId: () => "sess-e2e" },
-  } as any;
+  });
 }
 
 /** Wait for a predicate, polling at 5ms intervals, with a deadline. */
@@ -89,7 +87,7 @@ describe("SubagentScheduler — end-to-end with real timers", () => {
 
   it("one-shot job: real setTimeout fires, agent runs, store reflects success", async () => {
     const manager = makeFaithfulManager("completed");
-    const pi = makePi();
+    const { pi } = makePi();
     scheduler.start(pi, makeCtx(), manager, store);
 
     // Fire ~100ms in the future. detectSchedule normalizes "+100ms" — but our
@@ -118,7 +116,7 @@ describe("SubagentScheduler — end-to-end with real timers", () => {
 
   it("one-shot job that errors: store records lastStatus error (regression — bug #1)", async () => {
     const manager = makeFaithfulManager("error");  // Agent terminates with error status
-    const pi = makePi();
+    const { pi } = makePi();
     scheduler.start(pi, makeCtx(), manager, store);
 
     const future = new Date(Date.now() + 100).toISOString();
@@ -139,7 +137,7 @@ describe("SubagentScheduler — end-to-end with real timers", () => {
 
   it("interval job: fires repeatedly, runCount grows", async () => {
     const manager = makeFaithfulManager("completed");
-    const pi = makePi();
+    const { pi } = makePi();
     scheduler.start(pi, makeCtx(), manager, store);
 
     // 100ms interval — wait for ~3 fires
@@ -166,7 +164,7 @@ describe("SubagentScheduler — end-to-end with real timers", () => {
 
   it("persistence: schedules survive re-instantiating the store on the same file", async () => {
     const manager = makeFaithfulManager("completed");
-    const pi = makePi();
+    const { pi } = makePi();
     scheduler.start(pi, makeCtx(), manager, store);
 
     const future = new Date(Date.now() + 60_000).toISOString();  // far enough not to fire
@@ -188,7 +186,7 @@ describe("SubagentScheduler — end-to-end with real timers", () => {
 
   it("on-disk file shape: version=1 plus jobs array", async () => {
     const manager = makeFaithfulManager("completed");
-    const pi = makePi();
+    const { pi } = makePi();
     scheduler.start(pi, makeCtx(), manager, store);
 
     scheduler.addJob({
@@ -213,7 +211,7 @@ describe("SubagentScheduler — end-to-end with real timers", () => {
 
   it("subagents:scheduled events fire across the lifecycle", async () => {
     const manager = makeFaithfulManager("completed");
-    const pi = makePi();
+    const { pi } = makePi();
     scheduler.start(pi, makeCtx(), manager, store);
 
     const future = new Date(Date.now() + 100).toISOString();

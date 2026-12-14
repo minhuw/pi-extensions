@@ -12,37 +12,9 @@ import { setDefaultsDisabled } from "../src/agent-types.js";
 import subagentsExtension from "../src/index.js";
 import { setWorktreeIsolationEnabled } from "../src/worktree.js";
 import { DEFAULT_AGENT_NAMES } from "../src/types.js";
+import { makePi } from "./helpers/boot-extension.js";
 
 const EXAMPLE_TEMPLATE = fileURLToPath(new URL("../examples/agent-tool-description.md", import.meta.url));
-
-function makePi() {
-  const tools = new Map<string, any>();
-  const handlers = new Map<string, any>();
-
-  return {
-    pi: {
-      registerMessageRenderer: vi.fn(),
-      registerTool: vi.fn((tool: any) => {
-        tools.set(tool.name, tool);
-      }),
-      registerCommand: vi.fn(),
-      registerEntryRenderer: vi.fn(),
-      registerFlag: vi.fn(),
-      getFlag: vi.fn(),
-      on: vi.fn((event: string, handler: any) => {
-        handlers.set(event, handler);
-      }),
-      events: {
-        emit: vi.fn(),
-        on: vi.fn(() => vi.fn()),
-      },
-      appendEntry: vi.fn(),
-      sendMessage: vi.fn(),
-    } as any,
-    tools,
-    handlers,
-  };
-}
 
 describe("toolDescriptionMode", () => {
   let tmpDir: string;
@@ -69,10 +41,10 @@ describe("toolDescriptionMode", () => {
     beforeInstantiate?.();
     process.chdir(tmpDir);
 
-    const { pi, tools, handlers } = makePi();
+    const { pi, tools, lifecycle } = makePi();
     subagentsExtension(pi);
     shutdown = async () => {
-      await handlers.get("session_shutdown")?.({}, { hasUI: false, ui: {} } as any);
+      await lifecycle.get("session_shutdown")?.({}, { hasUI: false, ui: {} } as any);
     };
     return tools;
   }
@@ -281,7 +253,7 @@ describe("toolDescriptionMode", () => {
     try {
       expect(customDesc).toBe(second.tools.get("Agent").description);
     } finally {
-      await second.handlers.get("session_shutdown")?.({}, { hasUI: false, ui: {} } as any);
+      await second.lifecycle.get("session_shutdown")?.({}, { hasUI: false, ui: {} } as any);
     }
   });
 
