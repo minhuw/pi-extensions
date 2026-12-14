@@ -91,6 +91,8 @@ async function curate(deps: DeliverDeps, base: string, head: string, signal: Abo
 		const tip = vcs.worktreeHead(path);
 		const verdict = acceptCuration(vcs, base, head, tip);
 		if (!verdict.ok) return { reason: `curation rejected: ${verdict.reason}` };
+		// Keep the tip reachable for interrupted delivery after the detached worktree is removed.
+		vcs.updateRef(`${refPrefix(runId)}/curated`, tip);
 		return { tip };
 	} catch (error) {
 		if (signal.aborted) throw error;

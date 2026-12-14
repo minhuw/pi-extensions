@@ -516,6 +516,25 @@ describe("deliver", () => {
 			expectCleanedUp(run);
 		}));
 
+		it("can retry an interrupted curated series after Git prunes unreachable commits", () => withGitFixture(async (fixture) => {
+			const run = await verifiedRun(fixture);
+			const runner = new FakeRunner([curator()]);
+			const vcs = crashing(run.vcs, "fastForward", true);
+			await expect(run_(run, { mode: "series", curate: true }, { runner, vcs })).rejects.toBeInstanceOf(Crash);
+			const [started] = events(run.store, "delivery.started");
+			expect(started).toMatchObject({ curated: true, onto: run.base });
+			expect(started!.tip).not.toBe(run.head);
+			expect(fixture.head()).toBe(run.base);
+			expect(existsSync(worktreePath(fixture.commonDir, run.runId, "curate"))).toBe(false);
+
+			fixture.git("prune", "--expire=now");
+			expect(fixture.git("rev-list", "--all").split("\n")).toContain(started!.tip);
+			const { outcome } = await run_(reopened(run), { mode: "series" });
+			expect(outcome).toMatchObject({ status: "delivered", tip: run.head });
+			expect(fixture.head()).toBe(run.head);
+			expectCleanedUp(run);
+		}));
+
 		for (const [name, rule, reason] of [
 			["changes the tree", curator({ extra: { "extra.txt": "x\n" } }), /tree differs/],
 			["leaves a Herder trailer", curator({ message: "feat: add a and b\n\nHerder-Step: s-0" }), /Herder trailer/],
