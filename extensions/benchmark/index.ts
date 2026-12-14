@@ -1,26 +1,23 @@
 import { realpath } from "node:fs/promises";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { cell, compare, fingerprint, formatChange, runRounds, spread, type Comparison, type MetricDefinition, type Side } from "./core.ts";
+import { cell, compare, fingerprint, formatChange, HARNESS_COMMAND_MAX, HARNESS_FILE_MAX, HARNESS_FILES_MAX, HARNESS_TIMEOUT_MAX, line, metricBaseFields, METRIC_MAX_ITEMS, METRIC_MIN_ITEMS, runRounds, spread, type Comparison, type MetricDefinition, type Side } from "./core.ts";
 
-const line = (maxLength: number) => Type.String({ minLength: 1, maxLength, pattern: "^[^\\x00-\\x1f\\x7f-\\x9f]+$" });
 const Parameters = Type.Object({
 	commands: Type.Array(Type.Object({
-		command: Type.String({ minLength: 1, maxLength: 2000 }),
+		command: Type.String({ minLength: 1, maxLength: HARNESS_COMMAND_MAX }),
 		label: Type.Optional(line(48)),
 	}), { minItems: 1, maxItems: 2 }),
 	metrics: Type.Array(Type.Object({
-		name: Type.String({ pattern: "^[a-zA-Z][a-zA-Z0-9_]{0,47}$" }),
-		label: Type.Optional(line(48)),
-		unit: Type.Optional(line(16)),
+		...metricBaseFields,
 		direction: Type.Union([Type.Literal("lower"), Type.Literal("higher")]),
 		role: Type.Optional(Type.Union([Type.Literal("objective"), Type.Literal("informational")])),
-	}), { minItems: 1, maxItems: 8 }),
+	}), { minItems: METRIC_MIN_ITEMS, maxItems: METRIC_MAX_ITEMS }),
 	errorsMetric: Type.Optional(Type.String({ minLength: 1, maxLength: 48 })),
 	workMetric: Type.Optional(Type.String({ minLength: 1, maxLength: 48 })),
 	repetitions: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
-	timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 1800 })),
-	files: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 240 }), { maxItems: 16 })),
+	timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: HARNESS_TIMEOUT_MAX })),
+	files: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: HARNESS_FILE_MAX }), { maxItems: HARNESS_FILES_MAX })),
 });
 type Role = "objective" | "informational" | "errors" | "work";
 

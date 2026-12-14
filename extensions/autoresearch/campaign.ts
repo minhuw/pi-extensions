@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { Type } from "typebox";
-import { bounded, noise, record, spread, summarize, type HarnessMessages, type Measurement } from "../benchmark/core.ts";
+import { bounded, HARNESS_COMMAND_MAX, HARNESS_FILE_MAX, HARNESS_FILES_MAX, HARNESS_TIMEOUT_MAX, METRIC_MAX_ITEMS, METRIC_MIN_ITEMS, noise, record, spread, summarize, type HarnessBase, type HarnessMessages, type Measurement } from "../benchmark/core.ts";
 import { Parameters, renderReport, restoreReport, updateReport, type Metric, type Report } from "./report.ts";
 
 export const ITERATION = "autoresearch:iteration";
@@ -15,21 +15,15 @@ export const duration = (ms: number) => ms % 3_600_000 ? `${ms / 60_000} minutes
 function elapsed(ms: number): string { const s = Math.round(ms / 1000); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`; }
 export const BaselineParameters = Type.Object({
 	methodology: Type.String({ minLength: 1, maxLength: 12000 }),
-	command: Type.String({ minLength: 1, maxLength: 2000 }),
-	checkCommand: Type.Optional(Type.String({ minLength: 1, maxLength: 2000 })),
-	files: Type.Array(Type.String({ minLength: 1, maxLength: 240 }), { minItems: 1, maxItems: 16 }),
-	metrics: Type.Array(Type.Omit(Parameters.properties.metrics.items, ["value", "baseline"]), { minItems: 1, maxItems: 8 }),
+	command: Type.String({ minLength: 1, maxLength: HARNESS_COMMAND_MAX }),
+	checkCommand: Type.Optional(Type.String({ minLength: 1, maxLength: HARNESS_COMMAND_MAX })),
+	files: Type.Array(Type.String({ minLength: 1, maxLength: HARNESS_FILE_MAX }), { minItems: 1, maxItems: HARNESS_FILES_MAX }),
+	metrics: Type.Array(Type.Omit(Parameters.properties.metrics.items, ["value", "baseline"]), { minItems: METRIC_MIN_ITEMS, maxItems: METRIC_MAX_ITEMS }),
 	repetitions: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
-	timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 1800 })),
+	timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: HARNESS_TIMEOUT_MAX })),
 });
-export interface Benchmark {
-	root: string;
+export interface Benchmark extends HarnessBase {
 	methodology: string;
-	command: string;
-	checkCommand?: string;
-	files: Record<string, string>;
-	repetitions: number;
-	timeoutSeconds: number;
 }
 export const HARNESS_MESSAGES: HarnessMessages = {
 	moved: "Research working directory changed. Prepare and approve a new baseline.",
@@ -76,11 +70,11 @@ export function restoreState(data: unknown): State {
 		|| (c.reason !== undefined && !bounded(c.reason, 1000))) throw new Error("Invalid research campaign.");
 	if (c.benchmark !== undefined) {
 		const b = c.benchmark;
-		if (!record(b) || !bounded(b.root, 4096) || !path.isAbsolute(b.root) || !bounded(b.methodology, 12000) || !bounded(b.command, 2000) || (b.checkCommand !== undefined && !bounded(b.checkCommand, 2000))
+		if (!record(b) || !bounded(b.root, 4096) || !path.isAbsolute(b.root) || !bounded(b.methodology, 12000) || !bounded(b.command, HARNESS_COMMAND_MAX) || (b.checkCommand !== undefined && !bounded(b.checkCommand, HARNESS_COMMAND_MAX))
 			|| !Number.isSafeInteger(b.repetitions) || Number(b.repetitions) < 1 || Number(b.repetitions) > 10
-			|| !Number.isSafeInteger(b.timeoutSeconds) || Number(b.timeoutSeconds) < 1 || Number(b.timeoutSeconds) > 1800
-			|| !record(b.files) || !Object.keys(b.files).length || Object.keys(b.files).length > 16
-			|| !Object.entries(b.files).every(([key, value]) => bounded(key, 240) && typeof value === "string" && /^[a-f0-9]{64}$/.test(value))) throw new Error("Invalid benchmark.");
+			|| !Number.isSafeInteger(b.timeoutSeconds) || Number(b.timeoutSeconds) < 1 || Number(b.timeoutSeconds) > HARNESS_TIMEOUT_MAX
+			|| !record(b.files) || !Object.keys(b.files).length || Object.keys(b.files).length > HARNESS_FILES_MAX
+			|| !Object.entries(b.files).every(([key, value]) => bounded(key, HARNESS_FILE_MAX) && typeof value === "string" && /^[a-f0-9]{64}$/.test(value))) throw new Error("Invalid benchmark.");
 	}
 	const names = report?.metrics.map(metric => metric.name) ?? [];
 	if (c.baseline !== undefined && (!names.length || !measurement(c.baseline, names))) throw new Error("Invalid baseline.");

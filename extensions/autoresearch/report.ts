@@ -1,9 +1,8 @@
 import { Type, type Static } from "typebox";
-import { cell, change as relativeChange, formatChange, quantity } from "../benchmark/core.ts";
+import { cell, change as relativeChange, formatChange, line, metricBaseFields, METRIC_LABEL_MAX, METRIC_MAX_ITEMS, METRIC_MIN_ITEMS, METRIC_NAME_MAX, METRIC_NAME_REGEX, METRIC_UNIT_MAX, quantity, validLine } from "../benchmark/core.ts";
 
 export const SNAPSHOT = "autoresearch:report";
 export const STATUS_KEY = "autoresearch";
-const line = (maxLength: number) => Type.String({ minLength: 1, maxLength, pattern: "^[^\\x00-\\x1f\\x7f-\\x9f]+$" });
 const Direction = Type.Union([Type.Literal("lower"), Type.Literal("higher")]);
 const Role = Type.Union([Type.Literal("objective"), Type.Literal("constraint"), Type.Literal("informational")]);
 const Phase = Type.Union([
@@ -14,14 +13,12 @@ export const Parameters = Type.Object({
 	phase: Phase,
 	message: line(240),
 	metrics: Type.Optional(Type.Array(Type.Object({
-		name: Type.String({ pattern: "^[a-zA-Z][a-zA-Z0-9_]{0,47}$" }),
-		label: Type.Optional(line(48)),
-		unit: Type.Optional(line(16)),
+		...metricBaseFields,
 		direction: Type.Optional(Direction),
 		role: Type.Optional(Role),
 		value: Type.Optional(Type.Number()),
 		baseline: Type.Optional(Type.Number()),
-	}), { minItems: 1, maxItems: 8 })),
+	}), { minItems: METRIC_MIN_ITEMS, maxItems: METRIC_MAX_ITEMS })),
 });
 export type Update = Static<typeof Parameters>;
 export interface Metric {
@@ -43,22 +40,19 @@ export interface Report {
 }
 interface Snapshot { version: 1; report: Report | null }
 
-function text(value: unknown, max: number, empty = false): value is string {
-	return typeof value === "string" && (empty || value.trim().length > 0) && value.length <= max && !/[\x00-\x1f\x7f-\x9f]/.test(value);
-}
 function finite(value: unknown): value is number { return typeof value === "number" && Number.isFinite(value); }
 function validateMetric(metric: Metric): void {
-	if (!text(metric.name, 48) || !/^[a-zA-Z][a-zA-Z0-9_]*$/.test(metric.name)
-		|| !text(metric.label, 48) || !text(metric.unit, 16, true)
+	if (!validLine(metric.name, METRIC_NAME_MAX) || !METRIC_NAME_REGEX.test(metric.name)
+		|| !validLine(metric.label, METRIC_LABEL_MAX) || !validLine(metric.unit, METRIC_UNIT_MAX, true)
 		|| !["lower", "higher"].includes(metric.direction)
 		|| !["objective", "constraint", "informational"].includes(metric.role)
 		|| (metric.value !== undefined && !finite(metric.value))
 		|| (metric.baseline !== undefined && !finite(metric.baseline))) throw new Error("Invalid metric definition or non-finite value.");
 }
 function validateReport(report: Report): void {
-	if (!text(report.id, 80) || !["planning", "editing", "measuring", "checking", "paused", "complete"].includes(report.phase)
-		|| !text(report.message, 240) || !finite(report.updatedAt) || report.updatedAt < 0
-		|| !["model-reported", "tool-measured"].includes(report.provenance) || !Array.isArray(report.metrics) || report.metrics.length > 8) throw new Error("Invalid research report.");
+	if (!validLine(report.id, 80) || !["planning", "editing", "measuring", "checking", "paused", "complete"].includes(report.phase)
+		|| !validLine(report.message, 240) || !finite(report.updatedAt) || report.updatedAt < 0
+		|| !["model-reported", "tool-measured"].includes(report.provenance) || !Array.isArray(report.metrics) || report.metrics.length > METRIC_MAX_ITEMS) throw new Error("Invalid research report.");
 	for (const metric of report.metrics) validateMetric(metric);
 	if (new Set(report.metrics.map(m => m.name)).size !== report.metrics.length
 		|| (report.metrics.length > 0 && report.metrics.filter(m => m.role === "objective").length !== 1)) throw new Error("Metrics need unique names and exactly one objective.");
@@ -73,7 +67,7 @@ export function updateReport(previous: Report | null, update: Update, id: string
 	report.message = update.message;
 	report.updatedAt = now;
 	if (update.metrics) {
-		if (!update.metrics.length || update.metrics.length > 8 || new Set(update.metrics.map(m => m.name)).size !== update.metrics.length) throw new Error("Supply 1–8 metrics with unique names.");
+		if (update.metrics.length < METRIC_MIN_ITEMS || update.metrics.length > METRIC_MAX_ITEMS || new Set(update.metrics.map(m => m.name)).size !== update.metrics.length) throw new Error("Supply 1–8 metrics with unique names.");
 		if (!report.metrics.length) {
 			const explicitObjective = update.metrics.some(m => m.role === "objective");
 			report.metrics = update.metrics.map((metric, index) => {

@@ -75,6 +75,6 @@ it("keeps the shared module free of Pi registration and other extensions", async
 	const source = await readFile(new URL("../core.ts", import.meta.url), "utf8");
 	const imports = [...source.matchAll(/^import\s[^;]*?from\s+"([^"]+)"/gm)].map(match => match[1]!);
 	expect(imports.length).toBeGreaterThan(0);
-	for (const specifier of imports) expect(specifier).toMatch(/^(node:|@earendil-works\/pi-coding-agent$)/);
+	for (const specifier of imports) expect(specifier).toMatch(/^(node:|@earendil-works\/pi-coding-agent$|typebox$)/);
 	expect(Object.keys(await import("../core.ts"))).not.toContain("default");
 });

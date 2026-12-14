@@ -2,9 +2,33 @@ import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { open, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
+import { Type } from "typebox";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 
-export interface Harness {
+export const LINE_PATTERN = "^[^\\x00-\\x1f\\x7f-\\x9f]+$";
+export const METRIC_NAME_PATTERN = "^[a-zA-Z][a-zA-Z0-9_]{0,47}$";
+export const METRIC_NAME_REGEX = new RegExp(METRIC_NAME_PATTERN);
+export const METRIC_NAME_MAX = 48;
+export const METRIC_LABEL_MAX = 48;
+export const METRIC_UNIT_MAX = 16;
+export const METRIC_MIN_ITEMS = 1;
+export const METRIC_MAX_ITEMS = 8;
+export const HARNESS_COMMAND_MAX = 2000;
+export const HARNESS_FILE_MAX = 240;
+export const HARNESS_FILES_MAX = 16;
+export const HARNESS_TIMEOUT_MAX = 1800;
+export const line = (maxLength: number) => Type.String({ minLength: 1, maxLength, pattern: LINE_PATTERN });
+export const metricNameSchema = Type.String({ pattern: METRIC_NAME_PATTERN });
+export const metricBaseFields = {
+	name: metricNameSchema,
+	label: Type.Optional(line(METRIC_LABEL_MAX)),
+	unit: Type.Optional(line(METRIC_UNIT_MAX)),
+};
+const LINE = new RegExp(LINE_PATTERN);
+export function validLine(value: unknown, max: number, empty = false): value is string {
+	return typeof value === "string" && (empty || value.trim().length > 0) && value.length <= max && (value.length === 0 || LINE.test(value));
+}
+export interface HarnessBase {
 	root: string;
 	command: string;
 	checkCommand?: string;
@@ -12,6 +36,7 @@ export interface Harness {
 	repetitions: number;
 	timeoutSeconds: number;
 }
+export interface Harness extends HarnessBase {}
 export interface Measurement { samples: Record<string, number>[]; values: Record<string, number>; timestamp: number }
 /** Errors for a harness whose working directory moved or whose pinned files changed. */
 export interface HarnessMessages { moved: string; changed: string }
@@ -140,12 +165,8 @@ export async function measure(ctx: ExtensionToolContext, harness: Harness, names
 }
 
 /** One or two labeled commands run against the same pinned files. */
-export interface Rounds {
-	root: string;
+export interface Rounds extends Omit<HarnessBase, "command" | "checkCommand"> {
 	commands: { label: string; command: string }[];
-	files: Record<string, string>;
-	repetitions: number;
-	timeoutSeconds: number;
 }
 export interface Side { label: string; samples: Record<string, number>[] }
 /** Run every command once per round, in order (A, B, A, B, …), and return each command's samples. */
