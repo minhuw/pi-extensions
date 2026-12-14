@@ -5,8 +5,6 @@
 import { data, LIMITS, type Activity } from "./protocol.ts";
 
 const MAX_SOURCES = 64;
-const MAX_ACTIVITIES = 128;
-const MAX_TOTAL = 1024;
 const SOURCE = /^[a-zA-Z0-9_.-]+$/;
 
 type Row = Omit<Activity, "source">;
@@ -50,7 +48,7 @@ function parseSnapshot(value: unknown): Snapshot | undefined {
 	try {
 		const source = data(value, "source");
 		const rows = data(value, "activities");
-		if (!isText(source, 64) || !SOURCE.test(source) || !Array.isArray(rows) || rows.length > MAX_ACTIVITIES) return;
+		if (!isText(source, 64) || !SOURCE.test(source) || !Array.isArray(rows) || rows.length > LIMITS.maxActivities) return;
 		const activities: Row[] = [];
 		const seen = new Set<string>();
 		for (let i = 0; i < rows.length; i++) {
@@ -76,7 +74,7 @@ export class Activities {
 		if (!snapshot) return false;
 		const previous = this.sources.get(snapshot.source);
 		if (!previous && snapshot.activities.length && this.sources.size >= MAX_SOURCES) return false;
-		if (this.size - (previous?.size ?? 0) + snapshot.activities.length > MAX_TOTAL) return false;
+		if (this.size - (previous?.size ?? 0) + snapshot.activities.length > LIMITS.maxActivityCount) return false;
 		if ((previous?.size ?? 0) === snapshot.activities.length && snapshot.activities.every(row => JSON.stringify(previous?.get(row.id)) === JSON.stringify(row))) return false;
 		if (snapshot.activities.length) this.sources.set(snapshot.source, new Map(snapshot.activities.map(row => [row.id, row])));
 		else this.sources.delete(snapshot.source);

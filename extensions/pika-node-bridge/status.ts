@@ -96,7 +96,7 @@ export interface DiagnosticsInput {
 	lastResult?: string;
 }
 
-function escapeControls(text: string): string {
+export function escapeControls(text: string): string {
 	return text.replace(/[\u0000-\u001f\u007f-\u009f]/gu, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 

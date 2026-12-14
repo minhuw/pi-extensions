@@ -4,6 +4,7 @@
  */
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { resolve } from "node:path";
+import { escapeControls } from "./status.ts";
 import type { Reply } from "./transport.ts";
 
 type Mode = "open" | "diff";
@@ -84,7 +85,7 @@ const ADVICE: Record<string, string> = {
 
 function notify(ctx: ExtensionCommandContext, message: string, level: "info" | "warning" | "error"): void {
 	// Escape terminal controls in filenames and daemon text.
-	const safe = message.replace(/[\u0000-\u001f\u007f-\u009f]/gu, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+	const safe = escapeControls(message);
 	try { ctx.ui.notify(safe, level); } catch { /* stale or noninteractive UI */ }
 }
 

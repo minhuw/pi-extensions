@@ -46,6 +46,16 @@ export default function pikaNodeBridge(pi: ExtensionAPI): void {
 		sender.post(pane.snapshot(ctx));
 	}
 
+	type BridgedEvent = "session_info_changed" | "model_select" | "agent_start" | "agent_settled" | "ui_prompt_start" | "ui_prompt_end";
+
+	function listen(event: BridgedEvent, body: (context: ExtensionContext) => void): void {
+		subscriptions.push(pi.on(event as "session_info_changed", (_event, context) => {
+			if (disposed) return;
+			ctx = context;
+			body(context);
+		}));
+	}
+
 	// Listen during factory loading so early snapshots count; replay at session_start fills in the rest.
 	subscriptions.push(pi.events.on("pi-extensions:activity", value => {
 		if (!disposed && pane.activities.update(value)) report();
@@ -72,34 +82,17 @@ export default function pikaNodeBridge(pi: ExtensionAPI): void {
 		finally { replaying = false; }
 		report();
 	}));
-	subscriptions.push(pi.on("session_info_changed", (_event, context) => {
-		if (disposed) return;
-		ctx = context; report();
-	}));
-	subscriptions.push(pi.on("model_select", (_event, context) => {
-		if (disposed) return;
-		ctx = context; report();
-	}));
-	subscriptions.push(pi.on("agent_start", (_event, context) => {
-		if (disposed) return;
-		ctx = context; pane.agentStart(); report();
-	}));
+	listen("session_info_changed", () => report());
+	listen("model_select", () => report());
+	listen("agent_start", () => { pane.agentStart(); report(); });
 	// agent_end can precede a retry, compaction, or queued continuation; only agent_settled ends the run.
-	subscriptions.push(pi.on("agent_settled", (_event, context) => {
-		if (disposed) return;
-		ctx = context; pane.agentSettled(); report();
-	}));
-	subscriptions.push(pi.on("ui_prompt_start", (_event, context) => {
-		if (disposed) return;
-		ctx = context; pane.promptStart(); if (pane.promptDepth === 1) report();
-	}));
-	subscriptions.push(pi.on("ui_prompt_end", (_event, context) => {
-		if (disposed) return;
-		ctx = context;
+	listen("agent_settled", () => { pane.agentSettled(); report(); });
+	listen("ui_prompt_start", () => { pane.promptStart(); if (pane.promptDepth === 1) report(); });
+	listen("ui_prompt_end", () => {
 		const open = pane.promptDepth > 0;
 		pane.promptEnd();
 		if (open && pane.promptDepth === 0) report();
-	}));
+	});
 	subscriptions.push(pi.on("session_shutdown", () => {
 		if (shutdown) return shutdown;
 		disposed = true;
