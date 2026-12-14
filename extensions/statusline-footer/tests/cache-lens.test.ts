@@ -652,12 +652,64 @@ describe("CacheLensTracker reload snapshots & formatting", () => {
 		expect(rec3?.detail).not.toContain("char@");
 	});
 
+	it("keeps the fields required by older footer readers on every serialized call", () => {
+		const tracker = new CacheLensTracker();
+		tracker.recordMessageEnd(assistantMsg({ input: 2000, output: 32 }), 1_000);
+		tracker.recordRequest({ system: "new", messages: [{ role: "user", content: "hi" }] }, { api: "anthropic-messages" });
+		tracker.recordMessageEnd(assistantMsg({ input: 200, output: 45, cacheWrite: 1800 }), 2_000);
+		tracker.recordMessageEnd(assistantMsg({ output: 0 }, { stopReason: "error" }), 3_000);
+
+		const snapshot = JSON.parse(JSON.stringify(tracker.toReloadSnapshot()));
+		const anomaly = {
+			atMs: 2_000, api: "anthropic-messages", inputTokens: 200, outputTokens: 45, cacheWrite: 1800, itemCount: 1,
+		};
+		expect(snapshot).not.toHaveProperty("fullHistory");
+		expect(snapshot.lastRecord).toMatchObject(anomaly);
+		expect(snapshot.anomalies).toMatchObject([anomaly]);
+		expect(snapshot.records).toMatchObject([
+			{ atMs: 1_000, api: null, inputTokens: 2000, outputTokens: 32, cacheWrite: 0, itemCount: null },
+			anomaly,
+			{ atMs: 3_000, api: null, inputTokens: 0, outputTokens: 0, cacheWrite: 0, itemCount: null },
+		]);
+
+		const restored = new CacheLensTracker();
+		expect(restored.restoreReloadSnapshot(snapshot)).toBe(true);
+		expect(restored.toReloadSnapshot()).toEqual(snapshot);
+	});
+
+	it("retains slim history across reloads without sending incomplete records to older readers", () => {
+		const slim = {
+			callIndex: 2, model: "anthropic/claude-sonnet-4", cacheRead: 0, totalPromptTokens: 2000, hitPct: 0,
+			cause: "partial_hit", tag: "!drop", isAnomaly: true, detail: "90% -> 0%", systemHash: null, toolsHash: null,
+		};
+		const tracker = new CacheLensTracker();
+		expect(tracker.restoreReloadSnapshot({
+			...tracker.toReloadSnapshot(), calls: 2, sessionPromptTotal: 4000, sessionCacheRead: 1800,
+			lastRecord: slim, records: [slim], anomalies: [slim],
+		})).toBe(true);
+		const snapshot = JSON.parse(JSON.stringify(tracker.toReloadSnapshot()));
+		expect(snapshot).toMatchObject({ lastRecord: null, records: [], anomalies: [], calls: 2, sessionCacheRead: 1800 });
+
+		const restored = new CacheLensTracker();
+		expect(restored.restoreReloadSnapshot(snapshot)).toBe(true);
+		expect(restored.getRecords()).toEqual([slim]);
+		expect(restored.getAnomalies()).toEqual([slim]);
+		expect(restored.lastAnomalyBadge()?.tag).toBe("!drop");
+		restored.recordMessageEnd(assistantMsg({ input: 200, cacheRead: 1800 }), 4_000);
+		const mixed = JSON.parse(JSON.stringify(restored.toReloadSnapshot()));
+		expect(mixed.records).toMatchObject([{ callIndex: 3, atMs: 4_000 }]);
+		expect(tracker.restoreReloadSnapshot(mixed)).toBe(true);
+		expect(tracker.getRecords()).toEqual(restored.getRecords());
+		expect(tracker.getAnomalies()).toEqual([slim]);
+	});
+
 	it("rejects malformed reload snapshots cleanly", () => {
 		expect(parseCacheLensReloadSnapshot(null)).toBeNull();
 		expect(parseCacheLensReloadSnapshot({})).toBeNull();
 		expect(parseCacheLensReloadSnapshot({ calls: -1 })).toBeNull();
 		const valid = new CacheLensTracker().toReloadSnapshot();
 		expect(parseCacheLensReloadSnapshot({ ...valid, records: [{ bad: true }] })).toBeNull();
+		expect(parseCacheLensReloadSnapshot({ ...valid, fullHistory: { records: [{ bad: true }], lastRecord: null, anomalies: [] } })).toBeNull();
 		expect(parseCacheLensReloadSnapshot({ ...valid, prevToolHashes: { a: 123 } })).toBeNull();
 	});
 

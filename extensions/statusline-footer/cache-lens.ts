@@ -77,7 +77,13 @@ export interface CacheSessionStats {
 	anomalyCount: number;
 }
 
-export interface CacheLensReloadSnapshot {
+interface CacheHistory {
+	lastRecord: CacheCallRecord | null;
+	records: CacheCallRecord[];
+	anomalies: CacheCallRecord[];
+}
+
+export interface CacheLensReloadSnapshot extends CacheHistory {
 	calls: number;
 	sessionPromptTotal: number;
 	sessionCacheRead: number;
@@ -94,9 +100,8 @@ export interface CacheLensReloadSnapshot {
 	prevPromptCacheKey: string | null;
 	lastCacheTouchAtMs: number | null;
 	lastCacheTouchTtlSec: number | null;
-	lastRecord: CacheCallRecord | null;
-	records: CacheCallRecord[];
-	anomalies: CacheCallRecord[];
+	/** Present only while some calls lack fields required by older readers. */
+	fullHistory?: CacheHistory;
 }
 
 export interface RecordRequestOptions {
@@ -851,29 +856,39 @@ export class CacheLensTracker {
 			? `${message.provider}/${message.model}`
 			: message.model ?? null;
 		const effectiveModel = msgModelKey ?? capture?.modelKey ?? currFp?.modelInPayload ?? null;
+		const nextCallIndex = this.calls + 1;
+		// Older footers validate the full call, even for requests without usage.
+		const call = {
+			callIndex: nextCallIndex,
+			atMs: nowMs,
+			model: effectiveModel,
+			api: currFp?.api ?? null,
+			inputTokens,
+			outputTokens,
+			cacheRead,
+			cacheWrite,
+			totalPromptTokens,
+			systemHash: currFp?.systemHash ?? null,
+			toolsHash: currFp?.toolsHash ?? null,
+			itemCount: currFp?.itemHashes.length ?? null,
+		};
 
 		if (totalPromptTokens <= 0) {
 			const detail = message.stopReason === "error" || message.stopReason === "aborted"
 				? `stopReason=${message.stopReason}`
 				: "no prompt token usage";
 			const record: CacheCallRecord = {
-				callIndex: this.calls + 1,
-				model: effectiveModel,
-				cacheRead,
-				totalPromptTokens: 0,
+				...call,
 				hitPct: null,
 				cause: "usage_unavailable",
 				tag: null,
 				isAnomaly: false,
 				detail,
-				systemHash: currFp?.systemHash ?? null,
-				toolsHash: currFp?.toolsHash ?? null,
 			};
 			this.pushRecord(record);
 			return record;
 		}
 
-		const nextCallIndex = this.calls + 1;
 		const hitPct = Math.round((cacheRead / totalPromptTokens) * 100);
 		const sharpDrop = this.prevHitPct !== null && (this.prevHitPct - hitPct) >= SHARP_DROP_PP;
 
@@ -978,17 +993,12 @@ export class CacheLensTracker {
 		}
 
 		const record: CacheCallRecord = {
-			callIndex: nextCallIndex,
-			model: effectiveModel,
-			cacheRead,
-			totalPromptTokens,
+			...call,
 			hitPct,
 			cause,
 			tag: CAUSE_TAGS[cause],
 			isAnomaly,
 			detail,
-			systemHash: currFp?.systemHash ?? null,
-			toolsHash: currFp?.toolsHash ?? null,
 		};
 
 		this.calls = nextCallIndex;
@@ -1148,9 +1158,11 @@ export class CacheLensTracker {
 			prevPromptCacheKey: this.prevPromptCacheKey,
 			lastCacheTouchAtMs: this.lastCacheTouchAtMs,
 			lastCacheTouchTtlSec: this.lastCacheTouchTtlSec,
-			lastRecord: this.lastEvaluableRecord ? { ...this.lastEvaluableRecord } : null,
-			records: this.records.map(r => ({ ...r })),
-			anomalies: this.anomalies.map(r => ({ ...r })),
+			...reloadHistory({
+				lastRecord: this.lastEvaluableRecord ? { ...this.lastEvaluableRecord } : null,
+				records: this.records.map(r => ({ ...r })),
+				anomalies: this.anomalies.map(r => ({ ...r })),
+			}),
 		};
 	}
 
@@ -1222,6 +1234,32 @@ function isStringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every(v => typeof v === "string");
 }
 
+// A short-lived slim snapshot format omitted these fields. Keep actual values
+// when available, never synthesize missing timestamps or token counts.
+function legacyCallFields(data: Record<string, unknown>) {
+	const { atMs, api, inputTokens, outputTokens, cacheWrite, itemCount } = data;
+	if (
+		!isNonNegFinite(atMs) || !isNonNegFinite(inputTokens) || !isNonNegFinite(outputTokens) ||
+		!isNonNegFinite(cacheWrite) || !isNullableNonNegFinite(itemCount) ||
+		!(api === null || api === "openai-responses" || api === "anthropic-messages" || api === "openai-completions")
+	) return undefined;
+	return { atMs, api, inputTokens, outputTokens, cacheWrite, itemCount };
+}
+
+function reloadHistory(fullHistory: CacheHistory) {
+	// One slim record invalidates the entire footer on downgrade. The legacy
+	// fields, including atMs, are always collected and restored together.
+	const { lastRecord, records, anomalies } = fullHistory;
+	const complete = (r: CacheCallRecord) => "atMs" in r;
+	if ((!lastRecord || complete(lastRecord)) && records.every(complete) && anomalies.every(complete)) return fullHistory;
+	return {
+		lastRecord: lastRecord && complete(lastRecord) ? lastRecord : null,
+		records: records.filter(complete),
+		anomalies: anomalies.filter(complete),
+		fullHistory,
+	};
+}
+
 function parseCacheCallRecord(data: unknown): CacheCallRecord | null {
 	if (!isRecord(data)) return null;
 	if (
@@ -1240,6 +1278,7 @@ function parseCacheCallRecord(data: unknown): CacheCallRecord | null {
 		return null;
 	}
 	return {
+		...legacyCallFields(data),
 		callIndex: data.callIndex,
 		model: data.model,
 		cacheRead: data.cacheRead,
@@ -1256,6 +1295,7 @@ function parseCacheCallRecord(data: unknown): CacheCallRecord | null {
 
 export function parseCacheLensReloadSnapshot(data: unknown): CacheLensReloadSnapshot | null {
 	if (!isRecord(data)) return null;
+	const history = data.fullHistory === undefined ? data : data.fullHistory;
 	if (
 		!isNonNegFinite(data.calls) ||
 		!isNonNegFinite(data.sessionPromptTotal) ||
@@ -1273,27 +1313,28 @@ export function parseCacheLensReloadSnapshot(data: unknown): CacheLensReloadSnap
 		!isNullableString(data.prevPromptCacheKey) ||
 		!isNullableNonNegFinite(data.lastCacheTouchAtMs) ||
 		!isNullableNonNegFinite(data.lastCacheTouchTtlSec) ||
-		!Array.isArray(data.records) ||
-		!Array.isArray(data.anomalies)
+		!isRecord(history) ||
+		!Array.isArray(history.records) ||
+		!Array.isArray(history.anomalies)
 	) {
 		return null;
 	}
 
 	let lastRecord: CacheCallRecord | null = null;
-	if (data.lastRecord !== null) {
-		lastRecord = parseCacheCallRecord(data.lastRecord);
+	if (history.lastRecord !== null) {
+		lastRecord = parseCacheCallRecord(history.lastRecord);
 		if (!lastRecord) return null;
 	}
 
 	const records: CacheCallRecord[] = [];
-	for (const item of data.records.slice(-MAX_RECORDS)) {
+	for (const item of history.records.slice(-MAX_RECORDS)) {
 		const parsed = parseCacheCallRecord(item);
 		if (!parsed) return null;
 		records.push(parsed);
 	}
 
 	const anomalies: CacheCallRecord[] = [];
-	for (const item of data.anomalies.slice(-MAX_ANOMALIES)) {
+	for (const item of history.anomalies.slice(-MAX_ANOMALIES)) {
 		const parsed = parseCacheCallRecord(item);
 		if (!parsed) return null;
 		anomalies.push(parsed);
