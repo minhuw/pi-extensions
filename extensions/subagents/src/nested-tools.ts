@@ -7,7 +7,6 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { abortable } from "./abortable.js";
 import {
   buildAgentRegistry,
   getAgentConfigIn,
@@ -45,6 +44,7 @@ import type {
   ThinkingLevel,
 } from "./types.js";
 import { addUsage, type LifetimeUsage } from "./usage.js";
+import { awaitAgentStartup, type StartupWaiter, waitForAgent } from "./wait-for-agent.js";
 import { isWorktreeIsolationEnabled } from "./worktree.js";
 
 /**
@@ -82,7 +82,7 @@ interface NestedSpawnOptions {
   parentToolCallId?: string;
 }
 
-export interface NestedAgentManager {
+export interface NestedAgentManager extends StartupWaiter {
   spawn(
     pi: ExtensionAPI,
     ctx: ExtensionContext,
@@ -90,8 +90,6 @@ export interface NestedAgentManager {
     prompt: string,
     options: NestedSpawnOptions,
   ): string;
-  /** Resolves once the spawned agent is running; rejects on a startup failure. */
-  awaitStartup(id: string): Promise<void>;
   spawnAndWait(
     pi: ExtensionAPI,
     ctx: ExtensionContext,
@@ -400,7 +398,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
           attachTranscript(id);
           // Worktree isolation starts the agent asynchronously; surface its
           // failure as a tool error, like the synchronous throw used to.
-          await context.manager.awaitStartup(id);
+          await awaitAgentStartup(context.manager, id);
           return textResult(`Nested agent started in background. Agent ID: ${id}`);
         }
 
@@ -435,27 +433,10 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       }
       // Wait for completion if requested. Cancellation (e.g. the parent's tool
       // call is aborted) stops only this wait; the nested child keeps running and
-      // stays unconsumed. Queued records have no promise until the manager starts
-      // them, and isolated worktree children also have a gap where
-      // `status === "running"` before `record.promise` is attached — wait
-      // through both before awaiting `record.promise`.
+      // stays unconsumed. An unresolved startup failure is reported as an error.
       let startupError: string | undefined;
       if (params.wait && (record.status === "queued" || record.status === "running")) {
-        while (record.status === "queued") {
-          await abortable(
-            record.startGate ?? new Promise<void>(resolve => setTimeout(resolve, 250)),
-            signal,
-          );
-        }
-        if (record.status === "running" && !record.promise) {
-          try {
-            await abortable(context.manager.awaitStartup(record.id), signal);
-          } catch (err) {
-            if (signal?.aborted) throw signal.reason;
-            startupError = err instanceof Error ? err.message : String(err);
-          }
-        }
-        if (record.promise) await abortable(record.promise, signal);
+        ({ startupError } = await waitForAgent(record, context.manager, signal));
       }
       const unresolvedStartupFailure =
         startupError !== undefined && (record.status === "running" || record.status === "queued");

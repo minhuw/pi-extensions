@@ -17,7 +17,6 @@ import { isAbsolute, join } from "node:path";
 import { type AgentSession, defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type AutocompleteItem, Container, isKeyRelease, matchesKey, type ScrollViewScrollbar, type SettingItem, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { abortable } from "./abortable.js";
 import { hasAgentBadge, renderAgentName } from "./agent-color.js";
 import { AgentManager, assertValidSpawnCwd, isTopLevelAgent } from "./agent-manager.js";
 import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, findAgentRecordEntry, reopenTarget, worktreeLost } from "./agent-record-entry.js";
@@ -28,7 +27,7 @@ import { getDefaultMaxTurns, getGraceTurns, getRememberAgents, normalizeMaxTurns
 import { getRecordConversation, openViewerSession } from "./session-transcript.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAgentRegistrySnapshot, getAllTypes, getAvailableTypes, getConfig, getEnabledTypes, getFallbackSubagent, isDefaultsDisabled, isModelVisible, NO_FALLBACK, registerAgents, resolveEnabledType, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
 import { inChildSessionContext } from "./child-context.js";
-import { CompletionOutbox, NOTIFICATION_HOLD_MS } from "./completion-outbox.js";
+import { CompletionOutbox } from "./completion-outbox.js";
 import { type RpcHandle, registerRpcHandlers, type SendDelivery } from "./cross-extension-rpc.js";
 import { loadCustomAgents } from "./custom-agents.js";
 import { completionKey, GroupJoinManager, type GroupMember } from "./group-join.js";
@@ -62,6 +61,7 @@ import { describeModel, type ModelRegistry, resolveModel, resolveSessionModel, v
 import { claimSession, releaseSession, type SessionOwner, sessionOwner } from "./session-override-hook.js";
 import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./model-scope.js";
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
+import { awaitAgentStartup, startupWaiterFor, waitForAgent } from "./wait-for-agent.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
 import { getPackageAgentsGate, getPackageWorkflowsGate, invalidatePackageCache, seedProjectTrust, setPackageAgentsGate, setPackageWorkflowsGate, setProjectTrusted } from "./package-resources.js";
 import { SubagentScheduler } from "./schedule.js";
@@ -560,10 +560,6 @@ export default function (pi: ExtensionAPI) {
     }, { deliverAs: "steer", triggerTurn: true }),
     () => currentCtx?.signal !== undefined,
   );
-  // A queued result wait must observe completion before its held notification
-  // can fire, so successful waits can still suppress that redundant nudge.
-  const QUEUE_WAIT_POLL_MS = Math.floor(NOTIFICATION_HOLD_MS / 4);
-
   function sendIndividualNudge(record: AgentRecord) {
     agentActivity.delete(record.id);
     widget.markFinished(record.id);
@@ -1266,7 +1262,7 @@ export default function (pi: ExtensionAPI) {
         getCtx: () => currentCtx,
         manager: {
           spawn: spawnTopLevel,
-          awaitStartup: (id) => manager.awaitStartup(id),
+          ...startupWaiterFor(manager),
           getRecord: (id) => manager.getRecord(id),
           // Unguarded on purpose: the stop handler now runs the top-level check
           // itself off `getRecord`, and reports the refusal instead of the
@@ -1465,7 +1461,7 @@ export default function (pi: ExtensionAPI) {
         });
         // The agent may still be starting — wait, so a startup failure lands in
         // the catch below instead of being announced as a resume.
-        await manager.awaitStartup(id);
+        await awaitAgentStartup(manager, id);
         // The tombstone deliberately stays. `resolveMention` prefers the live
         // record holding these same names, so it cannot shadow the resume — and
         // if this run dies before establishing its own session, the original
@@ -1524,7 +1520,7 @@ export default function (pi: ExtensionAPI) {
             const id = startMentioned(ctx, type, mention.message);
             // Same reason as the direct path below: the agent may still be
             // starting, and a failure there must reach this catch.
-            await manager.awaitStartup(id);
+            await awaitAgentStartup(manager, id);
             ctx.ui.notify(`Started ${label} directly — ${result.error}`, "warning");
           } catch (err) {
             ctx.ui.notify(
@@ -1544,7 +1540,7 @@ export default function (pi: ExtensionAPI) {
       // The agent may still be starting (a worktree copy is an awaited git
       // call) — report a failure that lands there as a failed start, not as a
       // "Started" toast for an agent that never ran.
-      await manager.awaitStartup(id);
+      await awaitAgentStartup(manager, id);
       ctx.ui.notify(`Started @${handleBase(type)}`, "info");
     } catch (err) {
       ctx.ui.notify(`Could not start @${handleBase(type)}: ${err instanceof Error ? err.message : String(err)}`, "error");
@@ -2927,7 +2923,7 @@ Terse command-style prompts produce shallow, generic work.
         // call instead of being reported as a subagent that ran (#179).
         const member = joinTurnGroup(id, joinMode);
         try {
-          await manager.awaitStartup(id);
+          await awaitAgentStartup(manager, id);
         } catch (err) {
           undoTurnGroupJoin(member);
           throw err;
@@ -3637,27 +3633,10 @@ Terse command-style prompts produce shallow, generic work.
 
       // Wait for completion if requested. Cancellation stops only this tool
       // call; the background agent keeps running and remains unconsumed so its
-      // completion notification can still be delivered.
-      // Queued agents have no promise yet (it's created when the queue starts
-      // them), and isolated worktree agents also have a gap after leaving the
-      // queue where `status === "running"` while `record.promise` is still
-      // unset until `createWorktree` finishes — wait through both before
-      // awaiting `record.promise`.
+      // completion notification can still be delivered. Top-level swallows a
+      // startup failure and reports the record's error status below.
       if (params.wait && (record.status === "running" || record.status === "queued")) {
-        while (record.status === "queued") {
-          await abortable(
-            record.startGate ?? new Promise<void>((resolve) => setTimeout(resolve, QUEUE_WAIT_POLL_MS)),
-            signal,
-          );
-        }
-        if (record.status === "running" && !record.promise) {
-          try {
-            await abortable(manager.awaitStartup(record.id), signal);
-          } catch {
-            if (signal?.aborted) throw signal.reason;
-          }
-        }
-        if (record.promise) await abortable(record.promise, signal);
+        await waitForAgent(record, manager, signal);
       }
 
       const displayName = getDisplayName(record.type);
