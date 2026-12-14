@@ -34,7 +34,7 @@ const OFF_MESSAGE = "Swarm mode is off. Ignore earlier swarm mode instructions: 
 const SECTION = `<swarm>\n${ON_MESSAGE} A later swarm mode message overrides this.\n</swarm>`;
 const ON_NOTE = "Swarm mode 🐝 on: the model runs long tasks in background agents and ends its turns, so it answers you and relay messages meanwhile. Takes effect with the next prompt; usage may increase.";
 const OFF_NOTE = "Swarm mode off. Takes effect with the next prompt.";
-const USAGE = "Usage: /swarm [on | off | status | board [clear] | default [on | off] | model | <provider/model> [thinking] | inherit [thinking]]";
+const USAGE = "Usage: /swarm [on | off | status | board [clear] | default [on | off] | model | [<agent>] <provider/model> [thinking] | [<agent>] inherit [thinking]]";
 const INELIGIBLE = "/swarm works only in top-level TUI and RPC sessions.";
 const INHERITED = "This session's agents inherit their model and thinking level.";
 const HOOK_ABSENT = "Subagents is not active in this process, so /swarm cannot bind the model this session's agents run on.";
@@ -1004,7 +1004,7 @@ function ownSession(sessionId: string): void {
 	});
 }
 
-describe("/swarm <provider/model> [thinking] against the hook Subagents publishes", () => {
+describe("/swarm [<agent>] <provider/model> [thinking] against the hook Subagents publishes", () => {
 	afterEach(() => {
 		for (const slot of OVERRIDE_SLOTS) delete (globalThis as Record<symbol, unknown>)[slot];
 	});
@@ -1025,6 +1025,35 @@ describe("/swarm <provider/model> [thinking] against the hook Subagents publishe
 		await h.command("/swarm openai/gpt-test");
 		expect(h.lastNote).toEqual({ message: `3 agent types changed. ${bound("openai/gpt-test")}`, type: "info" });
 		expect(h.errors).toEqual([]);
+	});
+
+	it("binds and resets worker and recon independently, leaving analyst alone", async () => {
+		const h = await start();
+		ownSession(h.sessionId);
+		await h.command("/swarm worker openai/gpt-test high");
+		await h.command("/swarm recon anthropic/claude-test minimal");
+		await h.command("/swarm model");
+		expect(h.lastNote).toEqual({ message: "This session's agents run on recon: anthropic/claude-test, thinking minimal; worker: openai/gpt-test, thinking high.", type: "info" });
+
+		await h.command("/swarm recon inherit low");
+		expect(h.lastNote).toEqual({ message: "1 agent type changed. This session's agents run on recon: inherited model, thinking low; worker: openai/gpt-test, thinking high.", type: "info" });
+		await h.command("/swarm worker inherit");
+		expect(h.lastNote).toEqual({ message: "1 agent type changed. This session's agents run on recon: inherited model, thinking low.", type: "info" });
+		await h.command("/swarm recon openai/gpt-test");
+		expect(h.lastNote).toEqual({ message: "1 agent type changed. This session's agents run on recon: openai/gpt-test.", type: "info" });
+		expect(h.errors).toEqual([]);
+	});
+
+	it("rejects unknown agents and malformed bindings without changing any agent type", async () => {
+		const h = await start();
+		ownSession(h.sessionId);
+		await h.command("/swarm anthropic/claude-test high");
+		for (const args of ["typo openai/gpt-test low", "typo inherit", "worker openai/gpt-test bogus", "recon inherit low extra", "worker high"]) {
+			await h.command(`/swarm ${args}`);
+			expect(h.lastNote?.type, args).toBe("warning");
+			await h.command("/swarm model");
+			expect(h.lastNote, args).toEqual({ message: bound("anthropic/claude-test", "high"), type: "info" });
+		}
 	});
 
 	it("keeps a thinking level with inherit, and clears both fields without one", async () => {
@@ -1064,15 +1093,18 @@ describe("/swarm <provider/model> [thinking] against the hook Subagents publishe
 		const second = await start();
 		ownSession(first.sessionId);
 		ownSession(second.sessionId);
-		await first.command("/swarm anthropic/claude-test high");
-		await second.command("/swarm model");
-		expect(second.lastNote).toEqual({ message: INHERITED, type: "info" });
+		for (const args of ["anthropic/claude-test high", "worker openai/gpt-test low"]) {
+			await first.command(`/swarm ${args}`);
+			expect(first.lastNote?.type, args).toBe("info");
+			await second.command("/swarm model");
+			expect(second.lastNote, args).toEqual({ message: INHERITED, type: "info" });
+		}
 	});
 
 	it("still warns with the usage about arguments that are neither a keyword nor a model spec", async () => {
 		const h = await start();
 		ownSession(h.sessionId);
-		for (const args of ["maybe", "on please", "status now", "model high", "anthropic/claude-test high extra"]) {
+		for (const args of ["maybe", "on please", "status now", "status inherit", "model high", "model openai/gpt-test", "anthropic/claude-test high extra"]) {
 			await h.command(`/swarm ${args}`);
 			expect(h.lastNote).toEqual({ message: USAGE, type: "warning" });
 		}

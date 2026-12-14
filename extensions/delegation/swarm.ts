@@ -12,7 +12,8 @@ import { formatBoard, isConversation, isCoordinator, pruneSettled, sessionModes,
 
 const NAME = "swarm";
 const STATUS = "🐝 swarm";
-const USAGE = "Usage: /swarm [on | off | status | board [clear] | default [on | off] | model | <provider/model> [thinking] | inherit [thinking]]";
+const SYNTAX = "/swarm [on | off | status | board [clear] | default [on | off] | model | [<agent>] <provider/model> [thinking] | [<agent>] inherit [thinking]]";
+const USAGE = `Usage: ${SYNTAX}`;
 const ON_PREFIX = "Swarm mode 🐝 is on";
 const ON_TEXT = `${ON_PREFIX}: the user explicitly opts in to background agents, so this session stays free to answer them and other pi sessions that message it through pika relay, which reach it only between turns. `
 	+ "Work as the coordinator: run each development task that needs more than a few quick tool calls or a long command (implementation, tests, builds, benchmarks, broad research) in background agents (Agent with run_in_background: true; worker for changes and verification, recon for research), "
@@ -76,11 +77,10 @@ function describeBindings(bindings: Record<string, AgentBinding>): string {
 	return rows.length === 0 ? INHERITED : `This session's agents run on ${rows.join("; ")}.`;
 }
 
-/**
- * `/swarm <provider/model> [<thinking>]` and `/swarm inherit [<thinking>]`: the user's own command, since Subagents refuses
- * a model an LLM supplies. The hook validates both fields, and nothing changes when it refuses.
- */
-function handleBinding(spec: string, thinking: string | undefined, ctx: ExtensionContext): void {
+const isBindingSpec = (token: string) => token.includes("/") || token.toLowerCase() === "inherit";
+
+/** The user's own command. Subagents validates the target, model and thinking level before changing any bindings. */
+function handleBinding(spec: string, thinking: string | undefined, ctx: ExtensionContext, ...target: [agent?: string]): void {
 	const hook = overridesHook();
 	if (!hook) {
 		ctx.ui.notify(HOOK_ABSENT_BIND, "warning");
@@ -93,8 +93,9 @@ function handleBinding(spec: string, thinking: string | undefined, ctx: Extensio
 		...(thinking === undefined ? {} : { thinking }),
 	};
 	try {
-		// No agent argument: every model-visible, non-council type of the session. `inherit` alone clears both fields.
-		const changed = (inherit && thinking === undefined ? hook.clear(sessionId) : hook.set(sessionId, binding)).length;
+		const changed = inherit && thinking === undefined
+			? hook.clear(sessionId, ...target).length
+			: hook.set(sessionId, binding, ...target).length;
 		ctx.ui.notify(`${changed} agent ${changed === 1 ? "type" : "types"} changed. ${describeBindings(hook.get(sessionId))}`, "info");
 	} catch (error) {
 		ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
@@ -332,7 +333,7 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 	});
 
 	pi.registerCommand(NAME, {
-		description: "Toggle swarm mode 🐝, background agents so the session keeps answering, or bind the model they run on: /swarm [on | off | status | board [clear] | default [on | off] | model | <provider/model> [thinking] | inherit [thinking]]",
+		description: `Toggle swarm mode 🐝 or set the model and thinking level for one or all agent types in this session. ${SYNTAX}`,
 		handler: async (args, ctx) => {
 			pi.appendEntry("pi-extensions.command", { command: NAME, kind: "extension", extension: "delegation" });
 			if (!isCoordinator(ctx)) {
@@ -376,12 +377,13 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 			}
 			const toggles = tokens.length === 0 || ((keyword === "on" || keyword === "off") && rest.length === 0);
 			if (!toggles) {
-				// The first token is a model spec: `<provider/model>` or `inherit`, with an optional thinking level.
-				if (tokens.length > 2 || !(first.includes("/") || keyword === "inherit")) {
-					ctx.ui.notify(USAGE, "warning");
-					return;
+				// A leading model or `inherit` always targets all types. Keep command keywords reserved even with extra arguments.
+				if (isBindingSpec(first)) {
+					if (rest.length <= 1) return handleBinding(first, rest[0], ctx);
+				} else if (!["on", "off", "status", "model"].includes(keyword) && rest.length >= 1 && rest.length <= 2 && isBindingSpec(rest[0])) {
+					return handleBinding(rest[0], rest[1], ctx, first);
 				}
-				handleBinding(first, rest[0], ctx);
+				ctx.ui.notify(USAGE, "warning");
 				return;
 			}
 			const next = tokens.length === 0 ? !active : keyword === "on";

@@ -8,9 +8,9 @@ The collection loads this extension automatically; use `/reload` after installin
 /swarm [on | off | status]   toggle, set, or show swarm mode for this session
 /swarm board [clear]         show the swarm board, or clear settled cards
 /swarm default [on | off]    show or set the default for new sessions
-/swarm model                 show the model and thinking level this session's agents run on
-/swarm <provider/model> [thinking]   bind the model and thinking level this session's agents run on
-/swarm inherit [thinking]    drop the model binding, optionally keeping a thinking level
+/swarm model                 show this session's model and thinking overrides
+/swarm [<agent>] <provider/model> [thinking]   set a model for one or all agent types
+/swarm [<agent>] inherit [thinking]            restore the usual model for one or all types
 ```
 
 ## Swarm mode
@@ -33,9 +33,20 @@ The extension lists each session with swarm mode on in a registry other extensio
 
 ## The model this session's agents run on
 
-`/swarm <provider/model> [<thinking>]` binds every model-visible, non-council agent type of this session to that model and thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`); without a thinking level it clears the thinking binding. `/swarm inherit [<thinking>]` drops the model binding, so agents go back to their persistent, frontmatter, or parent model, and sets or clears the thinking binding the same way. `/swarm model` and `/swarm status` show what Subagents holds for the session, including per-type `/agents model … --session` changes.
+Name an agent type to change only that type for this session. Omit the name to update every model-visible, non-council type, including custom agents.
 
-Delegation keeps no state: it calls the hook Subagents publishes (`Symbol.for("pi-extensions.subagent-model-overrides")`), which checks the input and that this session can run the model; a refusal shows as a warning and changes nothing. Subagents holds the binding in memory until the session ends and applies it when an agent is spawned, so no prompt text changes and Magpie's cached prefix holds.
+```text
+/swarm worker magpie/codex/gpt-6-luna high
+/swarm recon inherit low
+/swarm model
+/swarm worker inherit
+```
+
+Here `worker` uses the specified model with `high` thinking, and `recon` uses its usual model with `low` thinking. The last command clears both overrides for `worker` and leaves `recon` alone. `/swarm inherit` clears both overrides for all types.
+
+`inherit` restores the model from the persistent override, agent definition, or parent session, in that order. You can specify `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` after either a model or `inherit`. Omitting the level clears the thinking override. `/swarm model` and `/swarm status` show current overrides, including changes made with `/agents model … --session`.
+
+Subagents validates the agent, model and thinking level through its hook (`Symbol.for("pi-extensions.subagent-model-overrides")`). A refusal shows a warning and changes nothing. Overrides stay in memory until the session ends and apply to newly spawned agents at any depth. Running and resumed agents keep their original model and thinking level. Prompt text stays unchanged so Magpie's cached prefix holds.
 
 ## Coach
 
