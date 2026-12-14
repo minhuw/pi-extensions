@@ -6,6 +6,16 @@ import { markMagpieAliasMessage } from "./model-aliases.ts";
 export type MagpiePricing = "estimate" | "unavailable";
 export type MagpieCost = ModelCost & { magpiePricing: MagpiePricing };
 
+export const UNAVAILABLE_MAGPIE_COST: MagpieCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, magpiePricing: "unavailable" };
+
+export function estimateMagpieCost(cost: ModelCost): MagpieCost {
+	return { ...structuredClone(cost), magpiePricing: "estimate" };
+}
+
+export function unavailableMagpieCost(): MagpieCost {
+	return { ...UNAVAILABLE_MAGPIE_COST };
+}
+
 const upstreamProviders = new Set(["anthropic", "openai", "deepseek", "xai"]);
 
 function validRates(cost: ModelCost): boolean {
@@ -43,14 +53,13 @@ export function createMagpiePricingResolver(providers: readonly Pick<Provider, "
 			} else if (!previous) prices.set(name, model.cost);
 		}
 	}
-	const unavailable: MagpieCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, magpiePricing: "unavailable" };
 	return (id: string): MagpieCost => {
 		for (const name of magpiePricingNames(id)) {
 			const cost = prices.get(name);
-			if (cost) return { ...structuredClone(cost), magpiePricing: "estimate" };
-			if (ambiguous.has(name)) return { ...unavailable };
+			if (cost) return estimateMagpieCost(cost);
+			if (ambiguous.has(name)) return unavailableMagpieCost();
 		}
-		return { ...unavailable };
+		return unavailableMagpieCost();
 	};
 }
 

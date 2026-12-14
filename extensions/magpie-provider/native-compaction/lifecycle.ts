@@ -66,6 +66,14 @@ function notify(ctx: ExtensionContext, message: string, type: "info" | "warning"
 	if (ctx.hasUI) ctx.ui.notify(message, type);
 }
 
+function withReplayInput(payload: unknown, input: ResponseItem[]): Record<string, unknown> | undefined {
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+	const next: Record<string, unknown> = { ...(payload as Record<string, unknown>), input };
+	delete next.messages;
+	delete next.previous_response_id;
+	return next;
+}
+
 export function registerNativeCompaction(
 	pi: ExtensionAPI,
 	loadConfig: (ctx: ExtensionContext) => MagpieCompactionConfig,
@@ -130,21 +138,13 @@ export function registerNativeCompaction(
 			if (!inScope(ctx, checkpoint)) return undefined;
 			if (!model) throw new Error("No active model is selected.");
 			const input = effectiveInputForBranch({ branch, model, tools: pi.getAllTools() });
-			if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) {
-				throw new Error("The provider request payload is not an object.");
-			}
-			const payload: Record<string, unknown> = { ...(event.payload as Record<string, unknown>), input };
-			delete payload.messages;
-			delete payload.previous_response_id;
+			const payload = withReplayInput(event.payload, input);
+			if (!payload) throw new Error("The provider request payload is not an object.");
 			return payload;
 		} catch (error) {
 			ctx.abort();
 			notify(ctx, `${MAGPIE_COMPACTION_LABEL} native-compaction request blocked: ${errorMessage(error)}`, "error");
-			if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) return undefined;
-			const payload: Record<string, unknown> = { ...(event.payload as Record<string, unknown>), input: [] };
-			delete payload.messages;
-			delete payload.previous_response_id;
-			return payload;
+			return withReplayInput(event.payload, []);
 		}
 	});
 

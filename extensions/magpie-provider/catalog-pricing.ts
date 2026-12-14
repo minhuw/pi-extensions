@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ModelCost } from "@earendil-works/pi-ai";
 import { magpieModelName, magpiePricingNames } from "./model-identity.ts";
-import type { MagpieCost } from "./pricing.ts";
+import { estimateMagpieCost, unavailableMagpieCost, type MagpieCost } from "./pricing.ts";
 
 export const MODELS_DEV_URL = "https://models.dev/api.json";
 export const PRICING_TTL_MS = 24 * 60 * 60 * 1000;
@@ -12,7 +12,6 @@ const PRICING_TIMEOUT_MS = 3000;
 export const PRICING_MAX_BYTES = 16 * 1024 * 1024;
 export type CatalogPricingResolver = (id: string) => MagpieCost | undefined;
 type Prices = Record<string, ModelCost | null>;
-const unavailable: MagpieCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, magpiePricing: "unavailable" };
 function object(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -92,7 +91,7 @@ function resolver(prices: Prices): CatalogPricingResolver {
 		for (const name of magpiePricingNames(id)) {
 			if (!Object.hasOwn(prices, name)) continue;
 			const cost = prices[name];
-			return cost ? { ...structuredClone(cost), magpiePricing: "estimate" } : { ...unavailable };
+			return cost ? estimateMagpieCost(cost) : unavailableMagpieCost();
 		}
 		return undefined;
 	};
