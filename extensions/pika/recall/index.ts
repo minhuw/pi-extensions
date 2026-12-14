@@ -17,10 +17,10 @@ const AFTER = 8;
 const TURN_PAGE = 100;
 const TURN_PAGES = 50;
 
-export interface SearchDetails { query: string; project?: string; sort: "relevance" | "newest"; limit: number; sessionIds: string[] }
-export interface ReadDetails { sessionId: string; seq?: number; turns?: number[]; next?: { fromTurn?: number; seq?: number } }
-export interface RunsDetails { project?: string; limit: number; runIds: string[] }
-export interface RunDetails { runId: string; events: number[]; next?: { fromEvent: number } }
+interface SearchDetails { query: string; project?: string; sort: "relevance" | "newest"; limit: number; sessionIds: string[] }
+interface ReadDetails { sessionId: string; seq?: number; turns?: number[]; next?: { fromTurn?: number; seq?: number } }
+interface RunsDetails { project?: string; limit: number; runIds: string[] }
+interface RunDetails { runId: string; events: number[]; next?: { fromEvent: number } }
 
 /** A server from before Herder runs in the agent read API answers their routes 404 too. */
 const NO_RUNS = "the pika server's agent read API has no Herder runs (HTTP 404): it needs a newer pika. Ask the user to upgrade the server.";

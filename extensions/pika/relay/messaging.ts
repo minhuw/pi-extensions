@@ -11,12 +11,12 @@ import {
 } from "./state.ts";
 import { peerLabel, type RelaySentData, SENT_TYPE } from "./viewer.ts";
 
-export interface MessagingDeps {
+interface MessagingDeps {
 	refreshRooms(): void;
 	evaluate(restart?: boolean): void;
 }
 
-export interface RelayMessaging {
+interface RelayMessaging {
 	readonly scheduler: SideScheduler;
 	receive(frame: MessageFrame): void;
 	status(frame: StatusFrame): void;

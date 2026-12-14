@@ -4,7 +4,7 @@ import { CHILD_SESSION_HOOKS, type ChildSessionHook } from "../protocol-constant
 export { CHILD_SESSION_HOOKS, type ChildSessionHook };
 
 /** What a relay instance lets the child hook do to it. */
-export interface Member {
+interface Member {
 	/** The hook saw this session start as a child: it must stay offline. */
 	markChild(): void;
 	/** "online", or why the session is offline; for diagnostics. */

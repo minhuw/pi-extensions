@@ -10,12 +10,12 @@ import type { DreamMode, Outcome } from "./dream/run.ts";
 import { DREAM_ENTRY, type DreamRecord, type MemoryPin, PIN_ENTRY } from "./entries.ts";
 import { firstLine, type ReadDetails, readFilters, saveAction, writeSummary } from "./tools.ts";
 
-export type MemoryTool = "memory_read" | "memory_save" | "memory_forget";
+type MemoryTool = "memory_read" | "memory_save" | "memory_forget";
 const TOOLS: ReadonlySet<string> = new Set<MemoryTool>(["memory_read", "memory_save", "memory_forget"]);
 
-export interface CallResult { text: string; isError: boolean; details?: unknown }
+interface CallResult { text: string; isError: boolean; details?: unknown }
 /** A dream entry as read; a change may carry the note's title, which the entries pika writes leave out. */
-export type DreamItem = Omit<DreamRecord, "changes"> & { changes: (DreamRecord["changes"][number] & { title?: string })[] };
+type DreamItem = Omit<DreamRecord, "changes"> & { changes: (DreamRecord["changes"][number] & { title?: string })[] };
 export type MemoryLogItem =
 	| { kind: "pin"; at: string; pin: MemoryPin }
 	/** A tool call; `result` is missing while it runs, or when it was aborted before it had one. */

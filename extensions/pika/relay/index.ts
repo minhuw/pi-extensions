@@ -14,8 +14,6 @@ import { join, leave, shared, syncHook } from "./shared.ts";
 import { blocked, createRelayState, cwdOf, describe, guard, offlineReason, supportedMode } from "./state.ts";
 import { createTools } from "./tools.ts";
 
-export type { RelayMessageDetails, RelayNoticeDetails } from "./state.ts";
-
 /** relay: send text messages between running pi sessions through the pika server. */
 export default function relayExtension(pi: ExtensionAPI): void {
 	const state = createRelayState();

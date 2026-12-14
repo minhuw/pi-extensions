@@ -7,7 +7,7 @@ import { credentialsRegistry, type PikaCredentials } from "./credentials.ts";
  */
 export const SWARM_BOARDS = Symbol.for("pi-extensions.swarm-boards");
 
-export type CardStatus = "todo" | "doing" | "blocked" | "done" | "failed" | "dropped";
+type CardStatus = "todo" | "doing" | "blocked" | "done" | "failed" | "dropped";
 
 export interface SwarmCard {
 	id: string;
@@ -31,7 +31,7 @@ export interface SwarmBoard {
 	cards: SwarmCard[];
 }
 
-export interface SwarmBoards {
+interface SwarmBoards {
 	version: 1;
 	boards: Map<string, SwarmBoard>;
 	listeners: Set<(board: SwarmBoard) => void>;
@@ -51,7 +51,7 @@ const PERMANENT = new Set([400, 401, 403, 404, 413]);
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-export interface BoardSyncOptions {
+interface BoardSyncOptions {
 	/** Records a failure where `/pika` shows it. */
 	noteError(message: string): void;
 	intervalMs?: number;

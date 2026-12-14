@@ -138,7 +138,7 @@ export class MaskedInput implements Component {
 }
 
 /** Where a successful login saved what; failures and cancels are reported and leave the file alone. */
-export interface Login {
+interface Login {
 	url: string;
 	file: string;
 	/** `"enabled": false` was removed from the file. */
@@ -148,7 +148,7 @@ export interface Login {
 }
 
 /** An approved device; `id` is unknown when the server's answer did not name it usably. */
-export type ApprovedDevice = Omit<PairedDevice, "id"> & { id?: string };
+type ApprovedDevice = Omit<PairedDevice, "id"> & { id?: string };
 
 /**
  * How a login learns that it no longer counts. `index.ts` keeps one login per process: a newer

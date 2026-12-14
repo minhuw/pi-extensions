@@ -9,7 +9,7 @@ import {
 } from "./format.ts";
 
 export interface ReadDetails { noteIds: string[]; total: number }
-export interface WriteDetails { note?: Note; index?: string; error?: string }
+interface WriteDetails { note?: Note; index?: string; error?: string }
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 export const cwdOf = (ctx: ExtensionContext) => ctx.sessionManager.getCwd() || ctx.cwd;
@@ -27,7 +27,7 @@ export const readFilters = (args: { ids?: string[]; query?: string; category?: s
 		args.tier ? `${sanitize(args.tier)} tier` : "",
 	].filter(Boolean).join(" · ");
 
-export type WriteAction = "created" | "updated" | "forgot";
+type WriteAction = "created" | "updated" | "forgot";
 /** What a `memory_save` with these arguments does: it updates the note its id names, else creates one. */
 export const saveAction = (args: { id?: unknown }): WriteAction => typeof args.id === "string" && noteId(args.id) ? "updated" : "created";
 

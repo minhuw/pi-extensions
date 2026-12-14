@@ -19,7 +19,7 @@ const global = globalThis as { [SHARED]?: Shared };
 const shared = (): Shared => global[SHARED] ??= { asking: new Set(), declined: new Set() };
 
 /** Called after the user saves a repository's identity, with the context of the session that asked. */
-export type IdentityChanged = (ctx: ExtensionContext) => Promise<void>;
+type IdentityChanged = (ctx: ExtensionContext) => Promise<void>;
 
 /** Creates `dir` with a `.gitignore` of `*`, never touching a `.gitignore` that exists or the project's own. */
 export async function ensureIgnoredDir(dir: string): Promise<void> {

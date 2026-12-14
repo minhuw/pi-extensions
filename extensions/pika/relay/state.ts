@@ -19,14 +19,14 @@ export const SWARM = "swarm";
  * `failed`: the message never left this session; `unknown`: the server never answered (timeout,
  * dropped connection, or cancelled), so it may or may not have been accepted.
  */
-export type SentStatus = "queued" | "delivered" | "expired" | "rejected" | "failed" | "unknown";
+type SentStatus = "queued" | "delivered" | "expired" | "rejected" | "failed" | "unknown";
 export interface SentRecord { id?: string; to: string; label: string; status: SentStatus; reason?: string; at: number; text: string }
 
 /**
  * A delivered message the model has not read yet. `soon`: it reaches the model before its next model
  * call, not only after its turn; `told`: a send to its peer was refused once for it.
  */
-export interface Unread { peer: string; label: string; soon: boolean; told: boolean }
+interface Unread { peer: string; label: string; soon: boolean; told: boolean }
 
 export interface RelayMessageDetails { id: string; room?: string; mentions?: string[]; from: MessageFrame["from"]; text: string; urgent: boolean; replyTo?: string; hops: number; sentAt: string | number }
 export interface RelayNoticeDetails { id: string; to: Target; status: "expired"; at: string | number }
@@ -189,7 +189,7 @@ export function unreadText(ids: string[], label: string, soon: boolean): string 
 		: `Not sent: ${which} ${one ? "waits" : "wait"} for you until your current turn ends. End your turn now to read ${it}, then reply if your message still adds something.`;
 }
 
-export function firstPrompt(ctx: ExtensionContext): string | undefined {
+function firstPrompt(ctx: ExtensionContext): string | undefined {
 	for (const entry of ctx.sessionManager.getEntries()) {
 		if (entry.type !== "message" || entry.message.role !== "user") continue;
 		const content = entry.message.content;

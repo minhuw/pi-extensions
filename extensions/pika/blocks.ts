@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 const LONG_STRING = 2048;
 
-export interface SplitPayload {
+interface SplitPayload {
 	skeleton: unknown;
 	/** Every referenced hash, in order of first appearance. */
 	blocks: string[];

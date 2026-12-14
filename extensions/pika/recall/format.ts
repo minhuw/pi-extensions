@@ -1,21 +1,21 @@
 /** Wire shapes of pika's agent read API, as far as recall reads them. */
-export interface SearchHit { sessionId: string; sessionTitle?: string; seq: number; entryId?: string; kind: string; snippet: string; at?: string }
+interface SearchHit { sessionId: string; sessionTitle?: string; seq: number; entryId?: string; kind: string; snippet: string; at?: string }
 export interface SearchGroup { sessionId: string; sessionTitle?: string; project?: string; lastAt?: string; matches: number; hits: SearchHit[] }
 export interface SessionSummary {
 	id: string; device?: string; deviceName?: string; project?: string; cwd?: string; title?: string; startedAt?: string; lastAt?: string;
 	durationMs?: number; entryCount?: number; models?: string[]; parentSessionId?: string; childCount?: number; herderRunId?: string;
 }
 export interface Turn { index: number; startSeq: number; endSeq: number; userText?: string; at?: string; toolCalls?: number; toolErrors?: number; finalText?: string; customType?: string }
-export interface ToolRecord { kind: "tool"; seq: number; turn?: number; callId?: string; name?: string; isError?: boolean; summary?: string; childSessionId?: string }
-export interface TraceChild { sessionId: string; agentType?: string; description?: string; kind?: string; title?: string }
+interface ToolRecord { kind: "tool"; seq: number; turn?: number; callId?: string; name?: string; isError?: boolean; summary?: string; childSessionId?: string }
+interface TraceChild { sessionId: string; agentType?: string; description?: string; kind?: string; title?: string }
 export interface Trace { turns?: unknown[]; records?: { kind: string }[]; children?: TraceChild[] }
 export interface Entry { seq: number; id?: string; type?: string; timestamp?: string; raw?: unknown; truncated?: boolean }
 export interface RunSummary {
 	runId: string; device?: string; deviceName?: string; repo?: string; title?: string; status?: string; verdict?: string;
 	startedAt?: string; lastAt?: string; stepCount?: number; sessionId?: string;
 }
-export interface RunEvent { seq: number; t?: string; at?: string; data?: unknown }
-export interface RunStep {
+interface RunEvent { seq: number; t?: string; at?: string; data?: unknown }
+interface RunStep {
 	key: string; id?: string; task?: string; role?: string; label?: string; phase?: string; status?: string; attempts?: number;
 	sessionId?: string; commit?: string; startedAt?: string; endedAt?: string;
 }
@@ -62,7 +62,7 @@ function minute(value: string | number | undefined): string {
 	return date && Number.isFinite(date.getTime()) ? `${date.toISOString().slice(0, 16).replace("T", " ")} UTC` : "unknown";
 }
 
-export interface SearchRequest { query: string; project?: string; sort: string }
+interface SearchRequest { query: string; project?: string; sort: string }
 
 export function formatSearch(groups: SearchGroup[], request: SearchRequest): string {
 	const where = request.project ? `in project ${request.project}` : "in every project";
@@ -82,7 +82,7 @@ export function formatSearch(groups: SearchGroup[], request: SearchRequest): str
 	return lines.join("\n");
 }
 
-export interface OverviewInput { session: SessionSummary; turns: Turn[]; total: number; trace: Trace; fromTurn: number }
+interface OverviewInput { session: SessionSummary; turns: Turn[]; total: number; trace: Trace; fromTurn: number }
 
 /** The session overview and its turns from `fromTurn`, within the budget. */
 export function formatOverview({ session, turns, total, trace, fromTurn }: OverviewInput): { text: string; shown: number[]; next?: number } {
@@ -155,7 +155,7 @@ function turnBlock(turn: Turn, tools: ToolRecord[]): string {
 	return lines.join("\n");
 }
 
-export interface EntriesInput { session: SessionSummary; entries: Entry[]; seq: number; from: number; to: number }
+interface EntriesInput { session: SessionSummary; entries: Entry[]; seq: number; from: number; to: number }
 
 /** The entries around a seq as readable text, within the budget. */
 export function formatEntries({ session, entries, seq, from, to }: EntriesInput): { text: string; next?: number } {
@@ -186,7 +186,7 @@ export function formatEntries({ session, entries, seq, from, to }: EntriesInput)
 	return { text: lines.join("\n"), ...(more ? { next: last! + 5 } : {}) };
 }
 
-export interface RunsRequest { project?: string; more: boolean }
+interface RunsRequest { project?: string; more: boolean }
 
 export function formatRuns(runs: RunSummary[], request: RunsRequest): string {
 	const where = request.project ? `in project ${request.project}` : "in every project";
@@ -210,7 +210,7 @@ export const GOAL_MAX = 4_000;
 export const PLAN_MAX = 6_000;
 const STEPS_SHOWN = 60;
 
-export interface RunInput { detail: RunDetail; fromEvent: number }
+interface RunInput { detail: RunDetail; fromEvent: number }
 
 /**
  * A Herder run within the budget: from event 0, its summary, goal, plan, and steps, then its journal; later, the

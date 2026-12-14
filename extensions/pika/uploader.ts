@@ -68,7 +68,7 @@ export interface OwnerProcess {
 	started?: string;
 }
 
-export interface UploaderStatus {
+interface UploaderStatus {
 	url: string;
 	queuedItems: number;
 	queuedBytes: number;
@@ -80,7 +80,7 @@ export interface UploaderStatus {
 	stoppedStreams: { key: string; reason: string }[];
 }
 
-export interface StreamDescriptor {
+interface StreamDescriptor {
 	key: string;
 	kind: StreamKind;
 	path: string;
@@ -91,7 +91,7 @@ export type RequestInput = Omit<RequestRecord, "skeleton" | "blocks">;
 /** What the assistant message adds to a spooled request. */
 export type RequestCompletion = Pick<RequestRecord, "assistant" | "timing" | "provider" | "api" | "model">;
 /** The payload as JSON text taken in the handler, or a value serialized later on the spool queue. */
-export type PayloadSource = { json: string } | { value: unknown };
+type PayloadSource = { json: string } | { value: unknown };
 
 interface Stream {
 	state: StreamState;

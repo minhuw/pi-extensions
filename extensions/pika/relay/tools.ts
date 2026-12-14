@@ -10,7 +10,7 @@ const TOOLS = ["relay_list", "relay_send", "relay_status", "relay_room"] as cons
 const ANSWER_HINT = "Any answer arrives as a new [relay] message after your current turn ends, never during it: do not sleep or poll for it. "
 	+ "End your turn now, telling your user what you are waiting for if that helps.";
 
-export interface ToolDeps {
+interface ToolDeps {
 	onlineSessions(): Promise<OnlineSession[]>;
 	relayRooms(): Promise<RelayRoom[]>;
 	roomDetail(room: string, limit?: number, after?: number): Promise<RelayRoomDetail>;
@@ -18,7 +18,7 @@ export interface ToolDeps {
 	send: SendFn;
 }
 
-export interface RelayTools {
+interface RelayTools {
 	registerTools(): void;
 	withdrawTools(): void;
 }

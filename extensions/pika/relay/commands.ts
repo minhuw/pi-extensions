@@ -13,7 +13,7 @@ import { commandArgs, recordCommand, subcommandCompletions } from "../usage.ts";
 const USAGE = "Usage: /relay [status|send <sessionId> <text>|rooms|join <room> [topic]|leave <room>|represent <room>|represent off [<room>]|log|side [on|off]|off|on]";
 const SUBCOMMANDS = ["status", "send", "join", "leave", "represent", "rooms", "log", "side", "off", "on"];
 
-export interface CommandDeps {
+interface CommandDeps {
 	rooms: RoomManager;
 	scheduler: SideScheduler;
 	send: SendFn;

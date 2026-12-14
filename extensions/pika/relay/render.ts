@@ -6,8 +6,8 @@ import { type SideDetails, SIDE_TYPE } from "./side.ts";
 import { type RelayMessageDetails, type RelayNoticeDetails, roomKey } from "./state.ts";
 import { peerLabel, senderLabel } from "./viewer.ts";
 
-export interface SendArgs { to?: string; room?: string; text?: string; urgent?: boolean; replyTo?: string }
-export type ToolResult = { content: readonly { type: string; text?: string }[]; details?: unknown };
+interface SendArgs { to?: string; room?: string; text?: string; urgent?: boolean; replyTo?: string }
+type ToolResult = { content: readonly { type: string; text?: string }[]; details?: unknown };
 
 const resultText = (result: ToolResult) => sanitize(result.content.map((part) => part.type === "text" ? part.text ?? "" : "").join(""));
 const firstLine = (text: string) => text.split("\n").find((line) => line.trim()) ?? "";

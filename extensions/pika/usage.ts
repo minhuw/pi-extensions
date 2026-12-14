@@ -3,7 +3,7 @@ import type { ExtensionAPI, SlashCommandInfo } from "@earendil-works/pi-coding-a
 /** Session entry, never sent to the model, recording that the user ran a command, template, or skill. */
 export const COMMAND_ENTRY_TYPE = "pi-extensions.command";
 
-export interface CommandEntry {
+interface CommandEntry {
 	/** The name without its leading slash; a skill's name without `skill:`. */
 	command: string;
 	kind: "extension" | "template" | "skill";

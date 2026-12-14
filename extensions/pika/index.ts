@@ -74,7 +74,7 @@ export default function pikaExtension(pi: ExtensionAPI): void {
 }
 
 /** What the rest of pika asks of a session's capture. */
-export interface Capture {
+interface Capture {
 	/** Sends the session's repository again with its next upload, after the user changed the repository's identity. */
 	refresh(ctx: ExtensionContext): Promise<void>;
 }

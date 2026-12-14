@@ -8,13 +8,13 @@ export interface AgentServer {
 	token: string;
 }
 
-export interface AgentFetchOptions {
+interface AgentFetchOptions {
 	body?: unknown;
 	signal?: AbortSignal;
 	timeoutMs: number;
 }
 
-export type AgentFetchResult<T> =
+type AgentFetchResult<T> =
 	| { ok: true; data: T }
 	| { ok: false; kind: "credentials_in_url"; url: string }
 	| { ok: false; kind: "aborted"; url: string }
@@ -23,8 +23,8 @@ export type AgentFetchResult<T> =
 	| { ok: false; kind: "unreadable"; url: string; reason: string }
 	| { ok: false; kind: "http"; url: string; status: number; body: Record<string, unknown>; code?: string };
 
-export type AgentTransportFailure = Exclude<AgentFetchResult<never>, { ok: true } | { ok: false; kind: "http" }>;
-export type AgentHttpFailure = Extract<AgentFetchResult<never>, { ok: false; kind: "http" }>;
+type AgentTransportFailure = Exclude<AgentFetchResult<never>, { ok: true } | { ok: false; kind: "http" }>;
+type AgentHttpFailure = Extract<AgentFetchResult<never>, { ok: false; kind: "http" }>;
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -46,7 +46,7 @@ function disabledCause(): string | undefined {
 	return undefined;
 }
 
-export type CredentialsCheckResult =
+type CredentialsCheckResult =
 	| { ok: true; credentials: PikaCredentials }
 	| { ok: false; kind: "disabled"; cause: string }
 	| { ok: false; kind: "unconfigured" | "excluded" | "credentials_in_url"; cause?: undefined };
@@ -156,7 +156,7 @@ export function formatTransportError(failure: AgentTransportFailure, feature: st
 	}
 }
 
-export interface AuthErrorOptions {
+interface AuthErrorOptions {
 	/** The action denied on HTTP 403 `read_access_denied`, e.g. `"use agent memory on"` or `"read trajectories from"`. */
 	readAction: string;
 	/** Include `/pika login` and read-access instructions for interactive tools; false for background dream requests. */

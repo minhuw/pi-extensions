@@ -10,7 +10,7 @@ import { CHILD_SESSION_HOOKS, SESSION_LINK_TYPE } from "../../protocol-constants
 import { DREAM_PROMPT } from "./prompt.ts";
 import { type DreamChild, dreamLimits, type SpawnOptions } from "./run.ts";
 
-export { CHILD_SESSION_HOOKS, SESSION_LINK_TYPE };
+export { CHILD_SESSION_HOOKS };
 const DREAM_AGENT_TYPE = "memory-dream";
 /** The built-in tools a dream gets: reading the code, never changing it. */
 export const READ_TOOLS = ["read", "grep", "find", "ls"];

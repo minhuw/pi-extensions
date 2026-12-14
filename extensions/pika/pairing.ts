@@ -37,7 +37,7 @@ export function legacyDeviceName(name: string): string {
 /** A device the server approved this pairing as: its id, its name, and whether it continues an existing device. */
 export interface PairedDevice { id: string; name: string; continued: boolean }
 
-export interface Pairing {
+interface Pairing {
 	/** The device's secret for polling; never shown. */
 	pairingId: string;
 	code: string;
@@ -46,9 +46,9 @@ export interface Pairing {
 }
 
 /** `approved`: the server approved the pairing, and so created or continued the device, but its answer was unusable. */
-export type Failure = { kind: "failed"; problem: string; approved?: { device?: PairedDevice } } | { kind: "cancelled" };
-export type Started = { kind: "started"; pairing: Pairing } | { kind: "unsupported" } | Failure;
-export type Approval = { kind: "approved"; device?: PairedDevice; token: string } | Failure;
+type Failure = { kind: "failed"; problem: string; approved?: { device?: PairedDevice } } | { kind: "cancelled" };
+type Started = { kind: "started"; pairing: Pairing } | { kind: "unsupported" } | Failure;
+type Approval = { kind: "approved"; device?: PairedDevice; token: string } | Failure;
 
 const failed = (problem: string): Failure => ({ kind: "failed", problem });
 const CANCELLED: Failure = { kind: "cancelled" };

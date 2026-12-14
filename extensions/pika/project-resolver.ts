@@ -1,9 +1,9 @@
 import { basename } from "node:path";
 import type { RepositoryInfo } from "./repository.ts";
 
-export type RepositoryResolver = (cwd: string) => Promise<RepositoryInfo>;
+type RepositoryResolver = (cwd: string) => Promise<RepositoryInfo>;
 
-export interface TimedRepositoryOptions {
+interface TimedRepositoryOptions {
 	/** Resolver to ask; omit when `pending` already resolves the repository. */
 	resolver?: RepositoryResolver;
 	/** An already-started resolution to wait for instead of calling `resolver`. */
@@ -12,11 +12,11 @@ export interface TimedRepositoryOptions {
 	deadline?: number;
 }
 
-export interface TimedRepositoryNameOptions extends TimedRepositoryOptions {
+interface TimedRepositoryNameOptions extends TimedRepositoryOptions {
 	full?: false;
 }
 
-export interface TimedRepositoryInfoOptions extends TimedRepositoryOptions {
+interface TimedRepositoryInfoOptions extends TimedRepositoryOptions {
 	full: true;
 }
 

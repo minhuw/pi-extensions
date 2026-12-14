@@ -9,8 +9,8 @@ import { cut, headerField, type RelayRoom } from "./protocol.ts";
 export const ROLE_TYPE = "relay-role";
 
 /** What the model was told of its role in one room. */
-export type RoomRole = { role: "representative" } | { role: "member"; representative: string } | { role: "none" };
-export interface RoleDetails { rooms: Record<string, RoomRole> }
+type RoomRole = { role: "representative" } | { role: "member"; representative: string } | { role: "none" };
+interface RoleDetails { rooms: Record<string, RoomRole> }
 
 const room = (name: string) => `#${headerField(name)}`;
 

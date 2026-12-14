@@ -145,7 +145,7 @@ export function sideNote(details: SideDetails): string {
 		+ `You read message ${id} itself later. If that answer is wrong or incomplete, send ${details.label} a correction with replyTo "${id}"; otherwise do not answer message ${id} again.`;
 }
 
-export interface SchedulerDeps {
+interface SchedulerDeps {
 	/** Whether the message is still unread while the session is busy, so a side request should handle it. */
 	waiting(id: string): boolean;
 	run(job: SideJob, signal: AbortSignal): Promise<void>;

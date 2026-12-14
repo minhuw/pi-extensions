@@ -11,7 +11,7 @@ export type Outcome = "completed" | "aborted" | "failed";
  * Why a dream ended: `stopped` by the user, user activity, logout, or a lost lease; at a turn, token, or time
  * `limit`; `failed` because its model or session failed; or `finished` by the child.
  */
-export type Ending = "stopped" | "limit" | "failed" | "finished";
+type Ending = "stopped" | "limit" | "failed" | "finished";
 
 /** A dream lease as the server returns it. */
 export interface Lease {
@@ -36,7 +36,7 @@ export interface CommitBody { commitId: string; dreamSessionId?: string; summary
 /** A successful `POST memory/dream/{leaseId}/commit`. */
 export interface CommitAnswer { batch: Batch; index: string; indexBytes: number; indexLines: number }
 /** A commit sent without a definite answer, so the server may have written it; a retry resends `body` as it is. */
-export interface PendingCommit { body: CommitBody }
+interface PendingCommit { body: CommitBody }
 
 /** The token counts of one answer, or of several summed. */
 export interface Usage { input: number; output: number; cacheRead: number; cacheWrite: number }
@@ -108,12 +108,12 @@ export interface SpawnOptions {
 	customTools: ToolDefinition[];
 }
 
-export interface DreamUi {
+interface DreamUi {
 	setStatus(text: string | undefined): void;
 	notify(text: string, type: "info" | "warning" | "error"): void;
 }
 
-export interface DreamRunOptions {
+interface DreamRunOptions {
 	/** The memory instance that started it; its session's input preempts it. */
 	owner: object;
 	mode: DreamMode;
