@@ -125,11 +125,8 @@ describe("fingerprintProviderPayload", () => {
 		expect(fpA.systemText).toBe("You are Pi.");
 		expect(fpA.toolsHash).toBe(fpB.toolsHash);
 		expect(fpA.itemHashes).toEqual(fpB.itemHashes);
-		expect(fpA.fullRequestHash).toBe(fpB.fullRequestHash);
 		expect(fpA.retentionTtlSec).toBe(3600);
-		expect(fpA.retentionActive).toBe(true);
 		expect(fpB.retentionTtlSec).toBeNull();
-		expect(fpB.retentionActive).toBe(false);
 
 		// Mutating cache_control INSIDE input_schema or tool_use.input MUST change hashes.
 		const mutatedSchema = structuredClone(payloadB);
@@ -173,14 +170,12 @@ describe("fingerprintProviderPayload", () => {
 		expect(fp.api).toBe("openai-responses");
 		expect(fp.modelInPayload).toBe("gpt-5.4");
 		expect(fp.promptCacheKey).toBe("sess-abc");
-		expect(fp.effort).toBe("high");
 		expect(fp.systemText).toBe("Be concise.");
 		expect(fp.systemBytes).toBe(11);
 		expect(fp.itemHashes).toHaveLength(2);
 		expect(fp.hasStrictTools).toBe(true);
 		expect(fp.toolHashes.bash).toHaveLength(12);
 		expect(fp.retentionTtlSec).toBe(86400);
-		expect(fp.retentionActive).toBe(true);
 
 		// Dropping strict changes toolsHash but keeps nonStrictToolsHash identical.
 		const relaxed = structuredClone(payload);
@@ -249,9 +244,7 @@ describe("fingerprintProviderPayload", () => {
 		expect(fpA.itemHashes).toHaveLength(2); // excludes leading system message
 		expect(fpA.itemHashes).toEqual(fpB.itemHashes);
 		expect(fpA.hasStrictTools).toBe(true);
-		expect(fpA.effort).toBe("medium");
 		expect(fpA.retentionTtlSec).toBe(1800);
-		expect(fpA.retentionActive).toBe(true);
 	});
 
 	it("renders sparse slots, repeated references and cycles in Responses object instructions", () => {
@@ -287,7 +280,6 @@ describe("fingerprintProviderPayload", () => {
 		expect(fingerprintProviderPayload({ input: [], prompt_cache_retention: "24h" }).retentionTtlSec).toBe(86400);
 		expect(fingerprintProviderPayload({ messages: [], prompt_cache_options: { ttl: "1h" } }).retentionTtlSec).toBe(3600);
 		expect(fingerprintProviderPayload({ messages: [], prompt_cache_options: { ttl: "24h" } }).retentionTtlSec).toBe(86400);
-		expect(fingerprintProviderPayload({ messages: [{ role: "user", content: "hi" }] }).retentionActive).toBe(false);
 	});
 });
 
@@ -894,17 +886,6 @@ describe("streaming canonical SHA-256 parity", () => {
 		expect(fp.toolsHash).toBe(referenceSha256Hex(payload.tools).slice(0, 12));
 		expect(fp.toolHashes.search).toBe(referenceSha256Hex(payload.tools[0]).slice(0, 12));
 		expect(fp.itemHashes).toEqual(payload.messages.map(m => referenceSha256Hex(m).slice(0, 12)));
-		expect(fp.fullRequestHash).toBe(
-			referenceSha256Hex({
-				api: fp.api,
-				modelInPayload: fp.modelInPayload,
-				promptCacheKey: fp.promptCacheKey,
-				effort: fp.effort,
-				systemHash: fp.systemHash,
-				toolsHash: fp.toolsHash,
-				itemHashes: fp.itemHashes,
-			}).slice(0, 12),
-		);
 	});
 });
 
@@ -995,49 +976,37 @@ describe("CacheLensTracker cacheWarmth", () => {
 		const atTouch: CacheWarmth | null = tracker.cacheWarmth(10_000);
 		expect(atTouch).toEqual({
 			active: true,
-			ttlSec: 290,
 			remainingMs: 290_000,
-			expiresAtMs: 300_000,
 		});
 
 		// Clock skew before touch clamps elapsed to 0
 		expect(tracker.cacheWarmth(9_000)).toEqual({
 			active: true,
-			ttlSec: 290,
 			remainingMs: 290_000,
-			expiresAtMs: 300_000,
 		});
 
 		// Mid-countdown
 		expect(tracker.cacheWarmth(110_000)).toEqual({
 			active: true,
-			ttlSec: 290,
 			remainingMs: 190_000,
-			expiresAtMs: 300_000,
 		});
 
 		// 1ms before expiry is still active
 		expect(tracker.cacheWarmth(299_999)).toEqual({
 			active: true,
-			ttlSec: 290,
 			remainingMs: 1,
-			expiresAtMs: 300_000,
 		});
 
 		// Exact TTL boundary is inactive with 0ms remaining
 		expect(tracker.cacheWarmth(300_000)).toEqual({
 			active: false,
-			ttlSec: 290,
 			remainingMs: 0,
-			expiresAtMs: 300_000,
 		});
 
 		// Past TTL remains inactive with 0ms remaining
 		expect(tracker.cacheWarmth(400_000)).toEqual({
 			active: false,
-			ttlSec: 290,
 			remainingMs: 0,
-			expiresAtMs: 300_000,
 		});
 
 		// Subsequent cacheRead refreshes the touch timestamp
@@ -1049,9 +1018,7 @@ describe("CacheLensTracker cacheWarmth", () => {
 		tracker.recordMessageEnd(assistantMsg({ input: 200, cacheRead: 4800, cacheWrite: 0 }), 200_000);
 		expect(tracker.cacheWarmth(250_000)).toEqual({
 			active: true,
-			ttlSec: 290,
 			remainingMs: 240_000,
-			expiresAtMs: 490_000,
 		});
 	});
 
@@ -1073,15 +1040,11 @@ describe("CacheLensTracker cacheWarmth", () => {
 
 		expect(restored.cacheWarmth(110_000)).toEqual({
 			active: true,
-			ttlSec: 3600,
 			remainingMs: 3_540_000,
-			expiresAtMs: 3_650_000,
 		});
 		expect(restored.cacheWarmth(3_650_000)).toEqual({
 			active: false,
-			ttlSec: 3600,
 			remainingMs: 0,
-			expiresAtMs: 3_650_000,
 		});
 	});
 
@@ -1098,15 +1061,12 @@ describe("CacheLensTracker cacheWarmth", () => {
 			{ api: "anthropic-messages", nowMs: 1_000 },
 		);
 		tracker.recordMessageEnd(assistantMsg({ input: 100, cacheRead: 0, cacheWrite: 5000 }), 1_000);
-		expect(tracker.cacheWarmth(1_000)?.ttlSec).toBe(3600);
 
 		// 2. Wire-absent cache touch keeps the existing 3600s TTL
 		tracker.recordMessageEnd(assistantMsg({ input: 100, cacheRead: 5000, cacheWrite: 0 }), 10_000);
 		expect(tracker.cacheWarmth(10_000)).toEqual({
 			active: true,
-			ttlSec: 3600,
 			remainingMs: 3_600_000,
-			expiresAtMs: 3_610_000,
 		});
 
 		// 3. Switch to a standard-TTL request with no explicit retention metadata on the wire (retentionTtlSec === null)
@@ -1124,9 +1084,7 @@ describe("CacheLensTracker cacheWarmth", () => {
 		);
 		expect(tracker.cacheWarmth(20_000)).toEqual({
 			active: true,
-			ttlSec: 290,
 			remainingMs: 290_000,
-			expiresAtMs: 310_000,
 		});
 
 		// 4. Fresh tracker receiving a wire-absent cache touch falls back to default 290s TTL
@@ -1134,9 +1092,7 @@ describe("CacheLensTracker cacheWarmth", () => {
 		wireAbsentTracker.recordMessageEnd(assistantMsg({ input: 100, cacheRead: 0, cacheWrite: 5000 }), 5_000);
 		expect(wireAbsentTracker.cacheWarmth(5_000)).toEqual({
 			active: true,
-			ttlSec: 290,
 			remainingMs: 290_000,
-			expiresAtMs: 295_000,
 		});
 	});
 });

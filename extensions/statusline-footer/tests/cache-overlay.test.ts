@@ -55,13 +55,8 @@ const KEYS = {
 function makeRecord(overrides: Partial<CacheCallRecord> = {}): CacheCallRecord {
 	return {
 		callIndex: 1,
-		atMs: 1_700_000_000_000,
 		model: "anthropic/claude-sonnet-4",
-		api: "anthropic-messages",
-		inputTokens: 1_000,
-		outputTokens: 200,
 		cacheRead: 9_000,
-		cacheWrite: 0,
 		totalPromptTokens: 10_000,
 		hitPct: 90,
 		cause: "healthy",
@@ -70,13 +65,13 @@ function makeRecord(overrides: Partial<CacheCallRecord> = {}): CacheCallRecord {
 		detail: null,
 		systemHash: "aaa111bbb222",
 		toolsHash: "ccc333ddd444",
-		itemCount: 4,
 		...overrides,
 	};
 }
 
 function makeSource(opts: {
 	records?: CacheCallRecord[];
+	cacheWrite?: number;
 	warmth?: CacheWarmthSnapshot | null;
 	omitWarmthMethod?: boolean;
 } = {}): CacheOverlaySource & { resetSpy: ReturnType<typeof vi.fn>; reportSpy: ReturnType<typeof vi.fn> } {
@@ -91,7 +86,7 @@ function makeSource(opts: {
 			const evaluable = records.filter((r) => r.cause !== "usage_unavailable");
 			const promptTotal = evaluable.reduce((sum, r) => sum + r.totalPromptTokens, 0);
 			const cacheRead = evaluable.reduce((sum, r) => sum + r.cacheRead, 0);
-			const cacheWrite = evaluable.reduce((sum, r) => sum + r.cacheWrite, 0);
+			const cacheWrite = opts.cacheWrite ?? 0;
 			const anomalyCount = records.filter((r) => r.isAnomaly).length;
 			return {
 				calls: evaluable.length,
@@ -104,7 +99,6 @@ function makeSource(opts: {
 		},
 		getRecords: () => records,
 		getAnomalies: () => records.filter((r) => r.isAnomaly),
-		lastRecord: () => records.at(-1) ?? null,
 		formatCacheReport: reportSpy,
 		reset: resetSpy,
 		resetSpy,
@@ -226,7 +220,6 @@ describe("CacheOverlay", () => {
 				callIndex: 1,
 				model: "anthropic/claude-sonnet-4",
 				cacheRead: 0,
-				cacheWrite: 12_000,
 				totalPromptTokens: 12_000,
 				hitPct: 0,
 				cause: "cold_start",
@@ -238,7 +231,6 @@ describe("CacheOverlay", () => {
 				callIndex: 2,
 				model: "anthropic/claude-sonnet-4",
 				cacheRead: 10_800,
-				cacheWrite: 0,
 				totalPromptTokens: 12_000,
 				hitPct: 90,
 				cause: "healthy",
@@ -250,7 +242,6 @@ describe("CacheOverlay", () => {
 				callIndex: 3,
 				model: "openai/gpt-5",
 				cacheRead: 1_200,
-				cacheWrite: 4_000,
 				totalPromptTokens: 12_000,
 				hitPct: 10,
 				cause: "tools_mutated",
@@ -263,7 +254,8 @@ describe("CacheOverlay", () => {
 		const tui = { mode: "regular" as const, terminal: { rows: 30 }, requestRender: vi.fn() };
 		const source = makeSource({
 			records,
-			warmth: { active: true, ttlSec: 290, remainingMs: 192_000, expiresAtMs: 1_700_000_192_000 },
+			cacheWrite: 16_000,
+			warmth: { active: true, remainingMs: 192_000 },
 		});
 		const overlay = new CacheOverlay({
 			tui,
@@ -313,7 +305,7 @@ describe("CacheOverlay", () => {
 			theme: ansiTheme,
 			source: makeSource({
 				records,
-				warmth: { active: true, ttlSec: 290, remainingMs: 192_000, expiresAtMs: 0 },
+				warmth: { active: true, remainingMs: 192_000 },
 			}),
 			onClose: vi.fn(),
 		});
@@ -324,7 +316,7 @@ describe("CacheOverlay", () => {
 			theme: ansiTheme,
 			source: makeSource({
 				records,
-				warmth: { active: true, ttlSec: 290, remainingMs: 45_000, expiresAtMs: 0 },
+				warmth: { active: true, remainingMs: 45_000 },
 			}),
 			onClose: vi.fn(),
 		});
@@ -335,7 +327,7 @@ describe("CacheOverlay", () => {
 			theme: ansiTheme,
 			source: makeSource({
 				records,
-				warmth: { active: false, ttlSec: 290, remainingMs: 0, expiresAtMs: 0 },
+				warmth: { active: false, remainingMs: 0 },
 			}),
 			onClose: vi.fn(),
 		});
@@ -488,7 +480,7 @@ describe("CacheOverlay", () => {
 		];
 		const source = makeSource({
 			records,
-			warmth: { active: true, ttlSec: 290, remainingMs: 125_000, expiresAtMs: 0 },
+			warmth: { active: true, remainingMs: 125_000 },
 		});
 
 		for (const fullscreen of [false, true]) {

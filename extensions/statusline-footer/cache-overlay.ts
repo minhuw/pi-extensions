@@ -19,9 +19,7 @@ import type { CacheCallRecord } from "./cache-lens.ts";
 
 export interface CacheWarmthSnapshot {
 	active: boolean;
-	ttlSec: number;
 	remainingMs: number;
-	expiresAtMs: number;
 }
 
 export interface CacheSessionStats {
@@ -42,7 +40,6 @@ export interface CacheOverlaySource {
 	sessionStats(): CacheSessionStats;
 	getRecords(): readonly CacheCallRecord[];
 	getAnomalies(): readonly CacheCallRecord[];
-	lastRecord(): CacheCallRecord | null;
 	formatCacheReport(mode: "summary" | "anomalies"): string;
 	reset(): void;
 	cacheWarmth?(nowMs?: number): CacheWarmthSnapshot | null;

@@ -40,21 +40,13 @@ export interface WireFingerprint {
 	itemHashes: string[];
 	modelInPayload: string | null;
 	promptCacheKey: string | null;
-	effort: string | null;
-	fullRequestHash: string;
 	retentionTtlSec: number | null;
-	retentionActive: boolean;
 }
 
 export interface CacheCallRecord {
 	callIndex: number;
-	atMs: number;
 	model: string | null;
-	api: WireApi | null;
-	inputTokens: number;
-	outputTokens: number;
 	cacheRead: number;
-	cacheWrite: number;
 	totalPromptTokens: number;
 	hitPct: number | null;
 	cause: CacheCause;
@@ -63,7 +55,6 @@ export interface CacheCallRecord {
 	detail: string | null;
 	systemHash: string | null;
 	toolsHash: string | null;
-	itemCount: number | null;
 }
 
 export interface CacheAnomalyBadge {
@@ -74,9 +65,7 @@ export interface CacheAnomalyBadge {
 
 export interface CacheWarmth {
 	active: boolean;
-	ttlSec: number;
 	remainingMs: number;
-	expiresAtMs: number;
 }
 
 export interface CacheLensReloadSnapshot {
@@ -149,7 +138,6 @@ const CAUSE_TAGS: Record<CacheCause, string | null> = {
 };
 
 const VALID_CAUSES = new Set<string>(Object.keys(CAUSE_TAGS));
-const VALID_APIS = new Set<string>(["openai-responses", "anthropic-messages", "openai-completions"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -578,27 +566,6 @@ function extractTools(
 	};
 }
 
-function extractEffort(payload: Record<string, unknown>): string | null {
-	if (isRecord(payload.reasoning) && typeof payload.reasoning.effort === "string" && payload.reasoning.effort.trim()) {
-		return payload.reasoning.effort.trim();
-	}
-	if (typeof payload.reasoning_effort === "string" && payload.reasoning_effort.trim()) {
-		return payload.reasoning_effort.trim();
-	}
-	if (isRecord(payload.output_config) && typeof payload.output_config.effort === "string" && payload.output_config.effort.trim()) {
-		return payload.output_config.effort.trim();
-	}
-	if (isRecord(payload.thinking)) {
-		if (typeof payload.thinking.budget_tokens === "number") {
-			return `budget:${payload.thinking.budget_tokens}`;
-		}
-		if (typeof payload.thinking.type === "string" && payload.thinking.type.trim()) {
-			return payload.thinking.type.trim();
-		}
-	}
-	return null;
-}
-
 export function fingerprintProviderPayload(payload: unknown, apiHint?: string): WireFingerprint {
 	const record = isRecord(payload) ? payload : {};
 	const api = inferWireApi(record, apiHint);
@@ -628,7 +595,6 @@ export function fingerprintProviderPayload(payload: unknown, apiHint?: string): 
 	const promptCacheKey = typeof rawPromptCacheKey === "string" && rawPromptCacheKey.trim()
 		? rawPromptCacheKey.trim()
 		: null;
-	const effort = extractEffort(record);
 
 	let retentionTtlSec: number | null = null;
 	if (collector.explicitTtls.length > 0) {
@@ -636,17 +602,6 @@ export function fingerprintProviderPayload(payload: unknown, apiHint?: string): 
 	} else if (collector.sawCacheControl || promptCacheKey !== null) {
 		retentionTtlSec = DEFAULT_RETENTION_TTL_SEC;
 	}
-	const retentionActive = retentionTtlSec !== null;
-
-	const fullRequestHash = sha256StableShort({
-		api,
-		modelInPayload,
-		promptCacheKey,
-		effort,
-		systemHash,
-		toolsHash,
-		itemHashes,
-	});
 
 	return {
 		api,
@@ -660,10 +615,7 @@ export function fingerprintProviderPayload(payload: unknown, apiHint?: string): 
 		itemHashes,
 		modelInPayload,
 		promptCacheKey,
-		effort,
-		fullRequestHash,
 		retentionTtlSec,
-		retentionActive,
 	};
 }
 
@@ -895,13 +847,8 @@ export class CacheLensTracker {
 				: "no prompt token usage";
 			const record: CacheCallRecord = {
 				callIndex: this.calls + 1,
-				atMs: nowMs,
 				model: effectiveModel,
-				api: currFp?.api ?? null,
-				inputTokens,
-				outputTokens,
 				cacheRead,
-				cacheWrite,
 				totalPromptTokens: 0,
 				hitPct: null,
 				cause: "usage_unavailable",
@@ -910,7 +857,6 @@ export class CacheLensTracker {
 				detail,
 				systemHash: currFp?.systemHash ?? null,
 				toolsHash: currFp?.toolsHash ?? null,
-				itemCount: currFp ? currFp.itemHashes.length : null,
 			};
 			this.pushRecord(record);
 			return record;
@@ -1022,13 +968,8 @@ export class CacheLensTracker {
 
 		const record: CacheCallRecord = {
 			callIndex: nextCallIndex,
-			atMs: nowMs,
 			model: effectiveModel,
-			api: currFp?.api ?? null,
-			inputTokens,
-			outputTokens,
 			cacheRead,
-			cacheWrite,
 			totalPromptTokens,
 			hitPct,
 			cause,
@@ -1037,7 +978,6 @@ export class CacheLensTracker {
 			detail,
 			systemHash: currFp?.systemHash ?? null,
 			toolsHash: currFp?.toolsHash ?? null,
-			itemCount: currFp ? currFp.itemHashes.length : null,
 		};
 
 		this.calls = nextCallIndex;
@@ -1092,10 +1032,6 @@ export class CacheLensTracker {
 		if (this.records.length > MAX_RECORDS) this.records.shift();
 	}
 
-	lastRecord(): CacheCallRecord | null {
-		return this.lastEvaluableRecord;
-	}
-
 	getRecords(): readonly CacheCallRecord[] {
 		return this.records;
 	}
@@ -1134,13 +1070,10 @@ export class CacheLensTracker {
 		}
 		const ttlMs = this.lastCacheTouchTtlSec * 1000;
 		const elapsedMs = Math.max(0, nowMs - this.lastCacheTouchAtMs);
-		const expiresAtMs = this.lastCacheTouchAtMs + ttlMs;
 		const remainingMs = Math.max(0, ttlMs - elapsedMs);
 		return {
 			active: remainingMs > 0,
-			ttlSec: this.lastCacheTouchTtlSec,
 			remainingMs,
-			expiresAtMs,
 		};
 	}
 
@@ -1282,13 +1215,8 @@ function parseCacheCallRecord(data: unknown): CacheCallRecord | null {
 	if (!isRecord(data)) return null;
 	if (
 		!isNonNegFinite(data.callIndex) ||
-		!isNonNegFinite(data.atMs) ||
 		!isNullableString(data.model) ||
-		!(data.api === null || (typeof data.api === "string" && VALID_APIS.has(data.api))) ||
-		!isNonNegFinite(data.inputTokens) ||
-		!isNonNegFinite(data.outputTokens) ||
 		!isNonNegFinite(data.cacheRead) ||
-		!isNonNegFinite(data.cacheWrite) ||
 		!isNonNegFinite(data.totalPromptTokens) ||
 		!isNullableNonNegFinite(data.hitPct) ||
 		typeof data.cause !== "string" || !VALID_CAUSES.has(data.cause) ||
@@ -1296,20 +1224,14 @@ function parseCacheCallRecord(data: unknown): CacheCallRecord | null {
 		typeof data.isAnomaly !== "boolean" ||
 		!isNullableString(data.detail) ||
 		!isNullableString(data.systemHash) ||
-		!isNullableString(data.toolsHash) ||
-		!isNullableNonNegFinite(data.itemCount)
+		!isNullableString(data.toolsHash)
 	) {
 		return null;
 	}
 	return {
 		callIndex: data.callIndex,
-		atMs: data.atMs,
 		model: data.model,
-		api: data.api as WireApi | null,
-		inputTokens: data.inputTokens,
-		outputTokens: data.outputTokens,
 		cacheRead: data.cacheRead,
-		cacheWrite: data.cacheWrite,
 		totalPromptTokens: data.totalPromptTokens,
 		hitPct: data.hitPct,
 		cause: data.cause as CacheCause,
@@ -1318,7 +1240,6 @@ function parseCacheCallRecord(data: unknown): CacheCallRecord | null {
 		detail: data.detail,
 		systemHash: data.systemHash,
 		toolsHash: data.toolsHash,
-		itemCount: data.itemCount,
 	};
 }
 
