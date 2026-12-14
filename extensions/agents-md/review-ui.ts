@@ -56,8 +56,12 @@ export const REVIEW_OVERLAY_OPTIONS: OverlayOptions = {
 	margin: 0,
 };
 
+export function normalizeLineEndings(text: string): string {
+	return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
 export function lineText(text: string): string {
-	const lf = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+	const lf = normalizeLineEndings(text);
 	return lf === "" ? "" : lf.endsWith("\n") ? lf : `${lf}\n`;
 }
 
@@ -174,18 +178,39 @@ function renderIntraLinePair(oldText: string, newText: string, theme: Theme): { 
 	};
 }
 
+function wrapStyledLines(styledText: string, width: number, prefix: (index: number) => string): string[] {
+	const wrapped = styledText ? wrapTextWithAnsi(styledText, width) : [""];
+	return wrapped.map((chunk, index) => {
+		const closedChunk =
+			wrapped.length > 1 && index < wrapped.length - 1 && chunk.includes("\x1b[") ? `${chunk}\x1b[0m` : chunk;
+		return `${prefix(index)}${closedChunk}`;
+	});
+}
+
 function wrapDiffLine(
 	styledContent: string,
 	contentWidth: number,
 	firstGutter: string,
 	continuationGutter: string,
 ): string[] {
-	const wrapped = styledContent ? wrapTextWithAnsi(styledContent, contentWidth) : [""];
-	return wrapped.map((chunk, index) => {
-		const closed =
-			wrapped.length > 1 && index < wrapped.length - 1 && chunk.includes("\x1b[") ? `${chunk}\x1b[0m` : chunk;
-		return `${index === 0 ? firstGutter : continuationGutter}${closed}`;
-	});
+	return wrapStyledLines(styledContent, contentWidth, (index) => (index === 0 ? firstGutter : continuationGutter));
+}
+
+type GutterKind = "context" | "removed" | "added";
+
+function lineGutter(
+	theme: Theme,
+	numWidth: number,
+	oldLine: number | undefined,
+	newLine: number | undefined,
+	kind: GutterKind,
+): string {
+	const blankNum = " ".repeat(numWidth);
+	const oldNum = oldLine === undefined ? blankNum : String(oldLine).padStart(numWidth, " ");
+	const newNum = newLine === undefined ? blankNum : String(newLine).padStart(numWidth, " ");
+	if (kind === "context") return theme.fg("dim", `${oldNum} ${newNum} │   `);
+	const marker = kind === "removed" ? theme.fg("toolDiffRemoved", "- ") : theme.fg("toolDiffAdded", "+ ");
+	return `${theme.fg("dim", `${oldNum} ${newNum} │ `)}${marker}`;
 }
 
 export function renderReviewBody(
@@ -208,7 +233,6 @@ export function renderReviewBody(
 			if (hunk.newLines > 0) maxLine = Math.max(maxLine, hunk.newStart + hunk.newLines - 1);
 		}
 		const numWidth = Math.max(1, String(maxLine).length);
-		const blankNum = " ".repeat(numWidth);
 		const blankNums = " ".repeat(numWidth * 2 + 1);
 		const gutterCols = numWidth * 2 + 6;
 		const contentWidth = Math.max(10, innerWidth - gutterCols);
@@ -247,41 +271,34 @@ export function renderReviewBody(
 					if (removedGroup.length === addedGroup.length) {
 						const pairs = removedGroup.map((rem, k) => renderIntraLinePair(rem.text, addedGroup[k]!.text, theme));
 						removedGroup.forEach((rem, k) => {
-							const oldNum = String(rem.oldLine).padStart(numWidth, " ");
-							const gutter = `${theme.fg("dim", `${oldNum} ${blankNum} │ `)}${theme.fg("toolDiffRemoved", "- ")}`;
+							const gutter = lineGutter(theme, numWidth, rem.oldLine, undefined, "removed");
 							lines.push(...wrapDiffLine(pairs[k]!.removed, contentWidth, gutter, removedContGutter));
 						});
 						addedGroup.forEach((add, k) => {
-							const newNum = String(add.newLine).padStart(numWidth, " ");
-							const gutter = `${theme.fg("dim", `${blankNum} ${newNum} │ `)}${theme.fg("toolDiffAdded", "+ ")}`;
+							const gutter = lineGutter(theme, numWidth, undefined, add.newLine, "added");
 							lines.push(...wrapDiffLine(pairs[k]!.added, contentWidth, gutter, addedContGutter));
 						});
 					} else {
 						for (const rem of removedGroup) {
-							const oldNum = String(rem.oldLine).padStart(numWidth, " ");
-							const gutter = `${theme.fg("dim", `${oldNum} ${blankNum} │ `)}${theme.fg("toolDiffRemoved", "- ")}`;
+							const gutter = lineGutter(theme, numWidth, rem.oldLine, undefined, "removed");
 							const styled = rem.text ? theme.fg("toolDiffRemoved", rem.text) : "";
 							lines.push(...wrapDiffLine(styled, contentWidth, gutter, removedContGutter));
 						}
 						for (const add of addedGroup) {
-							const newNum = String(add.newLine).padStart(numWidth, " ");
-							const gutter = `${theme.fg("dim", `${blankNum} ${newNum} │ `)}${theme.fg("toolDiffAdded", "+ ")}`;
+							const gutter = lineGutter(theme, numWidth, undefined, add.newLine, "added");
 							const styled = add.text ? theme.fg("toolDiffAdded", add.text) : "";
 							lines.push(...wrapDiffLine(styled, contentWidth, gutter, addedContGutter));
 						}
 					}
 				} else if (raw.startsWith("+")) {
-					const newNum = String(newLine++).padStart(numWidth, " ");
+					const gutter = lineGutter(theme, numWidth, undefined, newLine++, "added");
 					const text = sanitizeText(raw.slice(1));
-					const gutter = `${theme.fg("dim", `${blankNum} ${newNum} │ `)}${theme.fg("toolDiffAdded", "+ ")}`;
 					const styled = text ? theme.fg("toolDiffAdded", text) : "";
 					lines.push(...wrapDiffLine(styled, contentWidth, gutter, addedContGutter));
 					i++;
 				} else {
-					const oldNum = String(oldLine++).padStart(numWidth, " ");
-					const newNum = String(newLine++).padStart(numWidth, " ");
+					const gutter = lineGutter(theme, numWidth, oldLine++, newLine++, "context");
 					const text = sanitizeText(raw.startsWith(" ") ? raw.slice(1) : raw);
-					const gutter = theme.fg("dim", `${oldNum} ${newNum} │   `);
 					const styled = text ? theme.fg("toolDiffContext", text) : "";
 					lines.push(...wrapDiffLine(styled, contentWidth, gutter, contextContGutter));
 					i++;
@@ -309,12 +326,9 @@ export function renderReviewBody(
 		const bulletWidth = Math.max(1, innerWidth - 2);
 		for (const finding of input.added.findings.slice(0, MAX_FINDINGS)) {
 			const styled = theme.fg("text", sanitizeText(formatFinding(finding)));
-			const wrapped = wrapTextWithAnsi(styled, bulletWidth);
-			wrapped.forEach((chunk, index) => {
-				const closed =
-					wrapped.length > 1 && index < wrapped.length - 1 && chunk.includes("\x1b[") ? `${chunk}\x1b[0m` : chunk;
-				lines.push(`${index === 0 ? theme.fg("warning", "- ") : "  "}${closed}`);
-			});
+			lines.push(
+				...wrapStyledLines(styled, bulletWidth, (index) => (index === 0 ? theme.fg("warning", "- ") : "  ")),
+			);
 		}
 		if (input.added.findings.length > MAX_FINDINGS) {
 			lines.push(

@@ -17,8 +17,9 @@ import {
 	visibleWidth,
 	VStack,
 } from "@earendil-works/pi-tui";
-import { CHOICES, reasons, reviewToolCall, STANDING_APPROVAL_KEY } from "../gate.ts";
+import { reasons, reviewToolCall, STANDING_APPROVAL_KEY } from "../gate.ts";
 import {
+	CHOICES,
 	diffStats,
 	promptReviewDialog,
 	renderReviewBody,

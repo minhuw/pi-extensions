@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { CONTEXT_FILE_NAMES, formatFinding, lintContextFile, newFindings, repositoryRoot, type LintFinding } from "./lint.ts";
-import { CHOICES, DEFAULT_CONTEXT, diffPatch, hunkHeader, MAX_FINDINGS, NO_NEWLINE_MARKER, promptReviewDialog, REVIEW_CHOICES, reviewAction } from "./review-ui.ts";
+import { CHOICES, DEFAULT_CONTEXT, diffPatch, hunkHeader, MAX_FINDINGS, NO_NEWLINE_MARKER, normalizeLineEndings, promptReviewDialog, REVIEW_CHOICES, reviewAction } from "./review-ui.ts";
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
 /** selfdrive publishes its grants here while the user is away; read it, never import selfdrive. */
@@ -17,7 +17,6 @@ export const STANDING_APPROVAL_KEY = Symbol.for("pi-extensions.standing-approval
 /** selfdrive publishes its active session mode here while the user is away; read it, never import selfdrive. */
 export const SESSION_MODES_KEY = Symbol.for("pi-extensions.session-modes");
 
-export { CHOICES };
 /** The diff lines (hunk headers and body) the dialog shows at most. */
 export const MAX_DIFF_LINES = 40;
 const MAX_LINE_CHARS = 300;
@@ -139,7 +138,6 @@ export function rootFor(file: string): string {
 
 // ---- Edits ----
 
-const normalizeToLF = (text: string): string => text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 const stripBom = (text: string): string => (text.startsWith("\uFEFF") ? text.slice(1) : text);
 
 /** Pi's edit tool falls back to this normalization when an oldText does not match exactly. */
@@ -164,12 +162,12 @@ export function applyEdits(current: string, edits: readonly { oldText: string; n
 	if (edits.length === 0) return { kind: "invalid" };
 	const matches: { start: number; end: number; newText: string }[] = [];
 	for (const [index, edit] of edits.entries()) {
-		const oldText = normalizeToLF(edit.oldText);
+		const oldText = normalizeLineEndings(edit.oldText);
 		if (oldText.length === 0) return { kind: "invalid" };
 		const count = occurrences(current, oldText);
 		if (count === 1) {
 			const start = current.indexOf(oldText);
-			matches.push({ start, end: start + oldText.length, newText: normalizeToLF(edit.newText) });
+			matches.push({ start, end: start + oldText.length, newText: normalizeLineEndings(edit.newText) });
 			continue;
 		}
 		if (count === 0 && fuzzy(current).includes(fuzzy(oldText))) return { kind: "inexact", index };
@@ -242,13 +240,13 @@ type Proposal = { kind: "change"; before: string; after: string; existed: boolea
 function propose(tool: "edit" | "write", input: Record<string, unknown>, file: string, path: string): Proposal {
 	let current: string | undefined;
 	try {
-		current = statSync(file).isFile() ? stripBom(normalizeToLF(readFileSync(file, "utf8"))) : undefined;
+		current = statSync(file).isFile() ? stripBom(normalizeLineEndings(readFileSync(file, "utf8"))) : undefined;
 	} catch {
 		current = undefined;
 	}
 	if (tool === "write") {
 		if (typeof input.content !== "string") return { kind: "allow" };
-		const after = normalizeToLF(input.content);
+		const after = normalizeLineEndings(input.content);
 		if (current !== undefined && after === current) return { kind: "allow" };
 		return { kind: "change", before: current ?? "", after, existed: current !== undefined };
 	}

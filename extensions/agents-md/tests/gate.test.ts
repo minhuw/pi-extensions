@@ -26,8 +26,9 @@ vi.mock("../lint.ts", async (importOriginal) => {
 
 import agentsMdExtension from "../index.ts";
 import {
-	applyEdits, CHOICES, isChildSession, isGatedContextFile, MAX_DIFF_LINES, reasons, reviewToolCall, SESSION_MODES_KEY, STANDING_APPROVAL_KEY, truncateDiff, unifiedDiff, userAway,
+	applyEdits, isChildSession, isGatedContextFile, MAX_DIFF_LINES, reasons, reviewToolCall, SESSION_MODES_KEY, STANDING_APPROVAL_KEY, truncateDiff, unifiedDiff, userAway,
 } from "../gate.ts";
+import { CHOICES } from "../review-ui.ts";
 import { initGitRepo, makeTempDir } from "./support/git.ts";
 
 const RULES = "# Rules\n\n- Use `old/gone.ts` for fixtures.\n- Run the tests.\n- Keep `src/a.ts` small.\n";
