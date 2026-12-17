@@ -2821,48 +2821,27 @@ export default function (pi: ExtensionAPI) {
 			pi.appendEntry("pi-extensions.command", { command: "cache", kind: "extension", extension: "statusline-footer" });
 			const next = args.trim().toLowerCase();
 			const state = getSessionState(ctx);
-			if (next === "" || next === "summary") {
-				if (!state) {
-					ctx.ui.notify("Cache lens unavailable outside the TUI session", "info");
-					return;
-				}
-				await openCacheOverlay(ctx, state.cacheLens, {
-					initialView: "all",
-					onReset: () => {
-						state.cacheLens.reset();
-						state.requestRender?.();
-					},
-				});
+			if (!["", "summary", "anomalies", "reset"].includes(next)) {
+				ctx.ui.notify(
+					`Unknown /cache argument '${args.trim()}' — usage: /cache [anomalies|reset]`,
+					"warning",
+				);
 				return;
 			}
-			if (next === "anomalies") {
-				if (!state) {
-					ctx.ui.notify("Cache lens unavailable outside the TUI session", "info");
-					return;
-				}
-				await openCacheOverlay(ctx, state.cacheLens, {
-					initialView: "anomalies",
-					onReset: () => {
-						state.cacheLens.reset();
-						state.requestRender?.();
-					},
-				});
+			if (!state) {
+				ctx.ui.notify("Cache lens unavailable outside the TUI session", "info");
 				return;
 			}
 			if (next === "reset") {
-				if (!state) {
-					ctx.ui.notify("Cache lens unavailable outside the TUI session", "info");
-					return;
-				}
 				state.cacheLens.reset();
 				state.requestRender?.();
 				ctx.ui.notify("Cache lens diagnostics reset for this session", "info");
 				return;
 			}
-			ctx.ui.notify(
-				`Unknown /cache argument '${args.trim()}' — usage: /cache [anomalies|reset]`,
-				"warning",
-			);
+			await openCacheOverlay(ctx, state.cacheLens, {
+				initialView: next === "anomalies" ? "anomalies" : "all",
+				onReset: () => state.requestRender?.(),
+			});
 		},
 	});
 }

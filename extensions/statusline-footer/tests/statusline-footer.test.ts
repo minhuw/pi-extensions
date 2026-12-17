@@ -9,6 +9,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CacheLensTracker } from "../cache-lens.ts";
+import type { CacheOverlay } from "../cache-overlay.ts";
 import { SWARM_BOARDS } from "../swarm-board.ts";
 import statuslineFooter, {
 	DESK_RANKS,
@@ -4572,20 +4574,72 @@ describe("statusline footer cache lens", () => {
 		}
 	});
 
-	it("handles /cache, /cache anomalies, /cache reset, and invalid args cleanly", async () => {
+	async function startCacheCommandHarness(custom?: HarnessOptions["custom"]) {
 		const harness = createHarness("cache-lens-commands", "tui", {
 			model: { id: "claude-sonnet-4", provider: "anthropic", api: "anthropic-messages", reasoning: true },
 			branch: branchWithCache(0, 5000, 0),
 			extensionStatuses: [],
+			custom,
 		});
 		statuslineFooter(harness.pi);
 		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		await harness.emit("before_provider_request", { payload: anthropicPayload("System initial") });
+		await harness.emit("message_end", assistantUsageEnd({ input: 100, cacheRead: 0, cacheWrite: 5000 }));
+		await harness.emit("before_provider_request", { payload: anthropicPayload("System mutated!") });
+		await harness.emit("message_end", assistantUsageEnd({ input: 100, cacheRead: 0, cacheWrite: 5100 }));
+		return harness;
+	}
+
+	it.each(["", "summary", "anomalies"])("resets diagnostics once on r in the /cache %s overlay", async (args) => {
+		const reset = vi.spyOn(CacheLensTracker.prototype, "reset");
+		const custom = vi.fn(async (factory) => {
+			const close = vi.fn();
+			const tui = { requestRender: vi.fn() };
+			const theme = { fg: (_token: string, text: string) => text, bold: (text: string) => text };
+			const overlay: CacheOverlay = factory(tui, theme, undefined, close);
+			const render = () => overlay.render(100).join("\n");
+			const anomalies = args === "anomalies";
+			const initial = render();
+			expect(initial).toContain(anomalies ? "Anomalies (1)" : "All (2)");
+			expect(initial).toContain("system_mutated");
+			expect(initial.includes("cold_start")).toBe(!anomalies);
+			expect(reset).not.toHaveBeenCalled();
+
+			overlay.handleInput("a");
+			expect(render()).toContain(anomalies ? "All (2)" : "Anomalies (1)");
+			overlay.handleInput("\t");
+			expect(reset).not.toHaveBeenCalled();
+
+			harness.requestRender.mockClear();
+			tui.requestRender.mockClear();
+			overlay.handleInput("r");
+			expect(reset).toHaveBeenCalledTimes(1);
+			expect(harness.requestRender).toHaveBeenCalledTimes(1);
+			expect(tui.requestRender).toHaveBeenCalledTimes(1);
+			expect(render()).toContain("0 calls");
+			expect(render()).toContain(anomalies ? "No cache anomalies recorded." : "No cache calls recorded yet.");
+			overlay.handleInput("q");
+			expect(close).toHaveBeenCalledTimes(1);
+		});
+		const harness = await startCacheCommandHarness(custom);
+		try {
+			const footer = () => strip(harness.getFooter()!.render(210).join("\n"));
+			expect(footer()).toContain("(!sys)");
+			await harness.runCommand("cache", args);
+			expect(custom).toHaveBeenCalledTimes(1);
+			expect(reset).toHaveBeenCalledTimes(1);
+			expect(footer()).not.toContain("(!sys)");
+			expect(harness.ctx.ui.notify).not.toHaveBeenCalled();
+		} finally {
+			harness.disposeFooter();
+		}
+	});
+
+	it("handles /cache, /cache anomalies, /cache reset, and invalid args cleanly", async () => {
+		const reset = vi.spyOn(CacheLensTracker.prototype, "reset");
+		const harness = await startCacheCommandHarness();
 		try {
 			vi.stubEnv("STATUSLINE_NERD_FONTS", "0");
-			await harness.emit("before_provider_request", { payload: anthropicPayload("System initial") });
-			await harness.emit("message_end", assistantUsageEnd({ input: 100, cacheRead: 0, cacheWrite: 5000 }));
-			await harness.emit("before_provider_request", { payload: anthropicPayload("System mutated!") });
-			await harness.emit("message_end", assistantUsageEnd({ input: 100, cacheRead: 0, cacheWrite: 5100 }));
 
 			await harness.runCommand("cache", "");
 			expect(harness.notifications.at(-1)).toContain("Prefix cache:");
@@ -4597,15 +4651,21 @@ describe("statusline footer cache lens", () => {
 			expect(harness.notifications.at(-1)).toContain("!sys");
 
 			await harness.runCommand("cache", "bogus");
-			expect(harness.notifications.at(-1)).toContain("usage: /cache [anomalies|reset]");
+			expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith("Unknown /cache argument 'bogus' — usage: /cache [anomalies|reset]", "warning");
+			expect(reset).not.toHaveBeenCalled();
 
+			harness.requestRender.mockClear();
 			await harness.runCommand("cache", "reset");
-			expect(harness.notifications.at(-1)).toContain("reset");
+			expect(reset).toHaveBeenCalledTimes(1);
+			expect(harness.requestRender).toHaveBeenCalledTimes(1);
+			expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith("Cache lens diagnostics reset for this session", "info");
 			expect(strip(harness.getFooter()!.render(210).join("\n"))).not.toContain("!sys");
 
 			await harness.runCommand("cache", "summary");
 			expect(harness.notifications.at(-1)).toContain("no LLM calls recorded");
+			expect(reset).toHaveBeenCalledTimes(1);
 
+			expect(harness.pi.appendEntry).toHaveBeenCalledTimes(5);
 			expect(harness.pi.appendEntry).toHaveBeenCalledWith("pi-extensions.command", {
 				command: "cache",
 				kind: "extension",
@@ -4615,6 +4675,20 @@ describe("statusline footer cache lens", () => {
 			vi.unstubAllEnvs();
 			harness.disposeFooter();
 		}
+	});
+
+	it("reports unavailable diagnostics outside the TUI but still warns on invalid /cache arguments", async () => {
+		const reset = vi.spyOn(CacheLensTracker.prototype, "reset");
+		const harness = createHarness("cache-lens-print", "print");
+		statuslineFooter(harness.pi);
+		await harness.emit("session_start", { reason: "startup" });
+		for (const args of ["", "summary", "anomalies", "reset"]) {
+			await harness.runCommand("cache", args);
+			expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith("Cache lens unavailable outside the TUI session", "info");
+		}
+		await harness.runCommand("cache", " BadArg ");
+		expect(harness.ctx.ui.notify).toHaveBeenLastCalledWith("Unknown /cache argument 'BadArg' — usage: /cache [anomalies|reset]", "warning");
+		expect(reset).not.toHaveBeenCalled();
 	});
 
 	it("isolates TUI cache-lens diagnostics from print-mode child sessions and never persists prompt text on reload", async () => {
