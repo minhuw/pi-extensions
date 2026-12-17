@@ -140,10 +140,9 @@ describe("the idle trigger", () => {
 describe("/memory", () => {
 	it("dream requests a manual lease and starts a dream; status shows it; stop stops it", async () => {
 		const h = await env.start();
-		await h.session.prompt("/memory dream");
+		await dream(h, env.spawner);
 		expect(leaseRequests(env.pika).map((request) => (request.body as { mode: string }).mode)).toEqual(["manual"]);
 		expect(env.ui.notes.at(-1)!.message).toBe(`pika memory: dreaming over 1 session of ${PROJECT} on memory-test/test.`);
-		await until(() => env.spawner.children[0]?.prompts.length === 1, "the kickoff");
 		expect(env.spawner.spawns[0]!.model.id).toBe("test");
 		expect(env.spawner.spawns[0]!.parentSessionId).toBe(h.session.sessionId);
 
@@ -176,8 +175,8 @@ describe("/memory", () => {
 		await settings({ dreamModel: "nowhere/none" });
 		await h.session.prompt("/memory status");
 		expect(env.ui.notes.at(-1)!.message).toContain("Dream model: memory.dreamModel nowhere/none was not found; dreams use this session's model, memory-test/test.");
-		await h.session.prompt("/memory dream");
-		await until(() => env.spawner.spawns.length === 1, "the spawn");
+		await dream(h, env.spawner);
+		expect(env.spawner.spawns).toHaveLength(1);
 		expect(`${env.spawner.spawns[0]!.model.provider}/${env.spawner.spawns[0]!.model.id}`).toBe("memory-test/test");
 	});
 
@@ -210,7 +209,8 @@ describe("/memory", () => {
 describe("preemption", () => {
 	it("user input aborts the dream and releases it as aborted without waiting for the server", async () => {
 		const h = await env.start();
-		const child = await dream(env, { session: h });
+		const child = await dream(h, env.spawner);
+		expect(child).toBe(env.spawner.children[0]);
 		serveDreams(env.pika, { release: { delayMs: 3_000, body: {} } });
 		const started = Date.now();
 		await h.run("hello");
@@ -225,7 +225,7 @@ describe("preemption", () => {
 	it("a run started by an extension aborts the dream at before_agent_start", async () => {
 		let api!: ExtensionAPI;
 		const h = await env.start({ extensions: [(pi) => { api = pi; }] });
-		await dream(env, { session: h });
+		await dream(h, env.spawner);
 		h.faux.appendResponses([fauxAssistantMessage("ok")]);
 		api.sendUserMessage("from an extension");
 		await until(() => releases(env.pika).length === 1, "the release");
@@ -235,7 +235,7 @@ describe("preemption", () => {
 
 	it("shutting the session down aborts the dream and releases it without waiting for the server", async () => {
 		const h = await env.start();
-		const child = await dream(env, { session: h });
+		const child = await dream(h, env.spawner);
 		serveDreams(env.pika, { release: { delayMs: 3_000, body: {} } });
 		const started = Date.now();
 		await h.shutdown();

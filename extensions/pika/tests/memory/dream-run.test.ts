@@ -13,7 +13,7 @@ const env = useDreamEnv({ session: true, spawner: true });
 
 describe("staging and committing", () => {
 	it("dream_save and dream_forget only stage; dream_commit sends them once with the sessions it names", async () => {
-		const child = await dream(env);
+		const child = await dream(env.h, env.spawner);
 		const saved = await child.call("dream_save", { ...SAVE, reason: "seen twice" });
 		expect(saved.isError).toBe(false);
 		expect(saved.text).toMatch(/^Staged change 1 \(new note\) in the project scope: Pitfall — run npm ci first, with 1 source\. 1 change staged\. Nothing is written until dream_commit/);
@@ -53,7 +53,7 @@ describe("staging and committing", () => {
 	});
 
 	it("dream_save forwards optional tier (e.g. archival) into staged changes and dream_commit payload", async () => {
-		const child = await dream(env);
+		const child = await dream(env.h, env.spawner);
 		const archived = await child.call("dream_save", { ...SAVE, tier: "archival", reason: "cold reference" });
 		expect(archived.isError).toBe(false);
 		expect(archived.text).toMatch(/^Staged change 1 \(new note \[archival\]\) in the project scope: Pitfall — run npm ci first, with 1 source\./);
@@ -78,7 +78,9 @@ describe("staging and committing", () => {
 	});
 
 	it("rejects dream_save tier: archival before staging and omits archival kickoff guidance on a v25 server without tiers: true", async () => {
-		const child = await dream(env, { memory: { body: { scopes: [], notes: [], index: "" } } });
+		env.pika.routes.set("GET memory", { body: { scopes: [], notes: [], index: "" } });
+		const child = await dream(env.h, env.spawner);
+		expect(child.prompts[0]).toContain("(empty: no notes yet)");
 		expect(child.prompts[0]).not.toContain("archival");
 		const rejected = await child.call("dream_save", { ...SAVE, tier: "archival" });
 		expect(rejected).toMatchObject({
@@ -96,7 +98,7 @@ describe("staging and committing", () => {
 	it("a revision conflict returns the conflicting note to the model and discards the staged changes", async () => {
 		const stored = note({ id: "cccccccccccc", revision: 5, title: "Stored title", body: "Stored body" });
 		serveDreams(env.pika, { commit: { status: 409, body: { error: "revision_conflict", note: stored, change: 1 } } });
-		const child = await dream(env);
+		const child = await dream(env.h, env.spawner);
 		await child.call("dream_save", SAVE);
 		await child.call("dream_forget", { id: "cccccccccccc", expectedRevision: 2 });
 		const result = await child.call("dream_commit", { sessions: ["s-past-1"] });
@@ -117,7 +119,7 @@ describe("staging and committing", () => {
 		["a bad request", { status: 400, body: { error: "bad_request", message: "a save needs 1 to 20 sources" } }, /^the pika server refused the commit \(HTTP 400 bad_request\): a save needs 1 to 20 sources\./],
 	])("a commit failing with %s discards the staged changes", async (_name, answer, text) => {
 		serveDreams(env.pika, { commit: answer });
-		const child = await dream(env);
+		const child = await dream(env.h, env.spawner);
 		await child.call("dream_save", SAVE);
 		const result = await child.call("dream_commit", { sessions: [] });
 		expect(result.isError).toBe(true);
@@ -128,7 +130,7 @@ describe("staging and committing", () => {
 
 	it("a commit answered lease_lost ends the dream as aborted", async () => {
 		serveDreams(env.pika, { commit: { status: 409, body: { error: "lease_lost" } } });
-		const child = await dream(env);
+		const child = await dream(env.h, env.spawner);
 		await child.call("dream_save", SAVE);
 		const result = await child.call("dream_commit", { sessions: ["s-past-1"] });
 		expect(result.text).toMatch(/^lease_lost: this dream no longer holds its lease/);
@@ -139,14 +141,14 @@ describe("staging and committing", () => {
 	});
 
 	it("refuses saves without sources and more than 50 staged changes", async () => {
-		const child = await dream(env);
+		const child = await dream(env.h, env.spawner);
 		expect(await child.call("dream_save", { ...SAVE, sources: [] })).toMatchObject({ isError: true, text: "dream_save needs 1 to 20 sources." });
 		for (let i = 0; i < 50; i++) expect((await child.call("dream_forget", { id: `n${i}`, expectedRevision: 1 })).isError).toBe(false);
 		expect((await child.call("dream_save", SAVE)).text).toBe("50 changes are staged already, the most one commit takes; call dream_commit first.");
 	});
 
 	it("changes still staged when the dream ends are discarded, never committed", async () => {
-		const child = await dream(env);
+		const child = await dream(env.h, env.spawner);
 		await child.call("dream_save", SAVE);
 		await child.call("dream_forget", { id: "cccccccccccc", expectedRevision: 1 });
 		child.finish();
@@ -160,7 +162,7 @@ describe("staging and committing", () => {
 
 describe("outcomes", () => {
 	it("releases as failed when the model fails", async () => {
-		const child = await dream(env);
+		const child = await dream(env.h, env.spawner);
 		child.finish({ stopReason: "error", errorMessage: "overloaded" });
 		await until(() => releases(env.pika).length === 1, "the release");
 		expect(releases(env.pika)).toEqual(["failed"]);
@@ -196,7 +198,7 @@ describe("outcomes", () => {
 describe("caps and the lease", () => {
 	it("renews the lease every 5 minutes, steers a wrap-up at 7, and stops at 10 minutes, released as failed with nothing committed", async () => {
 		fakeTimers();
-		const child = await dream(env);
+		const child = await dream(env.h, env.spawner);
 		await vi.advanceTimersByTimeAsync(5 * MINUTE - 1_000);
 		await settle();
 		expect(renewals(env.pika)).toEqual([]);
@@ -226,7 +228,7 @@ describe("caps and the lease", () => {
 		fakeTimers();
 		serveDreams(env.pika, { renew: { status: 500, body: { error: "internal" } } });
 		dreamLimits.maxMs = 60 * MINUTE;
-		const child = await dream(env);
+		const child = await dream(env.h, env.spawner);
 		await vi.advanceTimersByTimeAsync(5 * MINUTE);
 		await until(() => renewals(env.pika).length === 1, "the first renewal");
 		await settle();
@@ -239,7 +241,7 @@ describe("caps and the lease", () => {
 	});
 
 	it("steers the child to wrap up at 40 turns and aborts it at 43, released as failed with nothing committed", async () => {
-		const child = await dream(env);
+		const child = await dream(env.h, env.spawner);
 		const turn = { type: "turn_end", toolCalls: true } as const;
 		for (let i = 0; i < 39; i++) child.emit(turn);
 		expect(child.steers).toEqual([]);
@@ -258,7 +260,7 @@ describe("caps and the lease", () => {
 	});
 
 	it("aborts past 300,000 budget tokens, released as failed when nothing was committed", async () => {
-		const child = await dream(env);
+		const child = await dream(env.h, env.spawner);
 		child.emit({ type: "usage", usage: usage({ input: 200_000 }) });
 		child.emit({ type: "usage", usage: usage({ output: 50_000, cacheWrite: 40_000, cacheRead: 100_000 }) });
 		expect(currentDream()).toMatchObject({ ended: false, tokens: 300_000 });
@@ -270,7 +272,7 @@ describe("caps and the lease", () => {
 });
 
 it("only one dream runs per process", async () => {
-	await dream(env);
+	await dream(env.h, env.spawner);
 	await env.h.session.prompt("/memory dream");
 	expect(env.ui.notes.at(-1)!.message).toBe("pika memory: no dream: a dream is already running in this pi process; /memory stop stops it.");
 	expect(env.pika.requestsTo("memory/dream/lease")).toHaveLength(1);

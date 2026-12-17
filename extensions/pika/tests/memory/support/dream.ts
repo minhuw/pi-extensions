@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, vi } from "vitest";
 import { currentDream, dreamRuntime } from "../../../memory/dream/index.ts";
 import { type DreamChild, type DreamRun, dreamLimits, type Grant, type SpawnOptions } from "../../../memory/dream/run.ts";
-import { type Answer, FakePika, type Route } from "../../support/pika-server.ts";
+import { FakePika, type Route } from "../../support/pika-server.ts";
 import { RecordingUI } from "../../support/runtime.ts";
 import { type Harness, PROJECT, PROJECT_SCOPE, setCredentials, startSession, USER_SCOPE, Workspace } from "./runtime.ts";
 
@@ -47,11 +47,11 @@ export function batch(fields: Partial<Batch> = {}): Batch {
 	};
 }
 
-export interface ServeDreamOptions { grant?: Grant; lease?: Route; renew?: Route; commit?: Route; release?: Route }
+export interface ServeDreamOptions { lease?: Route; renew?: Route; commit?: Route; release?: Route }
 
 /** The dream routes on a fake pika: a granted lease by default, and renew, commit, and release that succeed. */
 export function serveDreams(pika: FakePika, options: ServeDreamOptions = {}): void {
-	const grant = options.grant ?? { lease: lease(), sessions: [dreamSession()] };
+	const grant: Grant = { lease: lease(), sessions: [dreamSession()] };
 	pika.routes.set("POST memory/dream/lease", options.lease ?? ((request) => ({ body: { ...grant, lease: { ...grant.lease, mode: (request.body as { mode?: string }).mode ?? "auto" } } })));
 	pika.routes.set(`POST memory/dream/${grant.lease.id}/renew`, options.renew ?? { body: { lease: { ...grant.lease, expiresAt: "2026-11-08T10:20:00Z" } } });
 	pika.routes.set(`POST memory/dream/${grant.lease.id}/commit`, options.commit ?? { body: { batch: batch(), index: "# Project memory\n- Pitfall [aaaaaaaaaaaa]\n", indexBytes: 40, indexLines: 2 } });
@@ -125,31 +125,29 @@ export class FakeChild implements DreamChild {
 	}
 }
 
-/** Replaces the spawner with one making `FakeChild`ren; `children` lists them, newest last. */
-export function fakeSpawner(createChild: (options: SpawnOptions) => FakeChild = (options) => new FakeChild(options)): { children: FakeChild[]; spawns: SpawnOptions[] } {
-	const record = { children: [] as FakeChild[], spawns: [] as SpawnOptions[] };
+export interface FakeSpawner { children: FakeChild[]; spawns: SpawnOptions[] }
+
+/** Installs a fake spawner and records its children in spawn order. */
+export function fakeSpawner(): FakeSpawner {
+	const record: FakeSpawner = { children: [], spawns: [] };
 	dreamRuntime.spawn = async (options) => {
 		record.spawns.push(options);
-		const child = createChild(options);
+		const child = new FakeChild(options);
 		record.children.push(child);
 		return child;
 	};
 	return record;
 }
 
-export type FakeSpawner = ReturnType<typeof fakeSpawner>;
-
 export interface DreamEnvOptions {
-	/** `GET memory` route; defaults to empty notes and `index` (`""`). */
-	memory?: Route;
-	/** Shorthand for the `index` field in the default `GET memory` response (ignored when `memory` is set). */
+	/** Index in the default `GET memory` response. */
 	index?: string;
 	/** Route overrides passed to `serveDreams(pika, routes)`. */
 	routes?: ServeDreamOptions;
-	/** Install a `fakeSpawner()` in `beforeEach` and expose it as `env.spawner`. Pass a factory to customize `FakeChild`. */
-	spawner?: boolean | ((options: SpawnOptions) => FakeChild);
+	/** Install a `fakeSpawner()` in `beforeEach` and expose it as `env.spawner`. */
+	spawner?: boolean;
 	/** Start a default session in `beforeEach` and expose it as `env.h`. */
-	session?: boolean | Omit<Parameters<typeof startSession>[0], "workspace">;
+	session?: boolean;
 	/** Pass `ui: env.ui.context()` to `env.start()` by default; default `true`. */
 	defaultUi?: boolean;
 	/** Extra setup run in `beforeEach` after `workspace` and `pika` are ready, before any default session starts. */
@@ -173,8 +171,6 @@ export interface DreamEnv {
 	/** Registers an extra `FakePika` server to be stopped in `afterEach`. */
 	addServer(server: FakePika): FakePika;
 }
-
-const envSpawners = new WeakMap<DreamEnv, () => FakeSpawner | undefined>();
 
 /** Registers `beforeEach`/`afterEach` hooks for dream tests: workspace, fake pika, dream routes, sessions, and teardown. */
 export function useDreamEnv(options: DreamEnvOptions = {}): DreamEnv {
@@ -209,20 +205,19 @@ export function useDreamEnv(options: DreamEnvOptions = {}): DreamEnv {
 			return server;
 		},
 	};
-	envSpawners.set(env, () => spawner);
 
 	beforeEach(async () => {
 		workspace = await Workspace.create();
 		pika = await new FakePika().start();
-		pika.routes.set("GET memory", options.memory ?? { body: { scopes: [USER_SCOPE, PROJECT_SCOPE], notes: [], index: options.index ?? "", tiers: true } });
+		pika.routes.set("GET memory", { body: { scopes: [USER_SCOPE, PROJECT_SCOPE], notes: [], index: options.index ?? "", tiers: true } });
 		serveDreams(pika, options.routes);
 		setCredentials(pika.url);
 		resetDreams();
-		spawner = typeof options.spawner === "function" ? fakeSpawner(options.spawner) : options.spawner ? fakeSpawner() : undefined;
+		spawner = options.spawner ? fakeSpawner() : undefined;
 		ui = new RecordingUI();
 		defaultHarness = undefined;
 		await options.beforeEach?.(env);
-		if (options.session) defaultHarness = await env.start(options.session === true ? {} : options.session);
+		if (options.session) defaultHarness = await env.start();
 	});
 
 	afterEach(async () => {
@@ -242,44 +237,10 @@ export function useDreamEnv(options: DreamEnvOptions = {}): DreamEnv {
 	return env;
 }
 
-export interface DreamStartOptions {
-	/** Session to prompt `/memory dream` in; defaults to `env.h` when passing a `DreamEnv`. */
-	session?: Harness;
-	/** Reuse an already-installed `fakeSpawner()`; defaults to `env.spawner` if enabled, otherwise installs a fresh one. */
-	spawner?: FakeSpawner;
-	/** Customize or subclass the `FakeChild` created by a fresh spawner. */
-	createChild?: (options: SpawnOptions) => FakeChild;
-	/** Fake pika server to configure when `memory`, `routes`, or `answers` is given (inferred from `DreamEnv`). */
-	pika?: FakePika;
-	/** Override the `GET memory` route before starting the dream. */
-	memory?: Route;
-	/** Route overrides passed to `serveDreams` before starting the dream. */
-	routes?: ServeDreamOptions;
-	/** Commit answers returned in turn, repeating the last one. */
-	answers?: readonly Answer[];
-}
-
-/** Starts a dream via `/memory dream` with a `FakeChild` and returns the child once it has its kickoff. */
-export async function dream(target: DreamEnv | Harness, options: DreamStartOptions = {}): Promise<FakeChild> {
-	const env = envSpawners.has(target as DreamEnv) ? (target as DreamEnv) : undefined;
-	const h = options.session ?? (env ? env.h : target as Harness);
-	const pika = options.pika ?? env?.pika;
-	if (options.memory !== undefined) {
-		if (!pika) throw new Error("dream({ memory }) requires a DreamEnv or options.pika");
-		pika.routes.set("GET memory", options.memory);
-	}
-	if (options.routes || options.answers) {
-		if (!pika) throw new Error("dream({ routes | answers }) requires a DreamEnv or options.pika");
-		let n = 0;
-		const answers = options.answers;
-		serveDreams(pika, {
-			...options.routes,
-			...(answers ? { commit: () => answers[Math.min(n++, answers.length - 1)]! } : {}),
-		});
-	}
-	const spawner = options.spawner ?? (options.createChild ? fakeSpawner(options.createChild) : (env ? envSpawners.get(env)?.() : undefined) ?? fakeSpawner());
-	const before = spawner.children.length;
+/** Starts a dream with a fresh or already installed fake spawner and waits for the new child's kickoff. */
+export async function dream(h: Harness, spawner: FakeSpawner = fakeSpawner()): Promise<FakeChild> {
+	const next = spawner.children.length;
 	await h.session.prompt("/memory dream");
-	await until(() => spawner.children.length > before && spawner.children.at(-1)?.prompts.length === 1, "the kickoff");
-	return spawner.children.at(-1)!;
+	await until(() => spawner.children[next]?.prompts.length === 1, "the kickoff");
+	return spawner.children[next]!;
 }

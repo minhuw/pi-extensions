@@ -28,7 +28,7 @@ const env = useDreamEnv({
 });
 
 it("strips ANSI/OSC/CSI control sequences from rendered dream tool output while preserving raw result.content and theme styling", async () => {
-	const child = await dream(env);
+	const child = await dream(env.h);
 	const saveArgs = {
 		expectedRevision: 0, scope: "project", category: "project",
 		title: `Title ${DIRTY}`, hook: `Hook ${DIRTY}`, body: `Body ${DIRTY}`, sources: SOURCES,

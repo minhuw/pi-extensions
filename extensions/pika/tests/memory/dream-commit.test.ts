@@ -42,7 +42,7 @@ describe("a commit without a definite answer", () => {
 	it("keeps its changes staged, says the outcome is unknown, and a retry with the same commitId is written once", async () => {
 		timing.httpTimeoutMs = 200;
 		const server = idempotentCommits((n) => n === 1 ? { delayMs: 600 } : {});
-		const child = await dream(env);
+		const child = await dream(env.h);
 		await child.call("dream_save", SAVE);
 		const first = await child.call("dream_commit", { sessions: ["s-past-1"], summary: "the upload fix" });
 		expect(first.isError).toBe(true);
@@ -79,7 +79,7 @@ describe("a commit without a definite answer", () => {
 
 	it.each([500, 502, 504])("treats HTTP %i as an unknown outcome", async (status) => {
 		idempotentCommits((n) => n === 1 ? { status, body: { error: "upstream" } } : {});
-		const child = await dream(env);
+		const child = await dream(env.h);
 		await child.call("dream_save", SAVE);
 		const result = await child.call("dream_commit", { sessions: [] });
 		expect(result.text).toMatch(new RegExp(`^unexpected HTTP ${status} \\(upstream\\) from the pika server at .*\\. The outcome of this commit \\(1 change\\) is unknown`));
@@ -89,7 +89,7 @@ describe("a commit without a definite answer", () => {
 
 	it("is resent as it was before the changes staged after it, which get their own commitId", async () => {
 		const server = idempotentCommits((n) => n === 1 ? { status: 502, body: {} } : {});
-		const child = await dream(env);
+		const child = await dream(env.h);
 		await child.call("dream_save", SAVE);
 		expect((await child.call("dream_commit", { sessions: ["s-past-1"], summary: "first" })).details).toMatchObject({ unknown: true });
 		expect((await child.call("dream_save", OTHER)).text).toMatch(/^Staged change 2 \(new note\)/);
@@ -110,7 +110,7 @@ describe("a commit without a definite answer", () => {
 
 	it("a definite refusal of the resent commit discards only its own changes", async () => {
 		idempotentCommits((n) => n === 1 ? { status: 503 } : n === 2 ? { status: 400, body: { error: "bad_request", message: "a save needs 1 to 20 sources" } } : {});
-		const child = await dream(env);
+		const child = await dream(env.h);
 		await child.call("dream_save", SAVE);
 		await child.call("dream_commit", { sessions: [] });
 		await child.call("dream_save", OTHER);
@@ -122,7 +122,7 @@ describe("a commit without a definite answer", () => {
 
 	it("still unknown when the dream ends, it is reported as unknown, never as discarded", async () => {
 		idempotentCommits(() => ({ status: 504 }));
-		const child = await dream(env);
+		const child = await dream(env.h);
 		await child.call("dream_save", SAVE);
 		await child.call("dream_save", OTHER);
 		await child.call("dream_commit", { sessions: ["s-past-1"] });
@@ -137,7 +137,7 @@ describe("a commit without a definite answer", () => {
 
 describe("sessions", () => {
 	it("dream_commit refuses a session the lease does not list, sends nothing, and keeps the staged changes", async () => {
-		const child = await dream(env);
+		const child = await dream(env.h);
 		await child.call("dream_save", SAVE);
 		const result = await child.call("dream_commit", { sessions: ["s-past-1", "s-elsewhere"] });
 		expect(result).toMatchObject({ isError: true, text: "s-elsewhere is not one of this dream's sessions (s-past-1). Nothing was sent, and the 1 staged change is still staged: name only sessions the task message lists, and commit again." });
@@ -150,13 +150,13 @@ describe("sessions", () => {
 
 describe("changes staged while a commit runs", () => {
 	it("dream_commit runs alone", async () => {
-		const child = await dream(env);
+		const child = await dream(env.h);
 		expect(child.tool("dream_commit").executionMode).toBe("sequential");
 	});
 
 	it("survive its refusal, and its answer says so", async () => {
 		serveDreams(env.pika, { commit: { status: 400, delayMs: 300, body: { error: "bad_request", message: "nope" } } });
-		const child = await dream(env);
+		const child = await dream(env.h);
 		await child.call("dream_save", SAVE);
 		const committing = child.call("dream_commit", { sessions: [] });
 		await until(() => commits(env.pika).length === 1, "the commit request");
@@ -196,7 +196,7 @@ describe("a commit in flight when the dream is stopped", () => {
 			batchesAtRelease = currentDream()?.batches.length;
 			return typeof release === "function" ? release(request) : release;
 		});
-		const child = await dream(env);
+		const child = await dream(env.h);
 		await child.call("dream_save", SAVE);
 		// The real child aborts its running tools' signal when it is aborted.
 		const signal = new AbortController();

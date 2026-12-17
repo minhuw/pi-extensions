@@ -100,11 +100,13 @@ describe("the next dream", () => {
 		});
 		const spawner = fakeSpawner();
 		const h = await env.start();
-		await dream(h, { spawner });
+		const first = await dream(h, spawner);
 		await h.session.prompt("/memory stop");
-		await h.session.prompt("/memory dream");
+		const second = await dream(h, spawner);
 		expect(env.ui.notes.at(-1)!.message).toBe("pika memory: dreaming over 0 sessions of my-project on memory-test/test.");
-		await until(() => spawner.children[1]?.prompts.length === 1, "the second kickoff");
+		expect(second).not.toBe(first);
+		expect(second).toBe(spawner.children[1]);
+		expect(second.prompts).toHaveLength(1);
 		expect(leaseRequests(env.pika)).toHaveLength(2);
 	});
 });

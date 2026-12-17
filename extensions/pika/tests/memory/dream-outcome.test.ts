@@ -11,6 +11,11 @@ const CONFLICT: Answer = { status: 409, body: { error: "revision_conflict", note
 
 const env = useDreamEnv({ session: true });
 
+function answerCommits(...answers: [Answer, ...Answer[]]): void {
+	let next = 0;
+	env.pika.routes.set(`POST memory/dream/${LEASE_ID}/commit`, () => answers[Math.min(next++, answers.length - 1)]!);
+}
+
 async function commit(child: FakeChild): Promise<boolean> {
 	await child.call("dream_save", SAVE);
 	return !(await child.call("dream_commit", { sessions: ["s-past-1"] })).isError;
@@ -22,7 +27,8 @@ async function released(): Promise<string> {
 }
 
 it("a dream that finishes with every commit refused is released as failed", async () => {
-	const child = await dream(env, { answers: [REFUSED] });
+	answerCommits(REFUSED);
+	const child = await dream(env.h);
 	expect(await commit(child)).toBe(false);
 	expect(await commit(child)).toBe(false);
 	child.finish();
@@ -32,7 +38,8 @@ it("a dream that finishes with every commit refused is released as failed", asyn
 });
 
 it("a refused commit followed by one that is written finishes as completed", async () => {
-	const child = await dream(env, { answers: [CONFLICT, OK] });
+	answerCommits(CONFLICT, OK);
+	const child = await dream(env.h);
 	expect(await commit(child)).toBe(false);
 	expect(await commit(child)).toBe(true);
 	child.finish();
@@ -41,7 +48,8 @@ it("a refused commit followed by one that is written finishes as completed", asy
 });
 
 it("a refused commit after a written one, left unresolved at the end, is released as aborted", async () => {
-	const child = await dream(env, { answers: [OK, REFUSED] });
+	answerCommits(OK, REFUSED);
+	const child = await dream(env.h);
 	expect(await commit(child)).toBe(true);
 	expect(await commit(child)).toBe(false);
 	child.finish();
@@ -50,16 +58,31 @@ it("a refused commit after a written one, left unresolved at the end, is release
 });
 
 it("a commit whose outcome is still unknown at the end is a failed commit", async () => {
-	const child = await dream(env, { answers: [{ status: 502, body: {} }] });
+	answerCommits({ status: 502, body: {} });
+	const child = await dream(env.h);
 	expect(await commit(child)).toBe(false);
 	child.finish();
 	expect(await released()).toBe("failed");
 	expect(currentDream()).toMatchObject({ reason: "finished with a commit whose outcome is unknown", discarded: 0, uncertain: 1 });
 });
 
+it("after a written batch, a commit still uncertain on retry aborts the dream without discarding the change", async () => {
+	answerCommits(OK, { status: 502, body: {} });
+	const child = await dream(env.h);
+	expect(await commit(child)).toBe(true);
+	expect(await commit(child)).toBe(false);
+	// The retry gets the last answer again.
+	const retry = await child.call("dream_commit", { sessions: ["s-past-1"] });
+	expect(retry.details).toMatchObject({ unknown: true });
+	child.finish();
+	expect(await released()).toBe("aborted");
+	expect(currentDream()).toMatchObject({ reason: "finished with a commit whose outcome is unknown", discarded: 0, uncertain: 1 });
+});
+
 it("a cap hit after a written batch is released as aborted", async () => {
 	dreamLimits.abortTurns = 2;
-	const child = await dream(env, { answers: [OK] });
+	answerCommits(OK);
+	const child = await dream(env.h);
 	expect(await commit(child)).toBe(true);
 	child.emit({ type: "turn_end", toolCalls: true });
 	child.emit({ type: "turn_end", toolCalls: true });
@@ -68,14 +91,16 @@ it("a cap hit after a written batch is released as aborted", async () => {
 });
 
 it("a dream stopped by the user is aborted, whatever it wrote", async () => {
-	const child = await dream(env, { answers: [REFUSED] });
+	answerCommits(REFUSED);
+	const child = await dream(env.h);
 	expect(await commit(child)).toBe(false);
 	await env.h.session.prompt("/memory stop");
 	expect(await released()).toBe("aborted");
 });
 
 it("a model failure is failed, even after a written batch", async () => {
-	const child = await dream(env, { answers: [OK] });
+	answerCommits(OK);
+	const child = await dream(env.h);
 	expect(await commit(child)).toBe(true);
 	child.finish({ stopReason: "error", errorMessage: "overloaded" });
 	expect(await released()).toBe("failed");

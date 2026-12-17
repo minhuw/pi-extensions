@@ -15,7 +15,7 @@ const env = useDreamEnv({ session: true });
 
 describe("the token budget", () => {
 	it("a dream whose calls re-read a growing cached context runs on, and is told to wrap up once that context passes 120,000 tokens", async () => {
-		const child = await dream(env);
+		const child = await dream(env.h);
 		// Each call re-reads everything before it from the cache: a plain sum passes 300,000 tokens at the sixth call.
 		const call = (i: number) => usage({ input: 1_000, output: 1_500, cacheWrite: 4_000, cacheRead: 14_000 * i });
 		for (let i = 1; i <= 8; i++) {
@@ -37,7 +37,7 @@ describe("the token budget", () => {
 	});
 
 	it("steers a wrap-up once at 70% of the budget tokens, at the next turn that calls tools", async () => {
-		const child = await dream(env);
+		const child = await dream(env.h);
 		// Output only, so the context stays small.
 		child.emit({ type: "usage", usage: usage({ output: 209_999 }) });
 		child.emit(TOOL_TURN);
@@ -53,7 +53,7 @@ describe("the token budget", () => {
 	});
 
 	it("does not steer a final answer, which ends the dream anyway", async () => {
-		const child = await dream(env);
+		const child = await dream(env.h);
 		child.emit({ type: "usage", usage: usage({ input: 250_000 }) });
 		child.emit({ type: "turn_end", toolCalls: false });
 		expect(child.steers).toEqual([]);
@@ -66,7 +66,7 @@ describe("the token budget", () => {
 describe("the time limit", () => {
 	it("steers a wrap-up at 7 of its 10 minutes, so a commit after it is kept, and the cap then releases the dream as aborted", async () => {
 		fakeTimers();
-		const child = await dream(env);
+		const child = await dream(env.h);
 		await child.call("dream_save", SAVE);
 		await vi.advanceTimersByTimeAsync(7 * MINUTE - 1_000);
 		expect(child.steers).toEqual([]);
@@ -84,7 +84,7 @@ describe("the time limit", () => {
 describe("the turn limit", () => {
 	it("a final answer on the last allowed turn finishes the dream; a turn after it is stopped at its start", async () => {
 		dreamLimits.abortTurns = 3;
-		const child = await dream(env);
+		const child = await dream(env.h);
 		child.emit(TOOL_TURN);
 		child.emit(TOOL_TURN);
 		child.emit({ type: "turn_end", toolCalls: false });
