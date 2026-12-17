@@ -3,6 +3,7 @@ import { access, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { parseTestScript } from "../../../tests/support/manifest.ts";
 import languageExtension from "../index.ts";
 import {
 	afterPrompt,
@@ -1509,7 +1510,7 @@ it("AC-16 is listed in the manifest with pika last and runs in npm test", async 
 	expect(extensions.indexOf("./extensions/language/index.ts")).toBe(extensions.indexOf("./extensions/molt/index.ts") + 1);
 	expect(extensions.at(-1)).toBe("./extensions/pika/index.ts");
 	expect(manifest.scripts["test:language"]).toBe("vitest run extensions/language");
-	const vitestTargets = manifest.scripts.test.split(" && ").find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
+	const { vitestTargets } = parseTestScript(manifest.scripts.test);
 	expect(vitestTargets).toEqual(expect.arrayContaining(["extensions/molt", "extensions/language"]));
 });
 

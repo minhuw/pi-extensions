@@ -16,6 +16,7 @@ import type {
 	Theme,
 } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { parseTestScript } from "../../../tests/support/manifest.ts";
 import {
 	buildSpokesmanPrompt,
 	createSpokesmanEntryRenderer,
@@ -1224,21 +1225,42 @@ describe("spokesman extension in real Pi sessions", () => {
 		expect(linked.lastNote?.type).toBe("warning");
 		expect(linked.statuses.has(SPOKESMAN_STATE_ENTRY)).toBe(false);
 	});
+});
+
+describe("spokesman package registration", () => {
+	const language = "./extensions/language/index.ts";
+	const soul = "./extensions/soul/index.ts";
+	const spokesman = "./extensions/spokesman/index.ts";
+
+	function hasRegistrationOrder(extensions: readonly string[]): boolean {
+		const languageIndex = extensions.indexOf(language);
+		const soulIndex = extensions.indexOf(soul);
+		const spokesmanIndex = extensions.indexOf(spokesman);
+		return languageIndex >= 0 && soulIndex > languageIndex && spokesmanIndex > soulIndex;
+	}
+
+	it("allows unrelated extensions between Language, Soul and Spokesman", () => {
+		const extensions = [language, "./extensions/deps/index.ts", soul, "./extensions/vcs/index.ts", spokesman];
+		expect(hasRegistrationOrder(extensions)).toBe(true);
+	});
+
+	it("rejects missing registrations and reversed pairs", () => {
+		expect(hasRegistrationOrder([soul, spokesman])).toBe(false);
+		expect(hasRegistrationOrder([language, spokesman])).toBe(false);
+		expect(hasRegistrationOrder([language, soul])).toBe(false);
+		expect(hasRegistrationOrder([soul, language, spokesman])).toBe(false);
+		expect(hasRegistrationOrder([language, spokesman, soul])).toBe(false);
+	});
 
 	it("is registered in package.json after language and soul and before pika, wired into npm test, and documented", async () => {
 		const manifest = JSON.parse(
 			await readFile(new URL("../../../package.json", import.meta.url), "utf8"),
 		) as { pi: { extensions: string[] }; scripts: Record<string, string> };
 		const { extensions } = manifest.pi;
-		const languageIndex = extensions.indexOf("./extensions/language/index.ts");
-		expect(extensions.slice(languageIndex, languageIndex + 3)).toEqual([
-			"./extensions/language/index.ts",
-			"./extensions/soul/index.ts",
-			"./extensions/spokesman/index.ts",
-		]);
+		expect(hasRegistrationOrder(extensions), "Expected Language, Soul and Spokesman in that order").toBe(true);
 		expect(extensions.at(-1)).toBe("./extensions/pika/index.ts");
 		expect(manifest.scripts["test:spokesman"]).toBe("vitest run extensions/spokesman");
-		const vitestTargets = manifest.scripts.test.split(" && ").find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
+		const { vitestTargets } = parseTestScript(manifest.scripts.test);
 		expect(vitestTargets).toEqual(expect.arrayContaining(["extensions/language", "extensions/soul", "extensions/spokesman"]));
 	});
 });

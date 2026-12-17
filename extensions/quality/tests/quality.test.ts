@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { parseTestScript } from "../../../tests/support/manifest.ts";
 import { getPromptExpander, loadPrompts } from "../../../tests/support/prompts.ts";
 
 const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
@@ -42,8 +43,7 @@ describe("quality prompt templates", () => {
 		expect(manifest.pi.prompts.some((entry) => entry.includes("extensions/simplify/"))).toBe(false);
 		expect(manifest.scripts["test:quality"]).toBe("vitest run extensions/quality");
 		expect(manifest.scripts["test:simplify"]).toBe("npm run test:quality");
-		const testSteps = manifest.scripts.test.split(" && ");
-		const vitestTargets = testSteps.find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
+		const { testSteps, vitestTargets } = parseTestScript(manifest.scripts.test);
 		expect(vitestTargets).toContain("extensions/quality");
 		expect(testSteps).not.toContain("npm run test:quality");
 		expect(testSteps).not.toContain("npm run test:simplify");

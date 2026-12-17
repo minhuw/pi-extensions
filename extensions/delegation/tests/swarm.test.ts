@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { parseTestScript } from "../../../tests/support/manifest.ts";
 import { formatBoard, swarmBoards, type SwarmBoard, type SwarmCard } from "../board.ts";
 // Test-only import of the real publisher, so `/swarm` is pinned against the hook Subagents actually publishes.
 // Extensions never import each other at runtime.
@@ -829,7 +830,7 @@ it("is listed in the manifest after Spokesman with pika last and runs in npm tes
 	expect(extensions.indexOf("./extensions/delegation/index.ts")).toBe(extensions.indexOf("./extensions/spokesman/index.ts") + 1);
 	expect(extensions.at(-1)).toBe("./extensions/pika/index.ts");
 	expect(manifest.scripts["test:delegation"]).toBe("vitest run extensions/delegation");
-	const vitestTargets = manifest.scripts.test.split(" && ").find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
+	const { vitestTargets } = parseTestScript(manifest.scripts.test);
 	expect(vitestTargets).toEqual(expect.arrayContaining(["extensions/spokesman", "extensions/delegation"]));
 });
 

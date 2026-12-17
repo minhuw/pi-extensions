@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { parseTestScript } from "../../../tests/support/manifest.ts";
 import { getPromptExpander, loadPrompts } from "../../../tests/support/prompts.ts";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -14,7 +15,7 @@ describe("continue-session prompt template", () => {
 		);
 		expect(manifest.pi.prompts.filter((item) => item === entry)).toHaveLength(1);
 		expect(manifest.scripts["test:continue-session"]).toBe("vitest run extensions/continue-session");
-		const vitestTargets = manifest.scripts.test.split(" && ").find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
+		const { vitestTargets } = parseTestScript(manifest.scripts.test);
 		expect(vitestTargets).toContain("extensions/continue-session");
 
 		const prompts = await loadPrompts(root, manifest.pi.prompts);

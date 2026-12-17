@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { parseTestScript } from "../../../tests/support/manifest.ts";
 import { CONFIG_FILE_NAME, loadConfig } from "../config.ts";
 import { fffFileAnnotation } from "../index.ts";
 import {
@@ -442,11 +443,7 @@ describe("package.json manifest invariants", () => {
 
 		expect(pkg.dependencies?.["@ff-labs/fff-node"]).toBeTruthy();
 		expect(pkg.scripts?.["test:fff"]).toBeTruthy();
-		const vitestTargets =
-			pkg.scripts?.test
-				?.split(" && ")
-				.find((step) => step.startsWith("vitest run "))
-				?.split(/\s+/) ?? [];
+		const { vitestTargets } = parseTestScript(pkg.scripts?.test ?? "");
 		expect(vitestTargets).toContain("extensions/fff");
 	});
 });

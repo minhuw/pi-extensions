@@ -14,6 +14,7 @@ import {
 	type ExtensionFactory,
 	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
+import { parseTestScript } from "../../../tests/support/manifest.ts";
 import { runWorkspaceGc } from "../gc.ts";
 import workspaceExtension, {
 	CHILD_SESSION_HOOKS,
@@ -1379,7 +1380,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 			pi: { extensions: string[] };
 		};
 		expect(manifest.scripts["test:workspace"]).toBe("vitest run extensions/workspace");
-		const vitestTargets = manifest.scripts.test.split(" && ").find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
+		const { vitestTargets } = parseTestScript(manifest.scripts.test);
 		expect(vitestTargets).toEqual(expect.arrayContaining(["extensions/molt", "extensions/language", "extensions/workspace"]));
 		const exts = manifest.pi.extensions;
 		expect(exts).toContain("./extensions/workspace/index.ts");

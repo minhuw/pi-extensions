@@ -25,6 +25,7 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { parseTestScript } from "../../../tests/support/manifest.ts";
 import {
 	parseAgentDefinition,
 	parseAgentFrontmatter,
@@ -1562,9 +1563,8 @@ describe("/council command and package contracts", () => {
 		};
 
 		expect(manifest.scripts["test:council"]).toBe("vitest run extensions/council");
-		const testSteps = manifest.scripts.test.split(" && ");
+		const { testSteps, vitestTargets } = parseTestScript(manifest.scripts.test);
 		expect(testSteps).toContain("npm run test:subagents");
-		const vitestTargets = testSteps.find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
 		expect(vitestTargets).toEqual(
 			expect.arrayContaining(["extensions/council", "extensions/molt", "extensions/language", "extensions/soul", "extensions/spokesman"]),
 		);

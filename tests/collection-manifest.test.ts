@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { DOC_COMMANDS, DOC_SOURCES } from "../services/pika/web/docs/sources.ts";
+import { parseTestScript } from "./support/manifest.ts";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const extensionsRoot = path.join(repoRoot, "extensions");
@@ -456,6 +457,37 @@ function diffCommandParity(actualCommands: Iterable<string>, documentedCommands:
 	const staleInDocs = [...documented].filter((cmd) => !actual.has(cmd)).sort();
 	return { missingFromDocs, staleInDocs };
 }
+
+describe("collection test scripts", () => {
+	it("keeps all steps but takes direct targets only from the first Vitest run", () => {
+		const steps = [
+			"npm run test:setup",
+			"vitest run extensions/language extensions/soul",
+			"vitest run extensions/spokesman",
+			"npm run test:subagents",
+		];
+		expect(parseTestScript(steps.join(" && "))).toEqual({
+			testSteps: steps,
+			vitestTargets: ["extensions/language", "extensions/soul"],
+		});
+	});
+
+	it("keeps the direct targets empty when only a later Vitest run names a suite", () => {
+		expect(parseTestScript("vitest run && vitest run extensions/quality").vitestTargets).toEqual([]);
+	});
+
+	it("counts nested suites and reports missing scripts without treating them as direct targets", () => {
+		const scripts = {
+			test: "npm run test:group",
+			"test:group": "npm run test:herder && npm run test:missing",
+			"test:herder": "vitest run --config extensions/herder/vitest.config.ts",
+		};
+		expect(parseTestScript(scripts.test).vitestTargets).toEqual([]);
+		const missing: string[] = [];
+		expect(collectTestedExtensions(scripts.test, scripts, missing)).toEqual(new Set(["herder"]));
+		expect(missing).toEqual(["test:missing"]);
+	});
+});
 
 describe("collection manifest contracts", () => {
 	it("points every package.json pi.{extensions,prompts,skills} entry at an existing path", () => {
