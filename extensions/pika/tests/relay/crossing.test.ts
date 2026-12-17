@@ -4,7 +4,7 @@ import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@e
 import { MESSAGE_TYPE, timing } from "../../relay/protocol.ts";
 import { SENT_TYPE } from "../../relay/viewer.ts";
 import type { FakeRelay } from "./support/relay-server.ts";
-import { relaySuite, sleep, texts, waitFor, type Harness } from "./support/runtime.ts";
+import { Notes, relaySuite, sleep, texts, waitFor, type Harness } from "./support/runtime.ts";
 
 let relay: FakeRelay;
 const { online } = relaySuite({
@@ -169,6 +169,71 @@ it("refuses once per message a send to a peer whose message waits for the turn's
 	expect(sentTexts(h)).toEqual(["third try"]);
 	const relayed = h.session.messages.filter((message) => message.role === "custom" && (message as { customType?: string }).customType === MESSAGE_TYPE);
 	expect(relayed.map((message) => (message as { details?: { id?: string } }).details?.id)).toEqual([early, later]);
+	expect(h.errors).toEqual([]);
+});
+
+it.each<{ tool: string; target: Record<string, string> }>([
+	{ tool: "relay_send", target: { to: "ignored" } },
+	{ tool: "relay_room", target: { action: "send" } },
+])("$tool refuses a room send once per unread message, then posts with one more hop", async ({ tool, target }) => {
+	const h = await online();
+	const id = h.session.sessionId;
+	relay.addRoom("ops", [id, "peer"]);
+	const post = () => fauxAssistantMessage([fauxToolCall(tool, {
+		...target, room: " #ops ", text: "Build passed", mentions: [" peer ", ""], urgent: true, replyTo: " m-1 ",
+	})], { stopReason: "toolUse" });
+	const first = held(post());
+	h.faux.setResponses([first.step, post(), fauxAssistantMessage("posted"), fauxAssistantMessage("read the room")]);
+	const prompt = h.session.prompt("post the build result");
+	await first.started;
+	const news = relay.push(id, { room: "ops", from: PEER, text: "new commits", hops: 4 });
+	await relay.waitForAck(id, news);
+	first.release();
+	await prompt;
+	await waitFor(() => texts(h.session, "assistant").includes("read the room"), 5_000, "the follow-up turn");
+
+	expect(deliveries(h)).toEqual([[news, FOLLOW_UP]]);
+	const frames = relay.frames(id, "send");
+	expect(frames).toEqual([{
+		type: "send", clientId: expect.any(String), room: "ops", text: "Build passed", mentions: ["peer"], urgent: true, replyTo: "m-1", hops: 5,
+	}]);
+	const answer = {
+		type: "sent", clientId: frames[0]!.clientId, id: "msg-2", status: "delivered",
+		room: "ops", to: { sessionId: "#ops", name: "#ops" }, notified: [{ sessionId: "peer" }],
+	};
+	const [refused, sent] = h.session.messages.filter((message) => message.role === "toolResult");
+	expect(refused).toMatchObject({ toolName: tool, isError: true });
+	expect(sent).toMatchObject({ toolName: tool, isError: false });
+	expect(sent?.details).toEqual(tool === "relay_send" ? answer : { sent: answer });
+	expect(texts(h.session, "toolResult")).toEqual([
+		`Not sent: message ${news} from room #ops waits for you until your current turn ends. End your turn now to read it, then reply if your message still adds something.`,
+		"Posted message msg-2 to room #ops (notified pi session peer). Any answer arrives as a new [relay] message after your current turn ends, never during it: do not sleep or poll for it. "
+			+ "End your turn now, telling your user what you are waiting for if that helps.",
+	]);
+	expect(h.errors).toEqual([]);
+});
+
+it("lets /relay send bypass an unread message and start at one hop without a model hint", async () => {
+	const notes = new Notes();
+	const h = await online(notes);
+	const id = h.session.sessionId;
+	const busy = held(fauxAssistantMessage("done"));
+	h.faux.setResponses([busy.step, fauxAssistantMessage("read the peer")]);
+	const prompt = h.session.prompt("work on something");
+	await busy.started;
+	const news = relay.push(id, { from: PEER, hops: 4 });
+	await relay.waitForAck(id, news);
+	try {
+		await h.session.prompt("/relay send peer from the user");
+	} finally {
+		busy.release();
+	}
+	await prompt;
+	expect(relay.frames(id, "send")).toEqual([expect.objectContaining({ to: "peer", text: "from the user", hops: 1 })]);
+	expect(notes.last).toEqual({
+		type: "info",
+		message: "Queued message msg-2 for pi session peer: it has not been delivered yet. If it is not delivered within 5 minutes it is dropped and you will get a notice.",
+	});
 	expect(h.errors).toEqual([]);
 });
 

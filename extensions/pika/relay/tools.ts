@@ -3,7 +3,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { headerField, type OnlineSession, type RelayRoom, type RelayRoomDetail, roomLine, roomMessageLine, type SentFrame, sessionLine } from "./protocol.ts";
 import { resultLine, sendCall, sentSummary } from "./render.ts";
-import { guard, type RelayState, roomKey, SENT_SHOWN, type SendFn, statusLines } from "./state.ts";
+import { guard, type RelayState, roomKey, SENT_SHOWN, type SendFn, type SendOptions, statusLines } from "./state.ts";
 
 const TOOLS = ["relay_list", "relay_send", "relay_status", "relay_room"] as const;
 // A real model kept sleeping and polling relay_status for an answer, which pi queues until its turn ends.
@@ -24,6 +24,21 @@ interface RelayTools {
 }
 
 export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps): RelayTools {
+	async function sendFromModel(
+		to: string,
+		room: string | undefined,
+		message: string,
+		{ mentions, urgent, replyTo }: Pick<SendOptions, "mentions" | "urgent" | "replyTo">,
+		signal?: AbortSignal,
+	) {
+		const { text, answer } = await deps.send(to, message, {
+			room, mentions, urgent, replyTo,
+			hops: state.runHops + 1,
+			checkUnread: true,
+		}, signal);
+		return { content: [{ type: "text" as const, text: `${text} ${ANSWER_HINT}` }], answer };
+	}
+
 	function registerTools(): void {
 		if (state.toolsRegistered) return;
 		state.toolsRegistered = true;
@@ -77,15 +92,8 @@ export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps)
 				const room = (params.room ? roomKey(params.room) : "") || (rawTo.startsWith("#") ? roomKey(rawTo) : "") || undefined;
 				const to = room || rawTo.startsWith("#") ? "" : rawTo;
 				if (!to && !room) throw new Error("relay_send requires either `to` (a session id) or `room` (a chatroom name).");
-				const { text, answer } = await deps.send(to, params.text, {
-					room,
-					mentions: params.mentions,
-					urgent: params.urgent,
-					replyTo: params.replyTo,
-					hops: state.runHops + 1,
-					checkUnread: true,
-				}, signal);
-				return { content: [{ type: "text", text: `${text} ${ANSWER_HINT}` }], details: answer };
+				const { content, answer } = await sendFromModel(to, room, params.text, params, signal);
+				return { content, details: answer };
 			},
 			renderCall: (args, theme, context) => sendCall(args, theme, context.expanded),
 			renderResult: (result, { expanded }, theme, context) =>
@@ -151,15 +159,8 @@ export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps)
 					};
 				}
 				if (!params.text) throw new Error("relay_room (send) requires `text`.");
-				const { text, answer } = await deps.send("", params.text, {
-					room,
-					mentions: params.mentions,
-					urgent: params.urgent,
-					replyTo: params.replyTo,
-					hops: state.runHops + 1,
-					checkUnread: true,
-				}, signal);
-				return { content: [{ type: "text", text: `${text} ${ANSWER_HINT}` }], details: { sent: answer } as RoomToolDetails };
+				const { content, answer } = await sendFromModel("", room, params.text, params, signal);
+				return { content, details: { sent: answer } as RoomToolDetails };
 			},
 			renderCall: (args, theme, context) => {
 				if (args.action === "send") return sendCall({ ...args, room: args.room || "?" }, theme, context.expanded);

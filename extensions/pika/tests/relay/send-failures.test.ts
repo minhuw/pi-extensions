@@ -104,26 +104,30 @@ it("rejects promptly when the signal aborts, clearing the pending entry and its 
 	expect(pendingCount(connection)).toBe(0);
 });
 
-it("records an aborted relay_send as unknown (cancelled) without waiting for the sent timeout", async () => {
+it.each<{ tool: string; target: Record<string, string>; label: string }>([
+	{ tool: "relay_send", target: { to: "peer" }, label: "pi session peer" },
+	{ tool: "relay_send", target: { to: "#ops", room: " " }, label: "room #ops" },
+	{ tool: "relay_room", target: { action: "send", room: "ops" }, label: "room #ops" },
+])("records an aborted $tool to $label as unknown (cancelled) without waiting for the sent timeout", async ({ tool, target, label }) => {
 	const a = await online();
 	timing.sentTimeoutMs = 10_000;
 	relay.onSend = () => "none";
-	callTool(a, "relay_send", { to: "peer", text: "abandoned" });
+	callTool(a, tool, { ...target, text: "abandoned" });
 	const prompt = a.session.prompt("send");
 	await waitFor(() => relay.frames(a.session.sessionId, "send").length === 1, 5_000, "the send frame");
 	const started = Date.now();
 	await a.session.abort();
 	await prompt;
-	await waitFor(() => results(a, "relay_send").length === 1, 2_000, "the tool result");
+	await waitFor(() => results(a, tool).length === 1, 2_000, "the tool result");
 	expect(Date.now() - started).toBeLessThan(2_000);
-	expect(results(a, "relay_send")[0]).toEqual({
+	expect(results(a, tool)[0]).toEqual({
 		text: "relay_send failed: the send was cancelled before the server answered; the message may or may not have been accepted.", isError: true,
 	});
 
 	// The aborted turn left its follow-up response unused.
 	a.faux.setResponses([fauxAssistantMessage([fauxToolCall("relay_status", {})], { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
 	await a.session.prompt("status");
-	expect(statusLines(a)).toEqual([`(no id) to pi session peer: unknown (cancelled): "abandoned"`]);
+	expect(statusLines(a)).toEqual([`(no id) to ${label}: unknown (cancelled): "abandoned"`]);
 	await sleep(50);
 	expect(a.errors).toEqual([]);
 });
