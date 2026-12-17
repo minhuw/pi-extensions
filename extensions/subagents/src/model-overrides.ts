@@ -57,17 +57,14 @@ function sessionTable(): Map<string, Map<string, SessionOverride>> {
   return slot[SESSION_OVERRIDES_KEY] as Map<string, Map<string, SessionOverride>>;
 }
 
-type PersistentOverridesCache =
-  | { path: string; missing: true }
-  | {
-      path: string;
-      missing: false;
-      mtimeMs: number;
-      size: number;
-      overrides: Record<string, ModelOverrideValue>;
-    };
+interface PersistentOverridesCache {
+  path: string;
+  mtimeMs: number;
+  size: number;
+  overrides: Record<string, ModelOverrideValue>;
+}
 
-/** Stat-keyed cache for `<agentDir>/subagent-models.json` to avoid repeated disk reads + JSON.parse. */
+/** Each lookup stats the file. Matching metadata lets us skip reading and parsing its contents. */
 let persistentOverridesCache: PersistentOverridesCache | undefined;
 
 /** Check whether an agent name refers to one of the pinned council advisors. */
@@ -141,7 +138,7 @@ function writePersistentOverrides(overrides: Record<string, ModelOverrideValue>,
 
   if (entries.length === 0) {
     rmSync(filePath, { force: true });
-    persistentOverridesCache = { path: filePath, missing: true };
+    persistentOverridesCache = undefined;
     return;
   }
 
@@ -168,7 +165,6 @@ function writePersistentOverrides(overrides: Record<string, ModelOverrideValue>,
   persistentOverridesCache = stat
     ? {
         path: filePath,
-        missing: false,
         mtimeMs: stat.mtimeMs,
         size: stat.size,
         overrides: cloneOverridesRecord(overrides),
@@ -189,14 +185,12 @@ function readPersistentOverrides(agentDir?: string): Record<string, ModelOverrid
   }
 
   if (!stat) {
-    persistentOverridesCache = { path: filePath, missing: true };
+    persistentOverridesCache = undefined;
     return {};
   }
 
   if (
-    persistentOverridesCache &&
-    !persistentOverridesCache.missing &&
-    persistentOverridesCache.path === filePath &&
+    persistentOverridesCache?.path === filePath &&
     persistentOverridesCache.mtimeMs === stat.mtimeMs &&
     persistentOverridesCache.size === stat.size
   ) {
@@ -207,12 +201,10 @@ function readPersistentOverrides(agentDir?: string): Record<string, ModelOverrid
   try {
     rawText = readFileSync(filePath, "utf-8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      persistentOverridesCache = { path: filePath, missing: true };
-      return {};
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.warn(`[pi-subagents] Ignoring unreadable model overrides at ${filePath}: ${reason}`);
     }
-    const reason = err instanceof Error ? err.message : String(err);
-    console.warn(`[pi-subagents] Ignoring unreadable model overrides at ${filePath}: ${reason}`);
     persistentOverridesCache = undefined;
     return {};
   }
@@ -251,7 +243,6 @@ function readPersistentOverrides(agentDir?: string): Record<string, ModelOverrid
 
   persistentOverridesCache = {
     path: filePath,
-    missing: false,
     mtimeMs: stat.mtimeMs,
     size: stat.size,
     overrides: out,

@@ -263,7 +263,7 @@ describe("model-overrides", () => {
       const filePath = join(tempAgentDir, SUBAGENT_MODELS_FILENAME);
       const parseSpy = vi.spyOn(JSON, "parse");
 
-      // Missing file is cached without touching JSON.parse
+      // Each lookup checks for the file and skips JSON.parse while it is absent.
       expect(getAgentConfig("recon")?.model).toBe(DEFAULT_AGENTS.get("recon")?.model);
       expect(getAgentConfig("recon")?.model).toBe(DEFAULT_AGENTS.get("recon")?.model);
       expect(parseSpy).toHaveBeenCalledTimes(0);
@@ -304,10 +304,20 @@ describe("model-overrides", () => {
       expect(getAgentConfig("recon")?.model).toBe("anthropic/claude-haiku-4-51");
       expect(parseSpy).toHaveBeenCalledTimes(3);
 
+      // Observing a deletion invalidates the cached model even if the replacement has the same size and mtime.
+      rmSync(filePath);
+      expect(getAgentConfig("recon")?.model).toBe(DEFAULT_AGENTS.get("recon")?.model);
+      expect(parseSpy).toHaveBeenCalledTimes(3);
+
+      writeFileSync(filePath, JSON.stringify({ recon: "anthropic/claude-haiku-4-52" }), "utf-8");
+      utimesSync(filePath, bumpedTime, bumpedTime);
+      expect(getAgentConfig("recon")?.model).toBe("anthropic/claude-haiku-4-52");
+      expect(parseSpy).toHaveBeenCalledTimes(4);
+
       // In-process setAgentModelOverride updates the cache directly without needing another JSON.parse
       setAgentModelOverride("recon", { mode: "inherit" });
       expect(getAgentConfig("recon")?.model).toBeUndefined();
-      expect(parseSpy).toHaveBeenCalledTimes(3);
+      expect(parseSpy).toHaveBeenCalledTimes(4);
 
       // External deletion restores the default model immediately
       rmSync(filePath, { force: true });
