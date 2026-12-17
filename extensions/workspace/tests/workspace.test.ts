@@ -140,6 +140,8 @@ describe("policy.ts — path canonicalization, access policy, and bash extractio
 			true,
 		);
 
+		expect(evaluatePathAccess({ targetPath: "/dev/null", cwd: projectCwd }).allowed).toBe(false);
+
 		const deniedSibling = evaluatePathAccess({
 			targetPath: path.join(outsideDir, "secret.txt"),
 			cwd: projectCwd,
@@ -311,7 +313,7 @@ describe("policy.ts — path canonicalization, access policy, and bash extractio
 		// Reading an external archive or packing an external directory into the project is not a write outside
 		expect(bashExternalWritePaths(`tar -xzf ${outsideDir}/in.tgz`, projectCwd)).toEqual([]);
 		expect(bashExternalWritePaths(`tar -cf out.tar -C ${outsideDir} .`, projectCwd)).toEqual([]);
-		expect(bashExternalWritePaths("dd if=/dev/zero of=/dev/null count=1", projectCwd)).toEqual([]);
+		expect(bashWritePaths("dd if=/dev/zero of=/dev/null count=1", projectCwd)).toEqual([]);
 
 		// Internal and /tmp writes produce no external targets
 		expect(

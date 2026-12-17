@@ -339,10 +339,6 @@ export function evaluatePathAccess(options: PathAccessOptions): PathAccessEvalua
 	// `resolvedPath` and every root checked below are already canonical; `isSubpath` would expand them again.
 	const isInside = (root: string): boolean => containsPath(root, resolvedPath);
 
-	if (resolvedPath === "/dev/null") {
-		return { allowed: true, resolvedPath };
-	}
-
 	// 1. Always allow paths inside <cwd> (including <cwd>/.pi/workspaces).
 	if (isInside(canonicalCwd)) {
 		return { allowed: true, resolvedPath };
@@ -421,8 +417,30 @@ const LOCAL_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 /** Write redirections; `>&` onto a descriptor (`2>&1`, `>&-`) only duplicates or closes one. */
 const WRITE_REDIRECTS = new Set([">", ">>", ">|", "&>", "&>>", "<>", ">&"]);
 
-/** Bash pseudo-devices and standard streams, which are not files on disk. */
-const SHELL_PSEUDO_DEVICE = /^\/dev\/(?:null|stdin|stdout|stderr|tty|fd\/\d+|tcp\/.*|udp\/.*)$/;
+/** Only Bash redirections interpret these names as network connections. */
+const NETWORK_REDIRECT = /^\/dev\/(?:tcp|udp)\/.*$/;
+
+const OUTPUT_ALIASES = new Set(["/dev/stdout", "/dev/stderr", "/dev/fd/1", "/dev/fd/2"]);
+// Device numbers (major, minor) as encoded in st_rdev on Linux and macOS.
+const OUTPUT_DEVICES = new Map([
+	["/dev/null", { linux: 0x0103, darwin: 0x03000002 }],
+	["/dev/zero", { linux: 0x0105, darwin: 0x03000003 }],
+	["/dev/tty", { linux: 0x0500, darwin: 0x02000000 }],
+]);
+
+/** Check the shell word before resolving symlinks or interpreting a descriptor in this process. */
+function isShellOutputEndpoint(word: string): boolean {
+	if (OUTPUT_ALIASES.has(word)) return true;
+	const device = OUTPUT_DEVICES.get(word);
+	if (!device || (process.platform !== "linux" && process.platform !== "darwin")) return false;
+	try {
+		const stat = fs.lstatSync(word);
+		return stat.isCharacterDevice() && stat.rdev === device[process.platform];
+	} catch {
+		// A missing or unverifiable device needs the usual path check.
+		return false;
+	}
+}
 
 /** Whether `part` is `$HOME` or `${HOME}`; an operator, prefix, or index (`${HOME:-x}`) makes it another expansion. */
 function isHomeExpansion(part: WordPart): boolean {
@@ -1009,7 +1027,7 @@ function walkBashCommands(command: string, canonicalCwd: string, visitor: BashWa
 			}
 			case "Redirect": {
 				const target = node.target && bashWordValue(node.target);
-				if (!target || !WRITE_REDIRECTS.has(node.operator) || SHELL_PSEUDO_DEVICE.test(target)) return;
+				if (!target || !WRITE_REDIRECTS.has(node.operator) || NETWORK_REDIRECT.test(target)) return;
 				if (node.operator === ">&" && /^(?:\d+|-)$/.test(target)) return;
 				visitor.writeRedirect(target, effectiveCwd);
 				return;
@@ -1081,6 +1099,13 @@ function extractCommandTargets(verb: string, args: string[], effectiveCwd: strin
 
 	const fallback = effectiveCwd === projectCwd ? [] : [effectiveCwd];
 	const resolve = (word: string) => resolveBashWord(word, effectiveCwd);
+	// An explicit stream output never falls back to the changed working directory.
+	const outputTargets = (words: string[]) =>
+		words.length > 0 ? words.filter((word) => !isShellOutputEndpoint(word)).map(resolve) : fallback;
+	if (verb === "dd") {
+		const outputs = args.filter((arg) => arg.startsWith("of=")).map((arg) => arg.slice("of=".length)).filter(Boolean);
+		return outputTargets(outputs);
+	}
 	if (verb === "mkdir" || verb === "touch" || DELETING_VERBS.has(verb) || verb === "tee") {
 		const positionals: string[] = [];
 		for (let i = 0; i < args.length; i++) {
@@ -1089,13 +1114,14 @@ function extractCommandTargets(verb: string, args: string[], effectiveCwd: strin
 				positionals.push(...args.slice(i + 1));
 				break;
 			}
-			if (arg === "-m" || arg === "--mode") {
+			if (verb === "mkdir" && (arg === "-m" || arg === "--mode")) {
 				i++;
 				continue;
 			}
 			if (arg.startsWith("-")) continue;
 			positionals.push(arg);
 		}
+		if (verb === "tee") return outputTargets(positionals);
 		return positionals.length > 0 ? positionals.map(resolve) : fallback;
 	}
 
@@ -1123,9 +1149,7 @@ function extractCommandTargets(verb: string, args: string[], effectiveCwd: strin
 	}
 
 	let explicitTarget: string | undefined;
-	if (verb === "dd") {
-		explicitTarget = args.find((arg) => arg.startsWith("of="))?.slice("of=".length);
-	} else if (verb === "unzip") {
+	if (verb === "unzip") {
 		explicitTarget = optionValue(args, ["-d"]) ?? args.find((arg) => /^-d./.test(arg))?.slice(2);
 	} else if (verb === "npm" || verb === "pnpm" || verb === "yarn") {
 		explicitTarget = optionValue(args, ["--prefix", "-C", "--dir", "--cwd"]);
@@ -1156,6 +1180,28 @@ interface BashStateFile {
 	resolved: string;
 	dir: string;
 	name: string;
+	tree: boolean;
+}
+
+function matchesStatePath(state: BashStateFile, target: string): boolean {
+	return state.tree ? containsPath(state.resolved, target) : target === state.resolved;
+}
+
+/** Moving a directory away can destroy a managed tree. Moving an ordinary file into its parent is harmless. */
+function removesStateAncestor(words: string[], effectiveCwd: string, state: BashStateFile): boolean {
+	const verb = path.basename(words[0]!);
+	if (verb !== "mv" && !DELETING_VERBS.has(verb)) return false;
+	const args = words.slice(1);
+	let sources = args;
+	if (verb === "mv") {
+		const { positionals, targetDirs } = scanTargetDirArgs(args, CP_LN_MV_OTHER_VALUE_SHORT);
+		const replacesTarget = args.includes("-T") || args.includes("--no-target-directory");
+		sources = targetDirs.length || replacesTarget ? positionals : positionals.slice(0, -1);
+	}
+	return sources.some((source) =>
+		containsPath(path.resolve(effectiveCwd, source).toLowerCase(), state.file.toLowerCase()) ||
+		containsPath(resolveBashWord(source, effectiveCwd).toLowerCase(), state.resolved),
+	);
 }
 
 function findNamedStateFile(
@@ -1164,11 +1210,19 @@ function findNamedStateFile(
 	states: readonly BashStateFile[],
 ): string | undefined {
 	if (states.length === 0 || READ_ONLY_VERBS.has(words[0]!)) return undefined;
-	const resolved = words.map((word) =>
-		wordPathForms(word).map((form) => resolveBashWord(form, effectiveCwd).toLowerCase()),
-	);
+	const paths = words.map(wordPathForms);
+	const resolved = paths.map((forms) => forms.map((form) => resolveBashWord(form, effectiveCwd).toLowerCase()));
 	for (const state of states) {
-		if (resolved.some((forms) => forms.includes(state.resolved))) return state.file;
+		if (state.tree) {
+			if (words[0] === "cd" || words[0] === "pushd" || words[0] === "pwd") continue;
+			if (removesStateAncestor(words, effectiveCwd, state)) return state.file;
+			// A command can remove or replace a link in the store without following its destination.
+			const root = state.file.toLowerCase();
+			if (paths.some((forms) => forms.some((form) => containsPath(root, path.resolve(effectiveCwd, form).toLowerCase())))) {
+				return state.file;
+			}
+		}
+		if (resolved.some((forms) => forms.some((form) => matchesStatePath(state, form)))) return state.file;
 		// A directory and a separate word with the file's name can also overwrite it (`cp /tmp/policy.json .`).
 		const dropsFile = resolved.some(
 			(forms, index) =>
@@ -1190,16 +1244,20 @@ export function inspectBashCommand(
 	command: string,
 	cwd: string,
 	projectCwd?: string,
-	stateFiles: readonly string[] = [],
+	stateFiles: readonly (string | { tree: string })[] = [],
 ): BashCommandInspection {
 	const startCwd = resolveCanonicalPath(cwd);
 	const canonicalCwd = projectCwd !== undefined && projectCwd !== cwd ? resolveCanonicalPath(projectCwd) : startCwd;
-	const states = stateFiles.map((file) => ({
-		file,
-		resolved: resolveCanonicalPath(file).toLowerCase(),
-		dir: resolveCanonicalPath(path.dirname(file)).toLowerCase(),
-		name: path.basename(file).toLowerCase(),
-	}));
+	const states = stateFiles.map((state) => {
+		const file = typeof state === "string" ? state : state.tree;
+		return {
+			file,
+			resolved: resolveCanonicalPath(file).toLowerCase(),
+			dir: resolveCanonicalPath(path.dirname(file)).toLowerCase(),
+			name: path.basename(file).toLowerCase(),
+			tree: typeof state !== "string",
+		};
+	});
 	let namedStateFile: string | undefined;
 	const targets = new Map<string, BashWriteTarget>();
 	const recordTarget = (target: string, deletes: boolean) => {
@@ -1218,7 +1276,17 @@ export function inspectBashCommand(
 			if (!namedStateFile) namedStateFile = findNamedStateFile(words, effectiveCwd, states);
 		},
 		writeRedirect: (target, effectiveCwd) => {
-			recordTarget(resolveBashWord(target, effectiveCwd), false);
+			const endpoint = isShellOutputEndpoint(target);
+			if (endpoint && (namedStateFile || states.length === 0)) return;
+			const resolved = resolveBashWord(target, effectiveCwd);
+			// Redirects are separate AST nodes, including on read-only commands.
+			if (!namedStateFile && states.length > 0) {
+				const entry = path.resolve(effectiveCwd, target).toLowerCase();
+				namedStateFile = states.find((state) =>
+					matchesStatePath(state, resolved.toLowerCase()) || (state.tree && containsPath(state.file.toLowerCase(), entry)),
+				)?.file;
+			}
+			if (!endpoint) recordTarget(resolved, false);
 		},
 	});
 
