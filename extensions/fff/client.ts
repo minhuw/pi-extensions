@@ -92,14 +92,13 @@ type IpcReplyMessage = IpcSuccessMessage | IpcErrorMessage;
 interface ChildSession {
 	proc: ChildProcess;
 	ensuredRoots: Set<string>;
-	watchdogs: Map<number, ReturnType<typeof setTimeout>>;
 	closed: boolean;
 	onProcessExit: () => void;
 }
 
 interface PendingRequest {
-	id: number;
 	session: ChildSession;
+	watchdog: ReturnType<typeof setTimeout>;
 	resolve: (value: unknown) => void;
 	reject: (error: Error) => void;
 	cleanupAbort?: () => void;
@@ -242,16 +241,12 @@ export class SidecarFffBackend implements FffBackend {
 	}
 
 	async dispose(): Promise<void> {
+		const error = new Error("FFF sidecar disposed");
 		if (this.child) {
-			this.teardownChild(this.child, new Error("FFF sidecar disposed"), true);
+			this.teardownChild(this.child, error, true);
 		}
-		if (this.pending.size > 0) {
-			const remaining = Array.from(this.pending.values());
-			this.pending.clear();
-			for (const req of remaining) {
-				req.cleanupAbort?.();
-				req.reject(new Error("FFF sidecar disposed"));
-			}
+		for (const [id, req] of this.pending) {
+			this.takePending(id, req.session)?.reject(error);
 		}
 	}
 
@@ -347,7 +342,6 @@ export class SidecarFffBackend implements FffBackend {
 		const session: ChildSession = {
 			proc,
 			ensuredRoots: new Set<string>(),
-			watchdogs: new Map<number, ReturnType<typeof setTimeout>>(),
 			closed: false,
 			onProcessExit: () => {
 				killChildProcess(proc, "SIGKILL");
@@ -398,8 +392,7 @@ export class SidecarFffBackend implements FffBackend {
 
 		return new Promise<{ value: T; session: ChildSession }>((resolve, reject) => {
 			const watchdog = setTimeout(() => {
-				session.watchdogs.delete(id);
-				if (session.closed) return;
+				if (this.pending.get(id)?.session !== session) return;
 				this.teardownChild(
 					session,
 					new Error(`FFF sidecar timed out after ${timeoutMs}ms and was restarted`),
@@ -407,33 +400,22 @@ export class SidecarFffBackend implements FffBackend {
 				);
 			}, timeoutMs);
 			watchdog.unref();
-			session.watchdogs.set(id, watchdog);
 
-			let cleanupAbort: (() => void) | undefined;
+			const request: PendingRequest = {
+				session,
+				watchdog,
+				resolve: (val: unknown) => resolve({ value: val as T, session }),
+				reject,
+			};
 			if (signal) {
 				const onAbort = () => {
-					const active = this.pending.get(id);
-					if (!active) return;
-					this.pending.delete(id);
-					clearTimeout(watchdog);
-					session.watchdogs.delete(id);
-					cleanupAbort?.();
-					this.syncRefState(session);
-					reject(new Error("Operation aborted"));
+					this.takePending(id, session)?.reject(new Error("Operation aborted"));
 				};
-				cleanupAbort = () => {
+				request.cleanupAbort = () => {
 					signal.removeEventListener("abort", onAbort);
 				};
 				signal.addEventListener("abort", onAbort, { once: true });
 			}
-
-			const request: PendingRequest = {
-				id,
-				session,
-				resolve: (val: unknown) => resolve({ value: val as T, session }),
-				reject,
-				cleanupAbort,
-			};
 
 			this.pending.set(id, request);
 			this.syncRefState(session);
@@ -454,6 +436,17 @@ export class SidecarFffBackend implements FffBackend {
 		});
 	}
 
+	private takePending(id: number, session: ChildSession): PendingRequest | undefined {
+		const req = this.pending.get(id);
+		if (!req || req.session !== session) return;
+
+		this.pending.delete(id);
+		clearTimeout(req.watchdog);
+		req.cleanupAbort?.();
+		this.syncRefState(session);
+		return req;
+	}
+
 	private handleMessage(session: ChildSession, raw: unknown): void {
 		if (!raw || typeof raw !== "object" || !("id" in raw)) {
 			return;
@@ -463,20 +456,8 @@ export class SidecarFffBackend implements FffBackend {
 			return;
 		}
 
-		const watchdog = session.watchdogs.get(msg.id);
-		if (watchdog) {
-			clearTimeout(watchdog);
-			session.watchdogs.delete(msg.id);
-		}
-
-		const req = this.pending.get(msg.id);
-		if (!req || req.session !== session) {
-			return;
-		}
-
-		this.pending.delete(msg.id);
-		req.cleanupAbort?.();
-		this.syncRefState(session);
+		const req = this.takePending(msg.id, session);
+		if (!req) return;
 
 		if (msg.ok) {
 			req.resolve(msg.value);
@@ -492,11 +473,6 @@ export class SidecarFffBackend implements FffBackend {
 		session.closed = true;
 		process.removeListener("exit", session.onProcessExit);
 
-		for (const timer of session.watchdogs.values()) {
-			clearTimeout(timer);
-		}
-		session.watchdogs.clear();
-
 		if (this.child === session) {
 			this.child = null;
 		}
@@ -505,17 +481,8 @@ export class SidecarFffBackend implements FffBackend {
 			killChildProcess(session.proc, "SIGKILL");
 		}
 
-		const toReject: PendingRequest[] = [];
-		for (const [id, req] of this.pending.entries()) {
-			if (req.session === session) {
-				this.pending.delete(id);
-				toReject.push(req);
-			}
-		}
-
-		for (const req of toReject) {
-			req.cleanupAbort?.();
-			req.reject(error);
+		for (const id of this.pending.keys()) {
+			this.takePending(id, session)?.reject(error);
 		}
 	}
 

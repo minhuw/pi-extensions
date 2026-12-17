@@ -1,9 +1,10 @@
 import { type ChildProcess, fork } from "node:child_process";
+import { getEventListeners } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SidecarFffBackend, type SidecarBackendOptions } from "../client.ts";
 import { fffFileAnnotation } from "../index.ts";
 import {
@@ -469,6 +470,8 @@ describe("SidecarFffBackend", () => {
 			kind: "workspace",
 		});
 		const hungPid = trackPid(backend.getPid());
+		const hungChild = backend["child"]!.proc;
+		const { signal } = new AbortController();
 
 		// Track parent event-loop responsiveness while the child hangs.
 		let eventLoopTicks = 0;
@@ -478,7 +481,7 @@ describe("SidecarFffBackend", () => {
 
 		const startMs = performance.now();
 		try {
-			await expect(backend.grep(root, "needle")).rejects.toThrow(/timed out/);
+			await expect(backend.grep(root, "needle", undefined, signal)).rejects.toThrow(/timed out/);
 		} finally {
 			clearInterval(ticker);
 		}
@@ -488,9 +491,16 @@ describe("SidecarFffBackend", () => {
 		expect(eventLoopTicks).toBeGreaterThanOrEqual(2);
 		expect(await waitForPidExit(hungPid)).toBe(true);
 		expect(backend.getPid()).toBeUndefined();
+		expect(getEventListeners(signal, "abort")).toHaveLength(0);
 
-		// Next grep automatically respawns a new sidecar, re-ensures rememberedRoots, and succeeds.
-		const recovered = await backend.grep(root, "needle");
+		// Even a late reply with the replacement's ensure ID must be ignored on the old channel.
+		const recovery = backend.grep(root, "needle", undefined, signal);
+		const [ensureId] = backend["pending"].keys();
+		expect(ensureId).toBeTypeOf("number");
+		hungChild.emit("message", { id: ensureId, ok: false, error: "stale reply" });
+		expect(getEventListeners(signal, "abort")).toHaveLength(1);
+		const recovered = await recovery;
+		expect(getEventListeners(signal, "abort")).toHaveLength(0);
 		const respawnedPid = trackPid(backend.getPid());
 		expect(respawnedPid).not.toBe(hungPid);
 		expect(isPidAlive(respawnedPid)).toBe(true);
@@ -593,13 +603,60 @@ describe("SidecarFffBackend", () => {
 
 		const controller = new AbortController();
 		const aborted = backend.grep(root, "needle", undefined, controller.signal);
+		const other = new AbortController();
+		const concurrent = backend.ensureRoot({ basePath: repoDir, kind: "workspace" }, other.signal);
 		controller.abort();
+		expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+		expect(getEventListeners(other.signal, "abort")).toHaveLength(1);
 		await expect(aborted).rejects.toThrow("Operation aborted");
+		await expect(concurrent).resolves.toEqual({ root });
+		expect(getEventListeners(other.signal, "abort")).toHaveLength(0);
 
 		await new Promise((resolve) => setTimeout(resolve, callTimeoutMs * 3));
 
 		expect(backend.getPid()).toBe(pid);
 		expect(isPidAlive(pid)).toBe(true);
+	});
+
+	it("releases the failed send's listener and retries on a new child", async () => {
+		const backend = makeBackend();
+		const { root } = await backend.ensureRoot({ basePath: makeTempDir("send"), kind: "workspace" });
+		const pid = trackPid(backend.getPid());
+		const { signal } = new AbortController();
+		vi.spyOn(backend["child"]!.proc, "send").mockImplementationOnce(() => {
+			throw new Error("send failed");
+		});
+
+		await expect(backend.scanFiles(root, signal)).resolves.toEqual({ ok: true, value: true });
+		expect(getEventListeners(signal, "abort")).toHaveLength(0);
+		expect(trackPid(backend.getPid())).not.toBe(pid);
+		expect(await waitForPidExit(pid)).toBe(true);
+	});
+
+	it("disposes all outstanding calls and releases their timers and abort listeners", async () => {
+		const backend = makeBackend();
+		const root = makeTempDir("dispose");
+		const { signal } = new AbortController();
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const calls = Promise.allSettled([
+				backend.ensureRoot({ basePath: root, kind: "workspace" }, signal),
+				backend.grep(root, "needle", undefined, signal),
+			]);
+			trackPid(backend.getPid());
+			expect(vi.getTimerCount()).toBe(2);
+			expect(getEventListeners(signal, "abort")).toHaveLength(2);
+
+			await backend.dispose();
+			expect(backend.getPid()).toBeUndefined();
+			expect(vi.getTimerCount()).toBe(0);
+			expect(getEventListeners(signal, "abort")).toHaveLength(0);
+			for (const result of await calls) {
+				expect(result).toEqual({ status: "rejected", reason: new Error("FFF sidecar disposed") });
+			}
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("triggers HEAD-change scanFiles() automatically when a reused git worktree switches commits", async () => {
