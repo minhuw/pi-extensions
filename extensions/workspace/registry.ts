@@ -1,14 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { lstat, mkdir, readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { assertNoLinuxMounts, inspectManagedInventory, parsePorcelainV1Z, type GitStatusEntry, type ManagedInventory } from "./inventory.ts";
 import {
 	ensureWorkspacesClosure,
-	isSubpath,
 	readProjectPolicy,
 	resolveCanonicalPath,
 	workspacesDir,
@@ -30,6 +30,8 @@ export const WORKSPACE_LIMITS = {
 export interface WorkspaceEntry {
 	name: string;
 	path: string;
+	/** The original directory identity, only for workspaces created by the tool. */
+	managedId?: string;
 	purpose?: string;
 	sessionId?: string;
 	pid?: number;
@@ -47,6 +49,12 @@ export interface WorkspaceSafetyReport {
 	entry: WorkspaceEntry;
 	status: WorkspaceSafetyStatus;
 	reasons: string[];
+	/** A REVIEW caused by a failed check or lock cannot be overridden by confirmation. */
+	removalBlocked?: boolean;
+	/** Filesystem metadata and Git state observed by this inspection, never persisted. */
+	snapshot?: string;
+	inventory?: Extract<ManagedInventory, { eligible: true }> & { head?: string };
+	recoveryId?: string;
 	isWorktree: boolean;
 	worktreeMainRepo?: string;
 	sizeBytes: number;
@@ -54,6 +62,7 @@ export interface WorkspaceSafetyReport {
 
 export interface CreateOrTouchWorkspaceInput {
 	name: string;
+	source?: "tool" | "guard";
 	purpose?: string;
 	sessionId?: string;
 	pid?: number;
@@ -101,6 +110,13 @@ export class WorkspaceOwnershipError extends Error {
 	}
 }
 
+/** Require real directories at their exact paths, including every ancestor under the canonical project. */
+export function directoryIdentity(dir: string): string {
+	const st = fs.lstatSync(dir, { bigint: true });
+	if (!st.isDirectory() || fs.realpathSync(dir) !== dir) throw new Error(`invalid workspace directory: ${dir}`);
+	return `${st.dev}:${st.ino}:${st.birthtimeNs}`;
+}
+
 export function registryFilePath(cwd: string): string {
 	return path.join(workspacesDir(cwd), ".registry.json");
 }
@@ -110,7 +126,7 @@ export function registryLockFilePath(cwd: string): string {
 }
 
 export interface RegistryLockOptions {
-	/** Lock age in ms after which it is treated as stale even if its owning PID is alive (default: 30_000). */
+	/** Age in ms after which an empty or malformed lock can be reclaimed (default: 30_000). */
 	staleMs?: number;
 	/** Maximum time in ms to wait to acquire the lock before throwing (default: 10_000). */
 	timeoutMs?: number;
@@ -127,7 +143,6 @@ const MAX_STALE_RECOVERY_ATTEMPTS = 100;
 interface RegistryLockPayload {
 	pid: number;
 	token?: string;
-	ts?: number;
 }
 
 const activeRegistryLockTokens = new Set<string>();
@@ -142,17 +157,12 @@ function parseRegistryLockContent(raw: string): RegistryLockPayload | null {
 		return Number.isInteger(pid) && pid > 0 ? { pid } : null;
 	}
 	try {
-		const parsed = JSON.parse(trimmed) as { pid?: unknown; token?: unknown; ts?: unknown };
+		const parsed = JSON.parse(trimmed) as { pid?: unknown; token?: unknown };
 		if (!parsed || typeof parsed !== "object") return null;
 		const pid = parsed.pid;
 		if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
 		const token = typeof parsed.token === "string" && parsed.token.length > 0 ? parsed.token : undefined;
-		const ts = typeof parsed.ts === "number" && Number.isFinite(parsed.ts) ? parsed.ts : undefined;
-		return {
-			pid,
-			...(token !== undefined ? { token } : {}),
-			...(ts !== undefined ? { ts } : {}),
-		};
+		return { pid, token };
 	} catch {
 		return null;
 	}
@@ -187,14 +197,8 @@ function isRegistryLockStale(
 	if (parsed.token && activeRegistryLockTokens.has(parsed.token)) {
 		return false;
 	}
-	if (parsed.pid === process.pid) {
-		return true;
-	}
-	if (!isPidAlive(parsed.pid)) {
-		return true;
-	}
-	const lockTs = parsed.ts ?? mtimeMs;
-	return nowMs - lockTs >= staleMs;
+	// A live process may still be verifying a large recovery copy, regardless of the age of its lock.
+	return parsed.pid === process.pid || !isPidAlive(parsed.pid);
 }
 
 function createLockFileExclusive(lockPath: string, token: string): void {
@@ -453,44 +457,52 @@ export async function readRegistry(cwd: string): Promise<WorkspaceEntry[]> {
 	return (await readRegistryState(cwd)).entries;
 }
 
+function validTimestamp(value: unknown): boolean {
+	return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+function isRegistryEntry(value: unknown): value is WorkspaceEntry {
+	if (!value || typeof value !== "object") return false;
+	const entry = value as Partial<WorkspaceEntry>;
+	return (
+		typeof entry.name === "string" && entry.name.length > 0 && path.basename(entry.name) === entry.name &&
+		!entry.name.startsWith(".") && entry.name !== "policy.json" &&
+		typeof entry.path === "string" && path.isAbsolute(entry.path) &&
+		(entry.managedId === undefined || (typeof entry.managedId === "string" && /^\d+:\d+:\d+$/.test(entry.managedId))) &&
+		(entry.purpose === undefined || typeof entry.purpose === "string") &&
+		(entry.sessionId === undefined || (typeof entry.sessionId === "string" && entry.sessionId.length > 0)) &&
+		(entry.pid === undefined || (
+			Number.isInteger(entry.pid) && entry.pid > 0 && entry.pid <= 0x7fffffff &&
+			entry.closedAt === undefined && entry.releasedAt === undefined
+		)) &&
+		validTimestamp(entry.createdAt) && validTimestamp(entry.lastAccessedAt) &&
+		(entry.closedAt === undefined || validTimestamp(entry.closedAt)) &&
+		(entry.releasedAt === undefined || validTimestamp(entry.releasedAt)) &&
+		typeof entry.pinned === "boolean" &&
+		typeof entry.ttlMs === "number" && Number.isFinite(entry.ttlMs) && entry.ttlMs >= 0
+	);
+}
+
 export async function readRegistryState(cwd: string): Promise<RegistryState> {
 	const file = registryFilePath(cwd);
 	try {
+		const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+		if (!stat) return { entries: [] };
+		if (!stat.isFile()) throw new Error("expected a regular file");
 		const raw = JSON.parse(await readFile(file, "utf8")) as { workspaces?: unknown; lastSweepAt?: unknown } | unknown[] | null;
-		const list = Array.isArray(raw) ? raw : Array.isArray(raw?.workspaces) ? raw.workspaces : [];
-		const lastSweepAt = !Array.isArray(raw) && typeof raw?.lastSweepAt === "string" ? raw.lastSweepAt : undefined;
-		const entries: WorkspaceEntry[] = [];
-		for (const item of list) {
-			if (!item || typeof item !== "object") continue;
-			const record = item as Record<string, unknown>;
-			if (typeof record.name !== "string" || !record.name.trim()) continue;
-			const name = record.name.trim();
-			const entryPath = typeof record.path === "string" && record.path.trim()
-				? resolveCanonicalPath(record.path, cwd)
-				: path.join(workspacesDir(cwd), name);
-			const createdAt = typeof record.createdAt === "string" ? record.createdAt : new Date(0).toISOString();
-			const lastAccessedAt = typeof record.lastAccessedAt === "string" ? record.lastAccessedAt : createdAt;
-			entries.push({
-				name,
-				path: entryPath,
-				...(typeof record.purpose === "string" ? { purpose: record.purpose } : {}),
-				...(typeof record.sessionId === "string" ? { sessionId: record.sessionId } : {}),
-				...(typeof record.pid === "number" && Number.isInteger(record.pid) ? { pid: record.pid } : {}),
-				createdAt,
-				lastAccessedAt,
-				...(typeof record.closedAt === "string" ? { closedAt: record.closedAt } : {}),
-				...(typeof record.releasedAt === "string" ? { releasedAt: record.releasedAt } : {}),
-				pinned: record.pinned === true,
-				ttlMs: typeof record.ttlMs === "number" && Number.isFinite(record.ttlMs) && record.ttlMs >= 0 ? record.ttlMs : 0,
-			});
-		}
-		return { entries, ...(lastSweepAt ? { lastSweepAt } : {}) };
-	} catch {
-		return { entries: [] };
+		const entries = Array.isArray(raw) ? raw : raw?.workspaces;
+		const lastSweepAt = Array.isArray(raw) ? undefined : raw?.lastSweepAt;
+		if (!Array.isArray(entries) || !entries.every(isRegistryEntry)) throw new Error("invalid workspace records");
+		if (new Set(entries.map((entry) => entry.name)).size !== entries.length) throw new Error("duplicate workspace name");
+		if (lastSweepAt !== undefined && !validTimestamp(lastSweepAt)) throw new Error("invalid lastSweepAt");
+		return { entries, ...(typeof lastSweepAt === "string" ? { lastSweepAt } : {}) };
+	} catch (error) {
+		throw new Error(`Cannot read workspace registry ${file}: ${error instanceof Error ? error.message : error}`, { cause: error });
 	}
 }
 
-async function writeRegistryUnlocked(cwd: string, entries: WorkspaceEntry[], agentDir?: string): Promise<void> {
+/** The caller must hold the project registry lock. */
+export async function writeRegistryUnlocked(cwd: string, entries: WorkspaceEntry[], agentDir?: string): Promise<void> {
 	await ensureWorkspacesClosure(cwd);
 	const { lastSweepAt } = await readRegistryState(cwd);
 	writeJsonAtomicSync(registryFilePath(cwd), { ...(lastSweepAt ? { lastSweepAt } : {}), workspaces: entries });
@@ -597,12 +609,15 @@ export async function touchWorkspace(
 		const wasHeld = sessionId !== undefined && entries.some((entry) => entry.name === name && isHeldBy(entry, sessionId));
 		const wsRoot = await ensureWorkspacesClosure(cwd);
 		const wsPath = path.join(wsRoot, name);
-		await mkdir(wsPath, { recursive: true });
+		const existingIndex = entries.findIndex((entry) => entry.name === name);
+		// Recursive mkdir returns the first directory it created, or undefined for an existing directory.
+		const created = await mkdir(wsPath, { recursive: true });
+		const managedId = existingIndex < 0 && input.source === "tool" && created === wsPath
+			? directoryIdentity(wsPath) : undefined;
 
 		const policy = await readProjectPolicy(cwd);
 		const nowIso = (input.now ?? new Date()).toISOString();
 
-		const existingIndex = entries.findIndex((entry) => entry.name === name);
 		const ownedByOther =
 			existingIndex >= 0 &&
 			sessionId !== undefined &&
@@ -636,10 +651,11 @@ export async function touchWorkspace(
 				...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
 				...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
 				...(input.pid !== undefined ? { pid: input.pid } : {}),
+				...(managedId ? { managedId } : {}),
 				createdAt: nowIso,
 				lastAccessedAt: nowIso,
 				pinned: input.pinned ?? false,
-				ttlMs: input.ttlMs ?? policy.defaultTtlMs,
+				ttlMs: input.ttlMs ?? policy.defaultTtlMs ?? (managedId ? 24 * 3600_000 : 0),
 			};
 			entries.push(updatedEntry);
 		}
@@ -694,7 +710,7 @@ async function syncWorkspacesUnlocked(cwd: string, now?: Date, agentDir?: string
 				createdAt: createdIso,
 				lastAccessedAt: nowIso,
 				pinned: false,
-				ttlMs: policy.defaultTtlMs,
+				ttlMs: policy.defaultTtlMs ?? 0,
 			});
 			changed = true;
 		} else {
@@ -732,8 +748,8 @@ export async function syncWorkspaces(cwd: string, now?: Date, agentDir?: string)
 
 function liveOtherOwnerReason(entry: WorkspaceEntry, options?: ReleaseWorkspaceOptions): string | undefined {
 	const sessionId = options?.sessionId;
-	if (!sessionId || entry.releasedAt) return undefined;
-	if (entry.sessionId && entry.sessionId !== sessionId && options.activeSessionIds?.has(entry.sessionId)) {
+	if (entry.releasedAt) return undefined;
+	if (entry.sessionId && entry.sessionId !== sessionId && options?.activeSessionIds?.has(entry.sessionId)) {
 		return `it is currently owned by another active session (${entry.sessionId})`;
 	}
 	const ownerPid = liveOwnerPid(entry, options?.checkPid !== false);
@@ -762,6 +778,7 @@ export async function releaseWorkspace(
 		if (blocker) {
 			throw new WorkspaceOwnershipError(target.name, blocker);
 		}
+		if (target.pinned) return target;
 
 		const nowIso = (now ?? new Date()).toISOString();
 		target.releasedAt = nowIso;
@@ -829,325 +846,197 @@ export const isPidAlive = (pid: number): boolean => {
 	}
 };
 
-async function computeDirectorySizeBytes(dirPath: string): Promise<number> {
-	let total = 0;
-	let entries: fs.Dirent[];
-	try {
-		entries = await readdir(dirPath, { withFileTypes: true });
-	} catch {
-		return 0;
-	}
-	for (const entry of entries) {
-		const full = path.join(dirPath, entry.name);
-		try {
-			const st = await lstat(full);
-			if (st.isSymbolicLink()) {
-				continue;
-			}
-			if (st.isDirectory()) {
-				total += await computeDirectorySizeBytes(full);
-			} else if (st.isFile()) {
-				total += st.size;
-			}
-		} catch {
-			// Ignore transient / disappearing files.
-		}
-	}
-	return total;
-}
-
 interface DetectedGitRoot {
 	root: string;
 	isWorktree: boolean;
-	worktreeMainRepo?: string;
 }
 
-async function inspectGitMarker(dirPath: string): Promise<DetectedGitRoot | undefined> {
-	const dotGit = path.join(dirPath, ".git");
-	try {
-		const st = await lstat(dotGit);
-		if (st.isDirectory()) {
-			return { root: resolveCanonicalPath(dirPath), isWorktree: false };
+/** Gather the size and a change detector in the same walk. Never follow links or treat a failed read as empty. */
+async function scanWorkspace(dir: string, snapshot: ReturnType<typeof createHash>) {
+	let sizeBytes = 0;
+	let empty = true;
+	let outsideGit = false;
+	const gitRoots: DetectedGitRoot[] = [];
+	const device = (await lstat(path.dirname(dir), { bigint: true })).dev;
+	await assertNoLinuxMounts(dir);
+
+	async function visit(file: string, depth: number, insideGit: boolean): Promise<void> {
+		const st = await lstat(file, { bigint: true });
+		if (st.dev !== device) throw new Error("workspace contains a mount point");
+		snapshot.update(`${file}\0${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}\0`);
+		if (st.isFile()) sizeBytes += Number(st.size);
+		if (!st.isDirectory()) {
+			if (depth === 0) throw new Error("workspace is not a directory");
+			if (!insideGit) outsideGit = true;
+			return;
 		}
-		if (st.isFile()) {
-			const text = await readFile(dotGit, "utf8");
-			const match = /^gitdir:\s*(.+)$/m.exec(text);
-			if (!match?.[1]) return undefined;
-			const gitdirPath = resolveCanonicalPath(match[1].trim(), dirPath);
-			let worktreeMainRepo: string | undefined;
-			const commondirFile = path.join(gitdirPath, "commondir");
-			if (fs.existsSync(commondirFile)) {
-				const relCommon = (await readFile(commondirFile, "utf8")).trim();
-				if (relCommon) {
-					const commonGitDir = resolveCanonicalPath(relCommon, gitdirPath);
-					worktreeMainRepo = path.dirname(commonGitDir);
-				}
+
+		const entries = await readdir(file, { withFileTypes: true });
+		if (depth === 0) empty = entries.length === 0;
+		const marker = entries.find((entry) => entry.name === ".git");
+		if (marker) {
+			if (!marker.isDirectory() && !marker.isFile()) throw new Error("unsupported .git marker");
+			// Git must remove a linked worktree itself. Never recursively remove a container around one.
+			if (marker.isFile() && depth > 0) throw new Error("nested Git worktree or gitfile");
+			if (!insideGit && depth <= 2) {
+				gitRoots.push({ root: file, isWorktree: marker.isFile() });
+				insideGit = true;
 			}
-			if (!worktreeMainRepo) {
-				const marker = `${path.sep}.git${path.sep}worktrees${path.sep}`;
-				const markerIdx = gitdirPath.indexOf(marker);
-				if (markerIdx > 0) {
-					worktreeMainRepo = gitdirPath.slice(0, markerIdx);
-				}
-			}
-			return {
-				root: resolveCanonicalPath(dirPath),
-				isWorktree: true,
-				...(worktreeMainRepo ? { worktreeMainRepo } : {}),
-			};
 		}
-	} catch {
-		// No .git marker here.
+		if (!insideGit && entries.length === 0) outsideGit = true;
+		for (const entry of entries) await visit(path.join(file, entry.name), depth + 1, insideGit);
 	}
-	return undefined;
+
+	await visit(dir, 0, false);
+	return { sizeBytes, empty, outsideGit, gitRoots };
 }
 
-async function findGitRoots(baseDir: string, maxDepth = 2, currentDepth = 0): Promise<DetectedGitRoot[]> {
-	const marker = await inspectGitMarker(baseDir);
-	if (marker) {
-		return [marker];
-	}
-	if (currentDepth >= maxDepth) {
-		return [];
-	}
-	let entries: fs.Dirent[];
-	try {
-		entries = await readdir(baseDir, { withFileTypes: true });
-	} catch {
-		return [];
-	}
-	const found: DetectedGitRoot[] = [];
-	for (const entry of entries) {
-		if (entry.name === ".git") continue;
-		if (!entry.isDirectory()) continue;
-		const subRoots = await findGitRoots(path.join(baseDir, entry.name), maxDepth, currentDepth + 1);
-		found.push(...subRoots);
-	}
-	return found;
-}
-
-async function hasFilesOutsideGitRoots(dirPath: string, gitRoots: DetectedGitRoot[]): Promise<boolean> {
-	const canonicalDir = resolveCanonicalPath(dirPath);
-	if (gitRoots.some((g) => g.root === canonicalDir)) {
-		return false;
-	}
-	let entries: fs.Dirent[];
-	try {
-		entries = await readdir(canonicalDir, { withFileTypes: true });
-	} catch {
-		return false;
-	}
-	for (const entry of entries) {
-		const childPath = resolveCanonicalPath(path.join(canonicalDir, entry.name));
-		if (gitRoots.some((g) => g.root === childPath)) {
-			continue;
-		}
-		if (entry.isDirectory() && gitRoots.some((g) => isSubpath(childPath, g.root))) {
-			if (await hasFilesOutsideGitRoots(childPath, gitRoots)) {
-				return true;
-			}
-			continue;
-		}
-		return true;
-	}
-	return false;
-}
-
-async function runGit(cwd: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+async function runGit(cwd: string, args: string[]): Promise<string> {
+	const command = args.slice(0, ["worktree", "stash"].includes(args[0]) ? 2 : 1).join(" ");
 	try {
 		const { stdout, stderr } = await execFileAsync("git", ["-C", cwd, ...args], {
 			encoding: "utf8",
 			maxBuffer: 4 * 1024 * 1024,
+			// Avoid refreshing the index between the review and the final comparison.
+			env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
 		});
-		return { code: 0, stdout, stderr };
+		if (stderr) throw new Error(stderr);
+		return stdout;
 	} catch (error) {
-		const err = error as { code?: number; stdout?: string; stderr?: string };
-		return {
-			code: typeof err.code === "number" ? err.code : 1,
-			stdout: typeof err.stdout === "string" ? err.stdout : "",
-			stderr: typeof err.stderr === "string" ? err.stderr : "",
-		};
+		throw new Error(`git ${command} failed in ${cwd}`, { cause: error });
 	}
+}
+
+/** -z separates fields by NUL and terminates each worktree with an extra NUL, even with multiline lock reasons. */
+async function inspectGitWorktree(gitRoot: DetectedGitRoot) {
+	const raw = await runGit(gitRoot.root, ["worktree", "list", "--porcelain", "-z"]);
+	if (!raw.endsWith("\0\0")) throw new Error("incomplete git worktree list");
+	const records = raw.slice(0, -2).split("\0\0").map((record) => record.split("\0"));
+	const root = fs.realpathSync(gitRoot.root);
+	const expected = `worktree ${root}`;
+	const matching = records.filter(([field]) => field === expected);
+	const mainRepo = records[0][0].slice("worktree ".length);
+	if (matching.length !== 1 || !records[0][0].startsWith("worktree ") || !path.isAbsolute(mainRepo)) {
+		throw new Error("cannot verify Git worktree path");
+	}
+	const fields = matching[0];
+	if (fields.some((field) => field === "locked" || field.startsWith("locked "))) throw new Error("Git worktree is locked");
+	if (fields.some((field) => field.startsWith("prunable")) || gitRoot.isWorktree !== (fields !== records[0])) {
+		throw new Error("cannot verify Git worktree metadata");
+	}
+	if (!gitRoot.isWorktree && records.length > 1) throw new Error("repository owns other worktrees");
+	const branch = fields.find((field) => field.startsWith("branch "))?.slice("branch ".length);
+	if (!branch && !fields.includes("detached")) throw new Error("cannot verify Git worktree branch");
+	// core.worktree can redirect status even when worktree list still names the expected directory.
+	const head = fields.find((field) => field.startsWith("HEAD "))?.slice("HEAD ".length);
+	const actual = await runGit(gitRoot.root, ["rev-parse", "--show-toplevel", "--verify", "HEAD"]);
+	if (!head || actual !== `${root}\n${head}\n`) throw new Error("cannot verify Git worktree path or HEAD");
+	return { branch, head, mainRepo };
+}
+
+export function workspaceRetention(
+	entry: WorkspaceEntry,
+	options?: InspectWorkspaceSafetyOptions,
+): Pick<WorkspaceSafetyReport, "status" | "reasons"> | undefined {
+	if (entry.pinned) return { status: "PINNED", reasons: ["pinned"] };
+	if (entry.releasedAt) return undefined;
+	if (entry.sessionId && options?.activeSessionIds?.has(entry.sessionId)) {
+		return { status: "ACTIVE", reasons: ["used by an active session"] };
+	}
+	const ownerPid = liveOwnerPid(entry, options?.checkPid !== false);
+	if (ownerPid !== undefined) {
+		return { status: "ACTIVE", reasons: [`owning process (pid ${ownerPid}) is still running`] };
+	}
+	const refTime = Date.parse(entry.closedAt ?? entry.lastAccessedAt);
+	if (entry.ttlMs > 0 && (options?.now ?? Date.now()) - refTime < entry.ttlMs) {
+		return { status: "ACTIVE", reasons: ["within retention TTL"] };
+	}
+	return undefined;
+}
+
+export function blockWorkspaceRemoval(report: WorkspaceSafetyReport, error: unknown): WorkspaceSafetyReport {
+	const reason = error instanceof Error ? error.message : String(error);
+	const { inventory, ...rest } = report;
+	return { ...rest, status: "REVIEW", removalBlocked: true, reasons: [`Refusing to remove ${report.entry.name}: ${reason}`] };
 }
 
 export async function inspectWorkspaceSafety(
 	entry: WorkspaceEntry,
 	options?: InspectWorkspaceSafetyOptions,
 ): Promise<WorkspaceSafetyReport> {
-	const exists = fs.existsSync(entry.path);
-	const sizeBytes = exists ? await computeDirectorySizeBytes(entry.path) : 0;
-	const gitRoots = exists ? await findGitRoots(entry.path, 2) : [];
-	const isWorktree = gitRoots.some((g) => g.isWorktree);
-	const worktreeMainRepo = gitRoots.find((g) => g.worktreeMainRepo)?.worktreeMainRepo;
-
-	const baseReport = {
-		entry,
-		isWorktree,
-		...(worktreeMainRepo ? { worktreeMainRepo } : {}),
-		sizeBytes,
-	};
-
-	// Rule 1: Pinned workspaces are never removed automatically.
-	if (entry.pinned) {
-		return {
-			...baseReport,
-			status: "PINNED",
-			reasons: ["pinned"],
-		};
-	}
-
-	// Rule 2: Active workspaces (unless explicitly released).
-	if (!entry.releasedAt) {
-		if (entry.sessionId && options?.activeSessionIds?.has(entry.sessionId)) {
-			return {
-				...baseReport,
-				status: "ACTIVE",
-				reasons: ["used by an active session"],
-			};
-		}
-		// Another pi process may own the workspace. This process's own pid says nothing: its sessions are in activeSessionIds.
-		const ownerPid = liveOwnerPid(entry, options?.checkPid !== false);
-		if (ownerPid !== undefined) {
-			return {
-				...baseReport,
-				status: "ACTIVE",
-				reasons: [`owning process (pid ${ownerPid}) is still running`],
-			};
-		}
-		const now = options?.now ?? Date.now();
-		const refTime = Date.parse(entry.closedAt ?? entry.lastAccessedAt);
-		if (entry.ttlMs > 0 && Number.isFinite(refTime) && now - refTime < entry.ttlMs) {
-			return {
-				...baseReport,
-				status: "ACTIVE",
-				reasons: ["within retention TTL"],
-			};
-		}
-	}
-
-	// Rule 3: Inspect filesystem & git state.
-	if (!exists) {
-		return {
-			...baseReport,
-			status: "SAFE",
-			reasons: ["empty workspace directory"],
-		};
-	}
-
-	let topEntries: fs.Dirent[] = [];
+	const report: WorkspaceSafetyReport = { entry, status: "REVIEW", reasons: [], isWorktree: false, sizeBytes: 0 };
 	try {
-		topEntries = await readdir(entry.path, { withFileTypes: true });
-	} catch {
-		topEntries = [];
-	}
+		const managed = entry.managedId !== undefined;
+		if (managed && directoryIdentity(entry.path) !== entry.managedId) throw new Error("workspace directory changed");
+		const snapshot = createHash("sha256");
+		const { sizeBytes, empty, outsideGit, gitRoots } = await scanWorkspace(entry.path, snapshot);
+		report.sizeBytes = sizeBytes;
+		report.isWorktree = gitRoots.some((root) => root.isWorktree);
+		const retention = workspaceRetention(entry, options);
+		if (retention) return { ...report, ...retention };
 
-	if (topEntries.length === 0) {
-		return {
-			...baseReport,
-			status: "SAFE",
-			reasons: ["empty workspace directory"],
-		};
-	}
+		// Only a single repository at the managed root can supply the inventory for this directory.
+		if (managed && gitRoots.some(({ root }) => root !== entry.path)) throw new Error("nested Git repository");
+		let managedGit: { head: string; status: GitStatusEntry[]; tracked: string[] } | undefined;
+		const reviewReasons = new Set<string>();
+		if (!managed && !empty && gitRoots.length === 0) reviewReasons.add("contains non-git files");
+		else if (gitRoots.length > 0 && outsideGit) reviewReasons.add("contains files outside git repositories");
 
-	if (gitRoots.length === 0) {
-		return {
-			...baseReport,
-			status: "REVIEW",
-			reasons: ["contains non-git files"],
-		};
-	}
-
-	const reviewReasons = new Set<string>();
-
-	if (await hasFilesOutsideGitRoots(entry.path, gitRoots)) {
-		reviewReasons.add("contains files outside git repositories");
-	}
-
-	for (const gitRoot of gitRoots) {
-		const statusRes = await runGit(gitRoot.root, ["status", "--porcelain", "--ignored=matching"]);
-		if (statusRes.code !== 0) {
-			reviewReasons.add("uncommitted or untracked changes");
-		} else {
-			let hasChanges = false;
-			let hasIgnored = false;
-			for (const line of statusRes.stdout.split(/\r?\n/)) {
-				if (line.trim().length === 0) continue;
-				if (line.startsWith("!! ")) {
-					hasIgnored = true;
-				} else {
-					hasChanges = true;
-				}
+		for (const gitRoot of gitRoots) {
+			const { root, isWorktree } = gitRoot;
+			const { branch, head, mainRepo } = await inspectGitWorktree(gitRoot);
+			if (isWorktree) report.worktreeMainRepo = mainRepo;
+			const raw = await runGit(root, ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all"]);
+			const status = parsePorcelainV1Z(raw);
+			for (const { kind } of status) {
+				if (!managed) reviewReasons.add(kind === "ignored" ? "gitignored files present" : "uncommitted or untracked changes");
+				else if (kind === "tracked" || kind === "conflict") reviewReasons.add("tracked changes or conflicts");
 			}
-			if (hasChanges) {
-				reviewReasons.add("uncommitted or untracked changes");
-			}
-			if (hasIgnored) {
-				reviewReasons.add("gitignored files present");
-			}
-		}
+			const stash = await runGit(root, ["stash", "list"]);
+			if (stash.trim()) reviewReasons.add("git stash entries present");
+			snapshot.update(JSON.stringify([head, branch, raw, stash]));
 
-		const stashRes = await runGit(gitRoot.root, ["stash", "list"]);
-		if (stashRes.stdout.trim().length > 0) {
-			reviewReasons.add("git stash entries present");
-		}
-
-		if (gitRoot.isWorktree) {
-			const headCheck = await runGit(gitRoot.root, ["rev-parse", "--verify", "HEAD"]);
-			if (headCheck.code === 0) {
-				const branchRes = await runGit(gitRoot.root, ["symbolic-ref", "-q", "--short", "HEAD"]);
-				const currentBranch = branchRes.code === 0 ? branchRes.stdout.trim() : "";
-				const refsRes = await runGit(gitRoot.root, [
-					"for-each-ref",
-					"--format=%(refname)",
-					"refs/heads",
-					"refs/remotes",
-					"refs/tags",
-				]);
-				const otherRefs = refsRes.stdout
-					.split(/\r?\n/)
-					.map((line) => line.trim())
-					.filter((ref) => ref.length > 0 && ref !== (currentBranch ? `refs/heads/${currentBranch}` : ""));
-
-				if (otherRefs.length === 0) {
+			if (isWorktree) {
+				const refs = await runGit(root, ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes", "refs/tags"]);
+				const otherRefs = refs.split(/\r?\n/).filter((ref) => ref && ref !== branch);
+				if (otherRefs.length === 0 || (await runGit(root, ["rev-list", "HEAD", "--not", ...otherRefs])).trim()) {
 					reviewReasons.add("unmerged or unpushed commits in worktree");
-				} else {
-					const unmergedRes = await runGit(gitRoot.root, ["rev-list", "HEAD", "--not", ...otherRefs]);
-					if (unmergedRes.code !== 0 || unmergedRes.stdout.trim().length > 0) {
-						reviewReasons.add("unmerged or unpushed commits in worktree");
-					}
 				}
+			} else if (!(await runGit(root, ["remote"])).trim()) {
+				reviewReasons.add("local git repository with no remote");
+			} else if ((await runGit(root, ["rev-list", "HEAD", "--all", "--not", "--remotes"])).trim()) {
+				reviewReasons.add("unpushed local commits");
 			}
-		} else {
-			const remoteRes = await runGit(gitRoot.root, ["remote"]);
-			const remotes = remoteRes.stdout.trim();
-			if (!remotes) {
-				const headRes = await runGit(gitRoot.root, ["rev-parse", "--verify", "HEAD"]);
-				if (headRes.code === 0) {
-					reviewReasons.add("local git repository with no remote");
-				}
-			} else {
-				const headRes = await runGit(gitRoot.root, ["rev-parse", "--verify", "HEAD"]);
-				if (headRes.code === 0) {
-					const unpushedRes = await runGit(gitRoot.root, ["rev-list", "--all", "--not", "--remotes"]);
-					if (unpushedRes.code !== 0 || unpushedRes.stdout.trim().length > 0) {
-						reviewReasons.add("unpushed local commits");
-					}
-				}
+
+			if (managed && !reviewReasons.size) {
+				// -v exposes assume-unchanged and skip-worktree paths that status may omit even when edited.
+				const records = (await runGit(root, ["ls-files", "-v", "-z"])).split("\0");
+				if (records.pop() !== "") throw new Error("incomplete Git file list");
+				const tracked = records.map((record) => {
+					if (!record.startsWith("H ") || record.length === 2) throw new Error("cannot verify tracked Git files");
+					return record.slice(2);
+				});
+				managedGit = { head, status, tracked };
 			}
 		}
-	}
 
-	if (reviewReasons.size > 0) {
-		return {
-			...baseReport,
-			status: "REVIEW",
-			reasons: [...reviewReasons],
-		};
+		report.snapshot = snapshot.digest("hex");
+		if (reviewReasons.size > 0) return { ...report, reasons: [...reviewReasons] };
+		if (managed && !empty) {
+			const inventory = await inspectManagedInventory(entry.path, managedGit);
+			if (!inventory.eligible) throw new Error(inventory.reason);
+			report.inventory = managedGit ? { ...inventory, head: managedGit.head } : inventory;
+			if (inventory.files.length) report.reasons.push("save local files for recovery before removal");
+			if (inventory.artifacts.length) report.reasons.push("discard ignored build artifacts");
+			if (!managedGit && !inventory.files.length) report.reasons.push("no files to preserve");
+		}
+		if (managed && directoryIdentity(entry.path) !== entry.managedId) throw new Error("workspace directory changed");
+		if (!report.reasons.length) {
+			report.reasons.push(empty ? "empty workspace directory" : "clean git workspace with all commits backed up");
+		}
+		return { ...report, status: "SAFE" };
+	} catch (error) {
+		const retention = workspaceRetention(entry, options);
+		return retention ? { ...report, ...retention } : blockWorkspaceRemoval(report, error);
 	}
-
-	return {
-		...baseReport,
-		status: "SAFE",
-		reasons: ["clean git workspace with all commits backed up"],
-	};
 }

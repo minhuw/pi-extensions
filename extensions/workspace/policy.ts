@@ -8,7 +8,7 @@ import { forEachChild, parse, type Command, type HereDoc, type SyntaxNode, type 
 
 export interface ProjectPolicy {
 	allowedPaths: string[];
-	defaultTtlMs: number;
+	defaultTtlMs?: number;
 }
 
 export interface PathAccessOptions {
@@ -91,10 +91,12 @@ export function resolveCanonicalPath(targetPath: string, baseCwd?: string, seen 
 /**
  * Resolves `targetPath` against `baseCwd` like `resolveCanonicalPath`, but takes it as written: no
  * trimming, no quote stripping, and no `~` / `$HOME` expansion. Pi's `write` and `edit` tools read a
- * `path` this way once `normalizeFileToolPath` has run.
+ * `path` this way once `normalizeFileToolPath` has run. In `entry` mode, keep the absolute spelling
+ * for the state guard to check before following a link that leads out of a protected tree.
  */
-export function resolveLiteralPath(targetPath: string, baseCwd: string): string {
-	return resolveSymlinks(path.resolve(resolveCanonicalPath(baseCwd), targetPath), new Set<string>());
+export function resolveLiteralPath(targetPath: string, baseCwd: string, mode?: "entry"): string {
+	const entry = path.resolve(resolveCanonicalPath(baseCwd), targetPath);
+	return mode === "entry" ? entry : resolveSymlinks(entry, new Set<string>());
 }
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
@@ -192,10 +194,10 @@ export async function readProjectPolicy(cwd: string): Promise<ProjectPolicy> {
 			: [];
 		const defaultTtlMs = typeof raw?.defaultTtlMs === "number" && Number.isFinite(raw.defaultTtlMs) && raw.defaultTtlMs >= 0
 			? raw.defaultTtlMs
-			: 0;
+			: undefined;
 		return { allowedPaths, defaultTtlMs };
 	} catch {
-		return { allowedPaths: [], defaultTtlMs: 0 };
+		return { allowedPaths: [] };
 	}
 }
 
@@ -204,10 +206,7 @@ export async function allowProjectPath(cwd: string, targetPath: string, literal 
 	await ensureWorkspacesClosure(cwd);
 	const policy = await readProjectPolicy(cwd);
 	const allowedPaths = [...new Set([...policy.allowedPaths, canonical])];
-	writeJsonAtomicSync(policyFilePath(cwd), {
-		allowedPaths,
-		...(policy.defaultTtlMs > 0 ? { defaultTtlMs: policy.defaultTtlMs } : {}),
-	});
+	writeJsonAtomicSync(policyFilePath(cwd), { ...policy, allowedPaths });
 	return canonical;
 }
 
@@ -216,10 +215,7 @@ export async function denyProjectPath(cwd: string, targetPath: string): Promise<
 	await ensureWorkspacesClosure(cwd);
 	const policy = await readProjectPolicy(cwd);
 	const allowedPaths = policy.allowedPaths.filter((entry) => entry !== canonical);
-	writeJsonAtomicSync(policyFilePath(cwd), {
-		allowedPaths,
-		...(policy.defaultTtlMs > 0 ? { defaultTtlMs: policy.defaultTtlMs } : {}),
-	});
+	writeJsonAtomicSync(policyFilePath(cwd), { ...policy, allowedPaths });
 	return canonical;
 }
 
@@ -1467,7 +1463,7 @@ const AGENT_BROWSER_ARGV_SPEC: CliWriteArgvSpec = {
  * Extracts resolved file-writing target paths from an `agent_browser` CLI `argv` array
  * relative to `cwd` (without importing the `agent-browser` extension).
  */
-export function extractAgentBrowserWriteTargets(argv: readonly string[], cwd: string): string[] {
+export function extractAgentBrowserWriteTargets(argv: readonly string[], cwd: string, mode?: "entry"): string[] {
 	const { subcommand, positionals, flagWriteTargets } = scanCliWriteArgv(argv, AGENT_BROWSER_ARGV_SPEC);
 	const rawTargets = [...flagWriteTargets];
 
@@ -1493,7 +1489,7 @@ export function extractAgentBrowserWriteTargets(argv: readonly string[], cwd: st
 		}
 	}
 
-	return [...new Set(rawTargets.map((target) => resolveLiteralPath(target, cwd)))];
+	return [...new Set(rawTargets.map((target) => resolveLiteralPath(target, cwd, mode)))];
 }
 
 const AGENT_DESKTOP_GLOBAL_VALUE_FLAGS = new Set([
@@ -1553,7 +1549,7 @@ export function normalizeAgentDesktopCwd(rawCwd?: string): string | undefined {
  * `--screenshot`/`--trace`, or `screenshot` without an explicit output path, which writes to a
  * cleaned-up temp file under `os.tmpdir()`) return an empty array.
  */
-export function extractAgentDesktopWriteTargets(argv: readonly string[], cwd: string): string[] {
+export function extractAgentDesktopWriteTargets(argv: readonly string[], cwd: string, mode?: "entry"): string[] {
 	const cleaned = argv.filter((arg): arg is string => typeof arg === "string" && arg.trim().length > 0);
 	const { subcommand, positionals, flagWriteTargets, capturedFlags, helpRequested } = scanCliWriteArgv(
 		cleaned,
@@ -1575,5 +1571,5 @@ export function extractAgentDesktopWriteTargets(argv: readonly string[], cwd: st
 		}
 	}
 
-	return [...new Set(rawTargets.map((target) => resolveLiteralPath(target, cwd)))];
+	return [...new Set(rawTargets.map((target) => resolveLiteralPath(target, cwd, mode)))];
 }

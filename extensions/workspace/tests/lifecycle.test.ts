@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -143,9 +143,8 @@ describe("pid lease", () => {
 			expect(afterReload.map((entry) => entry.name).sort()).toEqual(["by-guard", "by-tool"]);
 			for (const entry of afterReload) {
 				expect(entry.closedAt, entry.name).toBeUndefined();
-				expect((await inspectWorkspaceSafety(entry, { activeSessionIds: sharedState().activeSessionIds })).status).toBe(
-					"ACTIVE",
-				);
+				const report = await inspectWorkspaceSafety(entry, { activeSessionIds: sharedState().activeSessionIds });
+				expect(report, entry.name).toMatchObject({ status: "ACTIVE", reasons: ["used by an active session"] });
 			}
 			const sessionEnd = h.telemetry().find((data) => data.event === "session_end");
 			expect(sessionEnd).toEqual({ event: "session_end", reason: "reload", held: ["by-tool", "by-guard"] });
@@ -400,6 +399,7 @@ describe("release", () => {
 			expect(releasedScratch!.text).toContain("release it again");
 			const registry = await readRegistry(projectCwd);
 			expect(registry.map((entry) => entry.name)).toEqual(["scratch"]);
+			expect(registry[0]!.managedId).toBeUndefined();
 			expect(registry[0]!.releasedAt).toBeDefined();
 
 			const releases = h.telemetry().filter((data) => data.event === "release");
@@ -490,6 +490,7 @@ describe("release", () => {
 		});
 		expect(sweep?.result.removed.map((report) => report.entry.name)).toEqual(["sweep-clean"]);
 		expect(sweep?.result.kept.map((report) => report.entry.name)).toEqual(["with-env"]);
+		expect(sweep!.result.kept[0]!.entry.managedId).toBeUndefined();
 		expect(fs.existsSync(sweepClean.path)).toBe(false);
 		expect(fs.existsSync(path.join(ignoredPath, ".env"))).toBe(true);
 
@@ -595,8 +596,7 @@ describe("release", () => {
 			expect(deadRes!.text).toContain('Released and removed workspace "foreign-dead"');
 			expect(fs.existsSync(deadForeign.path)).toBe(false);
 
-			// Programmatic API refuses with WorkspaceOwnershipError when sessionId is passed,
-			// and preserves backwards-compatible release when sessionId is omitted.
+			// Omitting a session ID cannot override another live process's lease.
 			await expect(
 				releaseAndCollectWorkspace({
 					cwd: projectCwd,
@@ -608,13 +608,10 @@ describe("release", () => {
 			).rejects.toThrow(WorkspaceOwnershipError);
 			expect(fs.existsSync(liveForeign.path)).toBe(true);
 
-			const compat = await releaseAndCollectWorkspace({
-				cwd: projectCwd,
-				name: "foreign-live",
-				agentDir,
-			});
-			expect(compat?.removed).toBe(true);
-			expect(fs.existsSync(liveForeign.path)).toBe(false);
+			await expect(
+				releaseAndCollectWorkspace({ cwd: projectCwd, name: "foreign-live", agentDir }),
+			).rejects.toThrow(WorkspaceOwnershipError);
+			expect(fs.existsSync(liveForeign.path)).toBe(true);
 		} finally {
 			await h.dispose();
 		}
@@ -823,7 +820,21 @@ describe("registry concurrency and locking", () => {
 		expect(leftoverFiles).toEqual([]);
 	});
 
-	it("recovers stale locks (dead PID and expired age), supports nested re-entry, and verifies ownership before unlinking", async () => {
+	it("times out without changing an aged lock held by a live PID", async () => {
+		const lockPath = registryLockFilePath(projectCwd);
+		await mkdir(workspacesDir(projectCwd), { recursive: true });
+		const aged = new Date(Date.now() - 60_000);
+		const payload = Buffer.from(JSON.stringify({ pid: process.ppid, token: "aged-owner", ts: aged.getTime() }));
+		await writeFile(lockPath, payload);
+		await utimes(lockPath, aged, aged);
+
+		await expect(
+			withRegistryLock(projectCwd, async () => "acquired", { staleMs: 1_000, timeoutMs: 50 }),
+		).rejects.toThrow(`Timed out acquiring workspace registry lock (pid ${process.ppid})`);
+		expect(fs.readFileSync(lockPath)).toEqual(payload);
+	});
+
+	it("recovers dead-PID and aged malformed locks, supports nested re-entry, and verifies ownership before unlinking", async () => {
 		const lockPath = registryLockFilePath(projectCwd);
 		await mkdir(workspacesDir(projectCwd), { recursive: true });
 
@@ -837,12 +848,10 @@ describe("registry concurrency and locking", () => {
 		expect((await readRegistry(projectCwd)).some((entry) => entry.name === "after-dead-lock")).toBe(true);
 		expect(fs.existsSync(lockPath)).toBe(false);
 
-		// 2. Expired-age stale lock recovery even with a live PID.
-		await writeFile(
-			lockPath,
-			JSON.stringify({ pid: process.ppid, token: "aged-owner", ts: Date.now() - 60_000 }),
-			"utf8",
-		);
+		// 2. A malformed lock has no owner to check, so its modification time determines staleness.
+		const aged = new Date(Date.now() - 60_000);
+		await writeFile(lockPath, '{"pid":', "utf8");
+		await utimes(lockPath, aged, aged);
 		const nestedResult = await withRegistryLock(
 			projectCwd,
 			async () => {

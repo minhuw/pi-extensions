@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { releaseAndCollectWorkspace, runScheduledSweep, runWorkspaceGc, summarizeGc, type GcResult } from "./gc.ts";
+import { handleRecoverCommand } from "./recover-command.ts";
 import {
 	allowProjectPath,
 	containsPath,
@@ -34,6 +35,7 @@ import {
 	validateWorkspaceName,
 	WORKSPACE_LIMITS,
 	WorkspaceQuotaError,
+	type WorkspaceSafetyReport,
 	type WorkspaceTouchResult,
 } from "./registry.ts";
 
@@ -183,18 +185,25 @@ function addSessionAllowedPath(ctx: ExtensionContext, allowedPath: string): void
 	set.add(allowedPath);
 }
 
-/** Files protected by the workspace guard: the project allowlist, the workspace registry, and `<cwd>/.git`. */
-function managedStateFiles(cwd: string): string[] {
-	return [policyFilePath(cwd), registryFilePath(cwd), workspaceGitFilePath(cwd)];
+/** The recovery store protects its entire tree. The other entries, including `.git`, match only themselves. */
+function managedStateFiles(cwd: string) {
+	return [policyFilePath(cwd), registryFilePath(cwd), workspaceGitFilePath(cwd), { tree: `${workspacesDir(cwd)}/.recovery` }];
 }
 
-/**
- * Returns `policy.json`, `.registry.json`, or `<cwd>/.git` when one of `targetPaths` resolves to it.
- * Letter case is ignored: macOS resolves `POLICY.JSON` or `.GIT` to the same file. Each path is taken as written.
- */
+/** Match literal paths through symlinks, ignoring case for case-insensitive filesystems. */
 function findManagedStateFile(targetPaths: string[], cwd: string): string | undefined {
 	const resolvedTargets = targetPaths.map((targetPath) => resolveLiteralPath(targetPath, cwd).toLowerCase());
-	return managedStateFiles(cwd).find((file) => resolvedTargets.includes(resolveCanonicalPath(file).toLowerCase()));
+	for (const state of managedStateFiles(cwd)) {
+		if (typeof state === "string") {
+			if (resolvedTargets.includes(resolveCanonicalPath(state).toLowerCase())) return state;
+		} else {
+			const root = resolveCanonicalPath(state.tree).toLowerCase();
+			if (resolvedTargets.some((target) => containsPath(root, target))) return state.tree;
+			// A tool can replace a link in the recovery store even when its destination is outside.
+			if (targetPaths.some((entry) => containsPath(state.tree.toLowerCase(), entry.toLowerCase()))) return state.tree;
+		}
+	}
+	return undefined;
 }
 
 export function buildWorkspaceSystemPromptSection(cwd: string): string {
@@ -252,6 +261,98 @@ function formatBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;
 	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
 	return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+async function inspectWorkspaces(cwd: string): Promise<WorkspaceSafetyReport[]> {
+	const entries = await syncWorkspaces(cwd);
+	const { activeSessionIds } = getSharedState();
+	return Promise.all(entries.map((entry) => inspectWorkspaceSafety(entry, { activeSessionIds })));
+}
+
+// Keep inspection snapshots, Git HEADs and individual recovery paths out of the session transcript.
+function listDetails(report: WorkspaceSafetyReport) {
+	const { entry, status, reasons, sizeBytes, isWorktree, worktreeMainRepo, removalBlocked, inventory } = report;
+	return {
+		entry, status, reasons, sizeBytes, isWorktree, worktreeMainRepo, removalBlocked,
+		...(inventory && { preserveBytes: inventory.preserveBytes, discardBytes: inventory.discardBytes, artifacts: inventory.artifacts }),
+	};
+}
+
+function workspaceSize(report: WorkspaceSafetyReport): string {
+	return report.removalBlocked && !report.sizeBytes ? "size unknown" : `${formatBytes(report.sizeBytes)} logical`;
+}
+
+function describeCleanup(report: GcResult["kept"][number], action: "preview" | "removed" | "kept"): string {
+	const { inventory, recoveryId } = report;
+	const parts: string[] = [];
+	// Managed SAFE reasons describe these same actions without names or sizes.
+	if (action !== "kept" && inventory) {
+		const preview = action === "preview";
+		if (inventory.files.length) {
+			parts.push(`${preview ? "would save" : "saved"} ${formatBytes(inventory.preserveBytes)} of local files for recovery`);
+		}
+		if (inventory.artifacts.length) {
+			const names = inventory.artifacts.map((name) => `${name}/`).join(" and ");
+			const discard = preview ? "would permanently discard" : "permanently discarded";
+			const warning = preview ? ", including hand-written files" : "";
+			parts.push(`${discard} ${names} (${formatBytes(inventory.discardBytes)} of ignored artifacts${warning})`);
+		}
+	}
+	if (!parts.length) parts.push(report.reasons.join(", "));
+	if (recoveryId) {
+		if (report.recoveryBytes !== undefined) parts.push(`recovery copy (${formatBytes(report.recoveryBytes)})`);
+		parts.push(`/workspace recover ${recoveryId}`);
+	}
+	return parts.join(" · ");
+}
+
+function formatWorkspaceList(cwd: string, reports: WorkspaceSafetyReport[], source: "tool" | "command"): string {
+	if (!reports.length) return `No workspaces in ${workspacesDir(cwd)}.`;
+	const lines = reports.map((report) => {
+		const { entry, status } = report;
+		const label = source === "tool" ? `- ${entry.name} [${status}]` : `  ${entry.name}: ${status}`;
+		const remove = status === "SAFE";
+		const reason = describeCleanup(report, remove ? "preview" : "kept");
+		const purpose = entry.purpose ? ` (${entry.purpose})` : "";
+		return `${label} (${reason}) — ${workspaceSize(report)} · GC would ${remove ? "remove" : "keep"} it — ${entry.path}${purpose}`;
+	});
+	return `Workspaces in ${workspacesDir(cwd)}:\n${lines.join("\n")}`;
+}
+
+function formatGc(result: GcResult, scope: "project" | "all" | "scheduled"): string {
+	const { dryRun, prunedProjects, pinned } = result;
+	const scheduled = scope === "scheduled";
+	// A routine sweep stays quiet unless it saved files, discarded artifacts or hit a blocker.
+	const removed = scheduled ? result.removed.filter((r) => r.recoveryId || r.inventory?.artifacts.length) : result.removed;
+	const kept = scheduled ? result.kept.filter((r) => r.removalBlocked || r.recoveryId) : result.kept;
+	if (scheduled && !removed.length && !kept.length) return "";
+
+	const { recoveryBytes } = summarizeGc(result);
+	const removedBytes = result.removed.reduce((total, report) => total + report.sizeBytes, 0);
+	const name = (report: WorkspaceSafetyReport) => scope === "all" ? report.entry.path : report.entry.name;
+	const removedSize = `${formatBytes(removedBytes)} ${dryRun ? "to remove" : "removed"}`;
+	const retainedSize = `${formatBytes(recoveryBytes)} ${dryRun ? "to retain" : "retained"} in recovery`;
+	const lines = [
+		scheduled ? "Workspace sweep" : `${dryRun ? "[Dry run] " : ""}Workspace GC complete`,
+		`Estimated logical sizes — ${removedSize}, ${retainedSize}.`,
+	];
+	if (scope === "all" && [...removed, ...kept].some((r) => r.recoveryId)) {
+		lines.push("Run each recovery command in the project shown.");
+	}
+	const groups = [
+		{ title: dryRun ? "Would remove" : "Removed", action: dryRun ? "preview" : "removed", reports: removed },
+		{ title: dryRun ? "Would keep" : "Kept", action: "kept", reports: kept },
+	] as const;
+	for (const { title, action, reports } of groups) {
+		if (!scheduled) lines.push(`${title} (${reports.length})`);
+		for (const report of reports) {
+			const label = scheduled ? `${title} ${name(report)}` : `  ${name(report)}`;
+			lines.push(`${label} (${report.status}, ${workspaceSize(report)}) — ${describeCleanup(report, action)}`);
+		}
+	}
+	if (pinned.length) lines.push(`Newly pinned (${pinned.length}): ${pinned.map(name).join(", ")}`);
+	if (prunedProjects.length) lines.push(`Pruned missing projects (${prunedProjects.length}): ${prunedProjects.join(", ")}`);
+	return lines.join("\n");
 }
 
 export default function workspaceExtension(pi: ExtensionAPI): void {
@@ -313,14 +414,17 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 					activeSessionIds: state.activeSessionIds,
 				});
 				if (!outcome) return;
-				emitTelemetry(sweepTelemetry("session_start", outcome.result, outcome.durationMs));
-				const { counts, reviewBytes } = summarizeGc(outcome.result);
-				if (counts.REVIEW >= WORKSPACE_LIMITS.reviewNoticeThreshold && bound && ctx.hasUI) {
-					ctx.ui.notify(
-						`${counts.REVIEW} workspaces in ${workspacesDir(projectCwd)} need review (${formatBytes(reviewBytes)}); run /workspace gc to review them.`,
-						"info",
-					);
+				const { result, durationMs } = outcome;
+				emitTelemetry(sweepTelemetry("session_start", result, durationMs));
+				const { counts, reviewBytes } = summarizeGc(result);
+				const failed = result.kept.some((report) => report.removalBlocked);
+				const notices = [formatGc(result, "scheduled")];
+				if (counts.REVIEW >= WORKSPACE_LIMITS.reviewNoticeThreshold) {
+					notices.push(`${counts.REVIEW} workspaces in ${workspacesDir(projectCwd)} need review (${formatBytes(reviewBytes)}); run /workspace gc to review them.`);
 				}
+				const message = notices.filter(Boolean).join("\n");
+				if (message && bound && ctx.hasUI) ctx.ui.notify(message, failed ? "error" : "info");
+				else if (failed) console.error(`[workspace] ${message}`);
 			} catch (error) {
 				const message = `Workspace sweep of ${workspacesDir(projectCwd)} failed: ${error instanceof Error ? error.message : String(error)}`;
 				if (bound && ctx.hasUI) {
@@ -438,7 +542,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 				};
 			}
 			targetPaths = [filePath];
-			localWritePaths = [filePath];
+			localWritePaths = [resolveLiteralPath(filePath, ctx.cwd, "entry")];
 			workspaceTouchPaths = [filePath];
 		} else if (event.toolName === "bash") {
 			const input = event.input as { command?: unknown } | undefined;
@@ -474,7 +578,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			const rawCwd = typeof input?.cwd === "string" && input.cwd.length > 0 ? input.cwd : undefined;
 			if (argv.length === 0 && !rawCwd) return undefined;
 			const targetCwd = rawCwd ? resolveLiteralPath(rawCwd, ctx.cwd) : ctx.cwd;
-			const writeTargets = extractAgentBrowserWriteTargets(argv, targetCwd);
+			const writeTargets = extractAgentBrowserWriteTargets(argv, targetCwd, "entry");
 			localWritePaths = writeTargets;
 			workspaceTouchPaths = writeTargets;
 			// Keep raw `rawCwd` first so `isRelativeParentTraversal` still fires in `evaluatePathAccess`.
@@ -488,7 +592,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			if (argv.length === 0) return undefined;
 			const normalizedCwd = normalizeAgentDesktopCwd(rawCwd);
 			const targetCwd = normalizedCwd ? resolveLiteralPath(normalizedCwd, ctx.cwd) : ctx.cwd;
-			const writeTargets = extractAgentDesktopWriteTargets(argv, targetCwd);
+			const writeTargets = extractAgentDesktopWriteTargets(argv, targetCwd, "entry");
 			if (writeTargets.length === 0) return undefined;
 			localWritePaths = writeTargets;
 			workspaceTouchPaths = writeTargets;
@@ -500,6 +604,12 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 		// The guard's own state and <cwd>/.git are never a tool's to write: no prompt, and no allow list unblocks them.
 		const managedFile = findManagedStateFile(localWritePaths, ctx.cwd) ?? namedStateFile;
 		if (managedFile) {
+			if (managedFile.endsWith("/.recovery")) {
+				return {
+					block: true,
+					reason: `Blocked change to "${managedFile}". The workspace extension manages this directory and its saved copies. Use "/workspace recover" to list, restore, or discard copies.`,
+				};
+			}
 			if (managedFile === workspaceGitFilePath(ctx.cwd)) {
 				return {
 					block: true,
@@ -605,6 +715,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 		for (const wsName of touchedWorkspaces) {
 			const result = await touchWorkspace(ctx.cwd, {
 				name: wsName,
+				source: "guard",
 				sessionId,
 				pid: process.pid,
 				activeSessionIds: state.activeSessionIds,
@@ -634,6 +745,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 				try {
 					result = await touchWorkspace(ctx.cwd, {
 						name: params.name,
+						source: "tool",
 						purpose: params.purpose,
 						sessionId,
 						pid: process.pid,
@@ -647,11 +759,14 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 				}
 				recordTouch(result, "tool");
 				const entry = result.entry;
+				const cleanup = entry.managedId
+					? ` Managed cleanup can run on release or ${entry.ttlMs / 3600_000}h after the owning session closes. It saves local results for recovery and permanently discards eligible ignored node_modules/ and target/ at the Git root, including hand-written files there.`
+					: "";
 				return {
 					content: [
 						{
 							type: "text",
-							text: `Workspace "${entry.name}" ready at ${entry.path}${entry.purpose ? ` (${entry.purpose})` : ""}.${result.ownedByOther ? " Another active session owns it; it does not count toward this session's quota." : ""}`,
+							text: `Workspace "${entry.name}" ready at ${entry.path}${entry.purpose ? ` (${entry.purpose})` : ""}.${result.ownedByOther ? " Another active session owns it. It does not count toward this session's quota." : ""}${cleanup}`,
 						},
 					],
 					details: { action: "create", workspace: entry },
@@ -682,12 +797,16 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 					sizeBytes: report.sizeBytes,
 					ageMs: Number.isFinite(createdAt) ? Date.now() - createdAt : 0,
 				});
-				const text = removed
-					? `Released and removed workspace "${entry.name}" (${entry.path}).`
-					: `Released workspace "${entry.name}" but kept it (${entry.path}): ${report.status} — ${report.reasons.join(", ")}. It no longer counts toward this session's quota. To have it removed, commit and push its work or delete its scratch files, then release it again; or pin it to keep it.`;
+				const { status, reasons, sizeBytes, recoveryId, removalBlocked } = report;
+				let action = `Kept workspace "${entry.name}"`;
+				if (removed) action = `Released and removed workspace "${entry.name}"`;
+				else if (entry.releasedAt && status === "REVIEW") action = `Released workspace "${entry.name}" but kept it`;
+				const reason = describeCleanup(report, removed ? "removed" : "kept");
+				const retry = status === "REVIEW" && !removalBlocked ? ". Review the files before you release it again." : "";
+				const text = `${action} (${entry.path}, ${workspaceSize(report)}). ${status} — ${reason}${retry}`;
 				return {
 					content: [{ type: "text", text }],
-					details: { action: "release", workspace: entry, status: report.status, reasons: report.reasons, removed },
+					details: { action: "release", workspace: report.entry, status, reasons, removed, sizeBytes, recoveryId, removalBlocked },
 				};
 			}
 
@@ -712,31 +831,17 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			}
 
 			// action === "list"
-			const entries = await syncWorkspaces(ctx.cwd);
-			const activeIds = getSharedState().activeSessionIds;
-			const reports = await Promise.all(
-				entries.map((entry) => inspectWorkspaceSafety(entry, { activeSessionIds: activeIds })),
-			);
-			if (reports.length === 0) {
-				return {
-					content: [{ type: "text", text: `No workspaces in ${workspacesDir(ctx.cwd)}.` }],
-					details: { action: "list", workspaces: [] },
-				};
-			}
-			const lines = reports.map(
-				(r) =>
-					`- ${r.entry.name} [${r.status}] (${r.reasons.join(", ")}) — ${r.entry.path}${r.entry.purpose ? ` (${r.entry.purpose})` : ""}`,
-			);
+			const reports = await inspectWorkspaces(ctx.cwd);
 			return {
-				content: [{ type: "text", text: `Workspaces in ${workspacesDir(ctx.cwd)}:\n${lines.join("\n")}` }],
-				details: { action: "list", workspaces: reports },
+				content: [{ type: "text", text: formatWorkspaceList(ctx.cwd, reports, "tool") }],
+				details: { action: "list", workspaces: reports.map(listDetails) },
 			};
 		},
 	});
 
 	pi.registerCommand("workspace", {
 		description:
-			"Manage project workspaces and external path permissions: /workspace [list | gc [--dry-run] [--yes] [--all] | allow <path> | deny <path> | pin <name> | unpin <name>]",
+			"Manage project workspaces and external path permissions: /workspace [list | gc [--dry-run] [--yes] [--all] | recover [id] | allow <path> | deny <path> | pin <name> | unpin <name>]",
 		handler: async (args, ctx) => {
 			pi.appendEntry("pi-extensions.command", { command: "workspace", kind: "extension", extension: "workspace" });
 			const trimmed = args.trim();
@@ -744,27 +849,13 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			const subcommand = (tokens[0] ?? "list").toLowerCase();
 			const rest = tokens.slice(1);
 
+			if (subcommand === "recover") return handleRecoverCommand(rest, ctx);
+
 			if (!trimmed || subcommand === "list") {
-				const entries = await syncWorkspaces(ctx.cwd);
-				const activeIds = getSharedState().activeSessionIds;
-				const reports = await Promise.all(
-					entries.map((entry) => inspectWorkspaceSafety(entry, { activeSessionIds: activeIds })),
-				);
+				const reports = await inspectWorkspaces(ctx.cwd);
 				const policy = await readProjectPolicy(ctx.cwd);
 				const sessionAllowed = [...getEffectiveSessionAllowedPaths(ctx)];
-
-				const lines: string[] = [];
-				if (reports.length === 0) {
-					lines.push(`No workspaces in ${workspacesDir(ctx.cwd)}.`);
-				} else {
-					lines.push(`Workspaces in ${workspacesDir(ctx.cwd)}:`);
-					for (const report of reports) {
-						const purposePart = report.entry.purpose ? ` — ${report.entry.purpose}` : "";
-						lines.push(
-							`  ${report.entry.name}: ${report.status} (${report.reasons.join(", ")}, ${formatBytes(report.sizeBytes)})${purposePart} [${report.entry.path}]`,
-						);
-					}
-				}
+				const lines = [formatWorkspaceList(ctx.cwd, reports, "command")];
 
 				const allowedCombined = [...new Set([...policy.allowedPaths, ...sessionAllowed])];
 				if (allowedCombined.length > 0) {
@@ -838,7 +929,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 						ctx.hasUI && !yes && !dryRun && typeof ctx.ui?.select === "function"
 							? async (report) => {
 									const choice = await ctx.ui.select(
-										`Workspace "${report.entry.name}" needs review (${report.reasons.join(", ")}). Action?`,
+										`Workspace "${allProjects ? report.entry.path : report.entry.name}" needs review (${workspaceSize(report)}, ${report.reasons.join(", ")}). Action?`,
 										["Keep for now", "Pin permanently", "Remove anyway"],
 									);
 									if (choice === "Remove anyway") return "remove";
@@ -851,26 +942,13 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 				if (!dryRun) {
 					emitTelemetry(sweepTelemetry("manual", result, Date.now() - started));
 				}
-				const removedNames = result.removed.map((r) => r.entry.name).join(", ") || "none";
-				const keptNames = result.kept.map((r) => `${r.entry.name} (${r.status})`).join(", ") || "none";
-				const pinnedNames = result.pinned.map((r) => r.entry.name).join(", ");
-				const parts = [
-					`${dryRun ? "[Dry run] " : ""}Workspace GC complete:`,
-					`Removed (${result.removed.length}): ${removedNames}`,
-					`Kept (${result.kept.length}): ${keptNames}`,
-				];
-				if (result.pinned.length > 0) {
-					parts.push(`Newly pinned (${result.pinned.length}): ${pinnedNames}`);
-				}
-				if (result.prunedProjects.length > 0) {
-					parts.push(`Pruned missing projects (${result.prunedProjects.length}): ${result.prunedProjects.join(", ")}`);
-				}
-				ctx.ui.notify(parts.join("\n"), "info");
+				const blocked = result.kept.some((report) => report.removalBlocked);
+				ctx.ui.notify(formatGc(result, allProjects ? "all" : "project"), blocked ? "warning" : "info");
 				return;
 			}
 
 			ctx.ui.notify(
-				"Usage: /workspace [list | gc [--dry-run] [--yes] [--all] | allow <path> | deny <path> | pin <name> | unpin <name>]",
+				"Usage: /workspace [list | gc [--dry-run] [--yes] [--all] | recover [id] | allow <path> | deny <path> | pin <name> | unpin <name>]",
 				"warning",
 			);
 		},

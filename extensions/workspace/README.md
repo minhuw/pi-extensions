@@ -7,7 +7,9 @@ The collection loads this extension automatically; use `/reload` after installin
 ```text
 /workspace                            list project workspaces, safety states, and allowed external paths
 /workspace list                       list project workspaces, safety states, and allowed external paths
-/workspace gc [--dry-run] [--yes] [--all]   clean up SAFE workspaces and review REVIEW workspaces
+/workspace gc [--dry-run] [--yes] [--all]   preview or clean up workspaces
+/workspace recover                    list local copies and optionally discard a selected copy
+/workspace recover <id>               restore local files into a new pinned workspace
 /workspace allow <path>               allow writes to an external path for this project
 /workspace deny <path>                revoke an allowed external path for this project
 /workspace pin <name>                 pin a workspace so garbage collection never removes it
@@ -41,7 +43,7 @@ All candidate paths are canonicalized before evaluation:
   - Every other expansion keeps its source text; see [Limits](#limits).
 - A `write` or `edit` `path` is first normalized the way Pi's file tools resolve it: Unicode spaces become plain spaces, one leading `@` is dropped, and a `file://` URL becomes its filesystem path, so `@/x/f` and `file:///x/f` are judged as `/x/f`. A `file://` URL that names no local file is blocked. After that normalization the path is taken literally, with no trimming, quote stripping, or `$HOME` expansion, as in Pi: `$HOME/f` is a file in a directory named `$HOME` under `<cwd>`, and ` f` is a file whose name starts with a space. Words in `bash` commands keep `@` and `file:` literal.
 - Symlinks are resolved through the deepest existing ancestor on disk, so a symlink inside `<cwd>` that points outside `<cwd>` is evaluated by its real external target. A link's target text is read literally, as the OS reads it.
-- Writes inside `<cwd>` (including `<cwd>/.pi/workspaces/<name>`), the repository's git common directory, `/tmp` (and `os.tmpdir()`), and paths in the session or project allowlist succeed without prompting, except for the two [guard state files](#guard-state-files).
+- Writes inside `<cwd>` (including `<cwd>/.pi/workspaces/<name>`), the repository's git common directory, `/tmp` (and `os.tmpdir()`), and paths in the session or project allowlist succeed without prompting, subject to the [guard state protections](#guard-state-files).
 
 When a tool call targets an unapproved path outside `<cwd>` and `/tmp`:
 
@@ -56,16 +58,14 @@ When a tool call targets an unapproved path outside `<cwd>` and `/tmp`:
 
 ### Guard state files
 
-`<cwd>/.pi/workspaces/policy.json` (the project allowlist) and `<cwd>/.pi/workspaces/.registry.json` (the workspace registry that `/workspace gc` reads) are written only by the extension: `/workspace allow`, `/workspace deny`, `/workspace pin`, `/workspace unpin`, `/workspace gc`, the `workspace` tool, automatic workspace registration, and the `Allow for this project` choice.
+The extension manages `policy.json` (project policy), `.registry.json` (workspace registry), and the entire `.recovery/` tree under `<cwd>/.pi/workspaces/`. The guard blocks writes to these paths through `write`, `edit`, `bash`, `process_start`, `agent_browser`, and `agent_desktop` without prompting, including in child and non-interactive sessions. It compares canonical paths without regard to case, including paths reached through `..` or symlinks. Session and project allowlists cannot override the block.
 
-A `write`, `edit`, `bash`, `process_start`, `agent_browser`, or `agent_desktop` call whose target resolves to either file is blocked without a prompt in interactive, non-interactive, and child sessions, so the model cannot approve its own external writes. The target is compared by canonical path, ignoring letter case (macOS resolves `POLICY.JSON` to the same file), so a relative, absolute, `..`, or symlinked spelling is caught. No session or project allowlist entry unblocks these files, including an entry for `<cwd>/.pi/workspaces` or for the file itself. The block reason says that the file is managed by the workspace extension and that the user changes it with `/workspace allow <path>` or `/workspace deny <path>`. Other writes under `<cwd>/.pi/workspaces/`, such as workspace directories and their contents, stay allowed.
+For `bash` and `process_start`, the guard also blocks recognized destructive operations on ancestors, including `rm`, `rmdir`, and `mv` that would remove or move a parent directory (`rm -rf .pi/workspaces`, `mv .pi .pi-old`). It checks write targets and redirections even on read-only commands (`cat a > .pi/workspaces/policy.json`). Two further rules apply to commands outside the read-only list below.
 
-For `bash`, the block does not depend on recognizing the writing command. A write redirection onto either file (`cat a > .pi/workspaces/policy.json`) and every target of the command list above are blocked whatever the verb. Beyond those, a call is blocked when any simple command in it has a verb outside the read-only list below and meets one of two rules:
+1. **Block commands that name a protected path.** Examples include `sed -i s/a/b/ .pi/workspaces/policy.json`, `truncate -s 0 .pi/workspaces/.registry.json`, and `python3 tool.py --out=.pi/workspaces/.recovery/copy`.
+2. **Block a same-named entry dropped into the directory.** One word resolves to `<cwd>/.pi/workspaces` itself and another has the basename `policy.json`, `.registry.json`, or `.recovery`, as in `cp /tmp/policy.json .pi/workspaces/` or `install -t .pi/workspaces /tmp/.registry.json`.
 
-1. **It names a state file.** One of its words resolves to either file: `sed -i s/a/b/ .pi/workspaces/policy.json`, `truncate -s 0 .pi/workspaces/.registry.json`, `rsync /tmp/policy.json .pi/workspaces/policy.json`, `git checkout -- .pi/workspaces/policy.json`, `python3 tool.py --out=.pi/workspaces/policy.json`.
-2. **It drops a same-named file into the directory.** One of its words resolves to the `<cwd>/.pi/workspaces` directory itself, and another word's last path segment is `policy.json` or `.registry.json`: `cp /tmp/policy.json .pi/workspaces/`, `mv /tmp/policy.json .pi/workspaces`, `install -t .pi/workspaces /tmp/.registry.json`, `cd .pi/workspaces && cp /tmp/policy.json .`.
-
-The read-only list is exactly `cat`, `head`, `tail`, `wc`, `ls`, `stat`, `test`, `[`, `diff`, `cmp`, `jq`, and `grep`. The verb is the command name after leading `KEY=VALUE` assignments and `sudo`, `env`, `command`, `nohup`, `nice`, and `timeout` wrappers (including their option flags and `env -C`/`--chdir` or `sudo -D`/`--chdir` directory shifts). Any other verb that names a state file is blocked, even when it would only read the file or pass its name to another machine (`ssh host rm .pi/workspaces/policy.json`), so `echo .pi/workspaces/policy.json | xargs truncate -s 0` is blocked at `echo`. A word resolves the way a write target does: read as bash reads it, against the working directory after `cd` and `pushd`, with symlinks followed, ignoring letter case. It resolves as itself and, when it contains `=`, also as the text after its first `=` (`--file=PATH`, `of=PATH`). For these two rules only, that text is also read with a leading `~` or `~/` as the home directory whatever precedes the `=`: bash passes `--out=~/f` on unchanged, and the program may expand the `~` itself. Either reading blocks. The rules apply to the same commands the write guard walks: subshells, pipelines, command substitutions, and heredocs read by a local shell.
+The read-only list is exactly `cat`, `head`, `tail`, `wc`, `ls`, `stat`, `test`, `[`, `diff`, `cmp`, `jq`, and `grep`. The verb is the command name after leading `KEY=VALUE` assignments and `sudo`, `env`, `command`, `nohup`, `nice`, and `timeout` wrappers (including their option flags and `env -C`/`--chdir` or `sudo -D`/`--chdir` directory shifts). The guard tracks `cd` and `pushd` into `.recovery/` as directory changes. Other unlisted verbs that name a protected path are blocked, even when they would only read the file or pass its name to another machine (`ssh host rm .pi/workspaces/policy.json`), so `echo .pi/workspaces/policy.json | xargs truncate -s 0` is blocked at `echo`. A word resolves the way a write target does: read as bash reads it, against the working directory after `cd` and `pushd`, with symlinks followed, ignoring letter case. It resolves as itself and, when it contains `=`, also as the text after its first `=` (`--file=PATH`, `of=PATH`). For these two rules only, that text is also read with a leading `~` or `~/` as the home directory whatever precedes the `=`: bash passes `--out=~/f` on unchanged, and the program may expand the `~` itself. Either reading blocks. The rules apply to the same commands the write guard walks: subshells, pipelines, command substitutions, and heredocs read by a local shell.
 
 Reading with a listed verb (`cat .pi/workspaces/policy.json > policy-copy.json`, `jq . .pi/workspaces/policy.json`, `ls -la .pi/workspaces`), work inside a workspace (`cp /tmp/policy.json .pi/workspaces/side/`, `rm -rf .pi/workspaces/side`), and a same-named file elsewhere (`sed -i s/a/b/ policy.json` in the project root) stay allowed without a prompt.
 
@@ -89,7 +89,7 @@ The `write` and `edit` guards check every call against its canonicalized `path`.
 - shell expansion the guard does not model, which keeps its source text: variables other than `HOME` (`D=/x; touch $D/f`), `${HOME...}` forms with an operator, prefix, or index (`touch ${HOME:-/x}/f`), `~user` (`touch ~root/f`), `~+` and `~-`, a `~` after `+=` or a `:` (`X+=~/b`, `X=/a:~/b`), globs, brace lists (`touch {/x,a}/f`), quoted command substitution (`touch "$(dirname /x/a)/f"`), and backtick verbs;
 - `\u` and `\U` escapes in `$'...'` on a bash older than 4.2, such as the macOS `/bin/bash`: the guard decodes them, and that bash keeps them as written (`touch $'a\u002fb/../../x/f'`);
 - indirection and unlisted wrappers: `echo /x/f | xargs rm`, `eval "touch /x/f"`, or other command wrappers outside the unwrapped set above;
-- a [guard state file](#guard-state-files) that no static word of the command names (a named one is blocked whatever the command, including the editors, unlisted writers, and `xargs` above): globs (`rm .pi/workspaces/*.json`), variables (`f=.pi/workspaces/policy.json; rm $f`), interpreters and nested shells (`python -c ...`, `bash -c ...`), and replacing or deleting a parent directory (`rm -rf .pi/workspaces`, `mv /tmp/ws .pi/workspaces`).
+- indirect changes to [protected paths](#guard-state-files) that static checks miss, including globs (`rm .pi/workspaces/*.json`), variables (`f=.pi/workspaces/policy.json; rm $f`), or paths computed inside an interpreter.
 
 Other tools are not inspected.
 
@@ -111,9 +111,11 @@ workspace({
 | `action` | `"create"`, `"list"`, `"pin"`, `"unpin"`, or `"release"`. |
 | `name` | Required for `"create"`, `"pin"`, `"unpin"`, and `"release"`. Single directory name (1–120 characters, not starting with `.`, not `policy.json`, no path separators, `..`, or glob characters `* ? [ ] { }`). |
 | `purpose` | Optional short description (up to 500 characters) recorded with `"create"`. |
-| `ttlHours` | Optional retention window in hours (`>= 0`) after the workspace is last accessed or its owning session closes. |
+| `ttlHours` | Optional retention window in hours (`>= 0`) after the owning session closes or the workspace is last accessed. |
 
-`"release"` marks the workspace released, then removes it (as garbage collection does, including `git worktree remove` and `prune`) when it is `SAFE`. Otherwise it keeps the workspace and returns its state and reasons, so the model can commit and push, delete scratch files, and release again, or pin it.
+The `workspace` tool marks a workspace for [managed cleanup](#managed-cleanup-and-recovery) only when `"create"` makes a **new directory**. The retention window for that directory defaults to 24 hours. An explicit `ttlHours` takes precedence over the project's `defaultTtlMs` in `policy.json`, and either setting accepts `0` for no waiting period. Automatic registration and `"create"` on an existing directory never upgrade it to managed cleanup. A replacement directory cannot inherit eligibility by name. Older records keep their retention settings.
+
+`"release"` ends the caller's lease and skips its waiting period. It applies the same automatic cleanup rules as GC and reports the outcome. It cannot override a pin, another active owner, a Git worktree lock, or a failed safety check.
 
 Metadata for each workspace is stored in `<cwd>/.pi/workspaces/.registry.json` (which also holds `lastSweepAt`), and projects that create workspaces are indexed in `<agentDir>/workspaces-index.json` so `/workspace gc --all` can find them across repositories.
 
@@ -124,7 +126,7 @@ The limits are `WORKSPACE_LIMITS` in `registry.ts`: `maxHeldPerSession` 3, `swee
 - **Lease.** Every registration (the `workspace` tool's `"create"` and the guard's automatic registration) records the session id and `process.pid`. A workspace is `ACTIVE` while its session is open in this process, or while its `pid` is another live process. This process's own pid counts only through its open sessions. `/reload` keeps the session open: its workspaces are neither closed nor collected.
 - **Ownership.** Touching a workspace that another live session holds (open in this process, or recorded with another live process's pid) updates only its `lastAccessedAt`: the owner stays, and the toucher's quota is unaffected. Ownership moves to the toucher only when the workspace is released or its owner is gone.
 - **Quota.** A session holds a workspace it owns that is neither released nor pinned. A call that would make a session hold more than `maxHeldPerSession` fails: `"create"` throws, and the guard blocks the `write`, `edit`, or `bash` call before any approval prompt. The error lists the held workspaces and asks to release or pin one first. Touching a workspace the session already holds never counts; child sessions have their own quota.
-- **Removal is not a touch.** A target only `rm` or `rmdir` names neither registers a workspace nor counts toward the quota, so a session at its limit can still `rm -rf .pi/workspaces/<name>`. The external-path checks and the [guard state file](#guard-state-files) block still apply to it.
+- **Removal is not a touch.** A target only `rm` or `rmdir` names neither registers a workspace nor counts toward the quota, so a session at its limit can still `rm -rf .pi/workspaces/<name>`. The external-path checks and [guard state protections](#guard-state-files) still apply to it.
 - **Sweep.** At `session_start` of a top-level `tui` or `rpc` session (not a child session or a `print`/`json` run), the extension runs `/workspace gc --yes` for the project in the background, at most once per `sweepIntervalMs` per project and once at a time per project in the process. It removes `SAFE` workspaces only. A failure is shown with an error notification. When `reviewNoticeThreshold` or more `REVIEW` workspaces remain, one notification gives their count and size and suggests `/workspace gc`. The system prompt never changes.
 - **Telemetry.** Bound sessions append `pi-extensions.workspace` custom entries with `data.event`:
 
@@ -142,22 +144,37 @@ Workspace inspection classifies each `<cwd>/.pi/workspaces/<name>` directory int
 
 | State | Meaning | GC behavior |
 | --- | --- | --- |
-| `PINNED` | Explicitly pinned via `/workspace pin <name>`, the `workspace` tool, or interactive GC review. | Always kept. |
+| `PINNED` | Pinned via `/workspace pin <name>`, the `workspace` tool, interactive GC review, or recovery. | Always kept. |
 | `ACTIVE` | Owned by a currently active session, another running pi process (`pid`), or still within its configured `ttlMs` retention window (and not explicitly `release`d). | Always kept. |
-| `SAFE` | Empty directory, clean remote git clone with all commits pushed to a remote, or clean linked `git worktree` with no uncommitted, untracked, or gitignored files, no stashes, and no unmerged/unpushed commits. | Removed automatically by `/workspace gc`. |
-| `REVIEW` | Contains non-git files, files outside nested git repositories, uncommitted or untracked changes, gitignored files, git stash entries, a local-only git repository with no remote, or unpushed/unmerged commits. | Kept by default; interactive `/workspace gc` prompts whether to `Keep for now`, `Pin permanently`, or `Remove anyway`. |
+| `SAFE` | Empty directory, clean clone with all commits pushed, clean linked worktree with commits reachable from other refs, or a workspace eligible for [managed cleanup](#managed-cleanup-and-recovery). | Removed automatically after saving any files marked for recovery. |
+| `REVIEW` | Tracked changes, conflicts, stashes, a clone without a remote, unpushed or unmerged commits, other local files outside managed cleanup, or a blocked safety check. | Kept by default. For known content risks, interactive GC offers `Keep for now`, `Pin permanently`, or `Remove anyway`. |
 
-When removing a workspace that is a linked `git worktree`, garbage collection runs `git worktree remove --force` and `git worktree prune` against the main repository so Git's worktree metadata stays clean.
+GC rechecks ownership, pins, retention, directory identity, contents, and Git state before removal. A Git worktree lock, a corrupt registry, an incomplete inspection, or a change during review or copying stops removal. Neither `Remove anyway` nor `--yes` overrides these checks. The registry lock cannot prevent external programs from writing.
+
+Only Git removes a linked worktree, via `git worktree remove`. A failure is reported and the registration is kept. GC never falls back to recursive deletion or runs `git worktree prune`.
 
 A symbolic link under `<cwd>/.pi/workspaces/` is not a workspace, whether it points outside the project, elsewhere inside it, or at another workspace. `/workspace list` and `/workspace gc` skip it, a registry entry for it is dropped, and garbage collection removes neither the link nor its target. Garbage collection removes only an entry directly under `<cwd>/.pi/workspaces/` that is not a symbolic link: a `path` in `.registry.json` cannot redirect it anywhere else, and `/workspace gc` fails with an error when a workspace turns into a link while its review prompt is open.
+
+### Managed cleanup and recovery
+
+The `workspace` tool's `"release"` action, manual GC, and the startup sweep use the same rules. Older and automatically registered directories still need review for untracked, ignored, or ordinary non-Git files. Two rules apply to local files in a [managed workspace](#the-workspace-tool) that passes the Git and safety checks.
+
+- **Permanently discard** only eligible artifact directories at the Git root. `node_modules/` requires a tracked `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, or `bun.lockb`. `target/` requires a tracked `Cargo.toml`. Git must ignore the entire directory. It must be a real directory with no tracked files, nested repositories, or mount points. Cleanup does not follow links inside it. **Files you put there by hand are also lost.**
+- **Save for recovery** all other untracked or ignored regular files, including `.env`, databases, and files under `outputs/` or `dist/`. This also covers ordinary files in a non-Git scratch workspace. Unsupported links or special files, submodules, nested repositories, and uncertain layouts require review.
+
+Cleanup verifies the saved files before removing the source and reports a recovery ID. If copying or verification fails, the source stays in place. If removal fails, the verified copy and source registration remain. The preview separates permanent discards from files to save. GC reports the estimated logical size of removed workspaces separately from bytes retained in recovery. Saving all the files from a scratch workspace may free no disk space.
+
+Each project keeps copies in a private, Git-ignored `<cwd>/.pi/workspaces/.recovery/<id>/` directory. Copies contain local files only and can include sensitive data. They provide neither a Git backup nor secure secret storage. They do not count against the workspace quota or expire automatically.
 
 ## `/workspace` subcommands
 
 - `/workspace` or `/workspace list` — synchronize `<cwd>/.pi/workspaces/` with `.registry.json` and display each workspace's safety state (`PINNED`, `ACTIVE`, `SAFE`, `REVIEW`), reasons, byte size, purpose, and path, along with any allowed external paths.
 - `/workspace gc [--dry-run | --yes | --all]` — garbage-collect workspaces:
-  - `--dry-run` reports which workspaces would be removed or kept without deleting anything.
-  - `--yes` skips interactive review prompts (removing `SAFE` workspaces and keeping `REVIEW`, `ACTIVE`, and `PINNED` workspaces).
-  - `--all` runs garbage collection across every project closure listed in `<agentDir>/workspaces-index.json` and prunes entries whose project directories no longer exist.
+  - `--dry-run` previews actions, reasons, and estimated bytes to discard or save without removing workspaces.
+  - `--yes` skips interactive review prompts and keeps `REVIEW`, `ACTIVE`, and `PINNED` workspaces.
+  - `--all` runs garbage collection across every project listed in `<agentDir>/workspaces-index.json`, keeping recovery data in each project and pruning index entries for missing projects.
+- `/workspace recover` — list copies by ID, source workspace, time, and size. In an interactive session, select a copy and confirm to permanently discard it.
+- `/workspace recover <id>` — restore the saved files into a new, pinned workspace without overwriting an existing directory. The saved copy remains available.
 - `/workspace allow <path>` — canonicalize `<path>` and add it to `<cwd>/.pi/workspaces/policy.json` and the current session allowlist. A directory allows everything under it.
 - `/workspace deny <path>` — remove `<path>` from `<cwd>/.pi/workspaces/policy.json` and active session allowlists.
 - `/workspace pin <name>` — mark workspace `<name>` as `PINNED`.

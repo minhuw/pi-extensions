@@ -2,9 +2,12 @@ import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import { rm } from "node:fs/promises";
 import * as path from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { resolveCanonicalPath, workspacesDir } from "./policy.ts";
+import { saveRecovery, verifyRecovery, type RecoveryInfo, type RecoverySource } from "./recovery.ts";
 import {
+	blockWorkspaceRemoval,
+	directoryIdentity,
 	inspectWorkspaceSafety,
 	pruneProjectsIndex,
 	readRegistry,
@@ -14,7 +17,8 @@ import {
 	setWorkspacePin,
 	syncWorkspaces,
 	withRegistryLock,
-	writeRegistry,
+	workspaceRetention,
+	writeRegistryUnlocked,
 	type WorkspaceEntry,
 	type WorkspaceSafetyReport,
 	type WorkspaceSafetyStatus,
@@ -33,60 +37,152 @@ export interface GcOptions {
 	confirmReview?: (report: WorkspaceSafetyReport) => Promise<"remove" | "pin" | "skip">;
 }
 
+interface GcReport extends WorkspaceSafetyReport {
+	/** Published copy size when removal failed and the original inventory may no longer apply. */
+	recoveryBytes?: number;
+}
+
 export interface GcResult {
 	removed: WorkspaceSafetyReport[];
-	kept: WorkspaceSafetyReport[];
+	kept: GcReport[];
 	pinned: WorkspaceSafetyReport[];
 	prunedProjects: string[];
 	dryRun: boolean;
 }
 
-/**
- * Garbage collection removes only an entry directly under `<cwd>/.pi/workspaces/` that is not a symbolic
- * link, so a symlinked, stale, or hand-edited registry path cannot redirect the removal elsewhere.
- */
-function isRemovableWorkspacePath(projectCwd: string, entryPath: string): boolean {
-	const wsRoot = resolveCanonicalPath(workspacesDir(projectCwd));
-	return path.dirname(entryPath) === wsRoot && resolveCanonicalPath(entryPath) === entryPath;
+function checkedWorkspaceIdentity(cwd: string, rootId: string, entry: WorkspaceEntry, expected?: string): string {
+	const root = workspacesDir(cwd);
+	if (directoryIdentity(root) !== rootId || path.dirname(entry.path) !== root || path.basename(entry.path) !== entry.name) {
+		throw new Error("workspace root or path changed");
+	}
+	const identity = directoryIdentity(entry.path);
+	if (expected !== undefined && identity !== expected) throw new Error("workspace directory changed");
+	return identity;
 }
 
-export async function removeWorkspaceDirectory(projectCwd: string, report: WorkspaceSafetyReport): Promise<void> {
-	if (!isRemovableWorkspacePath(projectCwd, report.entry.path)) {
-		throw new Error(
-			`Refusing to remove "${report.entry.path}": it is not a workspace directory in ${workspacesDir(projectCwd)}.`,
-		);
+function recoverySource(projectCwd: string, report: WorkspaceSafetyReport): RecoverySource | undefined {
+	const { inventory } = report;
+	if (report.status !== "SAFE" || !inventory?.files.length) return undefined;
+	return { projectCwd, workspaceName: report.entry.name, paths: inventory.files, head: inventory.head };
+}
+
+async function removeWorkspaceDirectory(report: WorkspaceSafetyReport, verifiedRecovery: boolean): Promise<void> {
+	const dir = report.entry.path;
+	if (report.isWorktree) {
+		if (!report.worktreeMainRepo) throw new Error("cannot identify the main Git repository");
+		// Only a confirmed review or verified local results can require force. One flag still respects Git locks.
+		const force = report.status === "REVIEW" || verifiedRecovery ? ["--force"] : [];
+		await execFileAsync("git", ["-C", report.worktreeMainRepo, "worktree", "remove", ...force, dir]);
+	} else {
+		await rm(dir, { recursive: true });
+	}
+	if (fs.lstatSync(dir, { throwIfNoEntry: false })) throw new Error("directory still exists after removal");
+}
+
+interface CollectionOutcome {
+	report: GcReport;
+	removed: boolean;
+	pinned?: boolean;
+}
+
+/** Only this step may remove the directory and its matching registration. No prompts while holding the lock. */
+async function revalidateAndRemoveWorkspace(
+	options: GcOptions,
+	rootId: string,
+	dirId: string,
+	report: WorkspaceSafetyReport,
+	recoveryId?: string,
+): Promise<CollectionOutcome> {
+	const { cwd, agentDir } = options;
+	// Check before acquiring the lock too: creating a lock file must not follow a replacement root.
+	try {
+		checkedWorkspaceIdentity(cwd, rootId, report.entry, dirId);
+	} catch (error) {
+		return { report: blockWorkspaceRemoval(report, error), removed: false };
+	}
+	return withRegistryLock(cwd, async () => {
+		try {
+			checkedWorkspaceIdentity(cwd, rootId, report.entry, dirId);
+			const fresh = await inspectWorkspaceSafety(report.entry, options);
+			if (fresh.removalBlocked || fresh.status === "ACTIVE" || fresh.status === "PINNED") {
+				return { report: fresh, removed: false };
+			}
+			if (!isDeepStrictEqual(fresh, report)) throw new Error("workspace contents or Git state changed");
+
+			// Discard takes this same lock, so a verified copy stays available through removal.
+			const source = recoverySource(cwd, fresh);
+			if (source) {
+				if (!recoveryId) throw new Error("missing recovery snapshot");
+				await verifyRecovery(recoveryId, source);
+				// Verification hashes only the listed files. Recheck for new paths or Git changes during those reads.
+				const verified = await inspectWorkspaceSafety(report.entry, options);
+				if (!isDeepStrictEqual(verified, fresh)) throw new Error("workspace contents or Git state changed during verification");
+			}
+
+			// Read after the potentially long scan. A new owner may have acquired even a zero-TTL workspace.
+			const current = (await readRegistry(cwd)).find((item) => item.name === report.entry.name);
+			if (!current) throw new Error("registration disappeared");
+			const retention = workspaceRetention(current, options);
+			if (retention) return { report: { ...fresh, entry: current, ...retention }, removed: false };
+			if (!isDeepStrictEqual(current, report.entry)) throw new Error("registration changed");
+			checkedWorkspaceIdentity(cwd, rootId, current, dirId);
+			await removeWorkspaceDirectory(fresh, source !== undefined);
+		} catch (error) {
+			return { report: blockWorkspaceRemoval(report, error), removed: false };
+		}
+
+		const entries = await readRegistry(cwd);
+		const remaining = entries.filter((entry) => !isDeepStrictEqual(entry, report.entry));
+		if (entries.length !== remaining.length) await writeRegistryUnlocked(cwd, remaining, agentDir);
+		return { report, removed: true };
+	});
+}
+
+async function collectWorkspace(options: GcOptions, rootId: string, entry: WorkspaceEntry): Promise<CollectionOutcome> {
+	const { cwd, agentDir } = options;
+	let dirId: string;
+	try {
+		dirId = checkedWorkspaceIdentity(cwd, rootId, entry);
+	} catch (error) {
+		const report = blockWorkspaceRemoval({ entry, status: "REVIEW", reasons: [], sizeBytes: 0, isWorktree: false }, error);
+		return { report, removed: false };
+	}
+	const report = await inspectWorkspaceSafety(entry, options);
+	if (options.dryRun) return { report, removed: report.status === "SAFE" };
+	if (report.status !== "SAFE") {
+		if (report.status !== "REVIEW" || report.removalBlocked || !options.confirmReview) return { report, removed: false };
+		const decision = await options.confirmReview(report);
+		if (decision === "pin") {
+			const updated = await setWorkspacePin(cwd, entry.name, true, agentDir);
+			if (!updated) return { report: blockWorkspaceRemoval(report, "workspace disappeared"), removed: false };
+			return { report: { ...report, entry: updated, status: "PINNED", reasons: ["pinned"] }, removed: false, pinned: true };
+		}
+		if (decision !== "remove") return { report, removed: false };
 	}
 
-	if (report.isWorktree && report.worktreeMainRepo) {
+	const source = recoverySource(cwd, report);
+	let saved: RecoveryInfo | undefined;
+	if (source) {
 		try {
-			await execFileAsync(
-				"git",
-				["-C", report.worktreeMainRepo, "worktree", "remove", "--force", report.entry.path],
-				{ encoding: "utf8" },
-			);
-		} catch {
-			// Fall back to recursive directory removal + git worktree prune below.
+			checkedWorkspaceIdentity(cwd, rootId, entry, dirId);
+			saved = await saveRecovery(source);
+		} catch (error) {
+			return { report: blockWorkspaceRemoval(report, error), removed: false };
 		}
-		if (fs.existsSync(report.entry.path)) {
-			await rm(report.entry.path, { recursive: true, force: true });
-		}
-		try {
-			await execFileAsync("git", ["-C", report.worktreeMainRepo, "worktree", "prune"], {
-				encoding: "utf8",
-			});
-		} catch {
-			// Ignore prune errors if main repo is gone.
-		}
-		return;
 	}
-
-	await rm(report.entry.path, { recursive: true, force: true });
+	const outcome = await revalidateAndRemoveWorkspace(options, rootId, dirId, report, saved?.id);
+	// Discard can win the lock between publication and revalidation.
+	if (saved && (outcome.removed || fs.existsSync(path.join(workspacesDir(cwd), ".recovery", saved.id, "manifest.json")))) {
+		outcome.report.recoveryId = saved.id;
+		if (!outcome.removed) outcome.report.recoveryBytes = saved.sizeBytes;
+	}
+	return outcome;
 }
 
 export async function runWorkspaceGc(options: GcOptions): Promise<GcResult> {
 	const dryRun = options.dryRun === true;
 	const removed: WorkspaceSafetyReport[] = [];
-	const kept: WorkspaceSafetyReport[] = [];
+	const kept: GcReport[] = [];
 	const pinned: WorkspaceSafetyReport[] = [];
 	let prunedProjects: string[] = [];
 
@@ -103,71 +199,17 @@ export async function runWorkspaceGc(options: GcOptions): Promise<GcResult> {
 		if (!fs.existsSync(workspacesDir(projectCwd))) {
 			continue;
 		}
+		const rootId = directoryIdentity(workspacesDir(projectCwd));
 		const entries = await syncWorkspaces(
 			projectCwd,
 			options.now !== undefined ? new Date(options.now) : undefined,
 			options.agentDir,
 		);
-		const removedNames = new Set<string>();
-
 		for (const entry of entries) {
-			const report = await inspectWorkspaceSafety(entry, {
-				activeSessionIds: options.activeSessionIds,
-				now: options.now,
-				checkPid: options.checkPid,
-			});
-
-			// A path that removal refuses is never reported as removed or offered for removal.
-			if (!isRemovableWorkspacePath(projectCwd, entry.path)) {
-				kept.push(report);
-				continue;
-			}
-
-			if (report.status === "SAFE") {
-				if (!dryRun) {
-					await removeWorkspaceDirectory(projectCwd, report);
-					removedNames.add(entry.name);
-				}
-				removed.push(report);
-				continue;
-			}
-
-			if (report.status === "REVIEW") {
-				if (!dryRun && options.confirmReview) {
-					const decision = await options.confirmReview(report);
-					if (decision === "remove") {
-						await removeWorkspaceDirectory(projectCwd, report);
-						removedNames.add(entry.name);
-						removed.push(report);
-						continue;
-					}
-					if (decision === "pin") {
-						const updatedEntry = await setWorkspacePin(projectCwd, entry.name, true, options.agentDir);
-						const pinnedReport: WorkspaceSafetyReport = {
-							...report,
-							entry: updatedEntry ?? { ...entry, pinned: true },
-							status: "PINNED",
-							reasons: ["pinned"],
-						};
-						pinned.push(pinnedReport);
-						kept.push(pinnedReport);
-						continue;
-					}
-				}
-				kept.push(report);
-				continue;
-			}
-
-			// PINNED or ACTIVE
-			kept.push(report);
-		}
-
-		if (!dryRun && removedNames.size > 0) {
-			await withRegistryLock(projectCwd, async () => {
-				const current = await readRegistry(projectCwd);
-				const remaining = current.filter((item) => !removedNames.has(item.name));
-				await writeRegistry(projectCwd, remaining, options.agentDir);
-			});
+			const outcome = await collectWorkspace({ ...options, cwd: projectCwd }, rootId, entry);
+			if (outcome.pinned) pinned.push(outcome.report);
+			if (outcome.removed) removed.push(outcome.report);
+			else kept.push(outcome.report);
 		}
 	}
 
@@ -182,7 +224,7 @@ export async function runWorkspaceGc(options: GcOptions): Promise<GcResult> {
 
 export interface ReleaseOutcome {
 	entry: WorkspaceEntry;
-	report: WorkspaceSafetyReport;
+	report: GcReport;
 	removed: boolean;
 }
 
@@ -197,6 +239,8 @@ export async function releaseAndCollectWorkspace(options: {
 	checkPid?: boolean;
 }): Promise<ReleaseOutcome | undefined> {
 	const projectCwd = resolveCanonicalPath(options.cwd);
+	if (!fs.existsSync(workspacesDir(projectCwd))) return undefined;
+	const rootId = directoryIdentity(workspacesDir(projectCwd));
 	const entry = await releaseWorkspace(
 		projectCwd,
 		options.name,
@@ -209,35 +253,31 @@ export async function releaseAndCollectWorkspace(options: {
 		},
 	);
 	if (!entry) return undefined;
-	const report = await inspectWorkspaceSafety(entry, {
-		activeSessionIds: options.activeSessionIds,
-		now: options.now,
-		checkPid: options.checkPid,
-	});
-	if (report.status !== "SAFE") {
-		return { entry, report, removed: false };
-	}
-	await removeWorkspaceDirectory(projectCwd, report);
-	await withRegistryLock(projectCwd, async () => {
-		const remaining = (await readRegistry(projectCwd)).filter((item) => item.name !== entry.name);
-		await writeRegistry(projectCwd, remaining, options.agentDir);
-	});
-	return { entry, report, removed: true };
+	const { agentDir, activeSessionIds, now, checkPid } = options;
+	const { report, removed } = await collectWorkspace({ cwd: projectCwd, agentDir, activeSessionIds, now, checkPid }, rootId, entry);
+	return { entry, report, removed };
 }
 
 export type GcStatusCounts = Record<WorkspaceSafetyStatus, number>;
 
-/** Status counts and freed bytes of a GC run; `pinned` repeats entries of `kept`, so it is not counted again. */
-export function summarizeGc(result: GcResult): { counts: GcStatusCounts; bytesFreed: number; reviewBytes: number } {
+/** Only removals free bytes. Recovery also includes copies retained after failed removals. */
+export function summarizeGc(result: GcResult): {
+	counts: GcStatusCounts;
+	bytesFreed: number;
+	recoveryBytes: number;
+	reviewBytes: number;
+} {
 	const counts: GcStatusCounts = { PINNED: 0, ACTIVE: 0, SAFE: 0, REVIEW: 0 };
 	for (const report of [...result.removed, ...result.kept]) {
 		counts[report.status] += 1;
 	}
-	const bytesFreed = result.removed.reduce((sum, report) => sum + report.sizeBytes, 0);
+	const removedRecoveryBytes = result.removed.reduce((sum, report) => sum + (report.inventory?.preserveBytes ?? 0), 0);
+	const bytesFreed = result.removed.reduce((sum, report) => sum + report.sizeBytes, 0) - removedRecoveryBytes;
+	const recoveryBytes = result.kept.reduce((sum, report) => sum + (report.recoveryBytes ?? 0), removedRecoveryBytes);
 	const reviewBytes = result.kept
 		.filter((report) => report.status === "REVIEW")
 		.reduce((sum, report) => sum + report.sizeBytes, 0);
-	return { counts, bytesFreed, reviewBytes };
+	return { counts, bytesFreed, recoveryBytes, reviewBytes };
 }
 
 export interface ScheduledSweepOutcome {

@@ -254,7 +254,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 		for (const exists of [false, true]) {
 			if (exists) {
 				await writeFile(policyFile, "{}\n", "utf8");
-				await writeFile(registryFile, "{}\n", "utf8");
+				await writeFile(registryFile, '{"workspaces":[]}\n', "utf8");
 			}
 			for (const [command, file] of blocked) {
 				for (const kind of SESSION_KINDS) {
@@ -267,7 +267,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 			}
 		}
 		expect(fs.readdirSync(wsDir).sort()).toEqual([".registry.json", "policy.json"]);
-		expect(await readFile(registryFile, "utf8")).toBe("{}\n");
+		expect(await readFile(registryFile, "utf8")).toBe('{"workspaces":[]}\n');
 
 		// Reading either file, working inside a workspace, and a same-named file elsewhere stay allowed.
 		for (const command of [

@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -251,22 +251,43 @@ describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () =
 		await writeFile(userFile, "work in progress\n", "utf8");
 
 		for (const swapped of [plain.path, worktree]) {
-			await expect(
-				runWorkspaceGc({
-					cwd: projectCwd,
-					agentDir,
-					confirmReview: async (report) => {
-						if (report.entry.path !== swapped) return "skip";
-						await rm(swapped, { recursive: true, force: true });
-						await symlink(userWorktree, swapped);
-						return "remove";
-					},
-				}),
-			).rejects.toThrow(/Refusing to remove/);
+			const result = await runWorkspaceGc({
+				cwd: projectCwd,
+				agentDir,
+				confirmReview: async (report) => {
+					if (report.entry.path !== swapped) return "skip";
+					await rm(swapped, { recursive: true, force: true });
+					await symlink(userWorktree, swapped);
+					return "remove";
+				},
+			});
+			const refused = result.kept.find((report) => report.entry.path === swapped);
+			expect(refused).toMatchObject({ status: "REVIEW", removalBlocked: true });
+			expect(refused?.reasons.join()).toMatch(/Refusing to remove/);
+			expect(result.removed).toEqual([]);
 			expect(fs.existsSync(userFile)).toBe(true);
 			expect(fs.lstatSync(swapped).isSymbolicLink()).toBe(true);
 		}
 		expect(git(mainRepo, ["worktree", "list"])).toContain("user-branch");
+	});
+
+	it("keeps the workspace when its root is replaced during review, even if the directory itself is moved intact", async () => {
+		const { entry } = await touchWorkspace(projectCwd, { name: "draft" }, agentDir);
+		await writeFile(path.join(entry.path, "notes"), "keep");
+		const result = await runWorkspaceGc({
+			cwd: projectCwd,
+			agentDir,
+			confirmReview: async () => {
+				const old = path.join(outsideDir, "previous-root");
+				await rename(wsRoot, old);
+				await mkdir(wsRoot);
+				for (const name of fs.readdirSync(old)) await rename(path.join(old, name), path.join(wsRoot, name));
+				return "remove";
+			},
+		});
+		expect(result.removed).toEqual([]);
+		expect(result.kept).toMatchObject([{ status: "REVIEW", removalBlocked: true }]);
+		expect(fs.existsSync(path.join(entry.path, "notes"))).toBe(true);
 	});
 
 	it("still removes real SAFE workspace directories next to a symlinked entry", async () => {

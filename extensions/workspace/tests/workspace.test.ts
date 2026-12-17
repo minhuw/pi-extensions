@@ -585,10 +585,16 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		expect(ttlReport.status).toBe("ACTIVE");
 		expect(ttlReport.reasons).toEqual(["within retention TTL"]);
 
-		// Releasing an active workspace makes it eligible for content inspection
-		const released = await releaseWorkspace(projectCwd, "active-pid-ws", undefined, agentDir);
+		// Omitting the caller's session cannot release a live foreign process's workspace.
+		await expect(releaseWorkspace(projectCwd, "active-pid-ws", undefined, agentDir)).rejects.toThrow(
+			`another running process (pid ${process.ppid})`,
+		);
+		expect((await readRegistry(projectCwd)).find((entry) => entry.name === activePidEntry.name)).toEqual(activePidEntry);
+
+		const owner = { sessionId: "sess-live", activeSessionIds: new Set(["sess-live"]) };
+		const released = await releaseWorkspace(projectCwd, "active-session-ws", undefined, agentDir, owner);
 		expect(released?.releasedAt).toBeDefined();
-		expect((await inspectWorkspaceSafety(released!)).status).toBe("SAFE");
+		expect((await inspectWorkspaceSafety(released!, owner)).status).toBe("SAFE");
 
 		// 4. Non-git files -> REVIEW
 		const { entry: nonGitEntry } = await touchWorkspace(projectCwd, { name: "non-git-ws" }, agentDir);
@@ -686,7 +692,7 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		});
 		expect(dryGc.dryRun).toBe(true);
 		expect(dryGc.removed.map((r) => r.entry.name).sort()).toEqual(
-			["active-pid-ws", "clean-clone-ws", "clean-wt", "empty-ws"].sort(),
+			["active-session-ws", "clean-clone-ws", "clean-wt", "empty-ws"].sort(),
 		);
 		expect(fs.existsSync(emptyEntry.path)).toBe(true);
 		expect(fs.existsSync(cleanWtPath)).toBe(true);
@@ -705,8 +711,9 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		});
 
 		expect(realGc.removed.map((r) => r.entry.name).sort()).toEqual(
-			["active-pid-ws", "clean-clone-ws", "clean-wt", "dirty-clone-ws", "empty-ws"].sort(),
+			["active-session-ws", "clean-clone-ws", "clean-wt", "dirty-clone-ws", "empty-ws"].sort(),
 		);
+		expect(fs.existsSync(activePidEntry.path)).toBe(true);
 		expect(realGc.pinned.map((r) => r.entry.name)).toEqual(["non-git-ws"]);
 		expect(fs.existsSync(emptyEntry.path)).toBe(false);
 		expect(fs.existsSync(cleanWtPath)).toBe(false);
