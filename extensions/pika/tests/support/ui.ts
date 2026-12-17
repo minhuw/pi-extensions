@@ -1,5 +1,5 @@
-import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
-import type { Component } from "@earendil-works/pi-tui";
+import type { ExtensionCommandContext, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { Component, TuiMode } from "@earendil-works/pi-tui";
 import type { LogViewer } from "../../log-viewer.ts";
 
 export const plainTheme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as unknown as Theme;
@@ -46,6 +46,7 @@ export class RecordingUI {
 
 export interface LogUIOptions {
 	rows?: number;
+	mode?: TuiMode;
 	theme?: Theme;
 	keybindings?: unknown;
 	requestRender?: () => void;
@@ -56,7 +57,8 @@ export class LogUI extends RecordingUI {
 	viewer: LogViewer | undefined;
 	options: { overlay?: boolean; overlayOptions?: () => unknown } | undefined;
 	renderRequests = 0;
-	readonly tui: { mode: "regular"; terminal: { rows: number }; requestRender: () => void };
+	completions = 0;
+	readonly tui: { mode: TuiMode; terminal: { rows: number }; requestRender: () => void };
 	private readonly theme: Theme;
 	private readonly keybindings: unknown;
 
@@ -66,7 +68,7 @@ export class LogUI extends RecordingUI {
 		this.keybindings = options.keybindings;
 		const onRender = options.requestRender;
 		this.tui = {
-			mode: "regular",
+			mode: options.mode ?? "regular",
 			terminal: { rows: options.rows ?? 40 },
 			requestRender: onRender ?? (() => { this.renderRequests++; }),
 		};
@@ -76,9 +78,16 @@ export class LogUI extends RecordingUI {
 		const base = super.context();
 		const custom = (factory: (...args: unknown[]) => LogViewer, options?: LogUI["options"]) => new Promise((resolve) => {
 			this.options = options;
-			this.viewer = factory(this.tui, this.theme, this.keybindings, resolve);
+			this.viewer = factory(this.tui, this.theme, this.keybindings, (value: unknown) => {
+				this.completions++;
+				resolve(value);
+			});
 		});
 		return new Proxy(base, { get: (target, name) => name === "custom" ? custom : Reflect.get(target, name) });
+	}
+
+	commandContext(): ExtensionCommandContext {
+		return { ui: this.context() } as ExtensionCommandContext;
 	}
 
 	press(...keys: string[]): void {

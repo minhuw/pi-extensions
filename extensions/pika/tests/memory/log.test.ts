@@ -1,11 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
-import { SessionManager, type ExtensionCommandContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { describe, expect, it } from "vitest";
+import { SessionManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { LogViewer } from "../../log-viewer.ts";
 import { currentDream } from "../../memory/dream/index.ts";
 import { DREAM_ENTRY, type DreamRecord, PIN_ENTRY } from "../../memory/entries.ts";
 import { memoryLogItems, showMemoryLog } from "../../memory/log.ts";
-import { colorTheme, LOG_KEYS, LogUI, plainTheme, stripAnsi } from "../support/ui.ts";
+import { colorTheme, LOG_KEYS, LogUI, type LogUIOptions, stripAnsi } from "../support/ui.ts";
 import { dream, LEASE_ID, RecordingUI, releases, SAVE, until, useDreamEnv } from "./support/dream.ts";
 import { callTool, note, PROJECT, REPOSITORY } from "./support/runtime.ts";
 
@@ -90,21 +89,13 @@ describe("memoryLogItems", () => {
 });
 
 describe("the memory log view", () => {
-	function viewer(items: readonly MemoryLogItem[], { rows = 60, mode = "regular" as "regular" | "fullscreen", theme = plainTheme } = {}) {
-		const done = vi.fn();
-		const tui = { mode, terminal: { rows }, requestRender: vi.fn() };
-		let view: LogViewer | undefined;
-		const context = {
-			ui: {
-				custom: (factory: (tuiArg: { mode: "regular" | "fullscreen"; terminal: { rows: number }; requestRender: () => void }, theme: typeof plainTheme, keys: unknown, finish: (value: undefined) => void) => LogViewer) =>
-					new Promise<undefined>((resolve) => {
-						view = factory(tui, theme, undefined, (value) => { done(value); resolve(value); });
-					}),
-			},
-		} as unknown as ExtensionCommandContext;
-		void showMemoryLog(context, items);
-		return { view: view!, done, press: (...input: string[]) => { for (const key of input) view!.handleInput(key); }, text: (width = 100) => view!.render(width).map(inside) };
+	function viewer(items: readonly MemoryLogItem[], options: LogUIOptions = {}) {
+		const ui = new LogUI({ rows: 60, ...options });
+		const opened = showMemoryLog(ui.commandContext(), items);
+		const view = ui.viewer!;
+		return { ui, opened, view, press: ui.press.bind(ui), text: (width = 100) => view.render(width).map(inside) };
 	}
+
 	it("counts one note for every `- ` line of the index, not its headings", () => {
 		const summary = (index: string) => {
 			const { text } = viewer(memoryLogItems([custom(PIN_ENTRY, { index, fetchedAt: "2026-11-10T09:00:00.000Z" })]));
@@ -272,6 +263,22 @@ describe("the memory log view", () => {
 		}
 		expect(shown.join("\n")).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
 		expect(shown.join("\n")).toContain("Outcome: created · rev 1 · project L");
+	});
+
+	it("uses the full terminal for a fullscreen dream and returns to the selected event before closing", async () => {
+		const { ui, opened, press, text } = viewer(memoryLogItems(branch()), { rows: 24, mode: "fullscreen" });
+		expect(ui.options?.overlay).toBe(true);
+		expect(ui.options?.overlayOptions?.()).toEqual({ anchor: "top-left", width: "100%", maxHeight: "100%", margin: 0 });
+		press(LOG_KEYS.enter);
+		expect(text()).toHaveLength(24);
+		expect(text().at(-2)).toMatch(/^lines 1-18 of /);
+		press(LOG_KEYS.esc);
+		expect(text()[8]).toBe("▸ HH:MM  dream completed · 2 notes changed");
+		expect(ui.renderRequests).toBe(2);
+		expect(ui.completions).toBe(0);
+		press("q");
+		await opened;
+		expect(ui.completions).toBe(1);
 	});
 
 	it("keeps every line within the width at any width, in both views and modes", () => {

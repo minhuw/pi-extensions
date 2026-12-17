@@ -1,16 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
-import type { ExtensionCommandContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { LogViewer, size } from "../../log-viewer.ts";
+import { size } from "../../log-viewer.ts";
 import { RECEIVED_TYPE, timing } from "../../relay/protocol.ts";
 import { logItems, showRelayLog, SENT_TYPE } from "../../relay/viewer.ts";
-import { colorTheme, LOG_KEYS, LogUI, plainTheme, stripAnsi } from "../support/ui.ts";
+import { colorTheme, LOG_KEYS, LogUI, type LogUIOptions, plainTheme, stripAnsi } from "../support/ui.ts";
 import type { FakeRelay } from "./support/relay-server.ts";
 import { Notes, queueToolCall as callTool, relaySuite, sleep, texts, waitFor, type Harness } from "./support/runtime.ts";
 
+const configuredUp = "k";
 const BINDINGS: Record<string, string> = {
-	"tui.select.up": LOG_KEYS.up, "tui.select.down": LOG_KEYS.down, "tui.select.pageUp": LOG_KEYS.pageUp, "tui.select.pageDown": LOG_KEYS.pageDown,
+	"tui.select.up": configuredUp, "tui.select.down": LOG_KEYS.down, "tui.select.pageUp": LOG_KEYS.pageUp, "tui.select.pageDown": LOG_KEYS.pageDown,
 	"tui.select.confirm": LOG_KEYS.enter, "tui.select.cancel": LOG_KEYS.esc,
 };
 const keybindings = { matches: (data: string, binding: string) => BINDINGS[binding] === data };
@@ -134,7 +135,7 @@ it("/relay log lists the branch's messages with the latest status, newest select
 		"│ 3/3 · ↑↓ move · Enter open · Esc close",
 	]);
 
-	ui.press(LOG_KEYS.up, LOG_KEYS.enter);
+	ui.press(configuredUp, LOG_KEYS.enter);
 	const detail = ui.lines().map((line) => line.replace(/\s+│$/, ""));
 	expect(detail[1]).toBe("│ ✉ relay log · message 2 of 3");
 	expect(detail.slice(3, 10)).toEqual([
@@ -148,7 +149,7 @@ it("/relay log lists the branch's messages with the latest status, newest select
 	]);
 	expect(detail.at(-2)).toBe("│ Esc back");
 
-	ui.press(LOG_KEYS.esc, LOG_KEYS.up, LOG_KEYS.enter);
+	ui.press(LOG_KEYS.esc, configuredUp, LOG_KEYS.enter);
 	expect(ui.lines().slice(3, 11).map((line) => line.replace(/\s+│$/, ""))).toEqual([
 		"│ ← from Sender on desktop · elsewhere",
 		expect.stringMatching(/^│ Time: /),
@@ -203,20 +204,11 @@ describe("the relay log view", () => {
 		incoming: index % 2 === 0, id: `msg-${index}`, at: new Date(2026, 10, 9, 10, index).toISOString(), peer: index % 2 === 0 ? "Builder on desktop · api" : "s-1",
 		urgent: false, text: `message ${index}`, ...(index % 2 === 0 ? {} : { status: "delivered" }), ...overrides,
 	});
-	function viewer(items: LogItem[], { rows = 20, mode = "regular" as "regular" | "fullscreen", keys = keybindings as typeof keybindings | undefined } = {}) {
-		const done = vi.fn();
-		const tui = { mode, terminal: { rows }, requestRender: vi.fn() };
-		let log: LogViewer | undefined;
-		const context = {
-			ui: {
-				custom: (factory: (tuiArg: { mode: "regular" | "fullscreen"; terminal: { rows: number }; requestRender: () => void }, theme: typeof colorTheme, keys: unknown, finish: (value: undefined) => void) => LogViewer) =>
-					new Promise<undefined>((resolve) => {
-						log = factory(tui, colorTheme, keys, (value) => { done(value); resolve(value); });
-					}),
-			},
-		} as unknown as ExtensionCommandContext;
-		void showRelayLog(context, items);
-		return { log: log!, done, tui, press: (...input: string[]) => { for (const key of input) log!.handleInput(key); }, text: (width = 80) => log!.render(width).map(stripAnsi) };
+	function viewer(items: LogItem[], options: LogUIOptions = {}) {
+		const ui = new LogUI({ rows: 20, theme: colorTheme, ...options });
+		const opened = showRelayLog(ui.commandContext(), items);
+		const log = ui.viewer!;
+		return { ui, opened, log, press: ui.press.bind(ui), text: (width = 80) => log.render(width).map(stripAnsi) };
 	}
 	const selected = (lines: string[]) => lines.find((line) => line.startsWith("│ ▸"));
 
@@ -224,10 +216,11 @@ describe("the relay log view", () => {
 		const long = item(0, { peer: "A very long sender name ".repeat(10), room: "a-room-with-a-long-name", text: `${"word ".repeat(400)}\n\ttabbed\n${"x".repeat(500)}`, replyTo: "msg-0", urgent: true, mentions: ["s-1", "s-2"] });
 		for (const mode of ["regular", "fullscreen"] as const) {
 			for (const width of [1, 5, 12, 40, 80, 133]) {
-				const { log, press } = viewer([long, item(1), item(2)], { mode });
+				const { log, press } = viewer([long, item(1), item(2)], { mode, keybindings });
 				const check = () => { for (const line of log.render(width)) expect(visibleWidth(line)).toBeLessThanOrEqual(width); };
 				check();
 				press(LOG_KEYS.home, LOG_KEYS.enter);
+				expect(log.render(width)).toHaveLength(mode === "fullscreen" ? 20 : 14);
 				check();
 				press(LOG_KEYS.pageDown, LOG_KEYS.end);
 				check();
@@ -237,7 +230,7 @@ describe("the relay log view", () => {
 
 	it("moves the selection with the select keys, scrolling the list, and pages by its height", () => {
 		const items = Array.from({ length: 30 }, (_, index) => item(index + 1));
-		const { text, press, tui } = viewer(items);
+		const { text, press, ui } = viewer(items, { keybindings });
 		// 20 rows: 70% is 14, less 6 of chrome, leaves 8 rows of messages.
 		let lines = text();
 		expect(lines).toHaveLength(14);
@@ -248,24 +241,24 @@ describe("the relay log view", () => {
 		expect(text().at(-2)).toMatch(/^│ 1\/30 · /);
 		press(LOG_KEYS.pageDown);
 		expect(text().at(-2)).toMatch(/^│ 9\/30 · /);
-		press(LOG_KEYS.down, LOG_KEYS.down, LOG_KEYS.up);
+		press(LOG_KEYS.down, LOG_KEYS.down, configuredUp);
 		expect(text().at(-2)).toMatch(/^│ 10\/30 · /);
 		press(LOG_KEYS.pageUp, LOG_KEYS.pageUp);
 		expect(text().at(-2)).toMatch(/^│ 1\/30 · /);
-		press(LOG_KEYS.up);
+		press(configuredUp);
 		expect(text().at(-2)).toMatch(/^│ 1\/30 · /);
 		press(LOG_KEYS.end, LOG_KEYS.down);
 		lines = text();
 		expect(lines.at(-2)).toMatch(/^│ 30\/30 · /);
 		expect(selected(lines)).toMatch(/▸ ← 10:30 {2}Builder on desktop · api {2}10 chars/);
-		press(LOG_KEYS.up);
+		press(configuredUp);
 		expect(selected(text())).toMatch(/▸ → 10:29 {2}s-1 {2}delivered {2}10 chars/);
-		expect(tui.requestRender).toHaveBeenCalled();
+		expect(ui.renderRequests).toBeGreaterThan(0);
 	});
 
-	it("scrolls a long message in the detail view, and Esc or q goes back before it closes", () => {
+	it("scrolls a long message in the detail view, and Esc or q goes back before it closes", async () => {
 		const body = Array.from({ length: 40 }, (_, index) => `line ${index + 1}`).join("\n");
-		const { text, press, done } = viewer([item(0), item(1, { text: body })]);
+		const { text, press, ui, opened } = viewer([item(0), item(1, { text: body })], { keybindings });
 		press(LOG_KEYS.enter);
 		let lines = text();
 		expect(lines[1]).toMatch(/^│ ✉ relay log · message 2 of 2/);
@@ -280,25 +273,43 @@ describe("the relay log view", () => {
 		expect(text().at(-2)).toMatch(/^│ lines 1-8 of 46 /);
 		press(LOG_KEYS.esc);
 		expect(text()[1]).toMatch(/^│ ✉ relay log · 2 messages on this branch/);
-		expect(done).not.toHaveBeenCalled();
+		expect(ui.completions).toBe(0);
 		press(LOG_KEYS.enter, "q");
-		expect(done).not.toHaveBeenCalled();
+		expect(ui.completions).toBe(0);
 		press("q");
-		expect(done).toHaveBeenCalledTimes(1);
-		const other = viewer([item(0)]);
+		await opened;
+		expect(ui.completions).toBe(1);
+		const other = viewer([item(0)], { keybindings });
 		other.press(LOG_KEYS.esc);
-		expect(other.done).toHaveBeenCalledTimes(1);
+		await other.opened;
+		expect(other.ui.completions).toBe(1);
 	});
 
-	it("falls back to the default keys without a keybindings manager, and ignores other keys", () => {
-		const { text, press, done, tui } = viewer([item(0), item(1)], { keys: undefined });
+	it("moves up only with the configured key when a keybindings manager is present", () => {
+		const { text, press, ui } = viewer([item(0), item(1)], { keybindings });
+		press(LOG_KEYS.up);
+		expect(text().at(-2)).toMatch(/^│ 2\/2 · /);
+		expect(ui.renderRequests).toBe(0);
+		press(configuredUp);
+		expect(text().at(-2)).toMatch(/^│ 1\/2 · /);
+		expect(ui.renderRequests).toBe(1);
+	});
+
+	it("falls back to the default keys without a keybindings manager, and ignores other keys", async () => {
+		const { text, press, ui, opened } = viewer([item(0), item(1)]);
+		press(configuredUp);
+		expect(text().at(-2)).toMatch(/^│ 2\/2 · /);
+		expect(ui.renderRequests).toBe(0);
 		press(LOG_KEYS.up);
 		expect(text().at(-2)).toMatch(/^│ 1\/2 · /);
 		press("x");
-		expect(tui.requestRender).toHaveBeenCalledTimes(1);
+		expect(ui.renderRequests).toBe(1);
 		press(LOG_KEYS.enter);
 		expect(text()[3]).toMatch(/^│ ← from Builder on desktop · api/);
-		press(LOG_KEYS.esc, LOG_KEYS.esc);
-		expect(done).toHaveBeenCalledTimes(1);
+		press(LOG_KEYS.esc);
+		expect(ui.completions).toBe(0);
+		press(LOG_KEYS.esc);
+		await opened;
+		expect(ui.completions).toBe(1);
 	});
 });
