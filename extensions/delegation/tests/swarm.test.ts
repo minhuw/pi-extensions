@@ -709,6 +709,7 @@ describe("sessions that are left alone", () => {
 		const modes: string[] = [];
 		const h = await start({ bindAsChild: true, register: (pi) => { pi.on("session_start", (_event, ctx) => { modes.push(ctx.mode); }); } });
 		expect(modes).toEqual(["print"]);
+		expect(SESSION_MODES in globalThis).toBe(false);
 		expectUntouched(await h.run("one"));
 		await h.command("/swarm on");
 		expectUntouched(await h.run("two"));
@@ -753,6 +754,31 @@ describe("the session modes registry", () => {
 		expect(h.modes).toEqual(["other", "swarm"]);
 		await h.command("/swarm off");
 		expect(h.modes).toEqual(["other"]);
+	});
+
+	it("withdraws and restores only this session's swarm membership on reload", async () => {
+		const other = await start();
+		await other.command("/swarm on");
+		const registry = sessionModes();
+		const otherModes = registry.modes.get(other.sessionId);
+		const changes: string[][] = [];
+		registry.listeners.add((id) => { changes.push([id, ...registry.modes.get(id) ?? []]); });
+		const before = registry.listeners.size;
+		const h = await start();
+		const id = h.sessionId;
+		const modes = new Set(["selfdrive"]);
+		registry.modes.set(id, modes);
+		await h.command("/swarm on");
+		await h.session.reload();
+		expect(sessionModes()).toBe(registry);
+		expect(registry.listeners.size).toBe(before + 1);
+		expect(registry.modes.get(id)).toBe(modes);
+		expect(h.modes).toEqual(["selfdrive", "swarm"]);
+		await close(h);
+		expect(registry.listeners.size).toBe(before);
+		expect(changes).toEqual([[id, "selfdrive", "swarm"], [id, "selfdrive"], [id, "selfdrive", "swarm"], [id, "selfdrive"]]);
+		expect(registry.modes.get(other.sessionId)).toBe(otherModes);
+		expect(other.modes).toEqual(["swarm"]);
 	});
 
 	it("follows the branch through /tree and the session through shutdown and a resume", async () => {
@@ -800,13 +826,23 @@ describe("the session modes registry", () => {
 		expect(calls).toEqual([original, forked, forked]);
 	});
 
-	it("catches the errors of its listeners and still calls the others", async () => {
+	it("calls the listener snapshot in order despite subscription changes, throws and rejections", async () => {
 		const unhandled: unknown[] = [];
 		const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
 		process.on("unhandledRejection", onUnhandled);
 		try {
-			sessionModes().listeners.add(() => { throw new Error("listener failed"); });
-			sessionModes().listeners.add(async () => { throw new Error("async listener failed"); });
+			const { listeners } = sessionModes();
+			const order: string[] = [];
+			const removed = () => { order.push("removed"); };
+			const added = () => { order.push("added"); };
+			listeners.add(() => {
+				order.push("first");
+				listeners.delete(removed);
+				listeners.add(added);
+				throw new Error("listener failed");
+			});
+			listeners.add(async () => { order.push("async"); throw new Error("async listener failed"); });
+			listeners.add(removed);
 			const calls = listen();
 			const h = await start();
 			await h.command("/swarm on");
@@ -815,6 +851,7 @@ describe("the session modes registry", () => {
 			await h.command("/swarm off");
 			expect(h.lastNote).toEqual({ message: OFF_NOTE, type: "info" });
 			expect(calls).toEqual([h.sessionId, h.sessionId]);
+			expect(order).toEqual(["first", "async", "removed", "first", "async", "added"]);
 			await new Promise((resolve) => setTimeout(resolve, 10));
 			expect(unhandled).toEqual([]);
 			expect(h.errors).toEqual([]);

@@ -512,13 +512,67 @@ describe("user return", () => {
 });
 
 describe("session modes registry", () => {
+	const symbol = Symbol.for("pi-extensions.session-modes");
+	const shared = globalThis as { [symbol]?: { modes: Map<string, Set<string>>; listeners: Set<(id: string) => void> } };
+
+	it("leaves the registry absent on startup and guard reads until shutdown publishes off", async () => {
+		delete shared[symbol];
+		const h = await start({ script: [calls(fauxToolCall("probe", {}))] });
+		await h.command("probe");
+		await h.settle(2);
+		expect(h.toolResults()[0]).toMatchObject({ toolName: "probe", isError: false });
+		expect(symbol in shared).toBe(false);
+		await h.dispose();
+		expect(shared[symbol]).toEqual({ modes: new Map(), listeners: new Set() });
+	});
+
+	it("calls the listener snapshot in order despite subscription changes, throws and rejections", async () => {
+		const h = await start({ script: [calls(next("done"))] });
+		const listeners = new Set<(id: string) => void>();
+		const registry = { modes: new Map<string, Set<string>>(), listeners };
+		const previous = shared[symbol];
+		shared[symbol] = registry;
+		const order: string[] = [];
+		const removed = () => { order.push("removed"); };
+		const added = () => { order.push("added"); };
+		listeners.add(() => {
+			order.push("first");
+			listeners.delete(removed);
+			listeners.add(added);
+			throw new Error("listener failed");
+		});
+		listeners.add(async () => { order.push("async"); throw new Error("async listener failed"); });
+		listeners.add(removed);
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			await h.command("/selfdrive on");
+			await h.settle(2);
+			await h.command("/selfdrive on");
+			expect(shared[symbol]).toBe(registry);
+			expect(registry.modes.get(h.id)).toEqual(new Set(["selfdrive"]));
+			expect(order).toEqual(["first", "async", "removed"]);
+			await h.command("/selfdrive off");
+			await h.dispose();
+			expect(registry.modes.has(h.id)).toBe(false);
+			expect(order).toEqual(["first", "async", "removed", "first", "async", "added"]);
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+			if (previous) shared[symbol] = previous;
+			else delete shared[symbol];
+		}
+	});
+
 	it("publishes changes, preserves other modes, and keeps done published across reload", async () => {
-		const symbol = Symbol.for("pi-extensions.session-modes");
-		const shared = globalThis as Record<symbol, unknown>;
-		const registry = (shared[symbol] ??= { modes: new Map(), listeners: new Set() }) as { modes: Map<string, Set<string>>; listeners: Set<(id: string) => void> };
+		execFileSync("git", ["init", "-q"], { cwd: cwd() });
+		const registry = shared[symbol] ??= { modes: new Map(), listeners: new Set() };
 		const h = await start({ script: [calls(next("done")), fauxAssistantMessage("finished")] });
 		const id = h.session.sessionManager.getSessionId();
-		registry.modes.set(id, new Set(["swarm"]));
+		const modes = new Set(["swarm"]);
+		registry.modes.set(id, modes);
 		const changes: string[] = [];
 		const listener = (changed: string) => { changes.push(`${changed}:${[...(registry.modes.get(changed) ?? [])].sort().join(",")}`); };
 		const broken = () => { throw new Error("listener failure"); };
@@ -528,10 +582,15 @@ describe("session modes registry", () => {
 			await h.command("/selfdrive");
 			await h.settle(2);
 			expect(h.status).toContain("done");
+			expect(h.grant?.id).toBe(id);
 			expect(registry.modes.get(id)).toEqual(new Set(["swarm", "selfdrive"]));
 			await h.session.reload();
+			expect(h.grant?.id).toBe(id);
+			expect(shared[symbol]).toBe(registry);
+			expect(registry.modes.get(id)).toBe(modes);
 			expect(registry.modes.get(id)).toEqual(new Set(["swarm", "selfdrive"]));
 			await h.command("/selfdrive off");
+			expect(h.grant).toBeUndefined();
 			expect(registry.modes.get(id)).toEqual(new Set(["swarm"]));
 			expect(changes).toEqual([`${id}:selfdrive,swarm`, `${id}:swarm`, `${id}:selfdrive,swarm`, `${id}:swarm`]);
 		} finally {
@@ -542,9 +601,7 @@ describe("session modes registry", () => {
 	});
 
 	it("isolates sessions and removes only the departing session on fork, switch, and shutdown", async () => {
-		const symbol = Symbol.for("pi-extensions.session-modes");
-		const shared = globalThis as Record<symbol, unknown>;
-		const registry = (shared[symbol] ??= { modes: new Map(), listeners: new Set() }) as { modes: Map<string, Set<string>>; listeners: Set<(id: string) => void> };
+		const registry = shared[symbol] ??= { modes: new Map(), listeners: new Set() };
 		const a = await start({ script: [calls(next("wait", { seconds: 60 }))] });
 		const b = await start({ script: [calls(next("wait", { seconds: 60 }))] });
 		await a.command("/selfdrive");

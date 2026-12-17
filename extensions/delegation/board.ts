@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { sessionModes, unsubscribeModeListener, type SessionModesRegistry } from "../session-modes.ts";
+
+export { sessionModes, type SessionModesRegistry };
 
 /*
  * The swarm board: a kanban board a coordinator session and its subagents share, in a registry other extensions in the
@@ -22,7 +25,6 @@ import { Type } from "typebox";
 
 const BOARDS = Symbol.for("pi-extensions.swarm-boards");
 const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
-const SESSION_MODES = Symbol.for("pi-extensions.session-modes");
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
 /** The coordinator's snapshot entries: the latest on the branch is its board. */
 const ENTRY_TYPE = "swarm-board";
@@ -68,14 +70,6 @@ interface CoordinatorInstance {
 	isActive(): boolean;
 }
 
-/** The modes each top-level session has on, shared in the process: Relay reads it, as a room's representative needs swarm mode. */
-export interface SessionModesRegistry {
-	/** Mode names ("swarm") active on each top-level session's current branch, by session id. */
-	modes: Map<string, Set<string>>;
-	/** Called with a session id whenever its set changes. */
-	listeners: Set<(sessionId: string) => void>;
-}
-
 export interface SwarmBoards {
 	version: 1;
 	boards: Map<string, SwarmBoard>;
@@ -98,17 +92,6 @@ export function swarmBoards(): SwarmBoards {
 
 const members = () => (swarmBoards().members ??= new Map());
 const coordinators = () => (swarmBoards().coordinators ??= new Set());
-
-/** The registry, created here unless another extension came first. */
-export function sessionModes(): SessionModesRegistry {
-	const shared = globalThis as Record<symbol, unknown>;
-	return (shared[SESSION_MODES] ??= { modes: new Map(), listeners: new Set() }) as SessionModesRegistry;
-}
-
-function unsubscribeModeListener(listener: (sessionId: string) => void): void {
-	const registry = (globalThis as Record<symbol, unknown>)[SESSION_MODES] as SessionModesRegistry | undefined;
-	registry?.listeners.delete(listener);
-}
 
 /** Replace a coordinator's board and tell every listener. A failing listener is logged and does not stop the others. */
 function publish(board: SwarmBoard): void {

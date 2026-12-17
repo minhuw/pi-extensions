@@ -7,7 +7,8 @@ import {
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { readJsonDefault, writeJsonDefault } from "../json-default.ts";
-import { formatBoard, isConversation, isCoordinator, pruneSettled, sessionModes, swarmBoards, type SwarmBoard } from "./board.ts";
+import { publishSessionMode } from "../session-modes.ts";
+import { formatBoard, isConversation, isCoordinator, pruneSettled, swarmBoards, type SwarmBoard } from "./board.ts";
 
 const NAME = "swarm";
 const STATUS = "🐝 swarm";
@@ -177,27 +178,6 @@ async function readDefault(ctx?: ExtensionContext): Promise<boolean> {
 	});
 }
 
-/** Keep "swarm" in the session's set exactly while the mode is on, and tell every listener about a change. */
-function publish(sessionId: string, active: boolean): void {
-	const registry = sessionModes();
-	const modes = registry.modes.get(sessionId);
-	if (active === (modes?.has(NAME) ?? false)) return;
-	if (active) {
-		if (modes) modes.add(NAME);
-		else registry.modes.set(sessionId, new Set([NAME]));
-	} else if (modes) {
-		modes.delete(NAME);
-		if (modes.size === 0) registry.modes.delete(sessionId);
-	}
-	for (const listener of [...registry.listeners]) {
-		try {
-			const result: unknown = listener(sessionId);
-			// An async listener's rejection would otherwise go unhandled.
-			if (result instanceof Promise) result.catch(() => {});
-		} catch {}
-	}
-}
-
 function formatSwarmStatus(sessionId: string, active: boolean): string | undefined {
 	if (!active) return undefined;
 	const board = swarmBoards().boards.get(sessionId);
@@ -280,7 +260,7 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 	function applyState(ctx: ExtensionContext, active: boolean): void {
 		currentCtx = ctx;
 		setStatus(ctx, active);
-		publish(ctx.sessionManager.getSessionId(), active);
+		publishSessionMode(ctx.sessionManager.getSessionId(), NAME, active);
 		swarmBoards().listeners.add(onBoard);
 	}
 
@@ -318,7 +298,7 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 	pi.on("session_shutdown", async (_event, ctx) => {
 		swarmBoards().listeners.delete(onBoard);
 		currentCtx = undefined;
-		publish(ctx.sessionManager.getSessionId(), false);
+		publishSessionMode(ctx.sessionManager.getSessionId(), NAME, false);
 	});
 
 	pi.registerCommand(NAME, {
