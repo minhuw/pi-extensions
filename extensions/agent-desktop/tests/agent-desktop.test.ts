@@ -4,19 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import {
-	createAgentSessionFromServices,
-	createAgentSessionRuntime,
-	createAgentSessionServices,
-	DefaultResourceLoader,
-	ModelRuntime,
-	SessionManager,
-	SettingsManager,
-	type CreateAgentSessionRuntimeFactory,
-	type ExtensionUIContext,
-} from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { startAutomationSession } from "../../../tests/support/automation.ts";
 import agentDesktopExtension, {
 	AGENT_DESKTOP_SHARED_KEY,
 	AGENT_DESKTOP_STATUS_KEY,
@@ -1188,161 +1178,25 @@ describe("3 — Direct execution (runAgentDesktop)", () => {
 });
 
 describe("4 — Real Pi session integration, UI status, session lifecycle, and /agent-desktop", () => {
-	function createRecordingUi() {
-		const notes: { message: string; type?: string }[] = [];
-		const statusHistory: { key: string; value: string | undefined }[] = [];
-		const currentStatuses = new Map<string, string | undefined>();
-		const noop = () => {};
-		const context = {
-			select: async () => undefined,
-			confirm: async () => false,
-			input: async () => undefined,
-			editor: async () => undefined,
-			custom: async () => undefined,
-			onTerminalInput: () => noop,
-			setWorkingMessage: noop,
-			setWorkingVisible: noop,
-			setWorkingIndicator: noop,
-			setHiddenThinkingLabel: noop,
-			setWidget: noop,
-			setFooter: noop,
-			setHeader: noop,
-			setTitle: noop,
-			pasteToEditor: noop,
-			setEditorText: noop,
-			getEditorText: () => "",
-			addAutocompleteProvider: noop,
-			setEditorComponent: noop,
-			getEditorComponent: () => undefined,
-			getAllThemes: () => [],
-			getTheme: () => undefined,
-			setTheme: () => ({ success: false, error: "UI not available" }),
-			getToolsExpanded: () => false,
-			setToolsExpanded: noop,
-			notify: (message: string, type?: string) => {
-				notes.push({ message, type });
-			},
-			setStatus: (key: string, value: string | undefined) => {
-				statusHistory.push({ key, value });
-				if (value === undefined) currentStatuses.delete(key);
-				else currentStatuses.set(key, value);
-			},
-		} as unknown as ExtensionUIContext;
-		return { notes, statusHistory, currentStatuses, context };
-	}
-
-	async function startPiSession() {
-		const modelRuntime = await ModelRuntime.create({
-			credentials: new InMemoryCredentialStore(),
-			modelsPath: null,
-			refreshOnCreate: false,
-		});
-		const faux = fauxProvider({
-			api: "agent-desktop-test-api",
-			provider: "agent-desktop-test",
-			models: [{ id: "test" }],
-		});
-		const settingsManager = SettingsManager.inMemory({
-			retry: { enabled: false },
-			compaction: { enabled: false, keepRecentTokens: 1 },
-		});
-		const ui = createRecordingUi();
-		let capturedApi: any;
-
-		const createRuntime: CreateAgentSessionRuntimeFactory = async ({
-			cwd: runtimeCwd,
-			agentDir: runtimeAgentDir,
-			sessionManager,
-			sessionStartEvent,
-		}) => {
-			const services = await createAgentSessionServices({
-				cwd: runtimeCwd,
-				agentDir: runtimeAgentDir,
-				settingsManager,
-				modelRuntime,
-				resourceLoaderOptions: {
-					noSkills: true,
-					noPromptTemplates: true,
-					noThemes: true,
-					noContextFiles: true,
-					additionalExtensionPaths: [extensionPath],
-					extensionFactories: [
-						(pi) => {
-							capturedApi = pi;
-							pi.registerProvider(faux.provider);
-						},
-					],
-				},
-			});
-			expect(services.resourceLoader.getExtensions().errors).toEqual([]);
-			const created = await createAgentSessionFromServices({
-				services,
-				sessionManager,
-				sessionStartEvent,
-				model: faux.getModel("test"),
-			});
-			return { ...created, services, diagnostics: services.diagnostics };
-		};
-
-		const runtime = await createAgentSessionRuntime(createRuntime, {
+	function startPiSession() {
+		return startAutomationSession({
 			cwd: projectCwd,
 			agentDir,
-			sessionManager: SessionManager.create(projectCwd, sessionDir),
+			sessionDir,
+			extensionPath,
+			api: "agent-desktop-test-api",
+			provider: "agent-desktop-test",
 		});
-
-		const bind = () =>
-			runtime.session.bindExtensions({
-				mode: "rpc",
-				uiContext: ui.context,
-				commandContextActions: {
-					waitForIdle: () => runtime.session.waitForIdle(),
-					newSession: (o) => runtime.newSession(o),
-					fork: (id, o) => runtime.fork(id, o),
-					navigateTree: (id, o) => runtime.session.navigateTree(id, o),
-					switchSession: (p, o) => runtime.switchSession(p, o),
-					reload: () => runtime.session.reload(),
-				},
-			});
-		runtime.setRebindSession(bind);
-		await bind();
-
-		return {
-			runtime,
-			get session() {
-				return runtime.session;
-			},
-			faux,
-			ui,
-			getPiApi: () => capturedApi,
-			toolResultMessages: () =>
-				runtime.session.sessionManager
-					.getBranch()
-					.flatMap((entry) =>
-						entry.type === "message" && entry.message.role === "toolResult"
-							? [
-									entry.message as {
-										isError?: boolean;
-										content?: Array<{
-											type: string;
-											text?: string;
-											data?: string;
-											mimeType?: string;
-										}>;
-									},
-								]
-							: [],
-					),
-			commandEntries: () =>
-				runtime.session.sessionManager
-					.getBranch()
-					.filter((entry) => entry.type === "custom" && entry.customType === "pi-extensions.command")
-					.map((entry) => (entry as { data?: unknown }).data),
-			dispose: () => runtime.dispose(),
-		};
 	}
 
 	it("registers agent_desktop and child-session hook, runs observe/act/screenshot, tracks sessions, handles /agent-desktop commands, and cleans up on switch/shutdown", async () => {
 		const h = await startPiSession();
+		const commandEntries = () =>
+			h.session.sessionManager
+				.getBranch()
+				.flatMap((entry) =>
+					entry.type === "custom" && entry.customType === "pi-extensions.command" ? [entry.data] : [],
+				);
 		let disposed = false;
 		try {
 			const piApi = h.getPiApi();
@@ -1455,7 +1309,7 @@ describe("4 — Real Pi session integration, UI status, session lifecycle, and /
 					),
 			).toBe(true);
 
-			expect(h.commandEntries()).toEqual([
+			expect(commandEntries()).toEqual([
 				{ command: "agent-desktop", kind: "extension", extension: "agent-desktop" },
 				{ command: "agent-desktop", kind: "extension", extension: "agent-desktop" },
 				{ command: "agent-desktop", kind: "extension", extension: "agent-desktop" },
@@ -1512,6 +1366,10 @@ describe("4 — Real Pi session integration, UI status, session lifecycle, and /
 			const secondSession = deriveDesktopSessionId({
 				sessionManager: h.session.sessionManager,
 			});
+			expect(secondSession).not.toBe(expectedSession);
+			expect(h.getPiApi()).not.toBe(piApi);
+			expect(h.toolResultMessages()).toEqual([]);
+			expect(commandEntries()).toEqual([]);
 			h.faux.setResponses([
 				fauxAssistantMessage([
 					fauxToolCall("agent_desktop", { argv: ["snapshot", "--app", "Finder", "-i"] }),
@@ -1519,7 +1377,13 @@ describe("4 — Real Pi session integration, UI status, session lifecycle, and /
 				fauxAssistantMessage("inspected finder"),
 			]);
 			await h.session.prompt("inspect finder in second session");
+			expect(h.toolResultMessages()).toHaveLength(1);
 			expect(h.ui.currentStatuses.get(AGENT_DESKTOP_STATUS_KEY)).toBe(`desktop: ${secondSession}`);
+			await h.session.prompt("/agent-desktop status");
+			expect(h.ui.notes.at(-1)?.message).toContain(secondSession);
+			expect(commandEntries()).toEqual([
+				{ command: "agent-desktop", kind: "extension", extension: "agent-desktop" },
+			]);
 
 			const invBeforeDispose = (await readInvocations()).length;
 			await h.dispose();

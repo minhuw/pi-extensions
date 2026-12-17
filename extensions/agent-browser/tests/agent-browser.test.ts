@@ -4,19 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import {
-	createAgentSessionFromServices,
-	createAgentSessionRuntime,
-	createAgentSessionServices,
-	DefaultResourceLoader,
-	ModelRuntime,
-	SessionManager,
-	SettingsManager,
-	type CreateAgentSessionRuntimeFactory,
-	type ExtensionUIContext,
-} from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { startAutomationSession } from "../../../tests/support/automation.ts";
 import agentBrowserExtension, {
 	AGENT_BROWSER_SHARED_KEY,
 	AGENT_BROWSER_STATUS_KEY,
@@ -745,143 +735,61 @@ describe("AC-2 & AC-3 — Direct argv execution, session isolation, and inline s
 });
 
 describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cleanup, and /agent-browser", () => {
-	function createRecordingUi() {
-		const notes: { message: string; type?: string }[] = [];
-		const statusHistory: { key: string; value: string | undefined }[] = [];
-		const currentStatuses = new Map<string, string | undefined>();
-		const noop = () => {};
-		const context = {
-			select: async () => undefined,
-			confirm: async () => false,
-			input: async () => undefined,
-			editor: async () => undefined,
-			custom: async () => undefined,
-			onTerminalInput: () => noop,
-			setWorkingMessage: noop,
-			setWorkingVisible: noop,
-			setWorkingIndicator: noop,
-			setHiddenThinkingLabel: noop,
-			setWidget: noop,
-			setFooter: noop,
-			setHeader: noop,
-			setTitle: noop,
-			pasteToEditor: noop,
-			setEditorText: noop,
-			getEditorText: () => "",
-			addAutocompleteProvider: noop,
-			setEditorComponent: noop,
-			getEditorComponent: () => undefined,
-			getAllThemes: () => [],
-			getTheme: () => undefined,
-			setTheme: () => ({ success: false, error: "UI not available" }),
-			getToolsExpanded: () => false,
-			setToolsExpanded: noop,
-			notify: (message: string, type?: string) => {
-				notes.push({ message, type });
-			},
-			setStatus: (key: string, value: string | undefined) => {
-				statusHistory.push({ key, value });
-				if (value === undefined) currentStatuses.delete(key);
-				else currentStatuses.set(key, value);
-			},
-		} as unknown as ExtensionUIContext;
-		return { notes, statusHistory, currentStatuses, context };
-	}
-
-	async function startPiSession() {
-		const modelRuntime = await ModelRuntime.create({
-			credentials: new InMemoryCredentialStore(),
-			modelsPath: null,
-			refreshOnCreate: false,
-		});
-		const faux = fauxProvider({
-			api: "agent-browser-test-api",
-			provider: "agent-browser-test",
-			models: [{ id: "test" }],
-		});
-		const settingsManager = SettingsManager.inMemory({
-			retry: { enabled: false },
-			compaction: { enabled: false, keepRecentTokens: 1 },
-		});
-		const ui = createRecordingUi();
-		let capturedApi: any;
-
-		const createRuntime: CreateAgentSessionRuntimeFactory = async ({
-			cwd: runtimeCwd,
-			agentDir: runtimeAgentDir,
-			sessionManager,
-			sessionStartEvent,
-		}) => {
-			const services = await createAgentSessionServices({
-				cwd: runtimeCwd,
-				agentDir: runtimeAgentDir,
-				settingsManager,
-				modelRuntime,
-				resourceLoaderOptions: {
-					noSkills: true,
-					noPromptTemplates: true,
-					noThemes: true,
-					noContextFiles: true,
-					additionalExtensionPaths: [extensionPath],
-					extensionFactories: [
-						(pi) => {
-							capturedApi = pi;
-							pi.registerProvider(faux.provider);
-						},
-					],
-				},
-			});
-			expect(services.resourceLoader.getExtensions().errors).toEqual([]);
-			const created = await createAgentSessionFromServices({
-				services,
-				sessionManager,
-				sessionStartEvent,
-				model: faux.getModel("test"),
-			});
-			return { ...created, services, diagnostics: services.diagnostics };
-		};
-
-		const runtime = await createAgentSessionRuntime(createRuntime, {
+	function startPiSession() {
+		return startAutomationSession({
 			cwd: projectCwd,
 			agentDir,
-			sessionManager: SessionManager.create(projectCwd, sessionDir),
+			sessionDir,
+			extensionPath,
+			api: "agent-browser-test-api",
+			provider: "agent-browser-test",
 		});
-
-		const bind = () =>
-			runtime.session.bindExtensions({
-				mode: "rpc",
-				uiContext: ui.context,
-				commandContextActions: {
-					waitForIdle: () => runtime.session.waitForIdle(),
-					newSession: (o) => runtime.newSession(o),
-					fork: (id, o) => runtime.fork(id, o),
-					navigateTree: (id, o) => runtime.session.navigateTree(id, o),
-					switchSession: (p, o) => runtime.switchSession(p, o),
-					reload: () => runtime.session.reload(),
-				},
-			});
-		runtime.setRebindSession(bind);
-		await bind();
-
-		return {
-			runtime,
-			get session() {
-				return runtime.session;
-			},
-			faux,
-			ui,
-			getPiApi: () => capturedApi,
-			toolResultMessages: () =>
-				runtime.session.sessionManager
-					.getBranch()
-					.flatMap((entry) =>
-						entry.type === "message" && entry.message.role === "toolResult"
-							? [entry.message as { isError?: boolean; content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }> }]
-							: [],
-					),
-			dispose: () => runtime.dispose(),
-		};
 	}
+
+	it("keeps two Pi runtimes independent when one shuts down", async () => {
+		function hasBrowserHook() {
+			const hooks = (globalThis as Record<symbol, unknown>)[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined;
+			return [...(hooks ?? [])].some((hook) => hook.name === "agent-browser");
+		}
+
+		const first = await startPiSession();
+		const firstId = deriveBrowserSessionId(first.session);
+		try {
+			const second = await startPiSession();
+			const secondId = deriveBrowserSessionId(second.session);
+			try {
+				expect(secondId).not.toBe(firstId);
+				expect(second.runtime.services.modelRuntime).not.toBe(first.runtime.services.modelRuntime);
+				expect(second.getPiApi()).not.toBe(first.getPiApi());
+				expect(second.ui.statusHistory).not.toBe(first.ui.statusHistory);
+				first.faux.setResponses([
+					fauxAssistantMessage([fauxToolCall("agent_browser", { argv: ["snapshot"] })]),
+					fauxAssistantMessage("snapshot complete"),
+				]);
+				second.faux.setResponses([
+					fauxAssistantMessage([fauxToolCall("agent_browser", { argv: ["open", "https://example.com"] })]),
+					fauxAssistantMessage("opened page"),
+				]);
+				await second.session.prompt("open example.com");
+				await second.session.prompt("/agent-browser status");
+				expect(second.ui.currentStatuses.get(AGENT_BROWSER_STATUS_KEY)).toBe(`browser: ${secondId}`);
+				expect(first.ui.currentStatuses.has(AGENT_BROWSER_STATUS_KEY)).toBe(false);
+				expect(first.ui.notes).toEqual([]);
+				expect(first.toolResultMessages()).toEqual([]);
+			} finally {
+				await second.dispose();
+			}
+			expect((await readInvocations()).at(-1)?.argv).toEqual(["--session", secondId, "close"]);
+			expect(hasBrowserHook()).toBe(true);
+			await first.session.prompt("take a snapshot");
+			expect((await readInvocations()).at(-1)).toMatchObject({ argv: ["snapshot"], session: firstId });
+			expect(first.ui.currentStatuses.get(AGENT_BROWSER_STATUS_KEY)).toBe(`browser: ${firstId}`);
+		} finally {
+			await first.dispose();
+		}
+		expect((await readInvocations()).at(-1)?.argv).toEqual(["--session", firstId, "close"]);
+		expect(hasBrowserHook()).toBe(false);
+	});
 
 	it("registers agent_browser, publishes UI status, returns inline screenshots, and closes daemons on close/switch/shutdown", async () => {
 		const h = await startPiSession();
@@ -977,6 +885,9 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 			const secondSession = deriveBrowserSessionId({
 				sessionManager: h.session.sessionManager,
 			});
+			expect(secondSession).not.toBe(expectedSession);
+			expect(h.getPiApi()).not.toBe(piApi);
+			expect(h.toolResultMessages()).toEqual([]);
 			h.faux.setResponses([
 				fauxAssistantMessage([
 					fauxToolCall("agent_browser", { argv: ["open", "https://example.com/page3"] }),
@@ -984,6 +895,7 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 				fauxAssistantMessage("opened page 3"),
 			]);
 			await h.session.prompt("open page 3");
+			expect(h.toolResultMessages()).toHaveLength(1);
 			expect(h.ui.currentStatuses.get(AGENT_BROWSER_STATUS_KEY)).toBe(`browser: ${secondSession}`);
 
 			await h.session.prompt("/agent-browser close");
