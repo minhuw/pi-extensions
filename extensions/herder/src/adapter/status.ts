@@ -1,12 +1,12 @@
 import { readFileSync } from "node:fs";
 import { parsePlanTasks, type PlanTask } from "../artifacts/plan.ts";
-import type { RunState } from "../journal/fold.ts";
+import { isFinished, type RunState } from "../journal/fold.ts";
 import type { LockInfo } from "../run/lock.ts";
 import type { RunStore } from "../run/store.ts";
 import type { StepActivity } from "./runtime.ts";
 
-const FINISHED_STATUSES: ReadonlySet<string> = new Set(["delivered", "abandoned", "failed"]);
-export const isFinished = (state: RunState) => FINISHED_STATUSES.has(state.status);
+export { isFinished };
+
 /** Verified `met` at its current integration head, with no delivery started: waiting for the user to deliver it. */
 export const isParked = (state: RunState) => state.goal !== undefined && !isFinished(state) && !state.deliveryStarted && !state.delivery
 	&& state.verification?.verdict === "met" && state.verification.head === state.integrationHead;

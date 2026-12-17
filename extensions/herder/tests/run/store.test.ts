@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { HERDER_VERSION } from "../../src/config.ts";
 import { sha256Hex } from "../../src/journal/keys.ts";
 import { fileFs, writeAtomic } from "../../src/run/files.ts";
-import { createOutputStore, createRun, listRuns, openRun, storeFs } from "../../src/run/store.ts";
+import { createOutputStore, createRun, listRuns, openRun, scanRuns, storeFs } from "../../src/run/store.ts";
 import { activeRun } from "../support/helpers.ts";
 
 const dirs: string[] = [];
@@ -108,6 +108,17 @@ describe("run store", () => {
 		expect(activeRun(common)).toBe(newer.runId);
 		newer.journal.append({ t: "run.finished", status: "abandoned", reason: "test" });
 		expect(activeRun(common)).toBe(older.runId);
+	});
+
+	it("keeps an empty journal as a readable fallback but skips it until run.started", () => {
+		const common = commonDir();
+		const run = createRun(common, init);
+		writeFileSync(run.paths.journal, "");
+		const scan = scanRuns(common);
+		expect(scan.fallbackState?.status).toBe("drafting");
+		expect(scan.fallbackState?.runId).toBeUndefined();
+		expect(scan.unfinished).toEqual([]);
+		expect(scan.latestError).toBeUndefined();
 	});
 
 	it("skips runs with unreadable journals and reports them", () => {

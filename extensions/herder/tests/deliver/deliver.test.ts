@@ -340,14 +340,20 @@ describe("deliver", () => {
 		fixture.git("merge", "--ff-only", "-q", run.head);
 		const commits = run.vcs.revList(`${run.base}..${run.head}`);
 		run.store.journal.append({ t: "delivery.completed", mode: "series", target: "main", tip: run.head, commits, curated: false });
+		expect(run.store.state().status).toBe("delivered");
+		expect(run.store.state().finished).toBeUndefined();
 		const before = checkout(fixture);
-		const { outcome, summaries } = await run_(reopened(run), { mode: "squash" });
+		const vcs = crashing(run.vcs, "fastForward", true);
+		const { outcome, summaries } = await run_(reopened(run), { mode: "squash" }, { vcs });
 		expect(summaries).toEqual([]);
 		expect(outcome).toMatchObject({ status: "delivered", mode: "series", tip: run.head, commits });
 		expect(checkout(fixture)).toEqual(before);
 		expect(events(run.store, "delivery.completed")).toHaveLength(1);
 		expect(events(run.store, "run.finished")).toMatchObject([{ status: "delivered" }]);
 		expectCleanedUp(run);
+		const retry = await run_(reopened(run), { mode: "series" }, { vcs });
+		expect(retry.outcome).toMatchObject({ status: "refused", reason: expect.stringMatching(/already finished/) });
+		expect(events(run.store, "run.finished")).toHaveLength(1);
 	}));
 
 	it("reports a failed cleanup as a warning after a successful delivery and still finishes the run", () => withGitFixture(async (fixture) => {

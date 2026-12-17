@@ -1,10 +1,11 @@
+import { TERMINAL_RUN_STATUSES } from "../types.ts";
 import type {
 	CheckCompletedEvent, CheckSpec, DecisionRecordedEvent, DeliveryCompletedEvent, DeliveryStartedEvent, GoalApprovedEvent, IntegrateCompletedEvent,
-	IntegrateFailedEvent, JournalEvent, RunFinishedEvent, ScriptLaunchedEvent, ScriptSettledEvent, StepCompletedEvent,
+	IntegrateFailedEvent, JournalEvent, RunFinishedEvent, RunStatus, ScriptLaunchedEvent, ScriptSettledEvent, StepCompletedEvent,
 	StepFailedEvent, StepStartedEvent, VerifyCompletedEvent,
 } from "../types.ts";
 
-export type RunOverallStatus = "drafting" | "approved" | "delivered" | "abandoned" | "failed";
+export type RunOverallStatus = "drafting" | "approved" | RunStatus;
 type StepState = "running" | "ok" | "no_changes" | "gate_failed" | "failed" | "stopped";
 /** `ready`: the task's latest step settled successfully but nothing is integrated for it yet. */
 type TaskState = "pending" | "running" | "ready" | "failed" | "integrated";
@@ -47,6 +48,11 @@ export interface RunState {
 	tasks: Map<string, TaskRecord>;
 	/** Settled outcomes in journal order (for progress.md). */
 	history: HistoryEvent[];
+}
+
+/** A completed delivery is terminal even if a crash prevented the run.finished event. */
+export function isFinished(state: RunState): boolean {
+	return TERMINAL_RUN_STATUSES.some((status) => status === state.status);
 }
 
 const completionId = (key: string, fingerprint: string) => JSON.stringify([key, fingerprint]);

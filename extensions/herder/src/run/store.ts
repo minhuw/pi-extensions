@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { HERDER_VERSION } from "../config.ts";
-import { fold, type RunOverallStatus, type RunState } from "../journal/fold.ts";
+import { fold, isFinished, type RunState } from "../journal/fold.ts";
 import { Journal } from "../journal/journal.ts";
 import { sha256Hex } from "../journal/keys.ts";
 import { renderProgress } from "../journal/render.ts";
@@ -23,7 +23,6 @@ export interface RunStore {
 	writeScript(source: string): { launch: number; path: string };
 }
 
-const FINISHED: ReadonlySet<RunOverallStatus> = new Set(["delivered", "abandoned", "failed"]);
 const OUTPUT_REF = /^outputs\/([0-9a-f]{64})\.txt$/;
 
 /** Content-addressed outputs in `dir` (the run's `outputs/`); refs are relative to the run directory. */
@@ -140,7 +139,7 @@ function readRunState(commonDir: string, runId: string, onError?: (runId: string
 }
 
 function isUnfinished(state: RunState): boolean {
-	return state.runId !== undefined && !FINISHED.has(state.status);
+	return state.runId !== undefined && !isFinished(state);
 }
 
 /** Every started run that is not delivered, abandoned, or failed, oldest first, with its state. Unreadable runs are skipped and passed to `onError`. */

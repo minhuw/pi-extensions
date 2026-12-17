@@ -162,7 +162,8 @@ export const DELIVERY_MODES = [
 	"uncommitted",
 ] as const;
 export type DeliveryMode = (typeof DELIVERY_MODES)[number];
-export type RunStatus = "delivered" | "abandoned" | "failed";
+export const TERMINAL_RUN_STATUSES = ["delivered", "abandoned", "failed"] as const;
+export type RunStatus = (typeof TERMINAL_RUN_STATUSES)[number];
 export type CheckPurpose = "gate" | "integrate" | "verify" | "deliver" | "manual";
 export interface CriterionResult { id: string; status: CriterionStatus; evidence: string }
 export interface Gap { kind: "missing" | "partial" | "contradicts" | "unrequested"; criteria: string[]; text: string }

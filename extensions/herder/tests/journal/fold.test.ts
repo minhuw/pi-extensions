@@ -92,6 +92,16 @@ describe("fold", () => {
 		expect(fold([]).status).toBe("drafting");
 	});
 
+	it("gives run.finished precedence over delivery and goal approval", () => {
+		const state = fold(journalOf([
+			{ t: "run.started", runId: "r", title: "t", base: "b0", runtime: "0.1.0", repo: "/r" },
+			{ t: "goal.approved", sha256: "g1", checks: [], approvedBy: "user" },
+			{ t: "delivery.completed", mode: "series", target: "main", tip: "x", commits: ["x"] },
+			{ t: "run.finished", status: "failed", reason: "test" },
+		]));
+		expect(state).toMatchObject({ status: "failed", finished: { status: "failed" }, delivery: { tip: "x" }, goal: { sha256: "g1" } });
+	});
+
 	it("records each step's latest session and leaves the run.started event unchanged", () => {
 		const events = journalOf([
 			{ t: "run.started", runId: "r", title: "t", base: "b0", runtime: "0.1.0", repo: "/r", sessionId: "main" },
