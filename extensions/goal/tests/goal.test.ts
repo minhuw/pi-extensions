@@ -103,6 +103,7 @@ describe("goal coordination", () => {
   expect(early.content[0].text).toContain("already arrived");
   await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", herder: { runId: "run", launch: 2 } }, undefined, undefined, h.ctx);
   h.handlers.message_start({ message: msg }, h.ctx); expect(h.statuses.at(-1)).toContain("waiting");
+  h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(1);
  });
  it("wakes after an unrelated run without taking ownership or charging it", async () => {
   const h = fixture(); await h.command("objective"); h.start(); await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", herder: { runId: "r", launch: 1 } }, undefined, undefined, h.ctx); h.boundary(); h.handlers.agent_settled({ aborted: false }, h.ctx);
@@ -127,9 +128,12 @@ it("does not wake without a target, on a different launch, or after a branch cha
  const h = fixture(); await h.command("objective"); h.start();
  await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting" }, undefined, undefined, h.ctx);
  h.handlers.message_start({ message: { role: "custom", customType: "herder:launch", details: { runId: "r", launch: 1 } } }, h.ctx); expect(h.statuses.at(-1)).toContain("waiting");
- h.handlers.agent_settled({ aborted: false }, h.ctx); await h.command("resume"); h.start();
+ h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(1);
+ await h.command("resume"); h.start();
  await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", herder: { runId: "r", launch: 2 } }, undefined, undefined, h.ctx);
  h.handlers.message_start({ message: { role: "custom", customType: "herder:launch", details: { runId: "r", launch: 1 } } }, h.ctx); expect(h.statuses.at(-1)).toContain("waiting");
+ h.handlers.message_start({ message: { role: "custom", customType: "herder:launch", details: { runId: "other", launch: 2 } } }, h.ctx);
+ h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(2); expect(h.statuses.at(-1)).toContain("waiting");
  h.handlers.session_tree({}, h.ctx);
  h.handlers.before_agent_start({ messageType: "custom", message: { customType: "herder:launch", details: { runId: "r", launch: 2 } } }, h.ctx); expect(h.statuses.at(-1)).toContain("paused");
 });
@@ -166,12 +170,12 @@ describe("review regressions", () => {
   if (action === "human") h.handlers.message_start({ message: { role: "user" } }, h.ctx); else if (action === "branch") h.handlers.session_tree({}, h.ctx); else await h.command(action);
   h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(1); expect(h.aborted()).toBe(0);
  });
- it("consumes only one grouped early completion and deduplicates repeats", async () => {
+ it.each([["a", "b"], ["b", "a"]])("consumes grouped completions in arrival order for legacy IDs %s, %s and deduplicates repeats", async (first, second) => {
   const h = fixture(); await h.command("objective"); h.start();
   const msg = { role: "custom", customType: "subagent-notification", details: { id: "a", others: [{ id: "b" }] } };
   h.handlers.message_start({ message: msg }, h.ctx);
   const update = (ids: string[]) => h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentIds: ids }, undefined, undefined, h.ctx);
-  expect((await update(["a", "b"])).content[0].text).toContain("already arrived");
+  expect((await update([first, second])).content[0].text).toContain("already arrived");
   expect((await update(["b"])).content[0].text).toContain("already arrived");
   h.handlers.message_start({ message: msg }, h.ctx); await update(["b"]); expect(h.statuses.at(-1)).toContain("waiting");
  });
@@ -188,7 +192,10 @@ describe("resumed completion and start boundary regressions", () => {
   h.handlers.message_start({ message: msg({ ...first, others: [other] }) }, h.ctx);
   expect((await update(["a", "b"])).content[0].text).toContain("already arrived");
   expect((await update(["b"])).content[0].text).toContain("already arrived");
-  h.handlers.message_start({ message: msg(first) }, h.ctx); await update(["a"]); expect(h.statuses.at(-1)).toContain("waiting");
+  h.handlers.message_start({ message: msg(first) }, h.ctx);
+  const { resultPreview, ...rest } = first;
+  h.handlers.message_start({ message: msg({ resultPreview, ...rest }) }, h.ctx);
+  await update(["a"]); expect(h.statuses.at(-1)).toContain("waiting");
   h.handlers.message_start({ message: msg(second) }, h.ctx); h.handlers.agent_settled({ aborted: false }, h.ctx);
   expect(h.sent).toHaveLength(2); h.start();
   h.handlers.message_start({ message: msg(second) }, h.ctx); await update(["a"]); expect(h.statuses.at(-1)).toContain("waiting");
@@ -262,6 +269,50 @@ describe("Subagents execution identities", () => {
 describe("exact Subagents waits", () => {
  const message = (details: any) => ({ role: "custom", customType: "subagent-notification", details });
  const update = (h: ReturnType<typeof fixture>, executions: { id: string; executionId: string }[]) => h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentExecutions: executions }, undefined, undefined, h.ctx);
+ it.each(["early", "deferred"])("consumes the first grouped arrival for a reversed %s wait", async timing => {
+  const h = fixture(); await h.command("objective"); h.start();
+  const first = { id: "a", executionId: "one" }, second = { id: "b", executionId: "two" };
+  const grouped = message({ ...first, others: [second, first] });
+  if (timing === "early") h.handlers.message_start({ message: grouped }, h.ctx);
+  await update(h, [second, first, second]);
+  if (timing === "deferred") {
+   h.handlers.ui_prompt_start({}, h.ctx);
+   h.handlers.message_start({ message: grouped }, h.ctx);
+   h.handlers.agent_settled({ aborted: false }, h.ctx);
+   expect(h.sent).toHaveLength(1); expect(h.statuses.at(-1)).toContain("waiting");
+   h.handlers.ui_prompt_end({}, h.ctx); expect(h.sent).toHaveLength(2); h.start();
+  }
+  expect(h.statuses.at(-1)).toContain("active");
+  expect((await update(h, [second])).content[0].text).toContain("already arrived");
+  await update(h, [first]); expect(h.statuses.at(-1)).toContain("waiting");
+ });
+ it.each(["subagentIds", "subagentExecutions"])("keeps the validated %s when the caller reuses its arguments", async field => {
+  const h = fixture(); await h.command("objective"); h.start();
+  const ids = ["a"], pair = { id: "a", executionId: "one" };
+  const target = field === "subagentIds" ? { subagentIds: ids } : { subagentExecutions: [pair] };
+  await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", ...target }, undefined, undefined, h.ctx);
+  expect(h.branch.at(-1).data).toEqual({ version: 1, objective: "objective", state: "waiting", reason: "waiting", budget: null, usage: 0 });
+  ids[0] = "b"; pair.executionId = "two";
+  h.handlers.message_start({ message: message({ id: "a", executionId: "one" }) }, h.ctx);
+  h.handlers.agent_settled({ aborted: false }, h.ctx);
+  expect(h.sent).toHaveLength(2); expect(h.statuses.at(-1)).toContain("active");
+ });
+ it.each(["budget", "selfdrive"])("rechecks %s before consuming a pending execution", async guard => {
+  const h = fixture(); await h.command("--budget 10 objective"); h.start();
+  const pair = { id: "a", executionId: "one" };
+  await update(h, [pair]);
+  h.handlers.message_start({ message: message(pair) }, h.ctx);
+  const registry = (globalThis as any)[Symbol.for("pi-extensions.session-modes")];
+  if (guard === "budget") h.handlers.message_end({ message: { role: "assistant", content: [], usage: { input: 10 } } }, h.ctx);
+  else registry.modes.set(h.sessionId, new Set(["selfdrive"]));
+  try {
+   h.handlers.agent_settled({ aborted: false }, h.ctx);
+   expect(h.sent).toHaveLength(1); expect(h.statuses.at(-1)).toContain(guard === "budget" ? "budget" : "paused");
+  } finally { registry.modes.delete(h.sessionId); }
+  if (guard === "budget") await h.command("budget 20");
+  await h.command("resume"); h.start();
+  expect((await update(h, [pair])).content[0].text).toContain("already arrived");
+ });
  it("ignores an earlier unconsumed execution and wakes only for the requested pair", async () => {
   const h = fixture(); await h.command("objective"); h.start();
   h.handlers.message_start({ message: message({ id: "a", executionId: "old" }) }, h.ctx);
@@ -311,12 +362,19 @@ describe("paused completion retention", () => {
   expect((await wait(h, "c", "three")).content[0].text).toContain("already arrived");
   await wait(h, "a", "one"); expect(h.statuses.at(-1)).toContain("waiting");
  });
- it.each(["stop", "branch"])("clears retained completions on %s", async action => {
+ it.each(["stop", "branch", "session"])("clears retained completions on %s", async action => {
   const h = fixture(); await h.command("objective"); h.start();
   h.handlers.message_start({ message: msg({ id: "a", executionId: "one" }) }, h.ctx);
   await h.command("pause"); h.handlers.agent_settled({ aborted: true }, h.ctx);
   if (action === "stop") { await h.command("stop"); await h.command("replacement"); }
-  else { h.handlers.session_tree({}, h.ctx); await h.command("resume"); }
+  else {
+   if (action === "branch") h.handlers.session_tree({}, h.ctx);
+   else {
+    h.ctx.sessionManager.getSessionId = () => `${h.sessionId}-new`;
+    h.handlers.session_start({ reason: "switch" }, h.ctx);
+   }
+   await h.command("resume");
+  }
   h.start(); await wait(h, "a", "one"); expect(h.statuses.at(-1)).toContain("waiting");
  });
 });

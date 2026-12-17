@@ -106,4 +106,16 @@ it("wakes once per execution across real grouped and resumed subagent notificati
   settle();
   expect(sent).toHaveLength(3);
   expect(statuses.at(-1)).toContain("waiting");
+
+  // The original target execution is still available to a legacy wait after manual resume.
+  await commands.goal.handler("resume", goalCtx);
+  start();
+  const waitById = () => tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentIds: [id] }, undefined, undefined, goalCtx);
+  expect((await waitById()).content[0].text).toContain("already arrived");
+  deliver(first);
+  deliver(second);
+  await waitById();
+  settle();
+  expect(sent).toHaveLength(4);
+  expect(statuses.at(-1)).toContain("waiting");
 });

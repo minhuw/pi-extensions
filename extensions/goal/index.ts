@@ -7,7 +7,7 @@ const MESSAGE = "goal-instruction";
 const MODES = Symbol.for("pi-extensions.session-modes");
 const GOAL_MENTION = /(?:^|\s)\/goal(?=\s|$)|\bgoal_update\b|extensions\/goal\b/i;
 type State = "active" | "paused" | "blocked" | "waiting" | "budget" | "completed" | "stopped";
-type Target = { kind: "subagents"; ids: string[] } | { kind: "executions"; executions: { id: string; executionId: string }[] } | { kind: "herder"; runId: string; launch: number };
+type WaitKeys = ReadonlySet<string>;
 interface Goal { version: 1; objective: string; state: State; budget: number | null; usage: number; reason: string }
 interface Registry { modes: Map<string, Set<string>>; listeners: Set<(id: string) => void> }
 const HELP = "Usage: /goal <objective> | /goal --budget <tokens> <objective> | /goal status | pause | resume | stop | budget <tokens> | help. Use /goal -- <objective> for an objective beginning with a command word.";
@@ -43,6 +43,9 @@ function shellInspection(args: unknown): boolean {
  return /^(?:pwd|git status(?: --short| -s| --porcelain(?:=v[12])?)?|git diff(?: --stat)?|git log(?: --oneline)?|git rev-parse (?:HEAD|--show-toplevel))$/.test(command);
 }
 type Completion = { target: string; identity: string };
+function agentKey(id: string) { return `agent:${id}`; }
+function executionKey(id: string, executionId: string) { return `execution:${digest([id, executionId])}`; }
+function herderKey(runId: string, launch: number) { return `herder:${runId}:${launch}`; }
 function notification(type: string, raw: unknown): Completion[] {
  if (!raw || typeof raw !== "object") return [];
  const d = raw as { id?: unknown; others?: unknown; runId?: unknown; launch?: unknown };
@@ -53,16 +56,15 @@ function notification(type: string, raw: unknown): Completion[] {
    const { others: _others, ...details } = v;
    const executionId = (details as { executionId?: unknown }).executionId;
    const identity = typeof executionId === "string" && executionId.length > 0
-    ? `execution:${digest([v.id, executionId])}` : `legacy:${digest(details)}`;
-   return [{ target: `agent:${v.id}`, identity }];
+    ? executionKey(v.id, executionId) : `legacy:${digest(details)}`;
+   return [{ target: agentKey(v.id), identity }];
   });
  }
- if (type === "herder:launch" && typeof d.runId === "string" && Number.isSafeInteger(d.launch) && (d.launch as number) > 0) return [{ target: `herder:${d.runId}:${d.launch}`, identity: `herder:${d.runId}:${d.launch}` }];
+ if (type === "herder:launch" && typeof d.runId === "string" && typeof d.launch === "number" && Number.isSafeInteger(d.launch) && d.launch > 0) {
+  const key = herderKey(d.runId, d.launch);
+  return [{ target: key, identity: key }];
+ }
  return [];
-}
-function matches(target: Target, identity: string, key: string): boolean {
- if (target.kind === "executions") return target.executions.some(({ id, executionId }) => identity === `execution:${digest([id, executionId])}`);
- return target.kind === "subagents" ? target.ids.some(id => key === `agent:${id}`) : key === `herder:${target.runId}:${target.launch}`;
 }
 export default function goalExtension(pi: ExtensionAPI): void {
  let goal: Goal | undefined;
@@ -72,7 +74,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
  let lastAnswer = "", currentAnswer = "", repeated = 0, didWork = false;
  let lastFailure = "", failures = 0, lastInspections: string | undefined, inspections = "";
  const calls = new Map<string, { name: string; args: unknown }>();
- let waiting: Target | undefined;
+ let waiting: WaitKeys | undefined;
  const seen = new Map<string, string>();
  const consumed = new Set<string>();
  let sessionId: string | undefined, sessionCtx: ExtensionContext | undefined;
@@ -125,14 +127,17 @@ export default function goalExtension(pi: ExtensionAPI): void {
   if (goal.state !== "waiting" || !waiting || wake) return;
   return findCompletion(waiting);
  }
- function findCompletion(target: Target): string | undefined {
-  return [...seen].find(([identity, key]) => matches(target, identity, key) && !consumed.has(identity))?.[0];
+ function matches(keys: WaitKeys, identity: string, target: string | undefined): boolean {
+  return target !== undefined && !consumed.has(identity) && (keys.has(identity) || keys.has(target));
  }
- function activateWake(ctx: ExtensionContext, key: string): boolean {
-  if (!goal || goal.state !== "waiting" || !waiting || !matches(waiting, key, seen.get(key) ?? "") || consumed.has(key)) return false;
+ function findCompletion(keys: WaitKeys): string | undefined {
+  for (const [identity, target] of seen) if (matches(keys, identity, target)) return identity;
+ }
+ function activateWake(ctx: ExtensionContext, identity: string): boolean {
+  if (!goal || goal.state !== "waiting" || !waiting || !matches(waiting, identity, seen.get(identity))) return false;
   if (selfdrive()) { change(ctx, "paused", "Selfdrive enabled; resume Goal after it is off"); return false; }
   if (goal.budget !== null && goal.usage >= goal.budget) { change(ctx, "budget", "soft token budget exhausted; increase it and resume"); return false; }
-  consumed.add(key); seen.delete(key); wake = undefined; waiting = undefined;
+  consumed.add(identity); seen.delete(identity); wake = undefined; waiting = undefined;
   goal.state = "active"; goal.reason = "expected background work reported a result"; save(ctx); return true;
  }
  pi.registerCommand("goal", { description: "Work toward an objective: /goal <objective> | status | pause | resume | stop | budget <tokens>", handler: async (args, ctx) => {
@@ -180,15 +185,18 @@ export default function goalExtension(pi: ExtensionAPI): void {
   if (!owned || !goal || goal.state !== "active") throw new Error("No active goal owns this run.");
   if (!params.reason.trim()) throw new Error("An honest summary or reason is required.");
   if ([params.subagentIds, params.subagentExecutions, params.herder].filter(Boolean).length > 1 || params.state !== "waiting" && (params.subagentIds || params.subagentExecutions || params.herder)) throw new Error("Supply one wake target only when waiting.");
-  const target: Target | undefined = params.subagentIds ? { kind: "subagents", ids: params.subagentIds } : params.subagentExecutions ? { kind: "executions", executions: params.subagentExecutions } : params.herder ? { kind: "herder", ...params.herder } : undefined;
-  const early = target && findCompletion(target);
+  let keys: WaitKeys | undefined;
+  if (params.subagentIds) keys = new Set(params.subagentIds.map(agentKey));
+  else if (params.subagentExecutions) keys = new Set(params.subagentExecutions.map(({ id, executionId }) => executionKey(id, executionId)));
+  else if (params.herder) keys = new Set([herderKey(params.herder.runId, params.herder.launch)]);
+  const early = keys && findCompletion(keys);
   if (early) {
    // The notification was already delivered during this goal run. Consume it once.
    consumed.add(early); seen.delete(early);
    goal.reason = "expected background work already reported a result"; save(ctx);
    return { content: [{ type: "text", text: "The expected completion already arrived; continue the goal using that result." }], details: {} };
   }
-  change(ctx, params.state, params.reason.trim()); waiting = target;
+  change(ctx, params.state, params.reason.trim()); waiting = keys;
   if (params.state === "completed") completedInRun = true;
   return { content: [{ type: "text", text: `Goal ${params.state}: ${params.reason}` }], details: {} };
  } });
