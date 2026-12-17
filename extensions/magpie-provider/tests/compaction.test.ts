@@ -43,6 +43,48 @@ describe("Magpie-owned compaction configuration", () => {
 		expect(loadMagpieCompactionConfig(project, false)).toMatchObject({ enabled: true, models: [model.id], fallbackToBuiltin: true });
 		expect(loadMagpieCompactionConfig(project, true)).toMatchObject({ enabled: true, models: ["openai/another-model"], fallbackToBuiltin: false });
 	});
+	it("inherits the global model list when a trusted project overrides only booleans", () => {
+		saveConfig({ enabled: false, models: ["verified"] });
+		saveConfig({ enabled: true, fallbackToBuiltin: false }, join(project, ".pi"));
+		const catalog = [model, { ...model, id: "relay/verified" }];
+		expect(loadMagpieCompactionConfig(project, true, catalog)).toEqual({
+			enabled: true, models: ["verified", "relay/verified"], fallbackToBuiltin: false,
+		});
+	});
+	it("lets a trusted empty list replace the global list and its aliases", () => {
+		saveConfig({ models: ["verified"] });
+		saveConfig({ models: [] }, join(project, ".pi"));
+		const catalog = [model, { ...model, id: "relay/verified" }];
+		expect(loadMagpieCompactionConfig(project, false, catalog).models).toEqual(["verified", "relay/verified"]);
+		expect(loadMagpieCompactionConfig(project, true, catalog).models).toEqual([]);
+	});
+	it("keeps unique configured IDs including undiscovered ones before aliases in registry order", () => {
+		saveConfig({ models: ["old/beta", "offline/unseen", "alpha", "old/beta"] });
+		const ids = ["relay/alpha", "beta", "alpha", "relay/alpha", "nested/route/beta", "beta", "relay/alpha@large"];
+		const catalog = ids.map(id => ({ ...model, id }));
+		expect(loadMagpieCompactionConfig(project, false, catalog).models).toEqual([
+			"old/beta", "offline/unseen", "alpha", "relay/alpha", "beta", "nested/route/beta",
+		]);
+	});
+	it("rejects malformed global models even when a trusted project supplies a valid replacement", () => {
+		saveConfig({ models: ["gpt-*"] });
+		saveConfig({ models: [model.id] }, join(project, ".pi"));
+		expect(() => loadMagpieCompactionConfig(project, true, [model])).toThrow(
+			`${join(agentDir, COMPACTION_CONFIG_FILE)}: models must contain exact bare or qualified model IDs, not wildcard patterns.`,
+		);
+	});
+	it.each([{}, { models: [model.id] }])("reads the catalog once after validating both files with %j", config => {
+		const catalog = [model];
+		const readModel = vi.fn(() => model);
+		Object.defineProperty(catalog, 0, { get: readModel });
+		saveConfig(config);
+		saveConfig({ enabled: "yes" }, join(project, ".pi"));
+		expect(() => loadMagpieCompactionConfig(project, true, catalog)).toThrow("enabled must be a boolean");
+		expect(readModel).not.toHaveBeenCalled();
+		saveConfig({ enabled: true }, join(project, ".pi"));
+		expect(loadMagpieCompactionConfig(project, true, catalog).models).toEqual([model.id]);
+		expect(readModel).toHaveBeenCalledOnce();
+	});
 	it("automatically selects GPT, ChatGPT and o-series Responses names across arbitrary providers", () => {
 		const ids = [model.id, "gpt-6.1-sol", "relay/gpt-future", "another/nested/o99", "o3-mini", "custom/chatgpt-future", "group/gpt-6-astra"];
 		const catalog = [

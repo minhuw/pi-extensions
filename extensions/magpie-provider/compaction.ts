@@ -29,16 +29,8 @@ export function loadMagpieCompactionConfig(
 	projectTrusted: boolean,
 	catalog: readonly Pick<Model<any>, "provider" | "api" | "id">[] = [],
 ): MagpieCompactionConfig {
-	const config: MagpieCompactionConfig = {
-		enabled: true,
-		models: [...new Set(catalog.filter(model => {
-			if (model.provider !== "magpie" || model.api !== "openai-responses") return false;
-			const name = magpieModelName(model.id);
-			return name !== undefined && /^(?:(?:gpt|chatgpt)-.+|o\d+(?:[-.].+)?)$/.test(name);
-		}).map(model => model.id))],
-		fallbackToBuiltin: true,
-	};
-	let explicitModels = false;
+	const config = { enabled: true, fallbackToBuiltin: true };
+	let configuredModels: string[] | undefined;
 	const paths = [join(getAgentDir(), COMPACTION_CONFIG_FILE)];
 	if (projectTrusted) paths.push(join(cwd, ".pi", COMPACTION_CONFIG_FILE));
 	for (const path of paths) {
@@ -60,18 +52,22 @@ export function loadMagpieCompactionConfig(
 			)) {
 				throw new Error(`${path}: models must contain exact bare or qualified model IDs, not wildcard patterns.`);
 			}
-			config.models = [...new Set(value.models as string[])];
-			explicitModels = true;
+			configuredModels = value.models;
 		}
 	}
-	if (explicitModels) {
-		const names = new Set(config.models.map(magpieModelName));
-		config.models = [...new Set([...config.models, ...catalog.filter(model =>
-			model.provider === "magpie" && model.api === "openai-responses" &&
-			names.has(magpieModelName(model.id)),
-		).map(model => model.id)])];
+
+	const models = new Set(configuredModels);
+	const configuredNames = configuredModels && new Set(configuredModels.map(magpieModelName));
+	for (const model of catalog) {
+		if (model.provider !== "magpie" || model.api !== "openai-responses") continue;
+		const name = magpieModelName(model.id);
+		if (name === undefined) continue;
+		const matches = configuredNames === undefined
+			? /^(?:(?:gpt|chatgpt)-.+|o\d+(?:[-.].+)?)$/.test(name)
+			: configuredNames.has(name);
+		if (matches) models.add(model.id);
 	}
-	return config;
+	return { ...config, models: [...models] };
 }
 
 export function registerMagpieCompaction(pi: ExtensionAPI): void {
