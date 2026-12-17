@@ -1349,6 +1349,38 @@ describe("council tool execution and RPC deliberation", () => {
 		expect(harness.sentMessages).toHaveLength(0);
 	});
 
+	it("stops only the pending advisor when cancelled after a Round 2 send failure", async () => {
+		const harness = bootCouncilHarness({
+			round2Handler: ({ type }) => type === "council-melchior" ? { rpcError: "session unavailable" } : "hang",
+		});
+		const onUnhandled = vi.fn();
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const receipt = await harness.tool.execute(
+				"tc-cancel-after-send-failure",
+				{ topic: "Cancel after a failed resume", members: ["caspar", "melchior"] },
+				undefined,
+				undefined,
+				harness.ctx,
+			);
+			await vi.waitFor(() => expect(harness.setStatus).toHaveBeenLastCalledWith("council", "council R2 (1/2)"));
+			const pendingId = harness.sends.find((s) => s.type === "council-caspar")!.agentId;
+			const failedId = harness.sends.find((s) => s.type === "council-melchior")!.agentId;
+
+			await harness.command.handler(`stop ${receipt.details.councilId}`, { ui: { notify: vi.fn() } });
+			harness.settleAgent(pendingId, { event: "completed", result: "Late verdict" });
+			await new Promise<void>((resolve) => setImmediate(resolve));
+
+			expect(harness.stops.map((s) => s.agentId)).toEqual([pendingId]);
+			expect(harness.releases.map((r) => r.agentId).sort()).toEqual([pendingId, failedId].sort());
+			expect(harness.setStatus).toHaveBeenLastCalledWith("council", undefined);
+			expect(harness.sentMessages).toHaveLength(0);
+			expect(onUnhandled).not.toHaveBeenCalled();
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	});
+
 	it("stops and releases late-returning advisor agents when cancelled via /council stop while Round 2 send RPC is in-flight", async () => {
 		const harness = bootCouncilHarness({
 			deferSend: ({ type }) => type === "council-melchior",

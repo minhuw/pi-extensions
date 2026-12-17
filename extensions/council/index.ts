@@ -441,6 +441,16 @@ interface LifecycleSettlePayload {
 	durationMs?: number;
 }
 
+interface SettleOutcome {
+	event: "completed" | "failed";
+	data: LifecycleSettlePayload;
+}
+
+interface PendingWaiter {
+	resolve: (outcome: SettleOutcome) => void;
+	reject: (error: Error) => void;
+}
+
 const DEFAULT_PING_TIMEOUT_MS = 1000;
 
 function formatElapsed(ms: number): string {
@@ -690,15 +700,8 @@ export default function councilExtension(pi: ExtensionAPI): void {
 			const settledAgents = new Set<string>();
 			const round1StoppedIds = new Set<string>();
 			const releasedAgentIds = new Set<string>();
-			const pendingWaiters = new Map<
-				string,
-				(outcome: { event: "completed" | "failed"; data: LifecycleSettlePayload }) => void
-			>();
-			const earlySettles = new Map<
-				string,
-				{ event: "completed" | "failed"; data: LifecycleSettlePayload }
-			>();
-			const cancelWaiters = new Set<(err: Error) => void>();
+			const pendingWaiters = new Map<string, PendingWaiter>();
+			const earlySettles = new Map<string, SettleOutcome>();
 
 			let inFlightSpawns = 0;
 			let inRound2 = false;
@@ -749,6 +752,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 			const cleanup = () => {
 				if (cleanedUp) return;
 				cleanedUp = true;
+				pendingWaiters.clear();
 				stopActiveAgents();
 				releaseOwnedAgents();
 				signal?.removeEventListener("abort", onLaunchAbort);
@@ -758,9 +762,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				unsubStarted = undefined;
 				unsubCompleted = undefined;
 				unsubFailed = undefined;
-				pendingWaiters.clear();
 				earlySettles.clear();
-				cancelWaiters.clear();
 				for (const agentId of ownedAgentIds) {
 					globalOwnedAgentIds.delete(agentId);
 				}
@@ -770,30 +772,28 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				}
 			};
 
+			let rejectRpcWaits!: (error: Error) => void;
+			const cancelPromise = new Promise<never>((_resolve, reject) => {
+				rejectRpcWaits = reject;
+				if (signal?.aborted) reject(new Error(cancelReason));
+			});
+			cancelPromise.catch(() => {});
+
 			const cancel = (reason: string) => {
 				if (cancelled) return;
 				cancelled = true;
 				cancelReason = reason;
 				const cancelError = new Error(reason);
-				for (const rejectWaiter of [...cancelWaiters]) {
-					rejectWaiter(cancelError);
+				rejectRpcWaits(cancelError);
+				for (const waiter of pendingWaiters.values()) {
+					waiter.reject(cancelError);
 				}
-				cancelWaiters.clear();
 				cleanup();
 			};
 
 			const onLaunchAbort = () => {
 				cancel("Council deliberation aborted.");
 			};
-
-			const cancelPromise = new Promise<never>((_resolve, reject) => {
-				if (cancelled || signal?.aborted) {
-					reject(new Error(cancelReason));
-					return;
-				}
-				cancelWaiters.add(reject);
-			});
-			cancelPromise.catch(() => {});
 
 			signal?.addEventListener("abort", onLaunchAbort, { once: true });
 
@@ -829,7 +829,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				const waiter = pendingWaiters.get(agentId);
 				if (waiter) {
 					pendingWaiters.delete(agentId);
-					waiter(outcome);
+					waiter.resolve(outcome);
 				} else {
 					earlySettles.set(agentId, outcome);
 				}
@@ -857,9 +857,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				handleSettle("failed", raw),
 			);
 
-			const waitForAgentSettle = (
-				agentId: string,
-			): Promise<{ event: "completed" | "failed"; data: LifecycleSettlePayload }> => {
+			const waitForAgentSettle = (agentId: string): Promise<SettleOutcome> => {
 				if (cancelled) {
 					return Promise.reject(new Error(cancelReason));
 				}
@@ -869,16 +867,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 					return Promise.resolve(early);
 				}
 				return new Promise((resolve, reject) => {
-					const onWaitCancel = (err: Error) => {
-						pendingWaiters.delete(agentId);
-						cancelWaiters.delete(onWaitCancel);
-						reject(err);
-					};
-					cancelWaiters.add(onWaitCancel);
-					pendingWaiters.set(agentId, (outcome) => {
-						cancelWaiters.delete(onWaitCancel);
-						resolve(outcome);
-					});
+					pendingWaiters.set(agentId, { resolve, reject });
 				});
 			};
 
@@ -1020,7 +1009,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 			};
 
 			const parseSettledOutcome = (
-				settled: { event: "completed" | "failed"; data: LifecycleSettlePayload },
+				settled: SettleOutcome,
 				emptyError: string,
 			):
 				| { ok: true; text: string; durationMs?: number; toolUses?: number }
@@ -1138,7 +1127,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 								earlySettles.delete(r1Entry.agentId);
 								settledAgents.delete(r1Entry.agentId);
 								const settlePromise = waitForAgentSettle(r1Entry.agentId);
-								// Suppress unhandled rejection if Promise.race rejects or send fails
+								// Cancellation can reject this wait before the send RPC returns.
 								settlePromise.catch(() => {});
 
 								let handledLateSend = false;
