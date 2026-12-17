@@ -94,14 +94,14 @@ describe("published documentation content", () => {
 	let data: DocsData;
 	beforeAll(async () => { data = await loadDocsData(); });
 
-	it("includes exactly the 31 extension READMEs and eight other approved sources", () => {
+	it("includes exactly the 32 extension READMEs and eight other approved sources", () => {
 		const names = [
 			"commit", "recap", "continue-session", "agents-md", "quality", "writer",
 			"ui-sdk", "agent-browser", "agent-desktop",
 			"subagents", "council", "delegation", "selfdrive", "herder",
 			"orca-bridge", "pika-node-bridge",
 			"autoresearch", "benchmark",
-			"goal", "molt", "language", "soul", "vcs", "spokesman", "session-name", "workspace", "processes", "fff", "statusline-footer",
+			"goal", "molt", "language", "soul", "deps", "vcs", "spokesman", "session-name", "workspace", "processes", "fff", "statusline-footer",
 			"pika", "magpie-provider",
 		];
 		expect(data.pages.map((page) => page.source).sort()).toEqual([
@@ -110,7 +110,7 @@ describe("published documentation content", () => {
 			"docs/guides/performance.md", "docs/guides/delegation.md", "docs/guides/code-review.md",
 		].sort());
 		expect(data.pages.find((page) => page.source === "extensions/goal/README.md")?.slug).toBe("extensions/goal");
-		expect(new Set(data.pages.map((page) => page.slug)).size).toBe(39);
+		expect(new Set(data.pages.map((page) => page.slug)).size).toBe(40);
 		for (const page of data.pages) {
 			expect(page.slug).not.toBe("");
 			expect(page.title).toBeTruthy();
@@ -152,14 +152,14 @@ describe("published documentation content", () => {
 		expect(data.commands.map((command) => command.command)).toEqual(expect.arrayContaining([...registeredPrompts.keys()]));
 		expect(new Set(data.commands.map((command) => command.command)).size).toBe(data.commands.length);
 		expect(data.groups.map((group) => group.title)).toEqual(["Getting started", "Reference", "Guides", "pika", "Development"]);
-		expect(data.groups.find((group) => group.title === "Reference")?.items).toHaveLength(31);
+		expect(data.groups.find((group) => group.title === "Reference")?.items).toHaveLength(32);
 		expect(data.groups.find((group) => group.title === "Guides")?.items).toHaveLength(3);
 		expect(data.groups.flatMap((group) => group.items.map((item) => item.slug)).sort()).toEqual(data.pages.map((page) => page.slug).sort());
 		expect(data.commands.map((command) => command.command)).toEqual(expect.arrayContaining([
 			"/commit", "/review", "/herder", "/benchmark", "/autoresearch", "/goal",
 			"/handoff", "/memory", "/fast", "/magpie-auto-continue",
 			"/agent-browser", "/agent-desktop", "/council", "/swarm", "/selfdrive",
-			"/pika-open", "/pika-diff", "/soul", "/vcs", "/spokesman", "/ps",
+			"/pika-open", "/pika-diff", "/soul", "/deps", "/vcs", "/spokesman", "/ps",
 			"/fff-health", "/fff-rescan", "/fff-mode",
 		]));
 		for (const command of data.commands) {

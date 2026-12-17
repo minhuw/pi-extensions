@@ -37,7 +37,7 @@ const commandCategories: { id: CommandCategory; label: string; match: (cmd: DocC
 	{ id: "quality", label: "Quality & VCS", match: (cmd) => ["commit", "quality", "vcs"].includes(cmd.extension) },
 	{ id: "delegation", label: "Delegation", match: (cmd) => ["herder", "subagents"].includes(cmd.extension) },
 	{ id: "performance", label: "Performance", match: (cmd) => ["benchmark", "autoresearch"].includes(cmd.extension) },
-	{ id: "runtime", label: "Runtime & Pika", match: (cmd) => ["goal", "molt", "language", "recap", "pika", "orca-bridge", "statusline-footer", "magpie-provider"].includes(cmd.extension) },
+	{ id: "runtime", label: "Runtime & Pika", match: (cmd) => ["goal", "molt", "language", "deps", "recap", "pika", "orca-bridge", "statusline-footer", "magpie-provider"].includes(cmd.extension) },
 	{ id: "writing", label: "Writing", match: (cmd) => cmd.extension === "writer" },
 ];
 

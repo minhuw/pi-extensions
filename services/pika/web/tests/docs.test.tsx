@@ -36,6 +36,8 @@ describe("public documentation", () => {
 		expect(screen.getByRole("table").textContent).toContain("/benchmark");
 		fireEvent.click(screen.getByRole("button", { name: "Quality & VCS" }));
 		expect(screen.getByRole("link", { name: "/vcs" }).getAttribute("href")).toBe("/docs/extensions/vcs");
+		fireEvent.click(screen.getByRole("button", { name: "Runtime & Pika" }));
+		expect(screen.getByRole("link", { name: "/deps" }).getAttribute("href")).toBe("/docs/extensions/deps");
 		expect(fetch).not.toHaveBeenCalled();
 		view.unmount();
 		expect(document.title).toBe("pika");

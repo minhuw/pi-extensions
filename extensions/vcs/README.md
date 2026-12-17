@@ -6,7 +6,7 @@ Pi uses [Jujutsu](https://docs.jj-vcs.dev/latest/) (jj) **by default in existing
 
 On the first prompt or status check, the top-level Pi session looks up the directory tree for a `.jj` directory. Both automatic discovery and `/vcs jj` check for `.jj` before `.git` at each level. Colocated Git and jj workspaces qualify. A nested plain Git repository or linked worktree stops the search without running `jj`.
 
-Pi validates a discovered workspace with `jj root --ignore-working-copy`. It uses the same executable lookup as Pi’s Bash tool, which adds `<agentDir>/bin` to the front of `PATH` unless it’s already listed. Mode defaults to **off** if no workspace is found, `jj` is unavailable or validation fails. Pi caches the automatic result per working directory until reload or resume.
+Pi validates a discovered workspace with `jj root --ignore-working-copy`. It uses the same executable lookup as [Deps](../deps/README.md) and Pi’s Bash tool, which adds `<agentDir>/bin` to the front of `PATH` unless it’s already listed. Mode defaults to **off** if no workspace is found, `jj` is unavailable or validation fails. Pi caches the automatic result per working directory until reload or resume.
 
 If Pi finds `.jj` but cannot find `jj`, it warns once and repeats the lookup on later prompts and status checks. Once `jj` appears, Pi validates the workspace once and enables guidance if validation succeeds. `/vcs off` disables this retry on the current branch.
 
