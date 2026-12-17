@@ -34,6 +34,8 @@ describe("public documentation", () => {
 		expect(await screen.findByRole("heading", { level: 1, name: "Reference" })).toBeTruthy();
 		expect(document.title).toBe("Reference · Pi extensions");
 		expect(screen.getByRole("table").textContent).toContain("/benchmark");
+		fireEvent.click(screen.getByRole("button", { name: "Quality & VCS" }));
+		expect(screen.getByRole("link", { name: "/vcs" }).getAttribute("href")).toBe("/docs/extensions/vcs");
 		expect(fetch).not.toHaveBeenCalled();
 		view.unmount();
 		expect(document.title).toBe("pika");

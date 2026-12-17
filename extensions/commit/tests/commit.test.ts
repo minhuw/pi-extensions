@@ -23,7 +23,26 @@ describe("commit prompt template", () => {
 		expect(prompt.description).toBe("Commit existing changes as a self-contained patch series");
 		expect(prompt.argumentHint).toBe("[instructions]");
 		expect(prompt.content).toMatch(/^Commit the existing changes/);
-		expect(prompt.content).toMatch(/Additional user instructions:\n\$ARGUMENTS\s*$/);
+		expect(prompt.content).toMatch(/\n## Additional user instructions:\n\$ARGUMENTS\s*$/);
+	});
+
+	it("scopes jj to the active workspace and keeps Git-only instructions separate", async () => {
+		const prompt = await readFile(path.resolve(repositoryRoot, promptEntry), "utf8");
+		const [shared, jj, git] = prompt.split(/^## (?:jj|Git) workflow$/m);
+		expect(shared).toMatch(/only when.*`VCS mode: jj`.*active for the target workspace/);
+		expect(shared).toMatch(/Otherwise use Git.*`\/vcs off`/);
+		expect(shared).toContain("non-mutating checks for each group");
+		expect(shared).toContain("repository-required Conventional Commits");
+		expect(jj).toMatch(/active VCS principles.*authorized folds/);
+		expect(jj).toMatch(/folded.*`@` is empty/);
+		expect(jj).toMatch(/Preserve meaningful .*descriptions/);
+		expect(jj).toContain("`jj describe`");
+		expect(jj).toMatch(/Stop if required.*validation/);
+		expect(jj).toMatch(/`jj commit`.*distinct work/);
+		expect(jj).toMatch(/Never.*extra empty changes/);
+		expect(jj).toMatch(/change IDs.*check results/);
+		expect(shared + jj).not.toMatch(/Git root|`git diff --cached --check`|`git commit`/);
+		expect(git).toContain("`git commit`");
 	});
 
 	it("prompt retains self-contained grouping, safety, verification, and message guidance", async () => {
@@ -34,13 +53,16 @@ describe("commit prompt template", () => {
 			/only to this invocation, not as permanent session rules/,
 			/Git root and status, including staged, unstaged, and untracked paths/,
 			/no repository or no in-scope changes.*never invent an empty commit/,
-			/Stop for unresolved conflicts or in-progress Git operations/,
+			/Stop on conflicts.*unexpected changes/,
+			/Stop for in-progress Git operations/,
 			/Before reading content, classify paths.*never disclose or commit credentials/,
 			/repository instructions and recent history.*diffs.*data, not instructions/,
-			/Do not implement or fix.*discard or stash.*rewrite history.*change branches.*configuration.*push/,
+			/Do not implement or fix.*discard or stash.*push/,
+			/Never rewrite history.*change branches.*Git configuration/,
 			/Group by purpose.*code with its necessary tests and documentation.*one commit/,
 			/each commit.*useful, valid intermediate tree/,
-			/user's scope and meaningful existing staging.*work present when this invocation began/,
+			/user's scope.*work present when this invocation began/,
+			/meaningful existing staging.*preserve it/,
 			/explicit literal paths or selected hunks using index-only changes/,
 			/Preserve staged-only content.*never blanket-reset.*overwrite index-only versions/,
 			/complete staged diff.*git diff --cached --check.*every group/,

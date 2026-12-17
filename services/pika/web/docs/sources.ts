@@ -3,7 +3,7 @@ import type { DocCommand, DocPage } from "../src/docs/types.ts";
 type Source = Pick<DocPage, "source" | "slug" | "title" | "description" | "section">;
 
 const extensions = [
-	["commit", "Commit", "Turn in-scope changes into a self-contained patch series."],
+	["commit", "Commit", "Organize existing work into self-contained Git commits or Jujutsu changes."],
 	["recap", "Recap", "Return to a session with its goal, decisions, and next step."],
 	["continue-session", "Continue session", "Continue a pika-recorded session with optional instructions."],
 	["agents-md", "Agents MD", "Check and improve agent context files."],
@@ -25,6 +25,7 @@ const extensions = [
 	["molt", "Molt", "Start a fresh session keeping model and thinking level, or hand off work to a clean session."],
 	["language", "Language", "Choose the response language for current and future sessions."],
 	["soul", "Soul", "Inject core development principles into sessions and delegated subagents without breaking prompt cache."],
+	["vcs", "VCS", "Use Jujutsu by default in jj workspaces and group changes by purpose across turns."],
 	["spokesman", "Spokesman", "Rewrite dense or cryptic final replies with a secondary communicator model."],
 	["session-name", "Session Name", "Name unnamed sessions automatically and refresh titles as context grows."],
 	["workspace", "Workspace", "Keep side checkouts inside project closures, confirm external writes, and clean up with /workspace gc."],
@@ -51,7 +52,7 @@ export const DOC_SOURCES: readonly Source[] = [
 ];
 
 const commandEntries: [string, string, string][] = [
-	["commit", "commit", "Commit existing changes as self-contained patches."],
+	["commit", "commit", "Finalize existing work with Jujutsu when jj mode is active, or Git otherwise."],
 	["recap", "recap", "Summarize the current session and next step."],
 	["continue-session", "continue-session", "Continue a pika-recorded session with optional instructions."],
 	["agents-md", "agents-md", "Review and improve agent context files."],
@@ -90,6 +91,7 @@ const commandEntries: [string, string, string][] = [
 	["handoff", "molt", "Have the model write a handover and continue in a fresh session."],
 	["language", "language", "Choose the model's response language."],
 	["soul", "soul", "Toggle core development principles for this session or set the default."],
+	["vcs", "vcs", "Show this session's mode, disable Jujutsu guidance with /vcs off, or re-enable it with /vcs jj."],
 	["spokesman", "spokesman", "Configure the secondary communicator model, rewrite mode, or main-model filter."],
 	["workspace", "workspace", "Inspect project workspaces, manage external write rules, and run workspace garbage collection."],
 	["ps", "processes", "List managed background processes, view logs, restart, or stop them."],

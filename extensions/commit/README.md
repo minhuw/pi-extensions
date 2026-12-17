@@ -17,10 +17,20 @@ Pi expands [prompts/commit.md](prompts/commit.md) in the current session and pas
 
 - Invoking `/commit` authorizes committing existing in-scope work without another confirmation unless there is real ambiguity.
 - Group changes by purpose, keeping code with its necessary tests and documentation. Each commit should leave a valid intermediate tree; use one commit when the work forms a coherent whole.
-- Respect meaningful existing staging and preserve staged-only content when regrouping. Do not implement fixes, discard/stash work, rewrite history, change branches/configuration, or push.
-- Inspect each complete staged diff and run `git diff --cached --check` for every group. Run feasible focused, non-mutating checks, then report their results and any work left over. A check against the dirty working tree does not prove that an intermediate staged tree passed.
-- Use normal Git commits with repository hooks and signing; do not suppress them or bypass failures.
+- Only organize existing work. Do not implement fixes, discard/stash work, or push. Run feasible focused, non-mutating checks, then report their results and any work left over.
 - Default messages are Linux-style `subsystem: imperative summary` with concise subjects (about 75 characters) and self-contained bodies explaining rationale and impact. Explicit repository-required Conventional Commits win. Never invent attribution or references.
+
+The [VCS extension](../vcs/README.md) enables Jujutsu by default in existing jj workspaces, including those colocated with Git. `/commit` uses jj only when `VCS mode: jj` is active for the target workspace. Otherwise it uses Git, including after `/vcs off` or when the extension is absent.
+
+### Git
+
+- Respect meaningful existing staging and preserve staged-only content when regrouping. Do not rewrite history or change branches/configuration.
+- Inspect each complete staged diff and run `git diff --cached --check` for every group. A check against the dirty working tree does not prove that an intermediate staged tree passed.
+- Use normal Git commits with repository hooks and signing. Do not suppress them or bypass failures.
+
+### Jujutsu
+
+`/commit` inspects the in-scope series, including changes already folded in when `@` is empty. It preserves meaningful descriptions and boundaries, follows repository validation policy, and finalizes remaining edits with jj without creating extra empty changes. It reports change IDs and leaves unrelated work alone. It never initializes a repository, stages with Git, or rewrites history broadly.
 
 ## Migration
 

@@ -30,7 +30,11 @@ Pi expands the [prompt templates](prompts) and passes optional instructions thro
 
 ## Scope and behavior
 
-All four commands default to staged and unstaged changes versus HEAD plus relevant nonignored untracked source files. Arguments can select paths or a comparison, or focus attention without widening the default scope. Review, Verify, and Deslop also accept a commit/range. Repository-wide searches supply context rather than permission for unrelated cleanup. With no changes or explicit target, the agent uses relevant files clearly identified by the current session, or reports no target. Outside Git, explicit paths are supported.
+The [VCS extension](../vcs/README.md) enables Jujutsu by default in existing jj workspaces, including those colocated with Git. `/vcs off` restores Git scope rules, which also apply without the extension. Use `/vcs jj` to re-enable Jujutsu.
+
+In Git, all four commands default to staged and unstaged changes versus HEAD plus relevant nonignored untracked source files. Arguments can select paths or a comparison, or focus attention without widening the default scope. Review, Verify, and Deslop also accept a commit/range. Repository-wide searches supply context rather than permission for unrelated cleanup. With no changes or explicit target, the agent uses relevant files clearly identified by the current session, or reports no target. Outside Git, explicit paths are supported.
+
+When `VCS mode: jj` is active for this workspace, all four commands use an explicit jj target or the session's in-scope jj changes, even when `@` is empty after a fold. They never fall back to Git HEAD or the index in colocated repositories. Reports include applicable jj change IDs. Delegated reviewers receive the jj scope and read-only restrictions. `/review` and `/verify` never fold or edit history. Under the active jj principles, only the main session of `/simplify` or `/deslop` may fold its own verified cleanup into in-scope, mutable, unpublished changes.
 
 **Simplify** requests three parallel read-only `analyst` reviewers for reuse, quality, and efficiency through `Agent` when available. All receive the same scope and context. The main session waits, verifies and deduplicates findings, then applies only minimal behavior-preserving fixes. Behavior-changing bugs are reported separately.
 
@@ -50,7 +54,7 @@ Reviewers use the model configured for their agent type, or inherit the current 
 
 Tests passing, a clean review, and runtime evidence answer different questions. For agent prompts, loading and expansion tests establish integration; assertions about instruction text do not prove model compliance. An actual observed invocation is needed to report live behavior, and one successful run is not a guarantee.
 
-These are **instruction-based behaviors, not a sandbox or automatic enforcement**. Review resulting changes. None of the commands stages, commits, resets, or stashes work.
+These are **instruction-based behaviors, not a sandbox or automatic enforcement**. Review resulting changes. None of the commands stages, commits, resets, or stashes work with Git.
 
 ## Installation and migration
 

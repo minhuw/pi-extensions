@@ -20,7 +20,7 @@ const homeHeadings: DocHeading[] = [
 const noHeadings: DocHeading[] = [];
 const featured = ["/commit", "/review", "/herder", "/benchmark", "/autoresearch", "/goal"];
 const featuredDescriptions: Record<string, string> = {
-	"/commit": "Commit changes as self-contained patches",
+	"/commit": "Organize work into Git commits or Jujutsu changes",
 	"/review": "Find bugs without changing code",
 	"/simplify": "Remove dead code and simplify complex paths",
 	"/verify": "Run build and test checks before finishing",
@@ -34,7 +34,7 @@ const featuredDescriptions: Record<string, string> = {
 type CommandCategory = "featured" | "quality" | "delegation" | "performance" | "runtime" | "writing";
 const commandCategories: { id: CommandCategory; label: string; match: (cmd: DocCommand) => boolean }[] = [
 	{ id: "featured", label: "Essential", match: (cmd) => featured.includes(cmd.command) },
-	{ id: "quality", label: "Quality & Git", match: (cmd) => ["commit", "quality"].includes(cmd.extension) },
+	{ id: "quality", label: "Quality & VCS", match: (cmd) => ["commit", "quality", "vcs"].includes(cmd.extension) },
 	{ id: "delegation", label: "Delegation", match: (cmd) => ["herder", "subagents"].includes(cmd.extension) },
 	{ id: "performance", label: "Performance", match: (cmd) => ["benchmark", "autoresearch"].includes(cmd.extension) },
 	{ id: "runtime", label: "Runtime & Pika", match: (cmd) => ["goal", "molt", "language", "recap", "pika", "orca-bridge", "statusline-footer", "magpie-provider"].includes(cmd.extension) },

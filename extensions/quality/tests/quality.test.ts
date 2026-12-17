@@ -63,6 +63,7 @@ describe("quality prompt templates", () => {
 				["", ""],
 				["src/auth", "src/auth"],
 				["main...HEAD", "main...HEAD"],
+				["@-", "@-"],
 				['"src/auth flow"   focus on errors', "src/auth flow focus on errors"],
 				['"focus on literal $1 handling"', "focus on literal $1 handling"],
 			]) {
@@ -73,9 +74,25 @@ describe("quality prompt templates", () => {
 		}
 	});
 
+	it.each(names)("/%s scopes jj to the active workspace and otherwise retains Git defaults", async (name) => {
+		const prompt = await readFile(path.join(qualityRoot, "prompts", `${name}.md`), "utf8");
+		expect(prompt).toMatch(/`VCS mode: jj`.*this workspace/);
+		expect(prompt).toMatch(/explicit jj targets.*session.*`@` is empty/);
+		expect(prompt).toContain("Never fall back to colocated Git");
+		expect(prompt).toContain("Otherwise, inspect Git status");
+		expect(prompt).toContain("jj change IDs");
+		if (name !== "verify") expect(prompt).toMatch(/reviewers.*jj scope.*read-only/);
+		if (name === "review" || name === "verify") {
+			expect(prompt).toContain("Never fold or edit history");
+			expect(prompt).not.toMatch(/may fold/);
+		} else {
+			expect(prompt).toMatch(/jj principles.*only the main session may fold.*verified cleanup/);
+		}
+	});
+
 	const contracts: Record<string, RegExp[]> = {
 		"bounded scope and work preservation": [
-			/Inspect Git status first.*staged and unstaged diff versus HEAD.*relevant nonignored untracked source files.*include new files/,
+			/inspect Git status first.*staged and unstaged diff versus HEAD.*relevant nonignored untracked source files.*include new files/,
 			/A focus alone.*does not widen.*Scope is the reviewed change locations.*searches are for context/,
 			/Without a Git repository, accept explicit paths.*no changes.*clearly identified by the current session.*report no target.*Never invent scope.*modification times.*last commit.*whole repository/,
 			/Read applicable repository instructions and the complete bounded diffs.*callers/,
@@ -183,6 +200,9 @@ describe("quality prompt templates", () => {
 		}
 		for (const pattern of [
 			/No Quality runtime.*automatic pipeline/,
+			/Jujutsu by default.*jj workspaces/,
+			/`\/vcs off`.*Git scope.*`\/vcs jj`/,
+			/`VCS mode: jj`.*`@` is empty/,
 			/Findings and suggested fixes only/,
 			/No repairs/,
 			/integration.*do not prove model compliance/,

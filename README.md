@@ -14,10 +14,10 @@ The [pika server](services/pika/README.md) serves this documentation publicly at
 
 | Extension | What it does |
 | --- | --- |
-| [Commit](extensions/commit/README.md) | `/commit` commits your current changes as a series of self-contained patches. |
+| [Commit](extensions/commit/README.md) | `/commit` organizes current work into self-contained Git commits or local Jujutsu changes. |
 | [Continue Session](extensions/continue-session/README.md) | `/continue-session <session ID> [instructions]` reads a pika-recorded session and continues its work here. |
 | [Recap](extensions/recap/README.md) | `/recap` summarizes the current session's goal, recent progress, and where to pick up after a break. |
-| [Quality](extensions/quality/README.md) | `/simplify` cleans up code, `/review` reports bugs without fixing them, `/verify` runs checks without repairing anything, and `/deslop` removes AI slop. |
+| [Quality](extensions/quality/README.md) | `/simplify` cleans up code and `/deslop` removes AI slop. `/review` reports bugs and `/verify` runs checks. Both are read-only. All four follow the workspace's VCS mode. |
 | [Writer](extensions/writer/README.md) | Eight prompts for writing CS conference papers, ported from [claude-writer](https://github.com/minhuw/claude-writer). |
 | [Agent Browser](extensions/agent-browser/README.md) | Browser automation and web testing through `agent-browser`, with the `agent-browser` skill, the `agent_browser` tool (isolated per-session daemons and inline screenshots), and `/agent-browser`. |
 | [Agent Desktop](extensions/agent-desktop/README.md) | Native desktop GUI automation on macOS, Linux, and Windows through `agent-desktop`, with the `agent-desktop` skill, the `agent_desktop` tool (headless accessibility-tree refs, `headed` gating, and inline screenshots), and `/agent-desktop`. |
@@ -33,6 +33,7 @@ The [pika server](services/pika/README.md) serves this documentation publicly at
 | [Molt](extensions/molt/README.md) | `/molt` starts a new session with the current model and thinking level; `/handoff [task]` has the model write a handover and continues in a new session that starts from it. |
 | [Language](extensions/language/README.md) | `/language` sets the language the model responds in, with a default for new sessions and switches that leave the cached prompt alone. |
 | [Soul](extensions/soul/README.md) | Injects core development principles by default into sessions and delegated subagents, with `/soul` switches that leave the cached prompt alone. |
+| [VCS](extensions/vcs/README.md) | Pi defaults to Jujutsu (jj) for everyday version control in existing jj workspaces, including those colocated with Git. It groups changes by purpose across turns. Ordinary Git repositories keep using Git. VCS never initializes a workspace. `/vcs` or `/vcs status` shows the session mode. `/vcs off` disables jj guidance and `/vcs jj` explicitly enables it. |
 | [Spokesman](extensions/spokesman/README.md) | `/spokesman` rewrites dense or cryptic model replies with a secondary communicator model, folding the original response and showing the rewrite below a model separator. |
 | [Session Name](extensions/session-name/README.md) | Gives an unnamed session a short, searchable title after its first answered prompt and refreshes it as the context grows, written in the background by a configurable summary model (`magpie/gpt-6-luna` by default). A name you set with `/name` is never replaced. |
 | [Delegation](extensions/delegation/README.md) | `/swarm`, on by default in new sessions: the session coordinates background subagents and ends its turns, so it keeps answering you and relay messages; a coach wakes it when an agent stalls. Switches never disturb the cached prompt. |
