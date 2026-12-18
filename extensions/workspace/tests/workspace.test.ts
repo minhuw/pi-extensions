@@ -9,10 +9,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import {
 	SessionManager,
-	type ExtensionAPI,
 	type ExtensionContext,
 	type ExtensionFactory,
-	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { parseTestScript } from "../../../tests/support/manifest.ts";
 import { runWorkspaceGc } from "../gc.ts";
@@ -29,6 +27,7 @@ import {
 } from "./support/policy-helpers.ts";
 import {
 	createWorkspaceSandbox,
+	loadToolCallHandler,
 	startWorkspaceSession,
 	type WorkspaceSandbox,
 } from "./support/session-harness.ts";
@@ -842,9 +841,10 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 		bindAsChild?: boolean;
 		sessionManager?: SessionManager;
 		selectHandler?: (title: string, opts: string[]) => Promise<string | undefined>;
-		extraFactories?: ExtensionFactory[];
+		workspaceFactory?: ExtensionFactory;
 	}) {
 		return startWorkspaceSession({
+			sandbox: false,
 			cwd: options?.cwd ?? projectCwd,
 			agentDir,
 			sessionDir,
@@ -852,7 +852,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 			bindAsChild: options?.bindAsChild,
 			sessionManager: options?.sessionManager,
 			selectHandler: options?.selectHandler,
-			extraFactories: options?.extraFactories,
+			workspaceFactory: options?.workspaceFactory,
 		});
 	}
 
@@ -1108,10 +1108,15 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 			const childManager1 = SessionManager.create(projectCwd, sessionDir, {
 				parentSession: parent.session.sessionFile,
 			});
+			childManager1.appendCustomEntry(SESSION_LINK_TYPE, {
+				kind: "subagent",
+				parentSessionId: parent.session.sessionId,
+				parentSessionFile: parent.session.sessionFile,
+			});
 			const child1 = await startPiSession({
 				sessionManager: childManager1,
 				bindAsChild: true,
-				extraFactories: hooks.map((h) => h.extensionFactory),
+				workspaceFactory: hooks.find((hook) => hook.name === "workspace")!.extensionFactory,
 			});
 			try {
 				const childInheritedFile = sessionFile;
@@ -1158,7 +1163,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 				sessionManager: childManager2,
 				mode: "rpc",
 				selectHandler: async () => "Allow once",
-				extraFactories: hooks.map((h) => h.extensionFactory),
+				workspaceFactory: hooks.find((hook) => hook.name === "workspace")!.extensionFactory,
 			});
 			try {
 				const linkBlockedFile = path.join(unapprovedChildDir, "link-blocked.txt");
@@ -1372,7 +1377,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 		workspaceExtension(fakePi);
 		workspaceExtension(fakePi);
 		expect(toolCount).toBe(1);
-		expect(commandCount).toBe(1);
+		expect(commandCount).toBe(2);
 	});
 
 	it("AC-5 is registered in package.json before pika, wired into npm test, and documented in README.md and AGENTS.md", async () => {
@@ -1427,23 +1432,6 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 });
 
 describe("AC-10: wrapper option flags, process_start, and agent_browser external-path guards", () => {
-	type ToolCallHandler = (
-		event: { toolName: string; input: unknown },
-		ctx: ExtensionContext,
-	) => Promise<ToolCallEventResult | undefined>;
-
-	function loadToolCallHandler(): ToolCallHandler {
-		let toolCall: ToolCallHandler | undefined;
-		workspaceExtension({
-			on: (event: string, handler: ToolCallHandler) => {
-				if (event === "tool_call") toolCall = handler;
-			},
-			registerTool: () => {},
-			registerCommand: () => {},
-		} as unknown as ExtensionAPI);
-		return toolCall!;
-	}
-
 	function makeCtx(options: {
 		hasUI: boolean;
 		child?: boolean;

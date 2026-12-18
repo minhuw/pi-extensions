@@ -8,6 +8,7 @@ import { Type } from "typebox";
 import { exitDescription, processTable } from "./format.ts";
 import { readyKey } from "./notify.ts";
 import { sharedState } from "./state.ts";
+import type { GateFor } from "./sandbox/adapter.ts";
 import type { ProcessInfo, ProcessManager, StartOptions } from "./types.ts";
 
 const NOTIFIED = "You will be notified when it becomes ready, prints errors, or exits. Do not sleep or poll; continue other work or end your turn.";
@@ -82,21 +83,21 @@ function describe(process: ProcessInfo): string {
 	return lines.join("\n");
 }
 
-export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager): void {
+export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, gateFor: GateFor): void {
 	const session = (ctx: ExtensionContext) => ctx.sessionManager.getSessionId();
 
 	pi.registerTool({
 		name: "process_start",
 		label: "Process Start",
 		description:
-			'Start a long-running command (dev server, watcher) or a one-shot background job (kind "task", e.g. a build) in its own process group, with output logged. Returns at once; you are notified when it becomes ready, prints errors, or exits. Starting the same name, command, and cwd again reuses the live process.',
+			'Start a long-running command (dev server, watcher) or a one-shot background job (kind "task", e.g. a build) in its own process group, with output logged. Returns at once; you are notified when it becomes ready, prints errors, or exits. Starting the same name, command, and cwd again reuses the live process if the owner and permissions still match.',
 		promptSnippet: "Start dev servers, watchers, and long builds in the background with notifications (process_*).",
 		promptGuidelines: [
 			"Use process_start instead of bash for anything long-running or backgrounded; do not use `&`, nohup, or setsid in bash.",
 			"After process_start or process_wait, do not sleep or poll process_logs; continue other work or end your turn until notified.",
 		],
 		parameters: StartParameters,
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const kind = params.kind ?? "service";
 			if (kind === "task" && params.ready) throw new Error('ready applies only to kind "service".');
 			const options: StartOptions = {
@@ -107,7 +108,7 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager): 
 				...(params.errorPattern ? { errorPattern: params.errorPattern } : {}),
 				...(kind === "task" ? { ready: false as const } : params.ready ? { ready: params.ready } : {}),
 			};
-			const { process, reused } = await manager().start(options);
+			const { process, reused } = await manager().start(options, gateFor(ctx, signal));
 			if (!reused) reported(process);
 			const lead = reused ? `${process.name} was already running; reused it.` : `Started ${process.name}.`;
 			return { content: text(`${lead}\n${describe(process)}\n${NOTIFIED}`), details: { process, reused } };
@@ -163,9 +164,9 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager): 
 		label: "Process Restart",
 		description: "Stop a managed process and start it again with the same command, cwd, and options.",
 		parameters: NameParameters,
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const target = manager().get(params.name);
-			const process = reported(await manager().restart(target.id));
+			const process = reported(await manager().restart(target.id, gateFor(ctx, signal)));
 			return { content: text(`Restarted ${process.name}.\n${describe(process)}\n${NOTIFIED}`), details: { process } };
 		},
 	});

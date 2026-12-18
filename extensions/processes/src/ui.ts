@@ -5,6 +5,7 @@ import { matchesKey, type TUI, truncateToWidth } from "@earendil-works/pi-tui";
 import { cleanLine } from "./core/text.ts";
 import { exitDescription, isLive, processTable } from "./format.ts";
 import { withUserStop } from "./state.ts";
+import type { GateFor } from "./sandbox/adapter.ts";
 import type { ProcessInfo, ProcessManager } from "./types.ts";
 
 export const LOG_LINES = 100;
@@ -74,7 +75,7 @@ async function showLogs(ctx: ExtensionCommandContext, manager: ProcessManager, p
 	await ctx.ui.custom<undefined>((tui, theme, _keybindings, done) => new LogPane(tui, theme, title, lines, () => done(undefined)), { overlay: true });
 }
 
-export function registerPsCommand(pi: ExtensionAPI, manager: () => ProcessManager): void {
+export function registerPsCommand(pi: ExtensionAPI, manager: () => ProcessManager, gateFor: GateFor): void {
 	pi.registerCommand("ps", {
 		description: "Managed processes: logs, restart, stop, clear finished",
 		handler: async (_args, ctx) => {
@@ -102,7 +103,7 @@ export function registerPsCommand(pi: ExtensionAPI, manager: () => ProcessManage
 			const action = await ctx.ui.select(processLabel(process), actions);
 			if (action === ACTIONS.logs) await showLogs(ctx, manager(), process);
 			else if (action === ACTIONS.restart) {
-				const restarted = await withUserStop(process.id, () => manager().restart(process.id));
+				const restarted = await withUserStop(process.id, () => manager().restart(process.id, gateFor(ctx)));
 				ctx.ui.notify(`Restarted ${restarted.name} (pid ${restarted.pid ?? "-"}).`, "info");
 			} else if (action === ACTIONS.stop) {
 				if (!(await ctx.ui.confirm("Stop process", `Stop ${process.name} (${process.command})?`))) return;

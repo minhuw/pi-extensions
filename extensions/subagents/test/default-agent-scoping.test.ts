@@ -3,9 +3,10 @@
  * `worker` extension, tool, child-session hook, and MCP scoping on the real
  * pi-coding-agent loader and session runtime.
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, type ExtensionAPI, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -417,6 +418,76 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
       expect(results).toMatchObject([{ content: [{ text: "bash:ok" }] }, { content: [{ text: "bash:ok" }] }]);
     }
   });
+
+  it.skipIf(process.platform !== "darwin" || process.env.PI_SANDBOX === "seatbelt")(
+    "enforces the macOS default through the installed Workspace and Processes hooks on both child Bash paths",
+    async () => {
+      const extensions = ["workspace", "processes"].map((name) => fileURLToPath(new URL(`../../${name}/index.ts`, import.meta.url)));
+      writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ extensions }));
+      const { ctx, model } = makeCtx();
+      const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+      const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noSkills: true, noThemes: true, noPromptTemplates: true });
+      await resourceLoader.reload();
+      expect(resourceLoader.getExtensions().errors).toEqual([]);
+      const { session: parent } = await createAgentSession({
+        cwd, agentDir, settingsManager, resourceLoader, model, modelRuntime: ctx.modelRegistry.runtime, sessionManager: ctx.sessionManager,
+      });
+      try {
+        await parent.bindExtensions({});
+        const unclaimed = join(cwd, ".pi", "workspaces", "unclaimed");
+        mkdirSync(unclaimed, { recursive: true });
+        const sentinel = join(unclaimed, "sentinel");
+        writeFileSync(sentinel, "unchanged");
+        // Only the scripts know the targets. The shell's descendant must be confined at execution.
+        writeFileSync(join(cwd, "allow.sh"), "printf allowed > inside && cat inside\n");
+        writeFileSync(join(cwd, "deny.sh"), "printf changed > .pi/workspaces/unclaimed/sentinel\n");
+        const pi = makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi;
+        let workerFile: string | undefined;
+        for (const role of ["worker", "isolated", "recon", "analyst"]) {
+          faux.setResponses([
+            fauxAssistantMessage(fauxToolCall("bash", { command: "sh allow.sh", timeout: 5 })),
+            fauxAssistantMessage(fauxToolCall("bash", { command: "sh deny.sh", timeout: 5 })),
+            fauxAssistantMessage(fauxText("done")),
+          ]);
+          const { session } = await runAgent(ctx, role === "isolated" ? "worker" : role, "probe", {
+            pi, model, isolated: role === "isolated",
+          });
+          try {
+            if (role === "worker") workerFile = session.sessionFile;
+            expect(session.resourceLoader.getExtensions().errors).toEqual([]);
+            expect(session.getActiveToolNames().includes("process_start"), role).toBe(role === "worker");
+            expect(session.messages.filter((m) => m.role === "toolResult"), role).toMatchObject([
+              { isError: false, content: [{ text: expect.stringContaining("allowed") }] },
+              { isError: true, content: [{ text: expect.stringMatching(/Operation not permitted|Permission denied/i) }] },
+            ]);
+            expect(readFileSync(sentinel, "utf8")).toBe("unchanged");
+          } finally {
+            await shutdownChildSession(session);
+          }
+        }
+        // Reopening in place must supersede the formerly valid link even when the caller
+        // has no session manager. The previous parent is still active in this process.
+        expect(workerFile).toBeDefined();
+        faux.setResponses([
+          fauxAssistantMessage(fauxToolCall("bash", { command: "touch orphan-ran" })),
+          fauxAssistantMessage(fauxText("done")),
+        ]);
+        const { session } = await runAgent({ ...ctx, sessionManager: undefined }, "worker", "resume", {
+          pi, model, resumeSessionFile: workerFile, keepSessionModel: true, rootSessionId: parent.sessionId,
+        });
+        try {
+          expect(session.messages.filter((m) => m.role === "toolResult").at(-1)).toMatchObject({
+            isError: true, content: [{ text: expect.stringMatching(/parent session link/i) }],
+          });
+          expect(existsSync(join(cwd, "orphan-ran"))).toBe(false);
+        } finally {
+          await shutdownChildSession(session);
+        }
+      } finally {
+        await shutdownChildSession(parent);
+      }
+    },
+  );
 
   it.each(["workspace", "processes-sandbox"])("fails closed when %s cannot bind", async (name) => {
     (globalThis as Record<symbol, unknown>)[HOOKS_KEY] = new Set([{

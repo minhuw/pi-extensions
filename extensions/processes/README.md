@@ -2,7 +2,7 @@
 
 Processes runs long-lived commands (dev servers, watchers) and one-shot background jobs (builds, test suites) outside the agent's turn, logs their output, and wakes the agent when one becomes ready, prints errors, or exits. The agent starts a process, ends its turn or keeps working, and is told what happened, without polling, sleeping, or leaving orphaned `&` jobs.
 
-The collection loads this extension automatically; use `/reload` after installing or updating it.
+The collection loads Processes and Workspace together. If `/sandbox status` reports an incompatible process manager after `/reload`, restart Pi.
 
 ## Three kinds of command
 
@@ -16,13 +16,25 @@ The collection loads this extension automatically; use `/reload` after installin
 
 | Tool | Does |
 | --- | --- |
-| `process_start` | `{ command, name?, cwd?, kind?, ready?, errorPattern? }`. `cwd` is relative to the session's directory and must resolve, symlinks followed, inside it or the system temp dir. `ready` (services only) takes `pattern`, `port`, `url`, and `timeoutSeconds` (default 120), all of which must hold. Without `ready`, a service is ready once a local URL it prints accepts TCP. Starting the same name, command, and cwd again reuses the live process. |
+| `process_start` | `{ command, name?, cwd?, kind?, ready?, errorPattern? }`. `cwd` is relative to the session's directory and must resolve, symlinks followed, inside it or the system temp dir. `ready` (services only) takes `pattern`, `port`, `url`, and `timeoutSeconds` (default 120), all of which must hold. Without `ready`, a service is ready once a local URL it prints accepts TCP. Reuse requires a matching command, cwd, owner, sandbox policy and, if specified, name. |
 | `process_list` | Name, id, status, pid, uptime, URLs, and exit of every process. |
 | `process_logs` | `{ name, cursor?, tail?, filter? }`: the tail (default 50 lines), or with `cursor` only output after an earlier read, plus `nextCursor` and notes about rotated or remaining output. |
 | `process_stop` / `process_restart` | SIGTERM to the process group, then SIGKILL after 3 s. A restart keeps the id and name. |
 | `process_wait` | `{ name, until: "ready" \| "exit" \| "match", pattern?, timeoutSeconds? }` (default 600 s): returns at once and sends a notification when the condition holds, times out, or the process ends first. |
 
 Every process runs in its own process group through Pi's shell (`getShellConfig()`), and is tagged with the session that started it.
+
+## Command write protection
+
+[Workspace's `/sandbox`](../workspace/README.md#sandbox) is on by default on macOS. On Linux, opt in with `/sandbox on` or set `{"enabled":true}` in `<agentDir>/sandbox.json` for new sessions. Check `/sandbox status` for the current setting and probe result. If the required backend is unavailable, Processes blocks the launch. It never retries outside the sandbox.
+
+Protection covers the agent's `bash`, `process_start`, and restarts through `process_restart` or `/ps`. Moving Bash to the background keeps the same process and permissions. Changes to the sandbox or approved paths apply on the next launch or restart.
+
+Sandboxed commands receive `PI_SANDBOX=seatbelt` on macOS or `PI_SANDBOX=bubblewrap` on Linux. The marker is informational only. Pi never uses it to decide permissions.
+
+Only the owning session can reuse or restart a process. A fork or a copy of the session file has a different owner. If the initial permission check fails, the old service keeps running. Once shutdown starts, Processes must confirm the whole group has exited and recheck permissions before launching a replacement. If either check fails, no replacement starts.
+
+If you load only Processes in a fresh session, commands run without a sandbox. If Workspace disappears from an active session or is missing when you resume a protected session, Processes blocks new launches.
 
 ## Notifications
 
@@ -38,9 +50,11 @@ Reported: ready, readiness timeout (the process keeps running), error output mat
 
 ## Lifecycle
 
-One manager serves the whole Pi process. It survives `/reload`, `/new`, `/resume`, and forks, so processes and their notifications carry over. Quitting Pi stops every process gracefully. On any other exit, a crash included, every process group gets SIGKILL, and a per-process watchdog shell kills the group if Pi dies without running exit handlers.
+One manager serves the whole Pi process. It survives `/reload`, `/new`, `/resume`, and forks, so processes and their notifications carry over. Quitting Pi stops managed process groups gracefully. A watchdog kills each group if Pi dies without running exit handlers. A daemon that leaves its group can outlive Pi.
 
-Subagents, Herder steps, and dreams load this extension too. Their sessions end with the same `quit` reason, but only the top-level session (the one that created the manager, or the session that replaced it) may stop the manager. A child session's exit only cancels its pending waits.
+On Linux, [Bubblewrap](../workspace/README.md#linux-bubblewrap) gives each protected launch its own PID namespace. A separate protected `bash` call cannot see a service with `ps` or signal its host PID with `kill`. Use `process_stop` or `/ps` to stop it. The manager signals the host process group, including Bubblewrap. The reported PID and exit status belong to the wrapper and can differ from the command's own.
+
+Only the top-level session that created the manager or its successor may shut it down. A child session's exit cancels its pending waits. Children that have Bash but omit the full Processes extension use the same sandbox checks in the foreground, without process tools, managed logs, or automatic backgrounding.
 
 ## Bash
 

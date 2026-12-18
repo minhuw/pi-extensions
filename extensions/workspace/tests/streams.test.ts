@@ -121,6 +121,7 @@ describe("shell output targets", () => {
 describe("workspace output guard", () => {
 	it("saves only the approved file and registers a workspace only after every target passes", async () => {
 		const h = await startWorkspaceSession({
+			sandbox: false,
 			cwd: projectCwd,
 			agentDir: sandbox.agentDir,
 			sessionDir: sandbox.sessionDir,
@@ -145,6 +146,7 @@ describe("workspace output guard", () => {
 
 	it.each(["ui", "child", "headless"] as const)("checks bash and process_start targets in a %s session", async (binding) => {
 		const h = await startWorkspaceSession({
+			sandbox: false,
 			cwd: projectCwd,
 			agentDir: sandbox.agentDir,
 			sessionDir: sandbox.sessionDir,

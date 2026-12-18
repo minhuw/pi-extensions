@@ -1,34 +1,36 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { aroundEach, describe, expect, it, vi } from "vitest";
 import { COALESCE_MS, createNotifier } from "../../src/notify.ts";
 import { sharedState } from "../../src/state.ts";
 import { registerTools, resolveProcessCwd } from "../../src/tools.ts";
-import { createCtx, createPi, FakeManager, info, resetShared } from "./fakes.ts";
+import { createCtx, createPi, FakeManager, info, resetShared, testGate } from "./fakes.ts";
 
+const repoRoot = join(import.meta.dirname, "../../../..");
 let project: string;
 let outside: string;
 
-beforeEach(() => {
+aroundEach(async (runTest) => {
 	resetShared();
-	// Under the repository's git-ignored .pi/workspaces, not the system temp dir, so "outside" escapes both roots.
-	const root = join(process.cwd(), ".pi", "workspaces");
-	mkdirSync(root, { recursive: true });
-	project = mkdtempSync(join(root, "processes-test-"));
-	mkdirSync(join(project, "app"));
-	outside = mkdtempSync(join(root, "processes-outside-"));
-});
-afterEach(() => {
-	rmSync(project, { recursive: true, force: true });
-	rmSync(outside, { recursive: true, force: true });
+	// Keep the sibling outside both allowed roots (the session directory and system temp).
+	const root = mkdtempSync(join(repoRoot, ".pi-processes-test-"));
+	try {
+		project = join(root, "project");
+		outside = join(root, "outside");
+		mkdirSync(join(project, "app"), { recursive: true });
+		mkdirSync(outside);
+		await runTest();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });
 
 function setup() {
 	const pi = createPi();
 	const manager = new FakeManager();
-	registerTools(pi.api, () => manager);
 	const ctx = createCtx("session-a", { cwd: project });
+	registerTools(pi.api, () => manager, testGate(pi, ctx, manager));
 	const run = (name: string, params: unknown) => pi.tools.get(name)!.execute("call", params, undefined, undefined, ctx);
 	return { pi, manager, ctx, run };
 }

@@ -29,7 +29,7 @@ const extensions = [
 	["vcs", "VCS", "Use Jujutsu by default in jj workspaces and group changes by purpose across turns."],
 	["spokesman", "Spokesman", "Rewrite dense or cryptic final replies with a secondary communicator model."],
 	["session-name", "Session Name", "Name unnamed sessions automatically and refresh titles as context grows."],
-	["workspace", "Workspace", "Keep side checkouts inside project closures, confirm external writes, and clean up with /workspace gc."],
+	["workspace", "Workspace", "Manage side checkouts, external write approvals, and the command sandbox on macOS and Linux."],
 	["processes", "Processes", "Run dev servers and background jobs with readiness notifications, logs, and /ps."],
 	["fff", "FFF", "Search repository files and content with FFF-backed tools and @ file mentions."],
 	["statusline-footer", "Statusline Footer", "See context, cost, performance, and workflow state in the footer."],
@@ -52,7 +52,7 @@ export const DOC_SOURCES: readonly Source[] = [
 	{ source: "docs/development.md", slug: "development", title: "Development", section: "Development", description: "Work on the collection and run its development checks." },
 ];
 
-const commandEntries: [string, string, string][] = [
+const commandEntries: [string, string, string, string?][] = [
 	["commit", "commit", "Finalize existing work with Jujutsu when jj mode is active, or Git otherwise."],
 	["recap", "recap", "Summarize the current session and next step."],
 	["continue-session", "continue-session", "Continue a pika-recorded session with optional instructions."],
@@ -96,6 +96,7 @@ const commandEntries: [string, string, string][] = [
 	["vcs", "vcs", "Show this session's mode, disable Jujutsu guidance with /vcs off, or re-enable it with /vcs jj."],
 	["spokesman", "spokesman", "Configure the secondary communicator model, rewrite mode, or main-model filter."],
 	["workspace", "workspace", "Inspect project workspaces, manage external write rules, and run workspace garbage collection."],
+	["sandbox", "workspace", "Check or switch command write protection for this session. On by default on macOS, opt-in on Linux.", "sandbox"],
 	["ps", "processes", "List managed background processes, view logs, restart, or stop them."],
 	["fff-health", "fff", "Inspect FFF sidecar, index, and database health."],
 	["fff-rescan", "fff", "Trigger a fresh FFF file scan for the current workspace."],
@@ -111,6 +112,6 @@ const commandEntries: [string, string, string][] = [
 	["magpie-auto-continue", "magpie-provider", "Inspect, toggle, cancel, or resume automatic retry after a quota reset."],
 ];
 
-export const DOC_COMMANDS: DocCommand[] = commandEntries.map(([command, extension, description]) => ({
-	command: `/${command}`, extension, description, slug: `extensions/${extension}`,
+export const DOC_COMMANDS: DocCommand[] = commandEntries.map(([command, extension, description, anchor]) => ({
+	command: `/${command}`, extension, description, slug: `extensions/${extension}${anchor ? `#${anchor}` : ""}`,
 }));

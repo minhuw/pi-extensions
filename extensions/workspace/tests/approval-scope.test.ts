@@ -3,11 +3,12 @@ import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
-import workspaceExtension, { WORKSPACE_SHARED_KEY } from "../index.ts";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { WORKSPACE_SHARED_KEY } from "../index.ts";
 import { evaluatePathAccess, policyFilePath, readProjectPolicy, resolveCanonicalPath } from "../policy.ts";
 import {
 	createWorkspaceSandbox,
+	loadToolCallHandler,
 	startWorkspaceSession,
 	type WorkspaceSandbox,
 } from "./support/session-harness.ts";
@@ -31,6 +32,7 @@ afterEach(async () => {
 /** A real Pi session on the faux provider, bound with a UI whose `select` answers from `choices`, then "Deny". */
 function startUiSession(choices: string[] = []) {
 	return startWorkspaceSession({
+		sandbox: false,
 		cwd: projectCwd,
 		agentDir,
 		sessionDir,
@@ -236,24 +238,6 @@ describe("workspace write guard — an approval covers exactly the path the prom
 		}
 	});
 });
-
-type ToolCallHandler = (
-	event: { toolName: string; input: unknown },
-	ctx: ExtensionContext,
-) => Promise<ToolCallEventResult | undefined>;
-
-/** The extension's `tool_call` handler, for judging a call without running its tool. */
-function loadToolCallHandler(): ToolCallHandler {
-	let toolCall: ToolCallHandler | undefined;
-	workspaceExtension({
-		on: (event: string, handler: ToolCallHandler) => {
-			if (event === "tool_call") toolCall = handler;
-		},
-		registerTool: () => {},
-		registerCommand: () => {},
-	} as unknown as ExtensionAPI);
-	return toolCall!;
-}
 
 function handlerContext(choices: string[], prompts: string[], sessionId = "approval-scope-handler"): ExtensionContext {
 	return {

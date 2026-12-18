@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { registerBash, type BashTiming } from "../../src/bash.ts";
 import { createProcessManager } from "../../src/manager.ts";
 import type { ProcessEvent, ProcessManager } from "../../src/types.ts";
-import { createCtx, createPi, FakeManager } from "./fakes.ts";
+import { createCtx, createPi, FakeManager, testGate } from "./fakes.ts";
 
 const NODE = JSON.stringify(process.execPath);
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -25,8 +25,8 @@ function setup(timing: Partial<BashTiming> = {}) {
 	const events: ProcessEvent[] = [];
 	manager.subscribe((event) => events.push(event));
 	const pi = createPi();
-	registerBash(pi.api, () => manager, { promoteAfterMs: 60_000, urlSettleMs: 200, inputMinRunMs: 0, ...timing });
-	const ctx = { ...createCtx("session-a", { cwd }), sessionManager: { getSessionId: () => "session-a", getSessionFile: () => undefined, getEntries: () => [] } };
+	const ctx = createCtx("session-a", { cwd });
+	registerBash(pi.api, () => manager, testGate(pi, ctx, manager), { promoteAfterMs: 60_000, urlSettleMs: 200, inputMinRunMs: 0, ...timing });
 	const bash = (params: { command: string; timeout?: number }, signal?: AbortSignal) => pi.tools.get("bash")!.execute("call-1", params, signal, undefined, ctx);
 	return { manager, events, pi, ctx, cwd, bash };
 }
@@ -187,8 +187,8 @@ describe("bash override", () => {
 	it("handles an already-discarded record in checkUrl(), promote(), and stopWith() without throwing or hanging", async () => {
 		const fake = new FakeManager();
 		const pi = createPi();
-		registerBash(pi.api, () => fake, { promoteAfterMs: 60_000, urlSettleMs: 50, inputMinRunMs: 0 });
-		const ctx = { ...createCtx("session-a", { cwd: process.cwd() }), sessionManager: { getSessionId: () => "session-a", getSessionFile: () => undefined, getEntries: () => [] } };
+		const ctx = createCtx("session-a");
+		registerBash(pi.api, () => fake, testGate(pi, ctx, fake), { promoteAfterMs: 60_000, urlSettleMs: 50, inputMinRunMs: 0 });
 		const bash = (params: { command: string; timeout?: number }, signal?: AbortSignal) => pi.tools.get("bash")!.execute("call-1", params, signal, undefined, ctx);
 
 		// 1. Record is already gone when checkUrl() runs on output after start() resolved.
@@ -270,8 +270,8 @@ describe("bash override", () => {
 			const fake = new FakeManager();
 			fake.discard = failDiscard;
 			const pi = createPi();
-			registerBash(pi.api, () => fake, { promoteAfterMs: 60_000, urlSettleMs: 50, inputMinRunMs: 0 });
-			const ctx = { ...createCtx("session-a", { cwd: process.cwd() }), sessionManager: { getSessionId: () => "session-a", getSessionFile: () => undefined, getEntries: () => [] } };
+			const ctx = createCtx("session-a");
+			registerBash(pi.api, () => fake, testGate(pi, ctx, fake), { promoteAfterMs: 60_000, urlSettleMs: 50, inputMinRunMs: 0 });
 			const bash = (params: { command: string; timeout?: number }, signal?: AbortSignal) => pi.tools.get("bash")!.execute("call-1", params, signal, undefined, ctx);
 			return { fake, bash };
 		};

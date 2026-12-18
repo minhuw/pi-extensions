@@ -2,15 +2,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { COALESCE_MS, createNotifier } from "../../src/notify.ts";
 import { sharedState } from "../../src/state.ts";
 import { ACTIONS, CLEAR, processLabel, registerPsCommand } from "../../src/ui.ts";
-import { createCtx, createPi, FakeManager, info, resetShared } from "./fakes.ts";
+import { createCtx, createPi, FakeManager, info, resetShared, testGate } from "./fakes.ts";
 
 beforeEach(resetShared);
 
 function setup(ctxOverrides: Record<string, unknown> = {}) {
 	const pi = createPi();
 	const manager = new FakeManager();
-	registerPsCommand(pi.api, () => manager);
 	const ctx = createCtx("session-a", ctxOverrides);
+	registerPsCommand(pi.api, () => manager, testGate(pi, ctx, manager));
 	return { pi, manager, ctx, run: () => pi.commands.get("ps")!.handler("", ctx) };
 }
 

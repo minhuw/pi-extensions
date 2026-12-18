@@ -1,10 +1,13 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHandle, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
-import { AgentSession, ModelRegistry, ModelRuntime, SettingsManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	AgentSession, createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager, type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPiAgentRunner, modelRuntimeOf, type PiRunnerOptions } from "../../src/agents/session.ts";
@@ -418,6 +421,53 @@ describe("Pi agent runner", () => {
 			else global[key] = previous;
 		}
 	});
+
+	it.skipIf(process.platform !== "darwin" || process.env.PI_SANDBOX === "seatbelt")(
+		"runs in-memory steps through the actual macOS hooks and refuses to borrow an unrelated active parent",
+		async ({ onTestFinished }) => {
+			const agentDir = join(dir, "agent");
+			vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+			onTestFinished(() => { vi.unstubAllEnvs(); });
+			const settingsManager = SettingsManager.inMemory();
+			const resourceLoader = new DefaultResourceLoader({
+				cwd, agentDir, settingsManager, noExtensions: true,
+				additionalExtensionPaths: ["workspace", "processes"].map((name) => fileURLToPath(new URL(`../../../${name}/index.ts`, import.meta.url))),
+			});
+			await resourceLoader.reload();
+			expect(resourceLoader.getExtensions().errors).toEqual([]);
+			const { session: parent } = await createAgentSession({
+				cwd, agentDir, settingsManager, resourceLoader, modelRuntime: runtime, model: faux.getModel("main"), sessionManager: SessionManager.inMemory(cwd),
+			});
+			try {
+				await parent.bindExtensions({});
+				const unclaimed = join(cwd, ".pi", "workspaces", "unclaimed");
+				mkdirSync(unclaimed, { recursive: true });
+				const sentinel = join(unclaimed, "sentinel");
+				writeFileSync(sentinel, "unchanged");
+				writeFileSync(join(cwd, "deny.sh"), "printf changed > .pi/workspaces/unclaimed/sentinel\n");
+				const results: unknown[] = [];
+				const call = (command: string) => fauxAssistantMessage([fauxToolCall("bash", { command, timeout: 5 })]);
+				const response: FauxResponseStep = (context) => { results.push(context.messages.at(-1)); return fauxAssistantMessage("done"); };
+				faux.setResponses([
+					call("printf allowed > inside && cat inside"),
+					(context) => { results.push(context.messages.at(-1)); return call("sh deny.sh"); }, response,
+					call("touch orphan-ran"), response,
+				]);
+				await runner({ sessions: { runId: "run", repo: "repo", parentSessionId: parent.sessionId } }).run(request());
+				await runner().run(request());
+				expect(results).toMatchObject([
+					{ isError: false, content: [{ text: expect.stringContaining("allowed") }] },
+					{ isError: true, content: [{ text: expect.stringMatching(/Operation not permitted|Permission denied/i) }] },
+					{ isError: true, content: [{ text: expect.stringMatching(/parent session link/i) }] },
+				]);
+				expect(readFileSync(sentinel, "utf8")).toBe("unchanged");
+				expect(existsSync(join(cwd, "orphan-ran"))).toBe(false);
+			} finally {
+				await parent.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+				parent.dispose();
+			}
+		},
+	);
 
 	it("refuses to prompt with a failed sandbox hook", async () => {
 		const key = Symbol.for("pi-extensions.child-session-hooks");

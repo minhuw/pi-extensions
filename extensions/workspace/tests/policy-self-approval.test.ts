@@ -5,8 +5,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
-import workspaceExtension, { SESSION_LINK_TYPE } from "../index.ts";
+import type { ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
+import { SESSION_LINK_TYPE } from "../index.ts";
 import {
 	evaluatePathAccess,
 	policyFilePath,
@@ -18,6 +18,7 @@ import {
 import { readRegistry, registryFilePath } from "../registry.ts";
 import {
 	createWorkspaceSandbox,
+	loadToolCallHandler,
 	startWorkspaceSession,
 	type WorkspaceSandbox,
 } from "./support/session-harness.ts";
@@ -43,6 +44,7 @@ afterEach(async () => {
 /** A real Pi session on the faux provider, bound with a UI whose `select` answers from `choices`, then "Deny". */
 function startUiSession(choices: string[] = []) {
 	return startWorkspaceSession({
+		sandbox: false,
 		cwd: projectCwd,
 		agentDir,
 		sessionDir,
@@ -50,24 +52,6 @@ function startUiSession(choices: string[] = []) {
 		api: "workspace-self-approval-api",
 		provider: "workspace-self-approval",
 	});
-}
-
-type ToolCallHandler = (
-	event: { toolName: string; input: unknown },
-	ctx: ExtensionContext,
-) => Promise<ToolCallEventResult | undefined>;
-
-/** The extension's `tool_call` handler, for judging a call without running its tool. */
-function loadToolCallHandler(): ToolCallHandler {
-	let toolCall: ToolCallHandler | undefined;
-	workspaceExtension({
-		on: (event: string, handler: ToolCallHandler) => {
-			if (event === "tool_call") toolCall = handler;
-		},
-		registerTool: () => {},
-		registerCommand: () => {},
-	} as unknown as ExtensionAPI);
-	return toolCall!;
 }
 
 const SESSION_KINDS = ["ui", "headless", "child"] as const;
@@ -179,7 +163,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 				expect(prompts, command).toEqual([]);
 			}
 		}
-		expect(fs.readdirSync(wsDir)).toEqual([]);
+		expect(fs.readdirSync(wsDir)).toEqual([".gitignore"]);
 
 		// Reading the files, and writing a same-named file inside a workspace, is not a write to them.
 		for (const command of [
@@ -266,7 +250,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 				}
 			}
 		}
-		expect(fs.readdirSync(wsDir).sort()).toEqual([".registry.json", "policy.json"]);
+		expect(fs.readdirSync(wsDir).sort()).toEqual([".gitignore", ".registry.json", "policy.json"]);
 		expect(await readFile(registryFile, "utf8")).toBe('{"workspaces":[]}\n');
 
 		// Reading either file, working inside a workspace, and a same-named file elsewhere stay allowed.
@@ -373,7 +357,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 					}
 				}
 			}
-			expect(fs.readdirSync(wsDir).sort()).toEqual([".registry.json", "policy.json"]);
+			expect(fs.readdirSync(wsDir).sort()).toEqual([".gitignore", ".registry.json", "policy.json"]);
 
 			// The directory those spellings climb out of, and a same-named file in the project root, are not the state files.
 			for (const command of ["mkdir -p 'a/$HOME'", "echo x > 'policy.json'"]) {

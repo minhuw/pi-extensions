@@ -1,5 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
+import { SANDBOX_ENTRY } from "../../sandbox-contract.ts";
 import type {
 	ExtensionAPI, ExtensionCommandContext, ExtensionHandler, ExtensionToolContext, RegisteredCommand, SessionStartEvent, ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -22,15 +24,18 @@ afterEach(async () => {
 
 function register() {
 	const ui = createRecordingUi();
-	const ctx = { cwd: sandbox.projectCwd, mode: "rpc", hasUI: true, ui: ui.context } as ExtensionCommandContext & ExtensionToolContext;
+	const sessionManager = SessionManager.inMemory(sandbox.projectCwd);
+	sessionManager.appendCustomEntry(SANDBOX_ENTRY, { enabled: false });
+	const ctx = { sessionManager, cwd: sandbox.projectCwd, mode: "rpc", hasUI: true, ui: ui.context } as unknown as ExtensionCommandContext & ExtensionToolContext;
 	const appendEntry = vi.fn();
 	let start!: ExtensionHandler<SessionStartEvent>;
 	let tool!: ToolDefinition<typeof WorkspaceToolParameters>;
 	let command!: RegisteredCommand;
 	workspaceExtension({
+		events: createEventBus(),
 		on(event: string, handler: typeof start) { if (event === "session_start") start = handler; },
 		registerTool(definition: typeof tool) { tool = definition; },
-		registerCommand(_name: string, definition: typeof command) { command = definition; },
+		registerCommand(name: string, definition: typeof command) { if (name === "workspace") command = definition; },
 		appendEntry,
 	} as unknown as ExtensionAPI);
 	return {
@@ -60,6 +65,7 @@ async function scratch(cwd: string, text: string) {
 
 it("shows artifact and recovery estimates without exposing the list inspection", async () => {
 	const h = register();
+	await h.start();
 	const entry = await scratch(sandbox.projectCwd, "secret");
 	vi.spyOn(registry, "inspectWorkspaceSafety").mockResolvedValue({
 		entry, status: "SAFE", reasons: ["save local files for recovery before removal", "discard ignored build artifacts"],

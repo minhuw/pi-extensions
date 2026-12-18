@@ -7,7 +7,9 @@ import { announceChange, serveFooter } from "./footer.ts";
 import { registerBash } from "./bash.ts";
 import { registerBashGuard } from "./guard.ts";
 import { createNotifier, MESSAGE_TYPE, type ProcessEventDetails } from "./notify.ts";
-import { requireManager, sharedState } from "./state.ts";
+import { registerSandbox } from "./sandbox/adapter.ts";
+import { foregroundFactory } from "./sandbox/foreground.ts";
+import { publishForeground, requireManager, sharedState } from "./state.ts";
 import { registerTools } from "./tools.ts";
 import type { ManagerOptions, ProcessManager } from "./types.ts";
 import { registerPsCommand } from "./ui.ts";
@@ -32,9 +34,10 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 	const instance = Symbol("processes instance");
 	let close: (() => void) | undefined;
 
-	registerTools(pi, requireManager);
-	registerPsCommand(pi, requireManager);
-	registerBash(pi, requireManager);
+	const gateFor = registerSandbox(pi, requireManager);
+	registerTools(pi, requireManager, gateFor);
+	registerPsCommand(pi, requireManager, gateFor);
+	registerBash(pi, requireManager, gateFor);
 	registerBashGuard(pi);
 	pi.registerMessageRenderer<ProcessEventDetails>(MESSAGE_TYPE, (message, { expanded }, theme) => {
 		const content = typeof message.content === "string" ? message.content : "";
@@ -59,9 +62,11 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 			if (processEvent.type === "changed") announceChange(pi.events);
 			else notifier.handle(processEvent);
 		});
+		const unpublish = publishForeground(foregroundFactory);
 		const stopFooter = serveFooter(pi.events, () => sharedState().manager);
 		announceChange(pi.events);
 		close = () => {
+			unpublish();
 			unsubscribe();
 			stopFooter();
 			notifier.dispose();

@@ -1,14 +1,20 @@
 import * as fs from "node:fs";
+import { resolve } from "node:path";
 import { Type } from "typebox";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { releaseAndCollectWorkspace, runScheduledSweep, runWorkspaceGc, summarizeGc, type GcResult } from "./gc.ts";
 import { handleRecoverCommand } from "./recover-command.ts";
+import { createSessionState, SandboxSession } from "./sandbox-session.ts";
+import { reopenOwnedWorkspaces, touchAuthorizedWorkspace, WorkspaceClaimRequiredError } from "./sandbox-registry.ts";
+import { effectiveProjectGrants } from "./sandbox-policy.ts";
+import { inspectApproval } from "./sandbox-grants.ts";
 import {
 	allowProjectPath,
 	containsPath,
 	denyProjectPath,
 	ensureWorkspacesClosure,
 	evaluatePathAccess,
+	expandHomeTokens,
 	extractAgentBrowserWriteTargets,
 	extractAgentDesktopWriteTargets,
 	extractWorkspaceNameFromPath,
@@ -16,6 +22,7 @@ import {
 	normalizeAgentDesktopCwd,
 	normalizeFileToolPath,
 	policyFilePath,
+	type ProjectPolicy,
 	readProjectPolicy,
 	resolveCanonicalPath,
 	resolveLiteralPath,
@@ -29,19 +36,21 @@ import {
 	markSessionWorkspacesClosed,
 	readRegistry,
 	registryFilePath,
+	registryLockFilePath,
 	setWorkspacePin,
 	syncWorkspaces,
 	touchWorkspace,
 	validateWorkspaceName,
 	WORKSPACE_LIMITS,
 	WorkspaceQuotaError,
+	type CreateOrTouchWorkspaceInput,
 	type WorkspaceSafetyReport,
 	type WorkspaceTouchResult,
 } from "./registry.ts";
 
 export const WORKSPACE_SHARED_KEY = Symbol.for("pi-extensions.workspace");
 export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
-export const SESSION_LINK_TYPE = "pi-extensions.session-link";
+export { isChildSession, SESSION_LINK_TYPE } from "./sandbox-session.ts";
 export const TELEMETRY_TYPE = "pi-extensions.workspace";
 
 export interface ChildSessionHook {
@@ -51,9 +60,7 @@ export interface ChildSessionHook {
 
 export interface WorkspaceSharedState {
 	activeSessionIds: Set<string>;
-	sessionAllowedPaths: Map<string, Set<string>>;
-	openInstances: Set<object>;
-	sessionByFile: Map<string, string>;
+	sandbox: ReturnType<typeof createSessionState>;
 	/** In-flight automatic sweeps by canonical project directory: one per project in this process. */
 	sweeps: Map<string, Promise<void>>;
 	hook?: ChildSessionHook;
@@ -67,14 +74,16 @@ function getSharedState(): WorkspaceSharedState {
 	if (!state) {
 		state = {
 			activeSessionIds: new Set<string>(),
-			sessionAllowedPaths: new Map<string, Set<string>>(),
-			openInstances: new Set<object>(),
-			sessionByFile: new Map<string, string>(),
+			sandbox: createSessionState(),
 			sweeps: new Map<string, Promise<void>>(),
 		};
 		g[WORKSPACE_SHARED_KEY] = state;
 	}
-	// State published by an older load of this module in the same process.
+	// An older load mixed project approvals with session approvals. Never import those copies.
+	if (!state.sandbox) {
+		state.sandbox = createSessionState();
+		delete state.hook;
+	}
 	state.sweeps ??= new Map<string, Promise<void>>();
 	return state;
 }
@@ -91,9 +100,9 @@ function getChildHooksSet(): Set<ChildSessionHook> {
 
 function syncChildSessionHook(): void {
 	const state = getSharedState();
-	state.hook ??= { name: "workspace", extensionFactory: workspaceExtension };
+	state.hook ??= { name: "workspace", extensionFactory: (pi) => installWorkspace(pi, true) };
 	const hooks = getChildHooksSet();
-	if (state.openInstances.size > 0) {
+	if (state.sandbox.active.size > 0) {
 		for (const item of [...hooks]) {
 			if (item.name === "workspace" && item !== state.hook) {
 				hooks.delete(item);
@@ -101,6 +110,7 @@ function syncChildSessionHook(): void {
 		}
 		hooks.add(state.hook);
 	} else {
+		delete state.hook;
 		for (const item of [...hooks]) {
 			if (item.name === "workspace") {
 				hooks.delete(item);
@@ -114,80 +124,9 @@ export async function settleWorkspaceSweeps(): Promise<void> {
 	await Promise.all([...getSharedState().sweeps.values()]);
 }
 
-export function isChildSession(ctx: ExtensionContext): boolean {
-	if (ctx.mode !== "tui" && ctx.mode !== "rpc") return true;
-	const entries = ctx.sessionManager?.getEntries?.() ?? [];
-	return entries.some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);
-}
-
-function resolveParentSessionIds(ctx: ExtensionContext): string[] {
-	const state = getSharedState();
-	const parents = new Set<string>();
-	const entries = ctx.sessionManager?.getEntries?.() ?? [];
-	for (const entry of entries) {
-		if (entry.type !== "custom" || entry.customType !== SESSION_LINK_TYPE) continue;
-		const data = entry.data as { parentSessionId?: unknown; parentSessionFile?: unknown } | undefined;
-		if (typeof data?.parentSessionId === "string" && data.parentSessionId) {
-			parents.add(data.parentSessionId);
-		}
-		if (typeof data?.parentSessionFile === "string" && data.parentSessionFile) {
-			const mapped = state.sessionByFile.get(data.parentSessionFile);
-			if (mapped) parents.add(mapped);
-		}
-	}
-	const headerParent = ctx.sessionManager?.getHeader?.()?.parentSession;
-	if (typeof headerParent === "string" && headerParent) {
-		parents.add(headerParent);
-		const mapped = state.sessionByFile.get(headerParent);
-		if (mapped) parents.add(mapped);
-	}
-	return [...parents];
-}
-
-function getEffectiveSessionAllowedPaths(ctx: ExtensionContext): Set<string> {
-	const state = getSharedState();
-	const allowed = new Set<string>();
-	const sessionId = ctx.sessionManager?.getSessionId?.();
-
-	const visited = new Set<string>();
-	const collectForSession = (id: string) => {
-		if (visited.has(id)) return;
-		visited.add(id);
-		const set = state.sessionAllowedPaths.get(id);
-		if (set) {
-			for (const p of set) allowed.add(p);
-		}
-	};
-
-	if (sessionId) {
-		collectForSession(sessionId);
-	}
-	for (const parentId of resolveParentSessionIds(ctx)) {
-		collectForSession(parentId);
-	}
-	if (isChildSession(ctx)) {
-		for (const activeId of state.activeSessionIds) {
-			collectForSession(activeId);
-		}
-	}
-
-	return allowed;
-}
-
-function addSessionAllowedPath(ctx: ExtensionContext, allowedPath: string): void {
-	const state = getSharedState();
-	const sessionId = ctx.sessionManager?.getSessionId?.() ?? "__default__";
-	let set = state.sessionAllowedPaths.get(sessionId);
-	if (!set) {
-		set = new Set<string>();
-		state.sessionAllowedPaths.set(sessionId, set);
-	}
-	set.add(allowedPath);
-}
-
 /** The recovery store protects its entire tree. The other entries, including `.git`, match only themselves. */
 function managedStateFiles(cwd: string) {
-	return [policyFilePath(cwd), registryFilePath(cwd), workspaceGitFilePath(cwd), { tree: `${workspacesDir(cwd)}/.recovery` }];
+	return [policyFilePath(cwd), registryFilePath(cwd), registryLockFilePath(cwd), workspaceGitFilePath(cwd), { tree: `${workspacesDir(cwd)}/.recovery` }];
 }
 
 /** Match literal paths through symlinks, ignoring case for case-insensitive filesystems. */
@@ -356,23 +295,18 @@ function formatGc(result: GcResult, scope: "project" | "all" | "scheduled"): str
 }
 
 export default function workspaceExtension(pi: ExtensionAPI): void {
+	installWorkspace(pi, false);
+}
+
+function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 	if (boundApis.has(pi)) return;
 	boundApis.add(pi);
 
-	// Deduplicate if loaded both by path and via CHILD_SESSION_HOOKS in the same ResourceLoader pass.
-	let inLoadPass = true;
-	if (pi.events && typeof pi.events.emit === "function" && typeof pi.events.on === "function") {
-		const probe = { alreadyLoaded: false };
-		pi.events.emit("pi-extensions.workspace.load-probe", probe);
-		if (probe.alreadyLoaded) return;
-		pi.events.on("pi-extensions.workspace.load-probe", (data) => {
-			if (inLoadPass && data && typeof data === "object") {
-				(data as { alreadyLoaded: boolean }).alreadyLoaded = true;
-			}
-		});
-	}
-
-	const instanceToken = {};
+	let activation: SandboxSession | undefined;
+	const current = (ctx: ExtensionContext) => {
+		if (!activation || activation.manager !== ctx.sessionManager) throw new Error("Missing or stale Workspace session binding.");
+		return activation;
+	};
 	// Whether a session is bound to this instance: telemetry and background notices need one.
 	let bound = false;
 
@@ -439,64 +373,71 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 		state.sweeps.set(projectCwd, sweep);
 	};
 
-	pi.on("session_start", async (_event, ctx) => {
-		inLoadPass = false;
-		bound = true;
+	pi.registerCommand("sandbox", {
+		description: "Control local command write protection with /sandbox on | off | status",
+		handler: async (args, ctx) => current(ctx).command(args, ctx),
+	});
+
+	pi.on("session_start", async (event, ctx) => {
 		const state = getSharedState();
-		state.openInstances.add(instanceToken);
-		const sessionId = ctx.sessionManager?.getSessionId?.();
-		if (sessionId) {
-			state.activeSessionIds.add(sessionId);
-			const sessionFile = ctx.sessionManager?.getSessionFile?.();
-			if (sessionFile) {
-				state.sessionByFile.set(sessionFile, sessionId);
-			}
-		}
+		activation?.close({ type: "session_shutdown", reason: "reload" });
+		const session = new SandboxSession(pi, ctx, state.sandbox, state.activeSessionIds,
+			(result) => recordTouch(result, "guard"), recordQuotaRefusal, fromChildHook);
+		activation = session;
+		bound = true;
 		syncChildSessionHook();
+		// Processes may start later on this same loader. Probe at the first command or status request.
+		session.start(event);
 		try {
-			if (ctx.cwd && fs.existsSync(ctx.cwd)) {
-				await ensureWorkspacesClosure(ctx.cwd);
-			}
+			await ensureWorkspacesClosure(ctx.cwd);
 		} catch {
-			// Ignore read-only or missing cwd on startup.
+			// Read-only projects still get the guard. Protected launches must validate the closure themselves.
 			return;
 		}
-		// Child sessions never sweep: their parent's session owns the project's cleanup.
-		if (ctx.cwd && fs.existsSync(ctx.cwd) && !isChildSession(ctx)) {
-			startSweep(ctx);
+		let guard;
+		try {
+			guard = session.guard();
+		} catch (error) {
+			// Keep the binding so an unlinked child still blocks launches and a root can repair its switch.
+			if (session.interactive()) ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+			return;
 		}
+		if (guard.enabled) await session.notifyLegacy();
+		try {
+			// Restore verified leases even while off. A later switch must not require another claim.
+			await reopenOwnedWorkspaces(ctx.cwd, guard.access);
+		} catch (error) {
+			// Keep the guard active, but never sweep leases that we could not check for resume.
+			const message = `Could not restore workspace leases. ${error instanceof Error ? error.message : String(error)}`;
+			if (session.interactive()) ctx.ui.notify(message, "error");
+			else console.error(`[workspace] ${message}`);
+			return;
+		}
+		if (!session.child && (ctx.mode === "tui" || ctx.mode === "rpc")) startSweep(ctx);
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {
-		const state = getSharedState();
-		state.openInstances.delete(instanceToken);
-		const sessionId = ctx.sessionManager?.getSessionId?.();
-		if (sessionId && fs.existsSync(registryFilePath(ctx.cwd))) {
-			emitTelemetry({
-				event: "session_end",
-				reason: event.reason,
-				held: heldWorkspaceNames(await readRegistry(ctx.cwd), sessionId),
-			});
-		}
-		bound = false;
-		// A reloaded session starts again with the same id and still uses its workspaces: it stays active, unclosed.
-		if (sessionId && event.reason !== "reload") {
-			state.activeSessionIds.delete(sessionId);
-			try {
-				await markSessionWorkspacesClosed(ctx.cwd, sessionId);
-			} catch {
-				// Ignore errors during shutdown.
+		if (!activation) return;
+		const session = current(ctx);
+		const { id: sessionId, owner } = session;
+		// Revoke before any I/O, including telemetry and lock acquisition.
+		activation = undefined;
+		session.close(event);
+		syncChildSessionHook();
+		try {
+			if (fs.existsSync(registryFilePath(ctx.cwd))) {
+				emitTelemetry({ event: "session_end", reason: event.reason, held: heldWorkspaceNames(await readRegistry(ctx.cwd), sessionId) });
+			}
+		} finally {
+			bound = false;
+			// A reloaded session keeps its open leases. A shared id alone never identifies the owner.
+			if (event.reason !== "reload" && ![...getSharedState().sandbox.active].some((other) => other.owner === owner)) {
+				await markSessionWorkspacesClosed(ctx.cwd, sessionId, undefined, undefined, owner);
 			}
 		}
-		syncChildSessionHook();
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
-		const state = getSharedState();
-		const sessionId = ctx.sessionManager?.getSessionId?.();
-		if (sessionId) {
-			state.activeSessionIds.add(sessionId);
-		}
 		try {
 			if (ctx.cwd && fs.existsSync(ctx.cwd)) {
 				await ensureWorkspacesClosure(ctx.cwd);
@@ -508,14 +449,33 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			event.systemPromptOptions.sections ??= {};
 			event.systemPromptOptions.sections.workspace = buildWorkspaceSystemPromptSection(ctx.cwd);
 		}
-		return undefined;
+		return current(ctx).message();
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
+		if (!["bash", "process_start", "process_restart", "write", "edit", "agent_browser", "agent_desktop"].includes(event.toolName)) return;
+		try {
+			return await guardTool(event, ctx);
+		} catch (error) {
+			if (error instanceof WorkspaceQuotaError) recordQuotaRefusal(error);
+			return { block: true, reason: error instanceof Error ? error.message : String(error) };
+		}
+	});
+
+	async function guardTool(event: ToolCallEvent, ctx: ExtensionContext) {
 		const state = getSharedState();
-		const sessionId = ctx.sessionManager?.getSessionId?.();
-		if (sessionId && state.openInstances.has(instanceToken)) {
-			state.activeSessionIds.add(sessionId);
+		const sandbox = current(ctx);
+		const { id: sessionId } = sandbox;
+		const guard = sandbox.guard();
+		if (guard.enabled && (event.toolName === "bash" || event.toolName === "process_start" || event.toolName === "process_restart")) {
+			// Early checks neither register workspaces nor supply a permit to the eventual launcher.
+			// Only the manager knows the final command and directory for a restart.
+			if (event.toolName === "process_restart") return sandbox.check();
+			const input = event.input as { command: string; cwd?: string };
+			const start = event.toolName === "process_start";
+			// Preserve relative parent traversal for the static guard. Processes supplies the final real cwd at launch.
+			const cwd = start && input.cwd ? input.cwd.replace(/^@/, "") : sandbox.root;
+			return sandbox.check({ kind: start ? "start" : "bash", command: input.command, cwd });
 		}
 
 		let targetPaths: string[] = [];
@@ -637,24 +597,21 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			),
 		];
 		// Refuse before any approval prompt: a call that would hold too many workspaces never runs.
-		if (sessionId && touchedWorkspaces.length > 0) {
-			try {
-				assertWorkspaceQuota(
-					await readRegistry(ctx.cwd),
-					sessionId,
-					touchedWorkspaces,
-					WORKSPACE_LIMITS.maxHeldPerSession,
-					{ activeSessionIds: state.activeSessionIds },
-				);
-			} catch (error) {
-				if (!(error instanceof WorkspaceQuotaError)) throw error;
-				recordQuotaRefusal(error);
-				return { block: true, reason: error.message };
-			}
+		if (touchedWorkspaces.length > 0) {
+			assertWorkspaceQuota(
+				await readRegistry(ctx.cwd),
+				sessionId,
+				touchedWorkspaces,
+				WORKSPACE_LIMITS.maxHeldPerSession,
+				{ activeSessionIds: state.activeSessionIds },
+			);
 		}
 
-		const policy = await readProjectPolicy(ctx.cwd);
-		const sessionAllowed = getEffectiveSessionAllowedPaths(ctx);
+		const policy: ProjectPolicy = guard.enabled
+			? { allowedPaths: [], grants: effectiveProjectGrants(sandbox.root, guard.sessions) }
+			: await readProjectPolicy(ctx.cwd);
+		const sessionAllowed = new Set(guard.enabled ? [] : guard.sessions.flatMap((session) => [...session.legacyPaths]));
+		const grants = [...(policy.grants ?? []), ...guard.sessions.flatMap((session) => [...session.grants.values()])];
 		const seenResolved = new Set<string>();
 
 		for (const rawTarget of targetPaths) {
@@ -664,6 +621,8 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 				literal: true,
 				sessionAllowed,
 				projectAllowed: policy.allowedPaths,
+				grants,
+				protectParentCheckout: guard.enabled && isFileTool,
 			});
 
 			const resolvedPath = check.resolvedPath;
@@ -672,36 +631,51 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 
 			if (check.allowed) continue;
 
-			const blockedReason = `Blocked write outside project working directory: "${resolvedPath}". Use "${workspacesDir(ctx.cwd)}/<name>" for side workspaces or "/tmp" for temporary files, or ask the user to run "/workspace allow ${resolvedPath}".`;
+			const blockedReason = check.requiredCheckout
+				? `Blocked write to protected Git checkout at "${resolvedPath}". To allow the entire checkout, ask the user to run /workspace allow ${check.requiredCheckout}.`
+				: `Blocked write outside project working directory: "${resolvedPath}". Use "${workspacesDir(ctx.cwd)}/<name>" for side workspaces or "/tmp" for temporary files, or ask the user to run "/workspace allow ${resolvedPath}".`;
 
-			if (!ctx.hasUI || isChildSession(ctx) || typeof ctx.ui?.select !== "function") {
+			if (!sandbox.interactive(ctx) || typeof ctx.ui?.select !== "function") {
 				return {
 					block: true,
 					reason: blockedReason,
 				};
 			}
 
+			// Capture identity before asking. A one-time direct write may still have missing parent directories.
+			let observed: ReturnType<typeof inspectApproval> | Error | undefined;
+			if (guard.enabled) {
+				try {
+					observed = inspectApproval(resolvedPath);
+				} catch (error) {
+					observed = error instanceof Error ? error : new Error(String(error));
+				}
+			}
 			const choice = await ctx.ui.select(
 				`Allow write outside workspace (${resolvedPath})?`,
-				["Allow once", "Allow for this session", "Allow for this project", "Deny"],
+				check.requiredCheckout ? ["Allow once", "Deny"] : ["Allow once", "Allow for this session", "Allow for this project", "Deny"],
 			);
 
+			guard.assertCurrent();
+			if (guard.enabled && resolveLiteralPath(rawTarget, ctx.cwd) !== resolvedPath) {
+				throw new Error("The write target changed during approval.");
+			}
 			if (choice === "Allow once") {
 				continue;
 			}
 
 			// Both lasting choices cover exactly the path the prompt shows, never its parent directory.
-			if (choice === "Allow for this session") {
-				addSessionAllowedPath(ctx, resolvedPath);
-				sessionAllowed.add(resolvedPath);
-				continue;
-			}
-
-			if (choice === "Allow for this project") {
-				const saved = await allowProjectPath(ctx.cwd, resolvedPath, true);
-				policy.allowedPaths.push(saved);
-				addSessionAllowedPath(ctx, saved);
-				sessionAllowed.add(saved);
+			if (choice === "Allow for this session" || choice === "Allow for this project") {
+				const scope = choice === "Allow for this session" ? "session" : "project";
+				if (observed) {
+					if (observed instanceof Error) throw observed;
+					await guard.policy.allow(resolvedPath, scope, { literal: true, kind: isFileTool ? "file" : undefined, observed });
+				} else if (scope === "session") {
+					sandbox.legacyPaths.add(resolvedPath);
+					sessionAllowed.add(resolvedPath);
+				} else {
+					policy.allowedPaths.push(await allowProjectPath(ctx.cwd, resolvedPath, true));
+				}
 				continue;
 			}
 
@@ -713,18 +687,16 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 
 		// Auto-register any workspace touched under <cwd>/.pi/workspaces/<name>.
 		for (const wsName of touchedWorkspaces) {
-			const result = await touchWorkspace(ctx.cwd, {
-				name: wsName,
-				source: "guard",
-				sessionId,
-				pid: process.pid,
-				activeSessionIds: state.activeSessionIds,
-			});
+			guard.assertCurrent();
+			const input: CreateOrTouchWorkspaceInput = { name: wsName, source: "guard", sessionId, pid: process.pid, activeSessionIds: state.activeSessionIds };
+			const result = guard.enabled
+				? await touchAuthorizedWorkspace(ctx.cwd, input, guard.access)
+				: await touchWorkspace(ctx.cwd, input);
 			recordTouch(result, "guard");
 		}
 
-		return undefined;
-	});
+		guard.assertCurrent();
+	}
 
 	pi.registerTool({
 		name: "workspace",
@@ -734,7 +706,9 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 		promptSnippet: "Manage isolated side workspaces under .pi/workspaces/<name> (create, list, pin, unpin, release).",
 		parameters: WorkspaceToolParameters,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const sessionId = ctx.sessionManager?.getSessionId?.();
+			const sandbox = current(ctx);
+			const sessionId = sandbox.id;
+			const guard = sandbox.guard();
 
 			if (params.action === "create") {
 				if (!params.name) {
@@ -743,16 +717,31 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 				const ttlMs = typeof params.ttlHours === "number" ? Math.round(params.ttlHours * 3600_000) : undefined;
 				let result: WorkspaceTouchResult;
 				try {
-					result = await touchWorkspace(ctx.cwd, {
-						name: params.name,
+					const input: CreateOrTouchWorkspaceInput = {
+						name: validateWorkspaceName(params.name),
 						source: "tool",
 						purpose: params.purpose,
 						sessionId,
 						pid: process.pid,
 						ttlMs,
 						maxHeld: WORKSPACE_LIMITS.maxHeldPerSession,
-						activeSessionIds: getSharedState().activeSessionIds,
-					});
+					};
+					if (guard.enabled) {
+						try {
+							result = await touchAuthorizedWorkspace(ctx.cwd, input, guard.access);
+						} catch (error) {
+							if (!(error instanceof WorkspaceClaimRequiredError) || !sandbox.interactive(ctx)) throw error;
+							const ok = await ctx.ui.confirm(
+								`Claim existing workspace "${input.name}"?`,
+								`Allow this session and its children to write files under ${workspacesDir(ctx.cwd)}/${input.name}?`,
+							);
+							if (!ok) throw new Error(`Workspace claim denied for "${input.name}".`);
+							guard.assertCurrent();
+							result = await touchAuthorizedWorkspace(ctx.cwd, input, guard.access, true);
+						}
+					} else {
+						result = await touchWorkspace(ctx.cwd, { ...input, activeSessionIds: getSharedState().activeSessionIds });
+					}
 				} catch (error) {
 					if (error instanceof WorkspaceQuotaError) recordQuotaRefusal(error);
 					throw error;
@@ -781,6 +770,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 					cwd: ctx.cwd,
 					name: params.name,
 					sessionId,
+					owner: sandbox.owner,
 					activeSessionIds: getSharedState().activeSessionIds,
 				});
 				if (!outcome) {
@@ -815,7 +805,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 					throw new Error(`Workspace "name" is required for action "${params.action}".`);
 				}
 				const pinned = params.action === "pin";
-				const entry = await setWorkspacePin(ctx.cwd, params.name, pinned);
+				const entry = await setWorkspacePin(ctx.cwd, params.name, pinned, undefined, guard.enabled ? sandbox.owner : undefined);
 				if (!entry) {
 					throw new Error(`Workspace "${params.name}" does not exist.`);
 				}
@@ -854,10 +844,10 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			if (!trimmed || subcommand === "list") {
 				const reports = await inspectWorkspaces(ctx.cwd);
 				const policy = await readProjectPolicy(ctx.cwd);
-				const sessionAllowed = [...getEffectiveSessionAllowedPaths(ctx)];
+				const guard = current(ctx).guard();
 				const lines = [formatWorkspaceList(ctx.cwd, reports, "command")];
-
-				const allowedCombined = [...new Set([...policy.allowedPaths, ...sessionAllowed])];
+				const allowedCombined = await guard.paths();
+				if (guard.enabled && policy.allowedPaths.length) lines.push(`Unconfirmed legacy paths: ${policy.allowedPaths.join(", ")}`);
 				if (allowedCombined.length > 0) {
 					lines.push(`Allowed external paths: ${allowedCombined.join(", ")}`);
 				}
@@ -872,8 +862,10 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 					ctx.ui.notify("Usage: /workspace allow <path>", "warning");
 					return;
 				}
-				const canonical = await allowProjectPath(ctx.cwd, rawPath);
-				addSessionAllowedPath(ctx, canonical);
+				const guard = current(ctx).guard();
+				const canonical = resolveCanonicalPath(rawPath, ctx.cwd);
+				if (guard.enabled) await guard.policy.allow(rawPath, "project");
+				else await allowProjectPath(ctx.cwd, canonical, true);
 				ctx.ui.notify(`Allowed external path: ${canonical}`, "info");
 				return;
 			}
@@ -884,16 +876,16 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 					ctx.ui.notify("Usage: /workspace deny <path>", "warning");
 					return;
 				}
-				const canonical = await denyProjectPath(ctx.cwd, rawPath);
-				const state = getSharedState();
-				for (const set of state.sessionAllowedPaths.values()) {
-					for (const entry of [...set]) {
-						if (containsPath(canonical, resolveLiteralPath(entry, ctx.cwd))) {
-							set.delete(entry);
-						}
-					}
-				}
-				ctx.ui.notify(`Denied external path: ${canonical}`, "info");
+				const sandbox = current(ctx);
+				const guard = sandbox.guard();
+				const canonical = resolveCanonicalPath(rawPath, ctx.cwd);
+				if (guard.enabled) await guard.policy.deny(rawPath);
+				else await denyProjectPath(ctx.cwd, rawPath);
+				sandbox.revoke(canonical);
+				sandbox.revoke(resolve(sandbox.root, expandHomeTokens(rawPath)));
+				const paths = await guard.paths();
+				const remaining = paths.filter((path) => containsPath(path, canonical));
+				ctx.ui.notify(`Denied external path: ${canonical}${remaining.length ? `. Still covered by ${remaining.join(", ")}` : ""}`, "info");
 				return;
 			}
 

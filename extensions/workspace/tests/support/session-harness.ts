@@ -11,6 +11,7 @@ import {
 } from "@earendil-works/pi-ai/providers/faux";
 import {
 	createAgentSessionFromServices,
+	createEventBus,
 	createAgentSessionRuntime,
 	createAgentSessionServices,
 	ModelRuntime,
@@ -19,10 +20,15 @@ import {
 	type AgentSession,
 	type AgentSessionRuntime,
 	type CreateAgentSessionRuntimeFactory,
+	type EventBus,
+	type ExtensionAPI,
+	type ExtensionContext,
 	type ExtensionFactory,
+	type ToolCallEventResult,
 	type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { CHILD_SESSION_HOOKS, settleWorkspaceSweeps, WORKSPACE_SHARED_KEY } from "../../index.ts";
+import { SANDBOX_ENTRY } from "../../../sandbox-contract.ts";
+import workspaceExtension, { SESSION_LINK_TYPE, CHILD_SESSION_HOOKS, settleWorkspaceSweeps, WORKSPACE_SHARED_KEY } from "../../index.ts";
 
 export const WORKSPACE_EXTENSION_PATH = fileURLToPath(new URL("../../index.ts", import.meta.url));
 
@@ -172,6 +178,11 @@ export interface StartWorkspaceSessionOptions {
 	/** Shorthand for `binding: "child"`. */
 	bindAsChild?: boolean;
 	sessionManager?: SessionManager;
+	/** Seed an explicit user switch. Omit to use the platform default or resume existing history. */
+	sandbox?: boolean;
+	eventBus?: EventBus;
+	/** A child loader uses the selected inline hook in place of the discovered path. */
+	workspaceFactory?: ExtensionFactory;
 	/** Custom `ui.select` handler when `binding` is `"ui"`. */
 	selectHandler?: (title: string, options: string[]) => Promise<string | undefined>;
 	/** Queue of `ui.select` answers (falls back to `"Deny"` when exhausted). Ignored if `selectHandler` is provided. */
@@ -244,15 +255,17 @@ export async function startWorkspaceSession(
 			settingsManager,
 			modelRuntime,
 			resourceLoaderOptions: {
+				eventBus: options.eventBus,
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,
 				noContextFiles: true,
-				additionalExtensionPaths: [WORKSPACE_EXTENSION_PATH],
+				additionalExtensionPaths: options.workspaceFactory ? [] : [WORKSPACE_EXTENSION_PATH],
 				extensionFactories: [
 					(pi) => {
 						pi.registerProvider(faux.provider);
 					},
+					...(options.workspaceFactory ? [options.workspaceFactory] : []),
 					...(options.extraFactories ?? []),
 				],
 			},
@@ -277,10 +290,12 @@ export async function startWorkspaceSession(
 	const binding = options.bindAsChild ? "child" : (options.binding ?? "ui");
 
 	try {
+		const sessionManager = options.sessionManager ?? SessionManager.create(options.cwd, options.sessionDir);
+		if (options.sandbox !== undefined) sessionManager.appendCustomEntry(SANDBOX_ENTRY, { enabled: options.sandbox });
 		runtime = await createAgentSessionRuntime(createRuntime, {
 			cwd: options.cwd,
 			agentDir: options.agentDir,
-			sessionManager: options.sessionManager ?? SessionManager.create(options.cwd, options.sessionDir),
+			sessionManager,
 		});
 
 		const activeRuntime = runtime;
@@ -362,4 +377,36 @@ export async function startWorkspaceSession(
 			}
 		},
 	};
+}
+
+/** Exercise the stand-alone, sandbox-off guard without executing tools or scheduling UI sweeps. */
+export function loadToolCallHandler() {
+	type Call = (event: { toolName: string; input: unknown }, ctx: ExtensionContext) => Promise<ToolCallEventResult | undefined>;
+	const handlers = new Map<string, Call>();
+	async function bind(ctx: ExtensionContext, id: string, parentSessionId?: string) {
+		const sessionManager = SessionManager.inMemory(ctx.cwd, { id });
+		if (parentSessionId) sessionManager.appendCustomEntry(SESSION_LINK_TYPE, { parentSessionId });
+		else sessionManager.appendCustomEntry(SANDBOX_ENTRY, { enabled: false });
+		let start!: (event: { type: "session_start"; reason: "startup" }, ctx: ExtensionContext) => Promise<void>;
+		let call!: Call;
+		workspaceExtension({
+			events: createEventBus(),
+			on(event: string, handler: typeof start | Call) {
+				if (event === "session_start") start = handler as typeof start;
+				if (event === "tool_call") call = handler as Call;
+			},
+			appendEntry: sessionManager.appendCustomEntry.bind(sessionManager),
+			registerTool() {}, registerCommand() {},
+		} as unknown as ExtensionAPI);
+		await start({ type: "session_start", reason: "startup" }, { ...ctx, mode: "print", hasUI: false, sessionManager });
+		handlers.set(id, (event, context) => call(event, { ...context, sessionManager }));
+	}
+	const handler: Call = async (event, ctx) => {
+		const id = ctx.sessionManager.getSessionId();
+		if (!handlers.has(id)) await bind(ctx, id);
+		const child = ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);
+		if (child && !handlers.has(`${id}-child`)) await bind(ctx, `${id}-child`, id);
+		return handlers.get(child ? `${id}-child` : id)!(event, ctx);
+	};
+	return handler;
 }

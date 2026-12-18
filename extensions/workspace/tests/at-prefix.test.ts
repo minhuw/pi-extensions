@@ -4,13 +4,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
-import workspaceExtension from "../index.ts";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { normalizeFileToolPath, resolveCanonicalPath } from "../policy.ts";
 import { readRegistry } from "../registry.ts";
 import { bashExternalWritePaths, bashWritePaths } from "./support/policy-helpers.ts";
 import {
 	createWorkspaceSandbox,
+	loadToolCallHandler,
 	startWorkspaceSession,
 	type WorkspaceSandbox,
 } from "./support/session-harness.ts";
@@ -45,6 +45,7 @@ function outsideSpellings(): { spelling: string; target: string }[] {
 /** A real Pi session on the faux provider, bound without UI, so unapproved external writes are blocked. */
 function startHeadlessSession() {
 	return startWorkspaceSession({
+		sandbox: false,
 		cwd: projectCwd,
 		agentDir,
 		sessionDir,
@@ -53,24 +54,6 @@ function startHeadlessSession() {
 		provider: "workspace-at-prefix",
 		settleSweeps: false,
 	});
-}
-
-type ToolCallHandler = (
-	event: { toolName: string; input: unknown },
-	ctx: ExtensionContext,
-) => Promise<ToolCallEventResult | undefined>;
-
-/** The extension's `tool_call` handler, for judging a call without running its tool. */
-function loadToolCallHandler(): ToolCallHandler {
-	let toolCall: ToolCallHandler | undefined;
-	workspaceExtension({
-		on: (event: string, handler: ToolCallHandler) => {
-			if (event === "tool_call") toolCall = handler;
-		},
-		registerTool: () => {},
-		registerCommand: () => {},
-	} as unknown as ExtensionAPI);
-	return toolCall!;
 }
 
 function handlerContext(select?: (title: string) => Promise<string>): ExtensionContext {

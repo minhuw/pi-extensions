@@ -1,6 +1,7 @@
 // A ProcessManager double and a minimal ExtensionAPI double for the facade tests.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { vi } from "vitest";
+import { bindSandbox } from "../../src/sandbox/adapter.ts";
 import { MANAGER_KEY } from "../../src/state.ts";
 import type { LogQuery, ManagerOptions, ProcessEvent, ProcessInfo, ProcessManager, StartOptions, WaitOptions } from "../../src/types.ts";
 
@@ -149,6 +150,7 @@ export function createPi(bus = createBus()): FakePi {
 		registerCommand: (name: string, command: any) => fake.commands.set(name, command),
 		appendEntry: vi.fn(),
 		registerMessageRenderer: vi.fn(),
+		getSettings: () => ({}),
 		on: (event: string, handler: Handler) => fake.handlers.set(event, [...(fake.handlers.get(event) ?? []), handler]),
 		sendMessage: (message: unknown, options: unknown) => fake.sent.push({ message, options }),
 		events: bus,
@@ -161,10 +163,15 @@ export function createCtx(sessionId: string, overrides: Record<string, unknown> 
 		cwd: process.cwd(),
 		mode: "tui",
 		hasUI: true,
-		sessionManager: { getSessionId: () => sessionId, getEntries: () => [] },
+		sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined, getEntries: () => [] },
 		ui: { notify: vi.fn(), select: vi.fn(), confirm: vi.fn(), custom: vi.fn() },
 		...overrides,
 	};
+}
+
+/** Bind the same launch gate as registerProcesses for tests that register a single facade. */
+export function testGate(pi: FakePi, ctx: ReturnType<typeof createCtx>, manager: ProcessManager) {
+	return bindSandbox(pi.api.events, ctx.sessionManager, () => manager).gate;
 }
 
 export function resetShared(): void {

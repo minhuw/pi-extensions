@@ -65,6 +65,7 @@ function sharedState(): WorkspaceSharedState {
 /** A real Pi session on the faux provider; `child` binds with no mode, as Subagents binds live children. */
 async function startSession(options?: { child?: boolean }) {
 	const harness = await startWorkspaceSession({
+		sandbox: false,
 		cwd: projectCwd,
 		agentDir,
 		sessionDir,

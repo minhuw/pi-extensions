@@ -20,7 +20,7 @@ afterEach(async () => {
 // Send events to the registered guard without executing the tools or commands.
 async function startGuard(binding: "ui" | "headless" | "child" = "ui") {
 	const { projectCwd, agentDir, sessionDir } = sandbox;
-	const h = await startWorkspaceSession({ cwd: projectCwd, agentDir, sessionDir, binding, selectHandler: async () => "Allow once" });
+	const h = await startWorkspaceSession({ sandbox: false, cwd: projectCwd, agentDir, sessionDir, binding, selectHandler: async () => "Allow once" });
 	const call = (toolName: string, input: Record<string, unknown>) => h.session.extensionRunner.emitToolCall({
 		type: "tool_call", toolCallId: "recovery", toolName, input,
 	});

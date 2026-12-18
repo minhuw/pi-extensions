@@ -2,8 +2,11 @@
 // the result as usual. When it keeps running (the user sends a message, it prints a local URL and stays up, or it runs
 // past PROMOTE_AFTER_MS without an explicit timeout) it is detached into a managed process instead of blocking the
 // turn, and the result tells the model so; its exit then arrives as a process-event notification.
+import { realpathSync } from "node:fs";
 import { constants } from "node:os";
 import { createBashToolDefinition, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { LaunchGate } from "../../sandbox-contract.ts";
+import type { GateFor } from "./sandbox/adapter.ts";
 import type { ProcessInfo, ProcessManager, StopResult } from "./types.ts";
 
 export interface BashTiming {
@@ -48,11 +51,12 @@ function discardIfPresent(processes: ProcessManager, id: string): void {
 }
 
 /** Runs commands for one bash call; `promoted` is set when the command was detached instead of finishing. */
-function operations(manager: () => ProcessManager, ctx: ExtensionContext, timing: BashTiming, calls: Set<Foreground>, call: { promoted?: Promotion }): BashOperations {
+function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: LaunchGate, timing: BashTiming, calls: Set<Foreground>, call: { promoted?: Promotion }): BashOperations {
 	return {
 		exec: (command, cwd, { onData, signal, timeout, env }) =>
 			new Promise((resolve, reject) => {
 				const processes = manager();
+				const directory = realpathSync.native(cwd);
 				const timers: NodeJS.Timeout[] = [];
 				const exits = new Map<string, ProcessInfo>();
 				let id: string | undefined;
@@ -151,7 +155,7 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, timing
 				processes
 					.start({
 						command,
-						cwd,
+						cwd: directory,
 						env: Object.fromEntries(Object.entries(env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined)),
 						owner: ctx.sessionManager.getSessionId(),
 						ready: false,
@@ -161,7 +165,7 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, timing
 							onData(chunk);
 							checkUrl();
 						},
-					})
+					}, gate)
 					.then(({ process }) => {
 						id = process.id;
 						const early = exits.get(process.id);
@@ -189,7 +193,7 @@ function backgroundNotice({ process, reason }: Promotion): string {
 	return `Command still running; moved to the background as process ${process.name} (${process.id}) because ${reason}.${urls} You will be notified when it exits. Use process_logs to read its output and process_stop to end it.`;
 }
 
-export function registerBash(pi: ExtensionAPI, manager: () => ProcessManager, timing: BashTiming = DEFAULT_TIMING): void {
+export function registerBash(pi: ExtensionAPI, manager: () => ProcessManager, gateFor: GateFor, timing: BashTiming = DEFAULT_TIMING): void {
 	const calls = new Set<Foreground>();
 	const base = createBashToolDefinition(process.cwd());
 
@@ -198,7 +202,7 @@ export function registerBash(pi: ExtensionAPI, manager: () => ProcessManager, ti
 		description: `${base.description} A command that keeps running (the user sends a message, it prints a local URL and stays up, or it passes ${Math.round(timing.promoteAfterMs / 1000)}s without a timeout) moves to the background as a managed process; the result says so and you are notified when it exits. An explicit timeout still kills the command.`,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const call: { promoted?: Promotion } = {};
-			const definition = createBashToolDefinition(ctx.cwd, { operations: operations(manager, ctx, timing, calls, call) });
+			const definition = createBashToolDefinition(ctx.cwd, { operations: operations(manager, ctx, gateFor(ctx, signal), timing, calls, call) });
 			const result = await definition.execute(toolCallId, params, signal, onUpdate, ctx);
 			if (!call.promoted) return result;
 			const first = result.content[0];

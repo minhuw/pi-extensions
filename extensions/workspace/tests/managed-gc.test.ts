@@ -39,7 +39,7 @@ afterEach(async () => {
 
 async function start(binding: "ui" | "headless" = "ui") {
 	const { agentDir, sessionDir } = sandbox;
-	const h = await startWorkspaceSession({ cwd, agentDir, sessionDir, binding });
+	const h = await startWorkspaceSession({ cwd, agentDir, sessionDir, binding, sandbox: false });
 	current = h;
 	async function workspace(action: "create" | "release", name: string, ttlHours?: number) {
 		const call = fauxToolCall("workspace", { action, name, ...(ttlHours === undefined ? {} : { ttlHours }) });
