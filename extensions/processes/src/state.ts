@@ -1,12 +1,19 @@
 // Process-wide state shared by every extension instance of this Node process: Pi recreates extensions per session
 // (reload, /new, /resume, fork) and binds them again in child sessions, while processes outlive all of those.
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import type { ProcessManager } from "./types.ts";
 
 export const MANAGER_KEY = Symbol.for("pi-extensions.processes.manager");
 
 type LegacyStop = { by: "agent" | "user" };
 
+type ChildHook = { name: string; extensionFactory: ExtensionFactory };
+
 export interface SharedState {
+	/** Session managers that previously had a Workspace authority, including before /reload. */
+	sandboxSessions?: WeakSet<object>;
+	/** Only live, fully bound Processes instances publish the fallback Bash hook. */
+	publishers?: Set<ChildHook>;
 	manager: ProcessManager | undefined;
 	/**
 	 * The extension instance allowed to shut the manager down on quit: the one that created it, then whichever replaces
@@ -67,4 +74,24 @@ export async function withUserStop<T>(processId: string, run: () => Promise<T>):
 		if (remaining > 0) userStops.set(processId, remaining);
 		else userStops.delete(processId);
 	}
+}
+
+const CHILD_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
+
+/** The last live publisher supplies the factory, so a reload replaces even an older module's hook. */
+export function publishForeground(factory: ChildHook["extensionFactory"]): () => void {
+	const publishers = (sharedState().publishers ??= new Set<ChildHook>());
+	const global = globalThis as { [CHILD_HOOKS]?: Set<ChildHook> };
+	const hooks = (global[CHILD_HOOKS] ??= new Set<ChildHook>());
+	const hook = { name: "processes-sandbox", extensionFactory: factory };
+	function sync() {
+		for (const current of hooks) if (current?.name === hook.name) hooks.delete(current);
+		const latest = [...publishers].at(-1);
+		if (latest) hooks.add(latest);
+	}
+	publishers.add(hook);
+	sync();
+	return () => {
+		if (publishers.delete(hook)) sync();
+	};
 }
