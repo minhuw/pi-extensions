@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { releaseAndCollectWorkspace, runWorkspaceGc, summarizeGc } from "../gc.ts";
 import { ensureWorkspacesClosure } from "../policy.ts";
 import {
+	inspectWorkspaceSafety,
 	readRegistry,
 	registryFilePath,
 	registryLockFilePath,
@@ -21,6 +22,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	return {
 		...actual,
+		get lstat() { return fs.promises.lstat; },
 		readdir: async (...args: Parameters<typeof actual.readdir>) => {
 			await beforeRead?.(String(args[0]));
 			return actual.readdir(...args);
@@ -45,6 +47,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	beforeRead = undefined;
+	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 	await rm(sandbox, { recursive: true, force: true });
 });
@@ -169,6 +172,96 @@ describe("Git worktree removal", () => {
 });
 
 describe("GC revalidation", () => {
+	it.each(["scratch", "worktree"])("keeps an equal-stat rewrite in a reviewed %s and removes it on unchanged retry", async (kind) => {
+		const dir = kind === "worktree" ? worktree("draft") : (await touchWorkspace(cwd, { name: "draft" }, agentDir)).entry.path;
+		const file = path.join(dir, "draft");
+		await writeFile(file, "old");
+		// Simulate both writes landing in one filesystem clock tick, for path and descriptor checks alike.
+		const { lstat, open } = fs.promises;
+		const before = await lstat(file, { bigint: true });
+		vi.spyOn(fs.promises, "lstat").mockImplementation(async (target, options) =>
+			target === file && options?.bigint ? before : lstat(target, options));
+		const reads: boolean[] = [];
+		vi.spyOn(fs.promises, "open").mockImplementation(async (target, flags, mode) => {
+			const handle = await open(target, flags, mode);
+			if (target === file) {
+				reads.push(fs.existsSync(registryLockFilePath(cwd)));
+				vi.spyOn(handle, "stat").mockResolvedValue(before);
+			}
+			return handle;
+		});
+
+		const result = await runWorkspaceGc({ cwd, agentDir, confirmReview: async () => {
+			await writeFile(file, "new");
+			return "remove";
+		} });
+		expect(result.removed).toEqual([]);
+		expect(result.kept).toMatchObject([{ status: "REVIEW", removalBlocked: true }]);
+		expect(reads).toEqual([false, true]);
+		expect(await readFile(file, "utf8")).toBe("new");
+		expect(await readRegistry(cwd)).toMatchObject([{ name: "draft" }]);
+		const retry = await runWorkspaceGc({ cwd, agentDir, confirmReview: confirmRemove });
+		expect(retry.removed).toMatchObject([{ entry: { name: "draft" } }]);
+		expect(fs.existsSync(dir)).toBe(false);
+	});
+
+	it("only reads contents for interactive review and blocks removal if the file cannot be read", async () => {
+		const { entry } = await touchWorkspace(cwd, { name: "draft" }, agentDir);
+		const file = path.join(entry.path, "notes");
+		await writeFile(file, "keep");
+		const open = fs.promises.open;
+		const reads = vi.fn();
+		vi.spyOn(fs.promises, "open").mockImplementation(async (target, flags, mode) => {
+			if (target === file) {
+				reads();
+				throw new Error("fixture open failure");
+			}
+			return open(target, flags, mode);
+		});
+		const confirmReview = vi.fn(confirmRemove);
+		expect((await inspectWorkspaceSafety(entry)).status).toBe("REVIEW");
+		await runWorkspaceGc({ cwd, agentDir });
+		await runWorkspaceGc({ cwd, agentDir, dryRun: true, confirmReview });
+		expect(reads).not.toHaveBeenCalled();
+		const result = await runWorkspaceGc({ cwd, agentDir, confirmReview });
+		expect(result.kept).toMatchObject([{ removalBlocked: true }]);
+		expect(result.kept[0].reasons.join()).toContain("fixture open failure");
+		expect(confirmReview).not.toHaveBeenCalled();
+		expect(await readFile(file, "utf8")).toBe("keep");
+	});
+
+	it("reviews links without opening their targets and refuses special files", async () => {
+		const { entry } = await touchWorkspace(cwd, { name: "links" }, agentDir);
+		const { entry: special } = await touchWorkspace(cwd, { name: "special" }, agentDir);
+		const fifo = path.join(special.path, "pipe");
+		execFileSync("mkfifo", [fifo]);
+		const link = path.join(entry.path, "link");
+		await symlink(fifo, link);
+		const open = vi.spyOn(fs.promises, "open");
+		const confirmReview = vi.fn(confirmRemove);
+		const result = await runWorkspaceGc({ cwd, agentDir, confirmReview });
+		expect(open.mock.calls.some(([file]) => file === fifo || file === link)).toBe(false);
+		expect(confirmReview).toHaveBeenCalledTimes(1);
+		expect(result.removed).toMatchObject([{ entry: { name: "links" } }]);
+		expect(result.kept).toMatchObject([{ entry: { name: "special" }, removalBlocked: true }]);
+		expect(fs.lstatSync(fifo).isFIFO()).toBe(true);
+	});
+
+	it("keeps a file added during the locked content check", async () => {
+		const { entry } = await touchWorkspace(cwd, { name: "draft" }, agentDir);
+		const file = path.join(entry.path, "first");
+		const late = path.join(entry.path, "late");
+		await writeFile(file, "draft");
+		const open = fs.promises.open;
+		vi.spyOn(fs.promises, "open").mockImplementation(async (target, flags, mode) => {
+			if (target === file && fs.existsSync(registryLockFilePath(cwd))) await writeFile(late, "keep");
+			return open(target, flags, mode);
+		});
+		const result = await runWorkspaceGc({ cwd, agentDir, confirmReview: confirmRemove });
+		expect(result.kept).toMatchObject([{ removalBlocked: true }]);
+		expect(await readFile(late, "utf8")).toBe("keep");
+	});
+
 	it.each(["pin", "owner", "pid", "TTL", "content", "replacement", "missing record"])("skips a changed %s after confirmation", async (change) => {
 		const name = "draft";
 		const { entry } = await touchWorkspace(cwd, { name }, agentDir);

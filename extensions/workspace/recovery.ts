@@ -110,7 +110,7 @@ type Locations = Awaited<ReturnType<typeof locations>>;
 function checkIdentity(before: BigIntStats, after: BigIntStats): void {
 	if (before.dev !== after.dev || before.ino !== after.ino || before.mode !== after.mode || (before.isFile() &&
 		(before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs))) {
-		throw new Error("Recovery data changed during the operation");
+		throw new Error("File or directory changed during the operation");
 	}
 }
 
@@ -170,12 +170,17 @@ async function readRegular<T>(file: string, dev: bigint, entries: Entries, read:
 	if (!stat.isFile() || stat.dev !== dev || stat.nlink !== 1n || (stat.mode & 0o7000n) !== 0n || !Number.isSafeInteger(Number(stat.size))) {
 		throw new Error("Recovery requires ordinary files on the same filesystem");
 	}
+	const result = await readCheckedFile(file, stat, read);
+	entries.set(file, stat);
+	return result;
+}
+
+async function readCheckedFile<T>(file: string, stat: BigIntStats, read: (input: FileHandle, stat: BigIntStats) => Promise<T>): Promise<T> {
 	const input = await fs.open(file, readFlags);
 	try {
 		checkIdentity(stat, await input.stat({ bigint: true }));
 		const result = await read(input, stat);
 		checkIdentity(stat, await input.stat({ bigint: true }));
-		entries.set(file, stat);
 		return result;
 	} finally {
 		await input.close();
@@ -187,12 +192,24 @@ async function digest(input: FileHandle, size: number, out?: FileHandle): Promis
 	let remaining = size;
 	for await (const chunk of input.createReadStream({ autoClose: false })) {
 		remaining -= chunk.length;
-		if (remaining < 0) throw new Error("Recovery file grew while reading");
+		if (remaining < 0) throw new Error("File grew while reading");
 		hash.update(chunk);
 		if (out) await out.writeFile(chunk);
 	}
-	if (remaining !== 0) throw new Error("Incomplete recovery file");
+	if (remaining !== 0) throw new Error("Incomplete file read");
 	return hash.digest("hex");
+}
+
+/** Review can include hard-linked files (e.g. a local clone) which recovery must not copy. */
+export async function hashReviewedFile(file: string, stat: BigIntStats): Promise<string> {
+	if (!stat.isFile() || !Number.isSafeInteger(Number(stat.size))) throw new Error("Cannot verify workspace file");
+	return readCheckedFile(file, stat, async (input) => {
+		// O_NOFOLLOW protects the final component. Reject redirected ancestors before reading any bytes.
+		if (await fs.realpath(file) !== file) throw new Error("Workspace file path changed");
+		const hash = await digest(input, Number(stat.size));
+		checkIdentity(stat, await fs.lstat(file, { bigint: true }));
+		return hash;
+	});
 }
 
 /** Operations share the same component checks when hashing, copying and reading back a copy. */

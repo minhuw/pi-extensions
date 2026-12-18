@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { lstat, mkdir, readdir, readFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, readlink, realpath } from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -14,6 +14,7 @@ import {
 	workspacesDir,
 	writeJsonAtomicSync,
 } from "./policy.ts";
+import { hashReviewedFile } from "./recovery.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -851,8 +852,15 @@ interface DetectedGitRoot {
 	isWorktree: boolean;
 }
 
+/** Only interactive REVIEW needs file bytes. Metadata can repeat across same-size writes in one clock tick. */
+export async function reviewWorkspaceDigest(dir: string): Promise<string> {
+	const snapshot = createHash("sha256");
+	await scanWorkspace(dir, snapshot, true);
+	return snapshot.digest("hex");
+}
+
 /** Gather the size and a change detector in the same walk. Never follow links or treat a failed read as empty. */
-async function scanWorkspace(dir: string, snapshot: ReturnType<typeof createHash>) {
+async function scanWorkspace(dir: string, snapshot: ReturnType<typeof createHash>, includeContents = false) {
 	let sizeBytes = 0;
 	let empty = true;
 	let outsideGit = false;
@@ -864,6 +872,14 @@ async function scanWorkspace(dir: string, snapshot: ReturnType<typeof createHash
 		const st = await lstat(file, { bigint: true });
 		if (st.dev !== device) throw new Error("workspace contains a mount point");
 		snapshot.update(`${file}\0${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}\0`);
+		if (includeContents) {
+			if (file.includes("\uFFFD")) throw new Error("unsupported workspace file name encoding");
+			snapshot.update(`${st.mode}\0`);
+			if (st.isFile()) snapshot.update(await hashReviewedFile(file, st));
+			else if (st.isSymbolicLink()) snapshot.update(await readlink(file, { encoding: "buffer" })).update("\0");
+			else if (!st.isDirectory()) throw new Error("cannot verify special workspace file");
+			else if (await realpath(file) !== file) throw new Error("workspace directory path changed");
+		}
 		if (st.isFile()) sizeBytes += Number(st.size);
 		if (!st.isDirectory()) {
 			if (depth === 0) throw new Error("workspace is not a directory");

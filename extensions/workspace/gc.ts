@@ -14,6 +14,7 @@ import {
 	readRegistryState,
 	recordWorkspaceSweep,
 	releaseWorkspace,
+	reviewWorkspaceDigest,
 	setWorkspacePin,
 	syncWorkspaces,
 	withRegistryLock,
@@ -91,7 +92,7 @@ async function revalidateAndRemoveWorkspace(
 	rootId: string,
 	dirId: string,
 	report: WorkspaceSafetyReport,
-	recoveryId?: string,
+	{ recoveryId, reviewDigest }: { recoveryId?: string; reviewDigest?: string },
 ): Promise<CollectionOutcome> {
 	const { cwd, agentDir } = options;
 	// Check before acquiring the lock too: creating a lock file must not follow a replacement root.
@@ -103,6 +104,10 @@ async function revalidateAndRemoveWorkspace(
 	return withRegistryLock(cwd, async () => {
 		try {
 			checkedWorkspaceIdentity(cwd, rootId, report.entry, dirId);
+			// Reinspect the tree and Git state after hashing to catch new paths or changes during the read.
+			if (report.status === "REVIEW" && (!reviewDigest || await reviewWorkspaceDigest(report.entry.path) !== reviewDigest)) {
+				throw new Error("workspace contents changed during review");
+			}
 			const fresh = await inspectWorkspaceSafety(report.entry, options);
 			if (fresh.removalBlocked || fresh.status === "ACTIVE" || fresh.status === "PINNED") {
 				return { report: fresh, removed: false };
@@ -149,8 +154,15 @@ async function collectWorkspace(options: GcOptions, rootId: string, entry: Works
 	}
 	const report = await inspectWorkspaceSafety(entry, options);
 	if (options.dryRun) return { report, removed: report.status === "SAFE" };
+	let reviewDigest: string | undefined;
 	if (report.status !== "SAFE") {
 		if (report.status !== "REVIEW" || report.removalBlocked || !options.confirmReview) return { report, removed: false };
+		try {
+			checkedWorkspaceIdentity(cwd, rootId, entry, dirId);
+			reviewDigest = await reviewWorkspaceDigest(entry.path);
+		} catch (error) {
+			return { report: blockWorkspaceRemoval(report, error), removed: false };
+		}
 		const decision = await options.confirmReview(report);
 		if (decision === "pin") {
 			const updated = await setWorkspacePin(cwd, entry.name, true, agentDir);
@@ -170,7 +182,7 @@ async function collectWorkspace(options: GcOptions, rootId: string, entry: Works
 			return { report: blockWorkspaceRemoval(report, error), removed: false };
 		}
 	}
-	const outcome = await revalidateAndRemoveWorkspace(options, rootId, dirId, report, saved?.id);
+	const outcome = await revalidateAndRemoveWorkspace(options, rootId, dirId, report, { recoveryId: saved?.id, reviewDigest });
 	// Discard can win the lock between publication and revalidation.
 	if (saved && (outcome.removed || fs.existsSync(path.join(workspacesDir(cwd), ".recovery", saved.id, "manifest.json")))) {
 		outcome.report.recoveryId = saved.id;
