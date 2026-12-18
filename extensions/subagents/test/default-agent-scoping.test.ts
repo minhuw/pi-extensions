@@ -7,8 +7,10 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, type ExtensionAPI, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AgentManager, shutdownChildSession } from "../src/agent-manager.js";
 import { runAgent, type ToolActivity } from "../src/agent-runner.js";
 import { registerAgents, setDefaultsDisabled } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
@@ -113,6 +115,7 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
       ctx: {
         cwd,
         getSystemPrompt: () => "PARENT",
+        sessionManager: SessionManager.inMemory(cwd),
         isProjectTrusted: () => true,
         model,
         modelRegistry,
@@ -343,6 +346,136 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
       expect(activities.filter((a) => a.toolName.startsWith("extension-error:"))).toEqual([]);
     },
   );
+
+  it.each([
+    ["worker", "managed"],
+    ["unrestricted", "managed"],
+    ["worker-no-processes", "foreground"],
+    ["recon", "foreground"],
+    ["analyst", "foreground"],
+    ["isolated", "foreground"],
+    ["no-extensions", "foreground"],
+    ["exclude-processes", "foreground"],
+    ["read-only", "absent"],
+    ["deny-bash", "absent"],
+  ])("binds one Workspace and uses the %s role's final Bash provider (%s)", async (role, expected) => {
+    writeToolExtension(cwd, "workspace", ["workspace"], "filesystem-workspace");
+    if (role !== "worker-no-processes") writeToolExtension(cwd, "processes", ["bash", "process_start"], "processes");
+    const custom: Record<string, string> = {
+      unrestricted: "tools: bash\nextensions: true",
+      "no-extensions": "tools: bash\nextensions: false",
+      "exclude-processes": "tools: bash\nextensions: true\nexclude_extensions: processes",
+      "read-only": "tools: read\nextensions: false",
+      "deny-bash": "tools: read, bash\ndisallowed_tools: bash\nextensions: true\nexclude_extensions: processes",
+    };
+    if (custom[role]) {
+      mkdirSync(join(cwd, ".pi", "agents"), { recursive: true });
+      writeFileSync(join(cwd, ".pi", "agents", `${role}.md`), `---\ndescription: scope\n${custom[role]}\n---\nTest.`);
+      registerAgents(loadCustomAgents(cwd));
+    }
+    const started: string[] = [];
+    const hooks = ["workspace", "processes-sandbox"].map((name) => ({
+      name,
+      extensionFactory(pi: ExtensionAPI) {
+        pi.on("session_start", () => { started.push(name); });
+        pi.registerTool({
+          name: name === "workspace" ? "workspace" : "bash", label: name, description: name,
+          parameters: Type.Object({ command: Type.String() }),
+          async execute(_id, { command }) {
+            if (command === "false") throw new Error("foreground denied");
+            return { content: [{ type: "text", text: "foreground allowed" }], details: {} };
+          },
+        });
+      },
+    }));
+    (globalThis as Record<symbol, unknown>)[HOOKS_KEY] = new Set(hooks);
+    const { ctx, model } = makeCtx();
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("bash", { command: "true" })),
+      fauxAssistantMessage(fauxToolCall("bash", { command: "false" })),
+      fauxAssistantMessage(fauxText("done")),
+    ]);
+    const { session } = await runAgent(ctx, ["isolated", "worker-no-processes"].includes(role) ? "worker" : role, "probe", {
+      pi: makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi,
+      model, isolated: role === "isolated", onSessionCreated: (s) => openSessions.push(s),
+    });
+    expect(session.resourceLoader.getExtensions().errors).toEqual([]);
+    expect(started).toEqual(expected === "managed" ? ["workspace"] : ["workspace", "processes-sandbox"]);
+    expect((globalThis as Record<string, unknown>).__startedExts ?? []).toEqual(expected === "managed" ? ["processes"] : []);
+    expect(session.getActiveToolNames().includes("process_start")).toBe(expected === "managed");
+    expect(session.getActiveToolNames().includes("bash")).toBe(expected !== "absent");
+    const results = session.messages.filter((m) => m.role === "toolResult");
+    if (expected === "absent") {
+      expect(session.getToolDefinition("bash")).toBeUndefined();
+      expect(results).toMatchObject([{ isError: true }, { isError: true }]);
+    } else if (expected === "foreground") {
+      expect(results).toMatchObject([
+        { isError: false, content: [{ text: "foreground allowed" }] },
+        { isError: true, content: [{ text: expect.stringContaining("foreground denied") }] },
+      ]);
+    } else {
+      expect(results).toMatchObject([{ content: [{ text: "bash:ok" }] }, { content: [{ text: "bash:ok" }] }]);
+    }
+  });
+
+  it.each(["workspace", "processes-sandbox"])("fails closed when %s cannot bind", async (name) => {
+    (globalThis as Record<symbol, unknown>)[HOOKS_KEY] = new Set([{
+      name,
+      extensionFactory(pi: ExtensionAPI) {
+        if (name === "processes-sandbox") throw new Error("failed to load");
+        pi.on("session_start", () => { throw new Error("failed to start"); });
+      },
+    }]);
+    const { ctx, model } = makeCtx();
+    const onSessionCreated = vi.fn();
+    await expect(runAgent(ctx, "worker", "probe", {
+      pi: makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi, model, onSessionCreated,
+    })).rejects.toThrow(/protection failed to start|protected Bash/);
+    expect(onSessionCreated).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("forks and relinks a worker on parent change without duplicating links (retain %s)", async (retain) => {
+    const links: unknown[][] = [];
+    (globalThis as Record<symbol, unknown>)[HOOKS_KEY] = new Set([{
+      name: "workspace",
+      extensionFactory(pi: ExtensionAPI) {
+        pi.on("session_start", (_event, ctx) => {
+          links.push(ctx.sessionManager.getEntries().flatMap((e) =>
+            e.type === "custom" && e.customType === "pi-extensions.session-link" ? [e.data] : []));
+        });
+      },
+    }]);
+    const { ctx, model } = makeCtx();
+    const a = SessionManager.create(cwd, join(cwd, "parents"));
+    const b = SessionManager.create(cwd, join(cwd, "parents"));
+    const manager = new AgentManager();
+    const pi = makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi;
+    faux.setResponses([fauxAssistantMessage(fauxToolCall("ls", {})), ...["one", "two", "three"].map((s) => fauxAssistantMessage(fauxText(s)))]);
+    try {
+      const { id, record } = await manager.spawnAndWait(pi, { ...ctx, sessionManager: a }, "worker", "one", {
+        model, description: "worker", rootSessionId: "unrelated-root", retain,
+      });
+      expect(record.status).toBe("completed");
+      const fileA = record.sessionFile!;
+      const caller = { ...ctx, sessionManager: b };
+      const resumed = await manager.resume(id, "two", undefined, { ctx: caller });
+      expect(resumed?.result).toBe("two");
+      const fileB = resumed!.sessionFile!;
+      expect(fileB).not.toBe(fileA);
+      const again = await manager.resume(id, "three", undefined, { ctx: caller });
+      expect(again?.result).toBe("three");
+      expect(again?.sessionFile).toBe(fileB);
+      const linkA = { kind: "subagent", parentSessionId: a.getSessionId(), parentSessionFile: a.getSessionFile() };
+      const linkB = { ...linkA, parentSessionId: b.getSessionId(), parentSessionFile: b.getSessionFile() };
+      expect(links).toMatchObject(retain ? [[linkA], [linkA, linkB]] : [[linkA], [linkA, linkB], [linkA, linkB]]);
+      const history = (file: string) => SessionManager.open(file).getEntries().flatMap((e) =>
+        e.type === "custom" && e.customType === "pi-extensions.session-link" ? [e.data] : []);
+      expect(history(fileA)).toMatchObject([linkA]);
+      expect(history(fileB)).toMatchObject([linkA, linkB]);
+    } finally {
+      await manager.dispose();
+    }
+  });
 
   it("still warns on missing extensions and ext: selectors for custom/ejected non-default agents", async () => {
     mkdirSync(join(cwd, ".pi", "agents"), { recursive: true });

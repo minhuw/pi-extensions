@@ -29,11 +29,10 @@ export interface PiRunnerOptions {
 	/** How long a stopped run waits for the session to go idle before rejecting. */
 	abortGraceMs?: number;
 	/**
-	 * The run the sessions belong to. When given, each session is a Pi session file in `dir` that starts with a
-	 * `pi-extensions.session-link` entry; otherwise sessions stay in memory. `parentSessionFile` becomes the header's
-	 * `parentSession`; `repo` is the repository's name, which the link carries as `herder.repo`.
+	 * The run and its calling Pi session. Omit `dir` to keep step sessions in memory.
+	 * Every step carries a session link, including steps with no identifiable parent.
 	 */
-	sessions?: { dir: string; runId: string; repo: string; parentSessionId?: string; parentSessionFile?: string };
+	sessions?: { dir?: string; runId: string; repo: string; parentSessionId?: string; parentSessionFile?: string };
 }
 
 /** An entry of the shared child-session hook Set; extensions register these without importing each other. */
@@ -121,21 +120,38 @@ async function runAgent(request: AgentRunRequest, context: RunContext): Promise<
 				appendSystemPromptOverride: (base) => [...base, role.prompt],
 			});
 			await loader.reload();
+			const sessionManager = stepSessionManager(request.cwd, context.sessions);
+			sessionManager.appendCustomEntry(SESSION_LINK_TYPE, sessionLink(request, context.sessions));
 			const created = await createAgentSession({
 				cwd: request.cwd, agentDir: context.agentDir, modelRuntime: runtime, resourceLoader: loader,
-				sessionManager: context.sessions ? stepSessionManager(request.cwd, context.sessions) : SessionManager.inMemory(request.cwd), settingsManager,
+				sessionManager, settingsManager,
 				tools: sessionTools,
 				customTools: schema && capture ? [createStructuredOutputTool(schema, capture)] : [],
 				...(model && { model }), ...(thinkingLevel && { thinkingLevel }),
 			});
-			if (context.sessions) created.session.sessionManager.appendCustomEntry(SESSION_LINK_TYPE, sessionLink(request, context.sessions));
 			return created.session;
 		})(), (created) => void shutdown(created));
 		const live = session;
 		request.onSession?.({ id: live.sessionId, ...(live.sessionFile !== undefined && { file: live.sessionFile }) });
 		// Hooked extensions see `session_start` like in a main session; without hooks there is nothing to bind.
 		if (hooks.length) {
-			await watch.race(live.bindExtensions({}));
+			// Pi captures factory and session_start errors. A failed guard must
+			// never leave the step running with Pi's unprotected built-in Bash.
+			const loaded = live.resourceLoader.getExtensions().extensions;
+			let failedBinding: string | undefined;
+			await watch.race(live.bindExtensions({ onError(error) {
+				if (error.event === "session_start" && ["<inline:workspace>", "<inline:processes-sandbox>"].includes(error.extensionPath)) {
+					failedBinding = error.extensionPath;
+				}
+			} }));
+			if (failedBinding) throw new AgentError("fatal", `Step protection failed to start (${failedBinding}).`);
+			if (hooks.some((hook) => hook.name === "workspace") && !loaded.some((e) => e.path === "<inline:workspace>")) {
+				throw new AgentError("fatal", "Could not load the Workspace child-session hook.");
+			}
+			if (sessionTools.includes("bash") && hooks.some((hook) => hook.name === "processes-sandbox")) {
+				const bash = loaded.find((e) => e.path === "<inline:processes-sandbox>")?.tools.get("bash")?.definition;
+				if (!bash || live.getToolDefinition("bash") !== bash) throw new AgentError("fatal", "Could not bind protected Bash for this step.");
+			}
 			const registered = new Set(live.getAllTools().map((tool) => tool.name));
 			live.setActiveToolsByName(sessionTools.filter((name) => registered.has(name)));
 		}
@@ -171,25 +187,26 @@ async function runAgent(request: AgentRunRequest, context: RunContext): Promise<
 
 type RunSessions = NonNullable<PiRunnerOptions["sessions"]>;
 
-function stepSessionManager(cwd: string, run: RunSessions): SessionManager {
+function stepSessionManager(cwd: string, run?: RunSessions): SessionManager {
+	if (run?.dir === undefined) return SessionManager.inMemory(cwd);
 	return SessionManager.create(cwd, run.dir, run.parentSessionFile !== undefined ? { parentSession: run.parentSessionFile } : undefined);
 }
 
 /** The step's `pi-extensions.session-link` data (`kind: "herder-step"`). */
-function sessionLink(request: AgentRunRequest, run: RunSessions): object {
+function sessionLink(request: AgentRunRequest, run?: RunSessions): object {
 	const step = request.step;
 	return {
 		kind: "herder-step",
-		...(run.parentSessionId !== undefined && { parentSessionId: run.parentSessionId }),
-		...(run.parentSessionFile !== undefined && { parentSessionFile: run.parentSessionFile }),
+		...(run?.parentSessionId !== undefined && { parentSessionId: run.parentSessionId }),
+		...(run?.parentSessionFile !== undefined && { parentSessionFile: run.parentSessionFile }),
 		agentType: request.role.name,
 		...(step?.task !== undefined && { description: step.task }),
 		herder: {
-			runId: run.runId, stepKey: step?.key ?? request.role.name, stepId: step?.id ?? request.role.name,
+			...(run && { runId: run.runId, repo: run.repo }),
+			stepKey: step?.key ?? request.role.name, stepId: step?.id ?? request.role.name,
 			...(step?.task !== undefined && { task: step.task }),
 			role: request.role.name, attempt: step?.attempt ?? 1,
 			...(step?.launch !== undefined && { launch: step.launch }),
-			repo: run.repo,
 		},
 	};
 }

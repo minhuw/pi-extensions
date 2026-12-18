@@ -25,6 +25,7 @@ import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-wor
 import { worktreeLost } from "./agent-record-entry.js";
 import { getDefaultMaxTurns, normalizeMaxTurns, resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
+import { parentSession, type ParentSession, sameParent } from "./child-session-hooks.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
 import { modelSupportsServiceTier } from "./service-tier.js";
@@ -347,6 +348,8 @@ interface SpawnOptions {
 }
 
 interface ResumeOptions {
+  /** The current caller. A nested agent's original parent context may already be disposed. */
+  ctx?: ExtensionContext;
   /**
    * Run the resumed turn detached in the background: return immediately with
    * the record still "running" (or "queued" at the concurrency limit) and
@@ -383,6 +386,7 @@ interface ResumeOptions {
 }
 
 interface SpawnReopenContext {
+  parent: ParentSession;
   pi: ExtensionAPI;
   ctx: ExtensionContext;
   customCwd?: string;
@@ -626,6 +630,7 @@ export class AgentManager {
     }
     const id = options.reclaim?.id ?? randomUUID().slice(0, 17);
     const abortController = new AbortController();
+    const parent = parentSession(ctx);
     const record: AgentRecord = {
       id,
       executionId: randomUUID(),
@@ -654,7 +659,7 @@ export class AgentManager {
       owner: options.metadata?.owner,
       rootActionId: options.metadata?.rootActionId,
       planId: options.metadata?.planId,
-      parentSessionId: ctx.sessionManager?.getSessionId?.(),
+      parentSessionId: parent.parentSessionId,
       turnCount: 0,
       maxTurns: options.maxTurns ?? getAgentConfig(type)?.maxTurns ?? getDefaultMaxTurns(),
       activeTools: [],
@@ -697,6 +702,7 @@ export class AgentManager {
     };
     this.agents.set(id, record);
     this.reopenContexts.set(id, {
+      parent,
       pi,
       ctx,
       customCwd: options.cwd ?? undefined,
@@ -1410,6 +1416,18 @@ export class AgentManager {
     if (!record || !this.canResume(record)) return undefined;
     if (record.status === "running" || record.status === "queued") return undefined;
 
+    // A retained session is already bound to its original caller. Changing
+    // parents requires a fresh binding on a fork, just like a cold resume.
+    if (options?.ctx) {
+      const parent = parentSession(options.ctx);
+      const previous = this.reopenContexts.get(id);
+      if (record.session && previous && !sameParent(previous.parent, parent)) {
+        if (!record.sessionFile || !existsSync(record.sessionFile) || worktreeLost(record)) return undefined;
+        this.scheduleSessionShutdown(record.session);
+        record.session = undefined;
+      }
+      record.parentSessionId = parent.parentSessionId;
+    }
     record.executionId = randomUUID();
     record.turnCount = 0;
     record.activeTools = [];
@@ -1582,16 +1600,18 @@ export class AgentManager {
             : "Cannot resume agent — no saved session available.",
       );
     }
-    const res = await runAgent(reopenCtx.ctx, record.type, prompt, {
+    const ctx = options?.ctx ?? reopenCtx.ctx;
+    const parent = parentSession(ctx);
+    const res = await runAgent(ctx, record.type, prompt, {
       pi: reopenCtx.pi,
       agentId: id,
       resumeSessionFile: sessionFile,
-      keepSessionModel: true,
+      keepSessionModel: sameParent(reopenCtx.parent, parent),
       maxTurns: options?.maxTurns ?? record.maxTurns ?? record.invocation?.maxTurns,
       isolated: reopenCtx.isolated,
       serviceTier: getAgentConfig(record.type)?.serviceTier ?? record.serviceTier ?? reopenCtx.serviceTier,
       cwd: reopenCtx.customCwd,
-      configCwd: reopenCtx.configCwd ?? (reopenCtx.customCwd !== undefined ? reopenCtx.ctx.cwd : undefined),
+      configCwd: reopenCtx.configCwd ?? (reopenCtx.customCwd !== undefined ? ctx.cwd : undefined),
       nested: record.parentAgentId !== undefined,
       workflow: record.workflowId !== undefined,
       nestedRuntime: {
@@ -1607,6 +1627,8 @@ export class AgentManager {
       signal: abortController.signal,
       ...this.runCallbacks(record, options),
       onSessionCreated: (session) => {
+        reopenCtx.ctx = ctx;
+        reopenCtx.parent = parent;
         record.session = session;
         record.sessionFile = session.sessionManager?.getSessionFile?.() ?? record.sessionFile;
         record.sessionId = session.sessionId;

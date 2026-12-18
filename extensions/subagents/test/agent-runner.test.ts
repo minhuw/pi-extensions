@@ -25,17 +25,19 @@ const {
     },
   },
   getAgentDir: vi.fn(() => "/mock/agent-dir"),
-  sessionManagerInMemory: vi.fn(() => ({ kind: "memory-session-manager" })),
-  sessionManagerCreate: vi.fn(() => ({ kind: "persistent-session-manager" })),
+  sessionManagerInMemory: vi.fn(() => ({ kind: "memory-session-manager", appendCustomEntry: vi.fn() })),
+  sessionManagerCreate: vi.fn(() => ({ kind: "persistent-session-manager", appendCustomEntry: vi.fn() })),
   // A child session this parent spawned: its header names the parent's file
   // (`ctx` below), so a resume reopens it in place.
   sessionManagerOpen: vi.fn((_path: string, _dir?: string) => ({
     kind: "reopened-session-manager",
     getHeader: () => ({ parentSession: "/sessions/parent.jsonl" }),
+    getEntries: () => [],
+    appendCustomEntry: vi.fn(),
     getCwd: () => "/child-cwd",
     buildSessionContext: () => ({ messages: [] }),
   })),
-  sessionManagerForkFrom: vi.fn(() => ({ kind: "forked-session-manager", buildSessionContext: () => ({ messages: [] }) })),
+  sessionManagerForkFrom: vi.fn(() => ({ kind: "forked-session-manager", getEntries: () => [], appendCustomEntry: vi.fn(), buildSessionContext: () => ({ messages: [] }) })),
   settingsManagerGetSessionDir: vi.fn(() => undefined as string | undefined),
   settingsManagerCreate: vi.fn(() => ({ kind: "settings-manager", getSessionDir: settingsManagerGetSessionDir })),
 }));
@@ -963,7 +965,7 @@ describe("agent-runner session persistence", () => {
     expect(sessionManagerInMemory).not.toHaveBeenCalled();
     expect(sessionManagerCreate).toHaveBeenCalled();
     expect(createAgentSession).toHaveBeenCalledWith(expect.objectContaining({
-      sessionManager: { kind: "persistent-session-manager" },
+      sessionManager: { kind: "persistent-session-manager", appendCustomEntry: expect.any(Function) },
     }));
   });
 
@@ -1057,6 +1059,8 @@ describe("agent-runner session persistence", () => {
     sessionManagerOpen.mockReturnValueOnce({
       kind: "reopened-session-manager",
       getHeader: () => ({ parentSession: "/sessions/original-parent.jsonl" }),
+      getEntries: () => [],
+      appendCustomEntry: vi.fn(),
       getCwd: () => "/child-cwd",
       buildSessionContext: () => ({ messages: [] }),
     });
@@ -1105,6 +1109,8 @@ describe("agent-runner session persistence", () => {
     sessionManagerOpen.mockReturnValueOnce({
       kind: "reopened-session-manager",
       getHeader: () => ({}),
+      getEntries: () => [],
+      appendCustomEntry: vi.fn(),
       getCwd: () => "/child-cwd",
       buildSessionContext: () => ({ messages: [] }),
     } as any);
@@ -1130,7 +1136,7 @@ describe("agent-runner session persistence", () => {
       { parentSession: "/sessions/parent.jsonl" },
     );
     expect(createAgentSession).toHaveBeenCalledWith(expect.objectContaining({
-      sessionManager: { kind: "persistent-session-manager" },
+      sessionManager: { kind: "persistent-session-manager", appendCustomEntry: expect.any(Function) },
     }));
   });
 
@@ -1227,13 +1233,21 @@ describe("agent-runner child-session hooks", () => {
       .toBeLessThan(lastSession!.prompt.mock.invocationCallOrder[0]);
   });
 
-  it("adds no link entry to a reopened session file", async () => {
+  it("adds no duplicate link to a file reopened by the same parent", async () => {
     registerHook();
-    const reopened = { kind: "reopened-session-manager", appendCustomEntry: vi.fn(), buildSessionContext: () => ({ messages: [] }) };
+    const reopened = {
+      kind: "reopened-session-manager", appendCustomEntry: vi.fn(), buildSessionContext: () => ({ messages: [] }),
+      getHeader: () => ({ parentSession: "/sessions/parent.jsonl" }),
+      getEntries: () => [{
+        type: "custom", customType: "pi-extensions.session-link",
+        data: { kind: "subagent", parentSessionId: "parent-id", parentSessionFile: "/sessions/parent.jsonl" },
+      }],
+    };
     sessionManagerOpen.mockReturnValueOnce(reopened as any);
     createAgentSession.mockResolvedValue({ session: createSession("OK").session });
 
-    await runAgent(ctx, "recon", "carry on", { pi, resumeSessionFile: "/sessions/recon.jsonl" });
+    const caller = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "parent-id" } };
+    await runAgent(caller, "recon", "carry on", { pi, resumeSessionFile: "/sessions/recon.jsonl" });
 
     expect(reopened.appendCustomEntry).not.toHaveBeenCalled();
   });

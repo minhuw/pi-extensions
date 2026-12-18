@@ -592,6 +592,7 @@ describe("Agent tool optional blank strings and zero numeric limits (AC-12)", ()
       records.set("child-scout", { id: "child-scout", type: "scout", status: "completed", parentAgentId: "parent-1" });
       records.set("child-pinned", { id: "child-pinned", type: "pinned", status: "completed", parentAgentId: "parent-1" });
 
+      const scoutCtx = ctx({ cwd });
       const r1 = await nestedAgent.execute(
         "nc-r1",
         {
@@ -605,11 +606,13 @@ describe("Agent tool optional blank strings and zero numeric limits (AC-12)", ()
         },
         undefined,
         undefined,
-        ctx({ cwd }),
+        scoutCtx,
       );
       expect(r1.isError).toBe(false);
-      expect(resume).toHaveBeenCalledWith("child-scout", "Continue scout", undefined, { maxTurns: undefined });
+      expect(resume).toHaveBeenNthCalledWith(1, "child-scout", "Continue scout", undefined, { ctx: scoutCtx, maxTurns: undefined });
+      expect(resume.mock.calls[0][3].ctx).toBe(scoutCtx);
 
+      const pinnedCtx = ctx({ cwd });
       const r2 = await nestedAgent.execute(
         "nc-r2",
         {
@@ -621,10 +624,11 @@ describe("Agent tool optional blank strings and zero numeric limits (AC-12)", ()
         },
         undefined,
         undefined,
-        ctx({ cwd }),
+        pinnedCtx,
       );
       expect(r2.isError).toBe(false);
-      expect(resume).toHaveBeenCalledWith("child-pinned", "Continue pinned", undefined, { maxTurns: 8 });
+      expect(resume).toHaveBeenNthCalledWith(2, "child-pinned", "Continue pinned", undefined, { ctx: pinnedCtx, maxTurns: 8 });
+      expect(resume.mock.calls[1][3].ctx).toBe(pinnedCtx);
     });
 
     it.each([

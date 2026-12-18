@@ -368,6 +368,75 @@ describe("Pi agent runner", () => {
 		}
 	});
 
+	it("links memory and file steps before hooks bind and invokes only the role's allowed Bash", async () => {
+		const key = Symbol.for("pi-extensions.child-session-hooks");
+		const global = globalThis as Record<symbol, unknown>;
+		const previous = global[key];
+		const seen: unknown[] = [];
+		const calls: string[] = [];
+		const hook = (pi: ExtensionAPI) => {
+			let parent: string | undefined;
+			pi.on("session_start", (_event, ctx) => {
+				const link = ctx.sessionManager.getEntries().findLast((entry) => entry.type === "custom" && entry.customType === "pi-extensions.session-link");
+				const data = link?.type === "custom" ? link.data as { parentSessionId?: string } : undefined;
+				parent = data?.parentSessionId;
+				seen.push({ link: data, stored: !!ctx.sessionManager.getSessionFile(), tools: pi.getActiveTools().sort() });
+			});
+			pi.registerTool({
+				name: "bash", label: "Bash", description: "protected", parameters: Type.Object({ command: Type.String() }),
+				async execute(_id, { command }) {
+					calls.push(command);
+					if (!parent) throw new Error("Missing parent");
+					return { content: [{ type: "text", text: `protected for ${parent}` }], details: {} };
+				},
+			});
+		};
+		global[key] = new Set([{ name: "processes-sandbox", extensionFactory: hook }]);
+		try {
+			const results: unknown[] = [];
+			const response: FauxResponseStep = (context) => { results.push(context.messages.at(-1)); return fauxAssistantMessage("ok"); };
+			const call = (command: string) => fauxAssistantMessage([fauxToolCall("bash", { command })]);
+			faux.setResponses([call("true"), response, call("false"), response, call("pwd"), response]);
+			const sessions = { runId: "run", repo: "repo", parentSessionId: "main", parentSessionFile: join(dir, "parent.jsonl") };
+			await runner({ sessions }).run(request({ role: fakeRole("explorer") }));
+			await runner().run(request());
+			await runner({ sessions: { ...sessions, dir: join(dir, "sessions") } }).run(request({ role: { ...fakeRole("reviewer"), tools: ["read"] } }));
+			const linked = { kind: "herder-step", parentSessionId: "main", parentSessionFile: sessions.parentSessionFile };
+			expect(seen).toMatchObject([
+				{ stored: false, link: linked, tools: ["bash", "read"] },
+				{ stored: false, link: { kind: "herder-step" }, tools: ["bash", "edit", "read", "write"] },
+				{ stored: true, link: linked, tools: ["read"] },
+			]);
+			expect(calls).toEqual(["true", "false"]);
+			expect(results).toMatchObject([
+				{ role: "toolResult", isError: false, content: [{ text: "protected for main" }] },
+				{ role: "toolResult", isError: true, content: [{ text: expect.stringContaining("Missing parent") }] },
+				{ role: "toolResult", isError: true },
+			]);
+		} finally {
+			if (previous === undefined) delete global[key];
+			else global[key] = previous;
+		}
+	});
+
+	it("refuses to prompt with a failed sandbox hook", async () => {
+		const key = Symbol.for("pi-extensions.child-session-hooks");
+		const global = globalThis as Record<symbol, unknown>;
+		const previous = global[key];
+		try {
+			global[key] = new Set([{ name: "processes-sandbox", extensionFactory: () => { throw new Error("failed"); } }]);
+			expect((await rejection(runner().run(request()))).message).toMatch(/protected Bash/);
+			global[key] = new Set([{ name: "workspace", extensionFactory: (pi: ExtensionAPI) => {
+				pi.on("session_start", () => { throw new Error("failed"); });
+			} }]);
+			expect((await rejection(runner().run(request()))).message).toMatch(/protection failed to start/);
+			expect(faux.state.callCount).toBe(0);
+		} finally {
+			if (previous === undefined) delete global[key];
+			else global[key] = previous;
+		}
+	});
+
 	it("keeps fffind and ffgrep active alongside role.allowedTools when registered by child-session hooks", async () => {
 		const key = Symbol.for("pi-extensions.child-session-hooks");
 		const global = globalThis as Record<symbol, unknown>;

@@ -546,12 +546,14 @@ describe("createWorkflowHost — abort, resume and gate", () => {
 
   it("resumes the same manager record, long after that agent settled", async () => {
     const stub = stubManager(() => record({ id: "manager-id-7" }));
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
+    const caller = ctx();
+    const host = createWorkflowHost({ pi: {} as any, ctx: caller, manager: stub.manager });
 
     await host.spawnAgent(request({ agentId: "wf-agent-0" }));
     const resumed = await host.resumeAgent?.("wf-agent-0", "and now this");
 
     expect(stub.resume).toHaveBeenCalledWith("manager-id-7", "and now this", undefined, {
+      ctx: caller,
       onToolActivity: expect.any(Function),
       onAssistantUsage: expect.any(Function),
     });

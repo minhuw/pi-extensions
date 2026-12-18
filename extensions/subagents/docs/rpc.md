@@ -32,7 +32,7 @@ For the channel list, the reply envelope, the per-channel snippets and the event
 | `notifyParent` | boolean | `false`: no parent completion notification for any run of this agent — the spawn, every `send` resume, and a `reopen` that sets it again. Lifecycle events and `subagents:record` entries are unchanged. Stored on the record. Since protocol 3 |
 | `retain` | boolean | Exempts the settled record from the 10-minute completed-agent cleanup, so `send` keeps reaching it. A settled persisted child session also stays live instead of being torn down on completion (`releaseCompletedSession`, `src/agent-manager.ts`). Session boundaries (`session_start`, `session_before_switch`) and shutdown still remove it. Since protocol 3 |
 | `parentToolCallId` | string | The parent session's tool call that started this agent. Written to the child's session link and to `subagents:record` as `toolCallId`. Stripped before protocol 3 |
-| `linkData` | object | Extra top-level keys merged into the child's `pi-extensions.session-link` entry (written only while a child-session hook is registered). Must be a plain object of JSON values, at most 8 KiB as UTF-8 JSON, with no key from the standard link (`kind`, `parentSessionId`, `parentSessionFile`, `parentToolCallId`, `agentId`, `parentAgentId`, `workflowId`, `agentType`, `description`); a copy is taken at spawn. Since protocol 3 |
+| `linkData` | object | Extra top-level keys merged into the child's `pi-extensions.session-link` entry. Must be a plain object of JSON values, at most 8 KiB as UTF-8 JSON, with no key from the standard link (`kind`, `parentSessionId`, `parentSessionFile`, `parentToolCallId`, `agentId`, `parentAgentId`, `workflowId`, `agentType`, `description`); a copy is taken at spawn. Since protocol 3 |
 
 **Silently stripped** — set these and nothing happens, with no error and no note. Each deletion is a deliberate guard, and the reasons are worth knowing because they say what the surface refuses to let a caller forge:
 
@@ -147,7 +147,7 @@ The same predicate silently scopes the events. **Every lifecycle event is top-le
 
 ## Reopening a saved conversation: `subagents:rpc:reopen`
 
-`{ requestId, sessionFile, type, prompt, options? }` → `{ success: true, data: { id } }`. Starts a **new** top-level agent (a new id) whose session is the persisted child session in `sessionFile`, continued with `prompt`. It goes through the same trusted path as an `@handle` reopen (`spawnResolved` with `resumeSessionFile`), so it gets the widget, lifecycle events and transcript of any spawn; it writes no second session-link entry, since the file already has one.
+`{ requestId, sessionFile, type, prompt, options? }` → `{ success: true, data: { id } }`. Starts a **new** top-level agent (a new id) whose session is the persisted child session in `sessionFile`, continued with `prompt`. It goes through the same trusted path as an `@handle` reopen (`spawnResolved` with `resumeSessionFile`), so it gets the widget, lifecycle events and transcript of any spawn. A matching session link is reused. If the calling session changes, the runner appends a new link before binding extensions and keeps the old one as history.
 
 `type` must name exactly one **enabled** agent type, hidden (`model_visible: false`) or not; there is no fallback. Accepted `options`: `description` (default `Reopened <type> session`), `name`, `cwd`, `notifyParent`, `retain`, `isBackground`, `bypassQueue`, `thinkingLevel`. Any other key is ignored (`linkData`, `model`, `parentToolCallId` included).
 

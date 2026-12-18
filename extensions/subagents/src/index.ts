@@ -1132,7 +1132,7 @@ export default function (pi: ExtensionAPI) {
    * `subagents:rpc:reopen`: a new top-level run on a persisted child session.
    * The file is caller-named, so it is validated before it reaches the trusted
    * reopen path (`spawnResolved` with `resumeSessionFile`), which the RPC spawn
-   * strips. No second session-link entry is written: the file has its own.
+   * strips. The runner updates the link if the calling session has changed.
    */
   const reopenAgent = (piRef: unknown, ctxRef: unknown, sessionFile: unknown, type: unknown, prompt: unknown, rawOptions: unknown): string => {
     const ctx = ctxRef as ExtensionContext;
@@ -1940,6 +1940,7 @@ export default function (pi: ExtensionAPI) {
     // run_in_background in that same turn keep going.
     const previousExecutionId = existing.executionId;
     const resumePromise = manager.resume(id, prompt, undefined, {
+      ctx,
       isBackground: true,
       maxTurns: opts.maxTurns,
       onTurnEnd: bgCallbacks.onTurnEnd,
@@ -2792,6 +2793,7 @@ Terse command-style prompts produce shallow, generic work.
         let record: AgentRecord | undefined;
         try {
           record = await manager.resume(params.resume, params.prompt, signal, {
+            ctx,
             maxTurns: resumeMaxTurns,
             onTurnEnd: resumeCallbacks.onTurnEnd,
             onToolActivity: resumeCallbacks.onToolActivity,

@@ -25,7 +25,10 @@ import {
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType } from "./agent-types.js";
 import { forwardAbortSignal } from "./abort-signal.js";
 import { runInChildSessionContext } from "./child-context.js";
-import { buildSubagentSessionLink, childSessionHookFactories, getChildSessionHooks, SESSION_LINK_CUSTOM_TYPE } from "./child-session-hooks.js";
+import {
+  buildSubagentSessionLink, childSessionHookFactories, getChildSessionHooks, latestSessionLink,
+  parentSession, type ParentSession, sameParent, SESSION_LINK_CUSTOM_TYPE,
+} from "./child-session-hooks.js";
 import { buildParentContext, extractText } from "./context.js";
 import { loadBoundedContextFiles } from "./context-files.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
@@ -840,30 +843,28 @@ export function resolveChildSessionDir(
     ?? settingsManager.getSessionDir?.();
 }
 
+function isProcessesExtension(extension: LoadExtensionsResult["extensions"][number]): boolean {
+  return extension.tools.has("bash") && extension.tools.has("process_start") && extensionCanonicalNames(extension.path).includes("processes");
+}
+
 /**
- * Open an agent's saved session to continue it — or a copy of it, when the
- * session belongs to another parent.
- *
- * pi's `/fork` and `/clone` copy the parent's entries, saved agent records
- * included, so two parent sessions can each resume the same agent. Appending
- * both continuations to one file would interleave two histories in it. The
- * child's header names the parent that spawned it; a resume from any other
- * parent forks the child alongside, exactly as pi forked the parent, and the
- * copy is that parent's from then on. A header with no parent (a child
- * spawned from a context without a session file) gives nothing to compare,
- * so it opens in place as before.
+ * `/fork` and `/clone` copy saved agent records. Continue a different parent's
+ * child in a separate file. Pi may point a fork's header at the source child,
+ * so prefer the most recent link and consult the header only on older files.
  */
 function reopenSession(
   file: string,
-  parentSessionFile: string | undefined,
+  parent: ParentSession,
   sessionDir: string | undefined,
   inPlace?: boolean,
 ): SessionManager {
   const opened = SessionManager.open(file, sessionDir);
   if (inPlace) return opened;
-  const owner = opened.getHeader?.()?.parentSession;
-  if (owner === undefined || owner === parentSessionFile) return opened;
-  return SessionManager.forkFrom(file, opened.getCwd(), sessionDir, { parentSession: parentSessionFile });
+  const link = latestSessionLink(opened);
+  const owner = opened.getHeader()?.parentSession;
+  const sameOwner = link ? sameParent(link, parent) : owner === undefined || owner === parent.parentSessionFile;
+  if (sameOwner) return opened;
+  return SessionManager.forkFrom(file, opened.getCwd(), sessionDir, { parentSession: parent.parentSessionFile });
 }
 
 export async function runAgent(
@@ -1026,6 +1027,8 @@ export async function runAgent(
   // Loaded into every child whatever its extension mode, after everything else.
   const childSessionHooks = getChildSessionHooks();
   const hookExtensionPaths = new Set(childSessionHooks.map((hook) => `<inline:${hook.name}>`));
+  const workspaceHook = hookExtensionPaths.has("<inline:workspace>");
+  const bashHook = hookExtensionPaths.has("<inline:processes-sandbox>");
 
   const extensionsSpec = Array.isArray(extensions)
     ? parseExtensionsSpec(extensions, configCwd)
@@ -1037,9 +1040,8 @@ export async function runAgent(
   // suppresses handler binding and tool registration; it is not a sandbox.
   const excludeNames = new Set((excludeExtensions ?? []).map((n) => n.toLowerCase()));
   const hasExcludes = excludeNames.size > 0;
-  // The override filters loaded extensions down to `keepNames` minus `excludeNames`.
-  // It's only needed when we're neither loading everything without excludes
-  // (`extensions: true` or a `"*"` wildcard) nor nothing (`noExtensions`).
+  // Even an unrestricted worker may need to reconcile discovered extensions
+  // with inline child hooks. With no discovery, only the hooks can be present.
   const loadAll = extensions === true || extensionsSpec?.wildcard === true;
   const additionalExtensionPaths = extensionsSpec?.paths.length ? extensionsSpec.paths : undefined;
   // Pre-filter discovered set, captured by the override — the exclude-typo warning
@@ -1047,6 +1049,8 @@ export async function runAgent(
   // an exclude *succeeding*).
   const hookToolCanonicalName = (extPath: string): string | null | undefined => {
     if (!hookExtensionPaths.has(extPath)) return undefined;
+    // An override of an allowed built-in, never an independent tool grant.
+    if (extPath === "<inline:processes-sandbox>") return null;
     const hookCanon = extPath.slice("<inline:".length, -1).toLowerCase();
     return !noExtensions && !excludeNames.has(hookCanon) && (loadAll || keepNames.has(hookCanon))
       ? hookCanon
@@ -1059,20 +1063,31 @@ export async function runAgent(
   );
   let discoveredNames: Set<string> | undefined;
   const extensionsOverride: ((base: LoadExtensionsResult) => LoadExtensionsResult) | undefined =
-    noExtensions || (loadAll && !hasExcludes)
+    noExtensions || (loadAll && !hasExcludes && !workspaceHook && !bashHook)
       ? undefined
       : (base) => {
           discoveredNames = new Set(base.extensions.flatMap((e) => extensionCanonicalNames(e.path)));
-          return {
-            ...base,
-            extensions: base.extensions.filter((e) => {
-              if (e.path === `<inline:${SCOPE_GATE_NAME}>`) return true; // ours, not the agent's
-              if (hookExtensionPaths.has(e.path)) return true; // child-session hooks, not the agent's
-              const canons = extensionCanonicalNames(e.path);
-              if (canons.some((n) => excludeNames.has(n))) return false; // exclude wins
-              return loadAll || canons.some((n) => keepNames.has(n));
-            }),
-          };
+          const kept = base.extensions.filter((e) => {
+            if (e.path === `<inline:${SCOPE_GATE_NAME}>`) return true;
+            if (hookExtensionPaths.has(e.path)) return true;
+            const canons = extensionCanonicalNames(e.path);
+            if (workspaceHook && canons.includes("workspace")) return false;
+            if (canons.some((n) => excludeNames.has(n))) return false;
+            return loadAll || canons.some((n) => keepNames.has(n));
+          });
+          // Only a surviving Processes can replace the foreground hook. Pi
+          // runs every factory before this override, including excluded ones.
+          const fullProcesses = kept.some(isProcessesExtension);
+          const extensions = fullProcesses ? kept.filter((e) => e.path !== "<inline:processes-sandbox>") : kept;
+          // Pi diagnoses collisions before filtering. Remove only the two
+          // expected diagnostics when one side of that pair was dropped.
+          const errors = base.errors.filter(({ path, error }) => {
+            if (path !== "<inline:workspace>" && path !== "<inline:processes-sandbox>") return true;
+            const tool = path === "<inline:workspace>" ? "workspace" : "bash";
+            const owner = base.extensions.find((e) => error === `Tool "${tool}" conflicts with ${e.path}`);
+            return !owner || (extensions.includes(owner) && extensions.some((e) => e.path === path));
+          });
+          return { ...base, extensions, errors };
         };
 
   // The child inherits the parent's project-trust decision. pi's SettingsManager
@@ -1139,6 +1154,12 @@ export async function runAgent(
   });
   await runInChildSessionContext(() => loader.reload());
   options.signal?.throwIfAborted();
+  const loaded = loader.getExtensions().extensions;
+  const workspace = loaded.find((e) => e.path === "<inline:workspace>" || extensionCanonicalName(e.path) === "workspace");
+  const processes = loaded.find((e) => isProcessesExtension(e) || e.path === "<inline:processes-sandbox>");
+  if (workspaceHook && !workspace) {
+    throw new Error("Could not load the Workspace child-session hook.");
+  }
 
   // Plain entries in `tools:` are expected to be built-in names (extension tools
   // go through `ext:`), so an unknown name there is unambiguously a typo. Previously
@@ -1383,12 +1404,12 @@ export async function runAgent(
   // on disk, nested and `persist_session: false` ones included.
   const persistSession = childSessionHooks.length > 0
     || (agentConfig?.persistSession ?? (options.nested ? false : rememberAgents));
-  const parentSessionFile = ctx.sessionManager?.getSessionFile?.();
+  const parent = parentSession(ctx);
   const sessionManager = options.resumeSessionFile
     // Reopening an existing conversation: the file already carries its own
     // header (cwd, parent) and history, so none of the create-time options
     // apply. `sessionDir` still matters for a later /new or /branch off it.
-    ? reopenSession(options.resumeSessionFile, parentSessionFile, childSessionDir, options.keepSessionModel)
+    ? reopenSession(options.resumeSessionFile, parent, childSessionDir, options.keepSessionModel)
     : persistSession
       ? SessionManager.create(effectiveCwd, childSessionDir, {
           // Optional metadata — it only nests the subagent under its spawner in
@@ -1396,7 +1417,7 @@ export async function runAgent(
           // `persist_session: true` agent; now it runs for every spawn, so a
           // context without a session manager (a bare programmatic ctx) must
           // still persist rather than take the whole spawn down.
-          parentSession: parentSessionFile,
+          parentSession: parent.parentSessionFile,
         })
       : SessionManager.inMemory(effectiveCwd);
 
@@ -1439,11 +1460,12 @@ export async function runAgent(
   let startLen: number;
 
   try {
-    // A reopened file already carries the link written when it was created.
-    if (childSessionHooks.length > 0 && !options.resumeSessionFile) {
+    // Forks copy the old link. Preserve that history, but make the actual caller
+    // authoritative before session_start, even when its identity is missing.
+    const link = options.resumeSessionFile ? latestSessionLink(sessionManager) : undefined;
+    if (link?.kind !== "subagent" || !sameParent(link, parent)) {
       sessionManager.appendCustomEntry(SESSION_LINK_CUSTOM_TYPE, buildSubagentSessionLink({
-        parentSessionId: ctx.sessionManager?.getSessionId?.(),
-        parentSessionFile: ctx.sessionManager?.getSessionFile?.(),
+        ...parent,
         parentToolCallId: options.parentToolCallId,
         agentId: options.agentId,
         parentAgentId: options.parentAgentId,
@@ -1466,12 +1488,13 @@ export async function runAgent(
       options.agentId ? `${baseSessionName}#${options.agentId.slice(0, 8)}` : baseSessionName,
     );
 
-    // Bind extensions so that session_start fires and extensions can initialize
-    // (e.g. loading credentials, setting up state). Tool gating already happened
-    // at session construction via the `tools:` allowlist above — no separate
-    // post-bind filter is needed. All ExtensionBindings fields are optional.
+    // Pi reports session_start failures to onError but still resolves the bind.
+    let failedBinding: string | undefined;
     await session.bindExtensions({
       onError: (err) => {
+        if (err.event === "session_start" && (err.extensionPath === workspace?.path || err.extensionPath === processes?.path)) {
+          failedBinding = err.extensionPath;
+        }
         options.onToolActivity?.({
           type: "end",
           toolName: `extension-error:${err.extensionPath}`,
@@ -1479,6 +1502,7 @@ export async function runAgent(
       },
     });
 
+    if (failedBinding) throw new Error(`Child session protection failed to start (${failedBinding}).`);
     // With `allowedToolNames` unset, the registry is scoped by `excludeTools` but
     // the ACTIVE set still needs managing: pi activates only its four default
     // built-ins at turn 1, and `ext:` narrowing has no registry-level expression
@@ -1499,6 +1523,12 @@ export async function runAgent(
       });
     }
 
+    if (bashHook && toolNames.includes("bash") && !disallowedSet?.has("bash")) {
+      const bash = processes?.tools.get("bash")?.definition;
+      if (!bash || session.getToolDefinition("bash") !== bash) {
+        throw new Error("Could not bind the protected Bash tool for this child session.");
+      }
+    }
     options.onSessionCreated?.(session);
 
     run = observeRun(session, { ...options, maxTurns: resolveEffectiveMaxTurns(type, options.maxTurns) });

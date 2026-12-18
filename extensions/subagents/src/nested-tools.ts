@@ -103,6 +103,7 @@ export interface NestedAgentManager extends StartupWaiter {
     prompt: string,
     signal?: AbortSignal,
     options?: {
+      ctx?: ExtensionContext;
       maxTurns?: number;
       onAssistantUsage?: (usage: LifetimeUsage) => void;
     },
@@ -235,10 +236,8 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         // Only wire ancestor usage forwarding when an owning parent record
         // exists in the manager (always true at runtime; avoids passing a
         // no-op callback when no ancestor record is tracked).
-        const resumeOptions: {
-          maxTurns?: number;
-          onAssistantUsage?: (usage: LifetimeUsage) => void;
-        } = {
+        const resumeOptions: NonNullable<Parameters<NestedAgentManager["resume"]>[3]> = {
+          ctx,
           maxTurns: getAgentConfigIn(loadRegistry(), existing.type)?.maxTurns ?? params.max_turns,
         };
         if (context.manager.getRecord(context.parentAgentId)) {

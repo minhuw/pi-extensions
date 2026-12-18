@@ -474,10 +474,13 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       // only what this continuation adds.
       const previous = manager.getRecord(id);
       const baseline = previous === undefined ? undefined : usageSince(previous);
-      const record = await manager.resume(id, prompt, deps.signal, progressHooks(() => {
-        const current = manager.getRecord(id);
-        if (current !== undefined) onProgress?.(usageSince(current, baseline));
-      }));
+      const record = await manager.resume(id, prompt, deps.signal, {
+        ctx,
+        ...progressHooks(() => {
+          const current = manager.getRecord(id);
+          if (current !== undefined) onProgress?.(usageSince(current, baseline));
+        }),
+      });
       // No live session: the manager evicted the child, or it never got as far
       // as having one. `reopenAgent` refuses the second with the reason — and a
       // record still in memory without a session is refused by the manager,

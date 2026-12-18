@@ -7,7 +7,7 @@
  * under a `Symbol.for` key, and members are plain `{ name, extensionFactory }`.
  */
 
-import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ExtensionFactory, SessionManager } from "@earendil-works/pi-coding-agent";
 
 export const CHILD_SESSION_HOOKS_KEY = Symbol.for("pi-extensions.child-session-hooks");
 
@@ -45,6 +45,31 @@ export interface SubagentSessionLink {
   workflowId?: string;
   agentType?: string;
   description?: string;
+}
+
+export type ParentSession = Pick<SubagentSessionLink, "parentSessionId" | "parentSessionFile">;
+
+/** Only the immediate caller can identify the parent. An absent identity stays absent. */
+export function parentSession(ctx: ExtensionContext): ParentSession {
+  return {
+    parentSessionId: ctx.sessionManager?.getSessionId?.(),
+    parentSessionFile: ctx.sessionManager?.getSessionFile?.(),
+  };
+}
+
+export function sameParent(a: ParentSession, b: ParentSession): boolean {
+  return a.parentSessionId === b.parentSessionId && a.parentSessionFile === b.parentSessionFile;
+}
+
+export function latestSessionLink(manager: SessionManager): SubagentSessionLink | undefined {
+  const entries = manager.getEntries();
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.type === "custom" && entry.customType === SESSION_LINK_CUSTOM_TYPE) {
+      return entry.data as SubagentSessionLink | undefined;
+    }
+  }
+  return undefined;
 }
 
 /** Every key the standard link carries; `linkData` may not reuse any of them. */
