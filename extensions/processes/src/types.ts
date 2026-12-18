@@ -2,6 +2,8 @@
 // Pi facade (index.ts, src/tools.ts, src/notify.ts, src/guard.ts, src/ui.ts).
 // The substrate imports nothing from Pi; the facade never spawns or signals.
 
+import type { LaunchGate } from "../../sandbox-contract.ts";
+
 export type ProcessStatus =
 	| "starting" // spawned, readiness not yet reached (or no readiness criteria and no URL seen yet)
 	| "running" // alive with readiness disabled (`ready: false`)
@@ -133,16 +135,18 @@ export interface StopResult {
 }
 
 export interface ProcessManager {
-	/** Spawns, or returns the existing live process when name+command+cwd match (reused: true). Throws on name clash with a different command, or when the live limit is reached. */
-	start(options: StartOptions): Promise<{ process: ProcessInfo; reused: boolean }>;
+	/** Supports per-call launch gates, reservations and process-group completion. */
+	readonly sandboxVersion?: 1;
+	/** Reuse requires a live match for name, owner, command, cwd and current policy. */
+	start(options: StartOptions, gate?: LaunchGate): Promise<{ process: ProcessInfo; reused: boolean }>;
 	list(): ProcessInfo[];
 	/** Accepts id or name. Throws when unknown. */
 	get(idOrName: string): ProcessInfo;
 	logs(idOrName: string, query?: LogQuery): Promise<LogRead>;
 	/** SIGTERM to the group, SIGKILL after graceMs (default 3000). */
 	stop(idOrName: string, graceMs?: number): Promise<StopResult>;
-	/** Stop, then start again with the same options; same id and name, restarts + 1. */
-	restart(idOrName: string): Promise<ProcessInfo>;
+	/** Reserve and authorize before stopping. A gated record always needs a fresh gate from its owner. */
+	restart(idOrName: string, gate?: LaunchGate): Promise<ProcessInfo>;
 	/** Registers a one-shot wait; emits exactly one "wait_done" event. Resolves immediately with the wait id; if the condition already holds, the event fires on the next tick. */
 	wait(idOrName: string, options: WaitOptions): string;
 	cancelWait(waitId: string): boolean;

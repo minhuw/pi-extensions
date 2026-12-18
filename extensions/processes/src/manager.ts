@@ -1,10 +1,12 @@
-import { spawn, type ChildProcessByStdio } from "node:child_process";
+import type { ChildProcessByStdio } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
-import { groupAlive, pidAlive, signalGroup, spawnWatchdog, terminateGroup } from "./core/group.ts";
+import type { GroupHold, LaunchGate, PreparedLaunch, SandboxOperation, ShellLaunch } from "../../sandbox-contract.ts";
+import { groupAlive, pidAlive, signalGroup, terminateGroup } from "./core/group.ts";
+import { attachWatchdog, launchGroup } from "./core/launch.ts";
 import { LogFile } from "./core/logfile.ts";
 import { httpUp, pollUntil, tcpOpen } from "./core/probes.ts";
 import { compilePattern, findLocalUrls, LineSplitter, urlPort } from "./core/text.ts";
@@ -66,17 +68,30 @@ interface Run {
 	errorTimer?: NodeJS.Timeout;
 	exited: boolean;
 	stopping?: Promise<StopResult>;
+	termination?: ReturnType<typeof terminateGroup>;
+	hold?: GroupHold;
+	holdFinished?: Promise<void>;
+	groupGone: boolean;
 	finished: Promise<void>;
 }
 
 interface ProcessRecord {
 	info: ProcessInfo;
 	options: StartOptions;
+	/** Separate from the plain session id used for notifications. */
+	gateOwner?: string;
+	policyKey?: string;
 	plan: Plan;
 	log: LogFile;
 	run?: Run;
 	restarting?: Promise<void>;
 	lastByte?: number;
+}
+
+interface Invocation {
+	shell: ShellLaunch;
+	permit?: PreparedLaunch;
+	validate(): void;
 }
 
 interface Wait {
@@ -101,7 +116,7 @@ export function createProcessManagerForTest(options: ManagerOptions): {
 		manager: core.manager,
 		async relaunchWithoutStop(idOrName: string): Promise<ProcessInfo> {
 			const record = core.find(idOrName);
-			await core.launch(record);
+			await core.withReservation(record, undefined, "start", (invocation) => core.launch(record, invocation));
 			return core.snapshot(record);
 		},
 	};
@@ -123,6 +138,8 @@ function createManagerCore(options: ManagerOptions) {
 	fs.chmodSync(ownerPath, 0o600);
 
 	const records = new Map<string, ProcessRecord>();
+	// Includes pending starts and replacements even during the gap between groups.
+	const reservations = new Set<ProcessRecord>();
 	const waits = new Map<string, Wait>();
 	const listeners = new Set<(event: ProcessEvent) => void>();
 	const inFlight = new Set<Promise<unknown>>();
@@ -151,30 +168,6 @@ function createManagerCore(options: ManagerOptions) {
 		})();
 		if (!settled) inFlight.add(promise);
 		return promise;
-	}
-
-	function attachWatchdog(pgid: number): () => void {
-		const watchdog = spawnWatchdog(process.pid, pgid);
-		let stopped = false;
-		const reap = () => {
-			if (watchdog.exitCode !== null || watchdog.signalCode !== null) return;
-			const wpid = watchdog.pid;
-			if (wpid === undefined) return;
-			if (!signalGroup(wpid, "SIGKILL")) {
-				try {
-					watchdog.kill("SIGKILL");
-				} catch {
-					// Already exited.
-				}
-			}
-		};
-		watchdog.once("spawn", () => {
-			if (stopped) reap();
-		});
-		return () => {
-			stopped = true;
-			reap();
-		};
 	}
 
 	const emit = (event: ProcessEvent) => {
@@ -218,85 +211,100 @@ function createManagerCore(options: ManagerOptions) {
 	function defaultName(command: string): string {
 		const first = command.trim().split(/\s+/).find((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) ?? "";
 		const slug = path.basename(first).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "process";
-		const names = new Set([...records.values()].map((record) => record.info.name));
+		const names = new Set([...records.values(), ...reservations].map((record) => record.info.name));
 		let name = slug;
 		for (let suffix = 2; names.has(name); suffix++) name = `${slug}-${suffix}`;
 		return name;
 	}
 
-	function checkCapacity(): void {
-		if (live().length >= maxLive) throw new Error(`Live process limit reached (${maxLive}); stop one first.`);
+	// An approval prompt can outlive Pi. Nothing has been committed yet, so
+	// shutdown may abandon the reply without waiting for user interaction.
+	async function preflight(pending: Promise<PreparedLaunch>) {
+		const { signal } = shutdownController;
+		let cancel!: () => void;
+		const cancelled = new Promise<never>((_, reject) => {
+			cancel = () => reject(new Error("Process manager is shutting down."));
+			if (signal.aborted) cancel();
+			else signal.addEventListener("abort", cancel, { once: true });
+		});
+		try {
+			return await Promise.race([pending, cancelled]);
+		} finally {
+			signal.removeEventListener("abort", cancel);
+		}
 	}
 
-	function launch(record: ProcessRecord): Promise<void> {
-		return trackInFlight(async () => {
-			assertNotShuttingDown();
-			const { options: start, plan } = record;
-			const child = spawn(options.shell.shell, [...options.shell.args, start.command], {
-				cwd: start.cwd,
-				env: { ...process.env, ...start.env },
-				detached: true,
-				stdio: ["ignore", "pipe", "pipe"],
-			});
-			const initialPid = child.pid;
-			if (initialPid !== undefined) spawningPids.add(initialPid);
-			const exited = new Promise<[number | null, NodeJS.Signals | null]>((resolve) => child.once("exit", (code, signal) => resolve([code, signal])));
-			const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
-			try {
-				await new Promise<void>((resolve, reject) => {
-					const onError = (error: Error) => reject(new Error(`Failed to start "${start.command}" in ${start.cwd}: ${error.message}`));
-					child.once("error", onError);
-					child.once("spawn", () => {
-						child.off("error", onError);
-						resolve();
-					});
-				});
-			} catch (error) {
-				if (initialPid !== undefined) spawningPids.delete(initialPid);
-				child.stdout.destroy();
-				child.stderr.destroy();
-				throw error;
-			}
-			const pid = child.pid;
-			if (pid === undefined) {
-				if (initialPid !== undefined) spawningPids.delete(initialPid);
-				child.stdout.destroy();
-				child.stderr.destroy();
-				throw new Error(`Spawned "${start.command}" without a pid.`);
-			}
-			if (shuttingDown) {
-				try {
-					const outcome = await terminateGroup(pid, DEFAULT_GRACE_MS);
-					if (outcome !== "stuck") await exited;
-				} finally {
-					if (initialPid !== undefined) spawningPids.delete(initialPid);
-					spawningPids.delete(pid);
-					child.stdout.destroy();
-					child.stderr.destroy();
-				}
-				throw new Error("Process manager is shutting down.");
-			}
-			const stopWatchdog = attachWatchdog(pid);
+	function checkOwner(record: ProcessRecord, gate?: LaunchGate) {
+		if (record.gateOwner !== gate?.owner || (gate && !gate.owner)) {
+			throw new Error(`Process "${record.info.name}" belongs to a different owner or requires its original launch gate.`);
+		}
+	}
 
+	async function withReservation<T>(
+		record: ProcessRecord,
+		gate: LaunchGate | undefined,
+		kind: SandboxOperation["kind"],
+		work: (invocation: Invocation) => Promise<T>,
+		input = record.options,
+	): Promise<T> {
+		assertNotShuttingDown();
+		checkOwner(record, gate);
+		const { id, name, command, cwd } = record.info;
+		const before = record.run;
+		if ([...reservations].some((other) => other.info.name === name)) throw new Error(`Process name "${name}" is reserved.`);
+		const occupied = new Set([...live(), ...reservations]);
+		const clash = [...occupied].find((other) => other !== record && other.info.name === name);
+		if (clash) throw new Error(`Another live process (${clash.info.id}) is named "${name}".`);
+		if (!occupied.has(record) && occupied.size >= maxLive) throw new Error(`Live process limit reached (${maxLive}); stop one first.`);
+		reservations.add(record);
+		const validate = () => {
+			assertNotShuttingDown();
+			checkOwner(record, gate);
+			if (!reservations.has(record) || record.run !== before || (before && records.get(id) !== record)) {
+				throw new Error(`Process "${name}" changed during launch.`);
+			}
+		};
+		try {
+			let shell: ShellLaunch = { file: options.shell.shell, args: [...options.shell.args, command], env: { ...process.env, ...input.env } };
+			let permit: PreparedLaunch | undefined;
+			if (gate) {
+				const prepared = await preflight(gate.prepare({ kind, command, cwd }, shell));
+				validate();
+				// Snapshot the exact executable, arguments and environment before any stop or lock wait.
+				const { file, args, env } = prepared.launch;
+				shell = { file, args: [...args], env: { ...env } };
+				permit = { key: prepared.key, launch: shell, commit: prepared.commit.bind(prepared) };
+			}
+			return await work({ shell, permit, validate });
+		} finally {
+			reservations.delete(record);
+		}
+	}
+
+	function launch(record: ProcessRecord, { shell, permit, validate }: Invocation, restart = false): Promise<void> {
+		return trackInFlight(async () => {
+			const { options: start, plan } = record;
+			const { child, pid, exited, closed, hold, stopWatchdog } = await launchGroup(start, shell, permit, validate, spawningPids, attachWatchdog, DEFAULT_GRACE_MS);
 			const pending = new Set<string>();
 			if (plan.pattern) pending.add("pattern");
 			if (plan.port !== undefined) pending.add("port");
 			if (plan.url !== undefined) pending.add("url");
 			if (!plan.disabled && pending.size === 0) pending.add("auto-url");
-			const run: Run = { child, pid, pending, autoProbing: false, stopProbes: [], stopWatchdog, errorLines: [], suppressed: 0, errorMuted: false, exited: false, finished: Promise.resolve() };
+			const run: Run = { child, pid, hold, groupGone: false, pending, autoProbing: false, stopProbes: [], stopWatchdog, errorLines: [], suppressed: 0, errorMuted: false, exited: false, finished: Promise.resolve() };
 			if (record.run) {
 				stopReadiness(record.run);
 				clearTimeout(record.run.errorTimer);
 			}
 			record.run = run;
+			record.policyKey = permit?.key;
 			const { info } = record;
+			records.set(info.id, record);
+			if (restart) info.restarts++;
 			info.pid = pid;
 			info.status = plan.disabled ? "running" : "starting";
 			info.startedAt = Date.now();
 			info.urls = [];
 			for (const key of ["readyAt", "endedAt", "exitCode", "signal"] as const) delete info[key];
-			if (initialPid !== undefined) spawningPids.delete(initialPid);
-			spawningPids.delete(pid);
 
 			const splitters = [new LineSplitter(), new LineSplitter()];
 			const output = (splitter: LineSplitter) => (chunk: Buffer) => {
@@ -323,7 +331,21 @@ function createManagerCore(options: ManagerOptions) {
 					if (active(record, run) && record.info.status === "starting") emit({ type: "ready_timeout", process: snapshot(record), tail: tail(record) });
 				}, plan.timeoutMs);
 			}
-			run.finished = track(record, run, exited, closed, splitters).catch(() => {});
+			run.finished = track(record, run, exited, closed, splitters);
+			// Natural exits may have no awaiting caller. Keep failures visible and
+			// leave the original promise rejected for stop/restart.
+			void run.finished.catch((error) => process.emitWarning(`Process group ${pid} cleanup failed: ${error}`));
+			if (restart) {
+				const separator = `${record.lastByte === undefined || record.lastByte === 10 ? "" : "\n"}--- restart ${info.restarts} ---\n`;
+				try {
+					record.log.append(Buffer.from(separator));
+					record.lastByte = 10;
+					info.logBytes = record.log.bytes;
+				} catch (error) {
+					await stop(record, DEFAULT_GRACE_MS);
+					throw error;
+				}
+			}
 			changed(record);
 			try {
 				await delay(START_SETTLE_MS, undefined, { signal: shutdownController.signal });
@@ -334,59 +356,67 @@ function createManagerCore(options: ManagerOptions) {
 				await stop(record, DEFAULT_GRACE_MS);
 				throw new Error("Process manager is shutting down.");
 			}
+			if (!isLiveStatus(info.status)) await run.finished;
 		});
+	}
+
+	function finishHold(run: Run) {
+		if (run.hold) {
+			const hold = run.hold;
+			delete run.hold;
+			run.holdFinished = hold.finish(run.groupGone ? "gone" : "unknown");
+		}
+		return run.holdFinished;
+	}
+
+	// A requested stop can still be draining descendants when the shell exits.
+	// Wait for group termination, never for stop() itself (it awaits track()).
+	async function reap(run: Run) {
+		try {
+			if (!run.termination && groupAlive(run.pid)) {
+				await delay(LEFTOVER_PAUSE_MS);
+				if (groupAlive(run.pid)) run.termination = terminateGroup(run.pid, LEFTOVER_GRACE_MS);
+			}
+			if (await run.termination !== "stuck") run.groupGone = !groupAlive(run.pid);
+			if (run.groupGone) run.stopWatchdog?.();
+		} finally {
+			await finishHold(run);
+		}
 	}
 
 	async function track(record: ProcessRecord, run: Run, exited: Promise<[number | null, NodeJS.Signals | null]>, closed: Promise<void>, splitters: LineSplitter[]): Promise<void> {
 		const [code, signal] = await exited;
 		run.exited = true;
+		stopReadiness(run);
 		let timer: NodeJS.Timeout | undefined;
-		try {
-			stopReadiness(run);
-			if (!current(record, run)) return;
-			const pgid = run.pid;
-			// We own the group: nothing the shell left behind may outlive it.
-			const reap = (async () => {
-				if (run.stopping) return;
-				await delay(LEFTOVER_PAUSE_MS);
-				if (current(record, run) && !run.stopping && groupAlive(pgid)) await terminateGroup(pgid, LEFTOVER_GRACE_MS);
-			})().catch(() => {});
-			await Promise.race([closed, new Promise<void>((resolve) => (timer = setTimeout(resolve, CLOSE_GRACE_MS)))]);
-			clearTimeout(timer);
-			await reap;
-			run.child.stdout.destroy();
-			run.child.stderr.destroy();
-			if (!current(record, run)) return;
-			for (const splitter of splitters) for (const line of splitter.end()) handleLine(record, run, line);
-		} catch {
-			// Isolate unexpected exit-handling errors so status, waits, and stop() settle cleanly.
-		} finally {
-			clearTimeout(timer);
-			clearTimeout(run.errorTimer);
-			run.child.stdout.destroy();
-			run.child.stderr.destroy();
-			if (!groupAlive(run.pid)) run.stopWatchdog?.();
-			if (current(record, run)) {
-				try {
-					record.log.close();
-				} catch {
-					// Ignore close failure so exit status and notifications still settle.
+		const [cleanup] = await Promise.allSettled([
+			reap(run),
+			Promise.race([closed, new Promise<void>((resolve) => (timer = setTimeout(resolve, CLOSE_GRACE_MS)))]),
+		]);
+		clearTimeout(timer);
+		clearTimeout(run.errorTimer);
+		run.child.stdout.destroy();
+		run.child.stderr.destroy();
+		if (current(record, run)) {
+			try {
+				for (const splitter of splitters) for (const line of splitter.end()) handleLine(record, run, line);
+				record.log.close();
+			} finally {
+				if (run.errorLines.length) emitErrors(record, run);
+				const requested = run.stopping !== undefined;
+				record.info.exitCode = code;
+				record.info.signal = signal;
+				record.info.status = requested ? "stopped" : "exited";
+				record.info.endedAt = Date.now();
+				const lines = tail(record);
+				emit({ type: "exit", process: snapshot(record), requested, tail: lines });
+				for (const wait of [...waits.values()]) {
+					if (wait.record === record) finishWait(wait, wait.options.until === "exit" ? "satisfied" : "exited");
 				}
+				changed(record);
 			}
 		}
-		if (!current(record, run)) return;
-		if (run.errorLines.length) emitErrors(record, run);
-		const requested = run.stopping !== undefined;
-		record.info.exitCode = code;
-		record.info.signal = signal;
-		record.info.status = requested ? "stopped" : "exited";
-		record.info.endedAt = Date.now();
-		const lines = tail(record);
-		emit({ type: "exit", process: snapshot(record), requested, tail: lines });
-		for (const wait of [...waits.values()]) {
-			if (wait.record === record) finishWait(wait, wait.options.until === "exit" ? "satisfied" : "exited");
-		}
-		changed(record);
+		if (cleanup.status === "rejected") throw cleanup.reason;
 	}
 
 	function onLine(record: ProcessRecord, run: Run, line: string): void {
@@ -467,105 +497,102 @@ function createManagerCore(options: ManagerOptions) {
 
 	async function stop(record: ProcessRecord, graceMs: number): Promise<StopResult> {
 		const run = record.run;
-		if (!run || !isLiveStatus(record.info.status)) return { process: snapshot(record), outcome: "already" };
+		if (!run) return { process: snapshot(record), outcome: "already" };
 		if (run.exited) {
 			await run.finished;
-			return { process: snapshot(record), outcome: "already" };
+			return { process: snapshot(record), outcome: run.groupGone ? "already" : "stuck" };
 		}
-		run.stopping ??= (async () => {
-			stopReadiness(run);
-			if (current(record, run)) {
-				record.info.status = "stopping";
-				changed(record);
+		if (run.stopping) return run.stopping;
+		stopReadiness(run);
+		record.info.status = "stopping";
+		run.stopping = (async () => {
+			run.termination = terminateGroup(run.pid, graceMs);
+			let outcome: StopResult["outcome"];
+			try {
+				outcome = await run.termination;
+			} catch (error) {
+				await finishHold(run);
+				throw error;
 			}
-			const outcome = await terminateGroup(run.pid, graceMs);
-			if (outcome !== "stuck") {
-				run.stopWatchdog?.();
-				await run.finished;
-			}
-			return { process: snapshot(record), outcome };
+			if (outcome === "stuck") await finishHold(run);
+			else await run.finished;
+			return { process: snapshot(record), outcome: run.groupGone ? outcome : "stuck" };
 		})();
+		changed(record);
 		return run.stopping;
 	}
 
-	async function restartRecord(record: ProcessRecord): Promise<ProcessInfo> {
+	async function restartRecord(record: ProcessRecord, gate?: LaunchGate): Promise<ProcessInfo> {
 		assertNotShuttingDown();
 		return trackInFlight(async () => {
-			const previous = record.restarting ?? Promise.resolve();
-			const next = previous.then(async () => {
+			const previous = record.restarting;
+			let release!: () => void;
+			const queued = new Promise<void>((resolve) => { release = resolve; });
+			record.restarting = queued;
+			try {
+				if (previous) await previous;
 				assertNotShuttingDown();
 				if (records.get(record.info.id) !== record) throw new Error(`Unknown process "${record.info.id}".`);
-				const result = await stop(record, DEFAULT_GRACE_MS);
-				assertNotShuttingDown();
-				if (result.outcome === "stuck") throw new Error(`Process "${record.info.name}" survived SIGKILL; not restarting.`);
-				const clash = live().find((other) => other !== record && other.info.name === record.info.name);
-				if (clash) throw new Error(`Another live process (${clash.info.id}) is named "${record.info.name}".`);
-				checkCapacity();
-				record.info.restarts++;
-				const separator = `${record.lastByte === undefined || record.lastByte === 10 ? "" : "\n"}--- restart ${record.info.restarts} ---\n`;
-				record.log.append(Buffer.from(separator));
-				record.lastByte = 10;
-				record.info.logBytes = record.log.bytes;
-				try {
-					await launch(record);
-				} catch (error) {
-					try {
-						record.log.close();
-					} catch {
-						// Ignore close failure so restart rejection surfaces cleanly.
+				return await withReservation(record, gate, "restart", async (invocation) => {
+					// Preparation, including any user interaction, must finish before SIGTERM.
+					const result = await stop(record, DEFAULT_GRACE_MS);
+					invocation.validate();
+					if (result.outcome === "stuck" || !record.run?.groupGone) {
+						throw new Error(`Cannot confirm process group "${record.info.name}" exited; not restarting.`);
 					}
-					throw error;
-				}
-				return snapshot(record);
-			});
-			const tailPromise = next.then(
-				() => undefined,
-				() => undefined,
-			);
-			record.restarting = tailPromise;
-			try {
-				return await next;
+					await launch(record, invocation, true);
+					return snapshot(record);
+				});
 			} finally {
-				if (record.restarting === tailPromise) record.restarting = undefined;
+				if (record.restarting === queued) delete record.restarting;
+				release();
 			}
 		});
 	}
 
 	const manager: ProcessManager = {
-		async start(start) {
+		sandboxVersion: 1,
+		async start(start, gate) {
 			assertNotShuttingDown();
 			return trackInFlight(async () => {
 				assertNotShuttingDown();
 				if (!start.command.trim()) throw new Error("command must not be empty.");
 				if (!path.isAbsolute(start.cwd)) throw new Error(`cwd must be absolute, got "${start.cwd}".`);
 				const plan = compile(start);
-				const twin = start.reuse === false ? undefined : live().find((record) =>
+				const twin = start.reuse === false ? undefined : [...live(), ...reservations].find((record) =>
 					start.name === undefined ? record.options.command === start.command && record.options.cwd === start.cwd : record.info.name === start.name,
 				);
 				if (twin) {
 					if (twin.options.command !== start.command || twin.options.cwd !== start.cwd) {
 						throw new Error(`Process "${twin.info.name}" is already running "${twin.options.command}" in ${twin.options.cwd}; stop it or pick another name.`);
 					}
-					return { process: snapshot(twin), reused: true };
+					if (twin.info.owner !== start.owner) throw new Error(`Process "${twin.info.name}" belongs to a different owner.`);
+					return withReservation(twin, gate, start.attached ? "bash" : "start", async ({ permit }) => {
+						if (!twin.run || twin.run.exited || twin.run.stopping || twin.policyKey !== permit?.key) {
+							throw new Error(`Process "${twin.info.name}" is stopping or has a different sandbox policy; stop it or pick another name.`);
+						}
+						return { process: snapshot(twin), reused: true };
+					}, start);
 				}
-				checkCapacity();
-				const id = uniqueId("p", (candidate) => records.has(candidate));
+				const id = uniqueId("p", (candidate) => records.has(candidate) || [...reservations].some((other) => other.info.id === candidate));
 				const logPath = path.join(runDir, `${id}.log`);
-				const fd = fs.openSync(logPath, "a", 0o600);
-				try {
-					fs.fchmodSync(fd, 0o600);
-				} finally {
-					fs.closeSync(fd);
-				}
 				const record: ProcessRecord = {
 					info: { id, name: start.name ?? defaultName(start.command), command: start.command, cwd: start.cwd, owner: start.owner, pid: undefined, status: "starting", startedAt: Date.now(), urls: [], logPath, logBytes: 0, restarts: 0, attached: start.attached ?? false },
+					gateOwner: gate?.owner,
 					options: { ...start, env: start.env && { ...start.env } },
 					plan,
 					log: new LogFile(logPath, maxLogBytes),
 				};
-				records.set(id, record);
 				try {
-					await launch(record);
+					await withReservation(record, gate, start.attached ? "bash" : "start", async (invocation) => {
+						const fd = fs.openSync(logPath, "a", 0o600);
+						try {
+							fs.fchmodSync(fd, 0o600);
+						} finally {
+							fs.closeSync(fd);
+						}
+						await launch(record, invocation);
+					});
 				} catch (error) {
 					if (!record.run || !isLiveStatus(record.info.status)) {
 						for (const wait of [...waits.values()]) {
@@ -594,9 +621,9 @@ function createManagerCore(options: ManagerOptions) {
 
 		stop: (idOrName, graceMs = DEFAULT_GRACE_MS) => stop(find(idOrName), graceMs),
 
-		async restart(idOrName) {
+		async restart(idOrName, gate) {
 			assertNotShuttingDown();
-			return restartRecord(find(idOrName));
+			return restartRecord(find(idOrName), gate);
 		},
 
 		wait(idOrName, waitOptions) {
@@ -692,7 +719,7 @@ function createManagerCore(options: ManagerOptions) {
 		},
 	};
 
-	return { manager, find, launch, snapshot };
+	return { manager, find, launch, snapshot, withReservation };
 }
 
 function compile(start: StartOptions): Plan {
