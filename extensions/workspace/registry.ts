@@ -4,8 +4,9 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { lstat, mkdir, readdir, readFile, readlink, realpath } from "node:fs/promises";
 import * as path from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { assertNoMovedHold, holdRetention, pruneStaleHolds, validHolds, validPid, type WorkspaceHold } from "./holds.ts";
 import { assertNoLinuxMounts, inspectManagedInventory, parsePorcelainV1Z, type GitStatusEntry, type ManagedInventory } from "./inventory.ts";
 import {
 	ensureWorkspacesClosure,
@@ -33,6 +34,10 @@ export interface WorkspaceEntry {
 	path: string;
 	/** The original directory identity, only for workspaces created by the tool. */
 	managedId?: string;
+	/** Protected write authority, independent of eligibility for managed cleanup. */
+	directoryId?: string;
+	owner?: string;
+	holds?: WorkspaceHold[];
 	purpose?: string;
 	sessionId?: string;
 	pid?: number;
@@ -95,6 +100,7 @@ export interface InspectWorkspaceSafetyOptions {
 
 export interface ReleaseWorkspaceOptions {
 	sessionId?: string;
+	owner?: string;
 	activeSessionIds?: ReadonlySet<string>;
 	checkPid?: boolean;
 }
@@ -146,7 +152,6 @@ interface RegistryLockPayload {
 	token?: string;
 }
 
-const activeRegistryLockTokens = new Set<string>();
 const registryLockContext = new AsyncLocalStorage<Set<string>>();
 const inProcessRegistryQueues = new Map<string, Promise<void>>();
 
@@ -172,13 +177,14 @@ function parseRegistryLockContent(raw: string): RegistryLockPayload | null {
 function readLockFileSnapshot(lockPath: string): { raw: string; mtimeMs: number } | undefined {
 	let fd: number;
 	try {
-		fd = fs.openSync(lockPath, "r");
+		fd = fs.openSync(lockPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw error;
 	}
 	try {
 		const st = fs.fstatSync(fd);
+		if (!st.isFile()) throw new Error("expected a regular lock file");
 		const raw = fs.readFileSync(fd, "utf8");
 		return { raw, mtimeMs: st.mtimeMs };
 	} finally {
@@ -195,11 +201,8 @@ function isRegistryLockStale(
 	if (!parsed) {
 		return nowMs - mtimeMs >= staleMs;
 	}
-	if (parsed.token && activeRegistryLockTokens.has(parsed.token)) {
-		return false;
-	}
-	// A live process may still be verifying a large recovery copy, regardless of the age of its lock.
-	return parsed.pid === process.pid || !isPidAlive(parsed.pid);
+	// Another loader in this process can own a valid lock, including across a reload.
+	return !isPidAlive(parsed.pid);
 }
 
 function createLockFileExclusive(lockPath: string, token: string): void {
@@ -290,7 +293,6 @@ async function acquireRegistryLockFile(lockPath: string, options?: RegistryLockO
 	while (true) {
 		try {
 			createLockFileExclusive(lockPath, token);
-			activeRegistryLockTokens.add(token);
 			return token;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
@@ -331,7 +333,6 @@ async function acquireRegistryLockFile(lockPath: string, options?: RegistryLockO
 }
 
 function releaseRegistryLock(lockPath: string, token: string): void {
-	activeRegistryLockTokens.delete(token);
 	try {
 		const snapshot = readLockFileSnapshot(lockPath);
 		if (!snapshot) return;
@@ -342,6 +343,19 @@ function releaseRegistryLock(lockPath: string, token: string): void {
 	} catch {
 		// Never throw from release if the lock is already gone, replaced, or unreadable.
 	}
+}
+
+/** Detached launch callbacks must queue a new transaction even if called synchronously during spawn. */
+export function outsideRegistryLock<T>(fn: () => T): T {
+	return registryLockContext.exit(fn);
+}
+
+export function checkWorkspaceRoot(cwd: string): string {
+	const root = workspacesDir(cwd);
+	for (const dir of [path.dirname(root), root]) {
+		if (fs.lstatSync(dir, { throwIfNoEntry: false })) directoryIdentity(dir);
+	}
+	return root;
 }
 
 /**
@@ -370,14 +384,16 @@ export async function withRegistryLock<T>(
 
 	await prev;
 	try {
+		checkWorkspaceRoot(canonicalDir);
 		await ensureWorkspacesClosure(canonicalDir);
 		const lockPath = registryLockFilePath(canonicalDir);
 		const token = await acquireRegistryLockFile(lockPath, options);
+		const nextHeld = new Set(held);
+		nextHeld.add(canonicalDir);
 		try {
-			const nextHeld = new Set(held);
-			nextHeld.add(canonicalDir);
 			return await registryLockContext.run(nextHeld, fn);
 		} finally {
+			nextHeld.delete(canonicalDir);
 			releaseRegistryLock(lockPath, token);
 		}
 	} finally {
@@ -470,10 +486,13 @@ function isRegistryEntry(value: unknown): value is WorkspaceEntry {
 		!entry.name.startsWith(".") && entry.name !== "policy.json" &&
 		typeof entry.path === "string" && path.isAbsolute(entry.path) &&
 		(entry.managedId === undefined || (typeof entry.managedId === "string" && /^\d+:\d+:\d+$/.test(entry.managedId))) &&
+		(entry.directoryId === undefined || (typeof entry.directoryId === "string" && /^\d+:\d+:\d+$/.test(entry.directoryId))) &&
+		(entry.owner === undefined || (typeof entry.owner === "string" && entry.owner.length > 0 && !!entry.sessionId && !!entry.directoryId)) &&
+		(entry.holds === undefined || (!!entry.directoryId && validHolds(entry.holds))) &&
 		(entry.purpose === undefined || typeof entry.purpose === "string") &&
 		(entry.sessionId === undefined || (typeof entry.sessionId === "string" && entry.sessionId.length > 0)) &&
 		(entry.pid === undefined || (
-			Number.isInteger(entry.pid) && entry.pid > 0 && entry.pid <= 0x7fffffff &&
+			validPid(entry.pid) &&
 			entry.closedAt === undefined && entry.releasedAt === undefined
 		)) &&
 		validTimestamp(entry.createdAt) && validTimestamp(entry.lastAccessedAt) &&
@@ -487,10 +506,12 @@ function isRegistryEntry(value: unknown): value is WorkspaceEntry {
 export async function readRegistryState(cwd: string): Promise<RegistryState> {
 	const file = registryFilePath(cwd);
 	try {
+		checkWorkspaceRoot(cwd);
 		const stat = fs.lstatSync(file, { throwIfNoEntry: false });
 		if (!stat) return { entries: [] };
-		if (!stat.isFile()) throw new Error("expected a regular file");
-		const raw = JSON.parse(await readFile(file, "utf8")) as { workspaces?: unknown; lastSweepAt?: unknown } | unknown[] | null;
+		if (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync.native(file) !== file) throw new Error("expected a regular file");
+		const raw = JSON.parse(await readFile(file, { encoding: "utf8", flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW })) as
+			{ workspaces?: unknown; lastSweepAt?: unknown } | unknown[] | null;
 		const entries = Array.isArray(raw) ? raw : raw?.workspaces;
 		const lastSweepAt = Array.isArray(raw) ? undefined : raw?.lastSweepAt;
 		if (!Array.isArray(entries) || !entries.every(isRegistryEntry)) throw new Error("invalid workspace records");
@@ -502,11 +523,24 @@ export async function readRegistryState(cwd: string): Promise<RegistryState> {
 	}
 }
 
+/** Commit a complete state under the project lock. Launch transactions must never depend on the projects index. */
+export function writeRegistryStateUnlocked(cwd: string, { lastSweepAt, entries }: RegistryState): void {
+	checkWorkspaceRoot(cwd);
+	writeJsonAtomicSync(registryFilePath(cwd), { ...(lastSweepAt ? { lastSweepAt } : {}), workspaces: entries });
+}
+
 /** The caller must hold the project registry lock. */
 export async function writeRegistryUnlocked(cwd: string, entries: WorkspaceEntry[], agentDir?: string): Promise<void> {
-	await ensureWorkspacesClosure(cwd);
-	const { lastSweepAt } = await readRegistryState(cwd);
-	writeJsonAtomicSync(registryFilePath(cwd), { ...(lastSweepAt ? { lastSweepAt } : {}), workspaces: entries });
+	const state = await readRegistryState(cwd);
+	for (const current of state.entries) {
+		if (!holdRetention(current)) continue;
+		const next = entries.find((entry) => entry.name === current.name);
+		if (!next || next.directoryId !== current.directoryId || current.sessionId !== next.sessionId ||
+			current.owner !== next.owner || !isDeepStrictEqual(current.holds, next.holds)) {
+			throw new Error(`Cannot replace process group holds for workspace "${current.name}".`);
+		}
+	}
+	writeRegistryStateUnlocked(cwd, { ...state, entries });
 	await registerProjectInIndex(cwd, agentDir);
 }
 
@@ -517,9 +551,8 @@ export async function writeRegistry(cwd: string, entries: WorkspaceEntry[], agen
 /** Stamps the automatic sweep without indexing the project: a project with no workspaces stays out of the index. */
 export async function recordWorkspaceSweep(cwd: string, at: Date): Promise<void> {
 	return withRegistryLock(cwd, async () => {
-		await ensureWorkspacesClosure(cwd);
 		const { entries } = await readRegistryState(cwd);
-		writeJsonAtomicSync(registryFilePath(cwd), { lastSweepAt: at.toISOString(), workspaces: entries });
+		writeRegistryStateUnlocked(cwd, { lastSweepAt: at.toISOString(), entries });
 	});
 }
 
@@ -611,6 +644,15 @@ export async function touchWorkspace(
 		const wsRoot = await ensureWorkspacesClosure(cwd);
 		const wsPath = path.join(wsRoot, name);
 		const existingIndex = entries.findIndex((entry) => entry.name === name);
+		const existing = entries[existingIndex];
+		if (entries.some((entry) => entry.holds?.length)) {
+			const identity = fs.lstatSync(wsPath, { throwIfNoEntry: false }) && directoryIdentity(wsPath);
+			if (identity) assertNoMovedHold(entries, name, identity);
+			if (existing && holdRetention(existing) && (existing.closedAt || existing.releasedAt ||
+				existing.sessionId !== sessionId || existing.directoryId !== identity || existing.pid !== process.pid)) {
+				throw new Error(`Workspace "${name}" is held by a process group.`);
+			}
+		}
 		// Recursive mkdir returns the first directory it created, or undefined for an existing directory.
 		const created = await mkdir(wsPath, { recursive: true });
 		const managedId = existingIndex < 0 && input.source === "tool" && created === wsPath
@@ -642,6 +684,10 @@ export async function touchWorkspace(
 				pinned: input.pinned ?? prev.pinned,
 				ttlMs: input.ttlMs ?? prev.ttlMs,
 			};
+			// An unprotected touch must not revive a grant when it transfers or reopens a lease.
+			if (prev.closedAt || prev.releasedAt || prev.sessionId !== updatedEntry.sessionId || prev.pid !== updatedEntry.pid) {
+				delete updatedEntry.owner;
+			}
 			delete updatedEntry.closedAt;
 			delete updatedEntry.releasedAt;
 			entries[existingIndex] = updatedEntry;
@@ -678,10 +724,12 @@ async function syncWorkspacesUnlocked(cwd: string, now?: Date, agentDir?: string
 		return [];
 	}
 
-	const existingEntries = await readRegistry(cwd);
+	const state = await readRegistryState(cwd);
 	const policy = await readProjectPolicy(cwd);
 	const byName = new Map<string, WorkspaceEntry>();
-	for (const entry of existingEntries) {
+	let pruned = false;
+	for (const entry of state.entries) {
+		if (pruneStaleHolds(entry)) pruned = true;
 		byName.set(entry.name, entry);
 	}
 
@@ -718,6 +766,8 @@ async function syncWorkspacesUnlocked(cwd: string, now?: Date, agentDir?: string
 			const current = byName.get(dirent.name)!;
 			const canonicalFull = resolveCanonicalPath(fullPath);
 			if (current.path !== canonicalFull) {
+				// Discovery can repair the inventory path, but cannot relocate a protected grant.
+				delete current.owner;
 				current.path = canonicalFull;
 				changed = true;
 			}
@@ -726,15 +776,17 @@ async function syncWorkspacesUnlocked(cwd: string, now?: Date, agentDir?: string
 
 	const synced: WorkspaceEntry[] = [];
 	for (const [name, entry] of byName.entries()) {
-		if (onDiskNames.has(name) && fs.existsSync(entry.path)) {
+		// Keep the reservation through temporary absence, a rename or a replacement symlink.
+		if (entry.holds?.length || (onDiskNames.has(name) && fs.existsSync(entry.path))) {
 			synced.push(entry);
 		} else {
 			changed = true;
 		}
 	}
 
-	if (changed || (synced.length > 0 && !fs.existsSync(registryFilePath(cwd)))) {
-		await writeRegistryUnlocked(cwd, synced, agentDir);
+	if (changed || pruned) {
+		writeRegistryStateUnlocked(cwd, { ...state, entries: synced });
+		if (changed) await registerProjectInIndex(cwd, agentDir);
 	}
 
 	return synced;
@@ -750,6 +802,9 @@ export async function syncWorkspaces(cwd: string, now?: Date, agentDir?: string)
 function liveOtherOwnerReason(entry: WorkspaceEntry, options?: ReleaseWorkspaceOptions): string | undefined {
 	const sessionId = options?.sessionId;
 	if (entry.releasedAt) return undefined;
+	if (!entry.closedAt && entry.owner && options?.owner && entry.owner !== options.owner && entry.sessionId === sessionId) {
+		return "it is currently owned by another active session with the same ID";
+	}
 	if (entry.sessionId && entry.sessionId !== sessionId && options?.activeSessionIds?.has(entry.sessionId)) {
 		return `it is currently owned by another active session (${entry.sessionId})`;
 	}
@@ -771,7 +826,10 @@ export async function releaseWorkspace(
 		return undefined;
 	}
 	return withRegistryLock(cwd, async () => {
-		const entries = await syncWorkspacesUnlocked(cwd, now, agentDir);
+		// Release a held lease independently of directory discovery and the global projects index.
+		const state = await readRegistryState(cwd);
+		const held = state.entries.find((entry) => entry.name === name && entry.holds?.length);
+		const entries = held && holdRetention(held) ? state.entries : await syncWorkspacesUnlocked(cwd, now, agentDir);
 		const target = entries.find((entry) => entry.name === name);
 		if (!target) return undefined;
 
@@ -786,7 +844,7 @@ export async function releaseWorkspace(
 		target.closedAt = nowIso;
 		delete target.pid;
 
-		await writeRegistryUnlocked(cwd, entries, agentDir);
+		writeRegistryStateUnlocked(cwd, { ...state, entries });
 		return target;
 	});
 }
@@ -796,6 +854,7 @@ export async function setWorkspacePin(
 	name: string,
 	pinned: boolean,
 	agentDir?: string,
+	owner?: string,
 ): Promise<WorkspaceEntry | undefined> {
 	if (!fs.existsSync(workspacesDir(cwd))) {
 		return undefined;
@@ -805,6 +864,9 @@ export async function setWorkspacePin(
 		const target = entries.find((entry) => entry.name === name);
 		if (!target) return undefined;
 
+		if (!pinned && owner && target.sessionId && !target.closedAt && target.owner !== owner) {
+			throw new Error(`Cannot unpin workspace "${name}" owned by another session.`);
+		}
 		target.pinned = pinned;
 		target.lastAccessedAt = new Date().toISOString();
 		await writeRegistryUnlocked(cwd, entries, agentDir);
@@ -817,33 +879,37 @@ export async function markSessionWorkspacesClosed(
 	sessionId: string,
 	now?: Date,
 	agentDir?: string,
+	owner?: string,
 ): Promise<void> {
 	if (!fs.existsSync(workspacesDir(cwd))) return;
 	await withRegistryLock(cwd, async () => {
 		if (!fs.existsSync(registryFilePath(cwd))) return;
-		const entries = await readRegistry(cwd);
+		const state = await readRegistryState(cwd);
 		let changed = false;
 		const nowIso = (now ?? new Date()).toISOString();
-		for (const entry of entries) {
-			if (entry.sessionId === sessionId && !entry.closedAt) {
-				entry.closedAt = nowIso;
-				delete entry.pid;
-				changed = true;
-			}
+		for (const entry of state.entries) {
+			if (entry.sessionId !== sessionId || entry.closedAt) continue;
+			if ((owner || entry.owner) && liveOwnerPid(entry)) continue;
+			if (entry.owner && (!entry.pid || (owner && owner !== entry.owner))) continue;
+			entry.closedAt = nowIso;
+			delete entry.pid;
+			changed = true;
 		}
 		if (changed) {
-			await writeRegistryUnlocked(cwd, entries, agentDir);
+			if (state.entries.some((entry) => entry.holds?.length)) writeRegistryStateUnlocked(cwd, state);
+			else await writeRegistryUnlocked(cwd, state.entries, agentDir);
 		}
 	});
 }
 
 export const isPidAlive = (pid: number): boolean => {
-	if (!Number.isInteger(pid) || pid <= 0) return false;
+	if (!validPid(pid)) return false;
 	try {
 		process.kill(pid, 0);
 		return true;
 	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
+		// Only ESRCH proves a recorded owner has exited. An inconclusive probe must not transfer a lease.
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
 	}
 };
 
@@ -953,8 +1019,11 @@ async function inspectGitWorktree(gitRoot: DetectedGitRoot) {
 export function workspaceRetention(
 	entry: WorkspaceEntry,
 	options?: InspectWorkspaceSafetyOptions,
-): Pick<WorkspaceSafetyReport, "status" | "reasons"> | undefined {
+): Pick<WorkspaceSafetyReport, "status" | "reasons" | "removalBlocked"> | undefined {
+	const hold = holdRetention(entry);
+	if (hold?.removalBlocked) return hold;
 	if (entry.pinned) return { status: "PINNED", reasons: ["pinned"] };
+	if (hold) return hold;
 	if (entry.releasedAt) return undefined;
 	if (entry.sessionId && options?.activeSessionIds?.has(entry.sessionId)) {
 		return { status: "ACTIVE", reasons: ["used by an active session"] };
@@ -983,6 +1052,7 @@ export async function inspectWorkspaceSafety(
 	const report: WorkspaceSafetyReport = { entry, status: "REVIEW", reasons: [], isWorktree: false, sizeBytes: 0 };
 	try {
 		const managed = entry.managedId !== undefined;
+		if (entry.directoryId && directoryIdentity(entry.path) !== entry.directoryId) throw new Error("workspace directory changed");
 		if (managed && directoryIdentity(entry.path) !== entry.managedId) throw new Error("workspace directory changed");
 		const snapshot = createHash("sha256");
 		const { sizeBytes, empty, outsideGit, gitRoots } = await scanWorkspace(entry.path, snapshot);

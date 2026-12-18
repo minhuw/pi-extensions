@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import { rm } from "node:fs/promises";
 import * as path from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { assertNoMovedHold } from "./holds.ts";
 import { resolveCanonicalPath, workspacesDir } from "./policy.ts";
 import { saveRecovery, verifyRecovery, type RecoveryInfo, type RecoverySource } from "./recovery.ts";
 import {
@@ -19,7 +20,7 @@ import {
 	syncWorkspaces,
 	withRegistryLock,
 	workspaceRetention,
-	writeRegistryUnlocked,
+	writeRegistryStateUnlocked,
 	type WorkspaceEntry,
 	type WorkspaceSafetyReport,
 	type WorkspaceSafetyStatus,
@@ -94,7 +95,7 @@ async function revalidateAndRemoveWorkspace(
 	report: WorkspaceSafetyReport,
 	{ recoveryId, reviewDigest }: { recoveryId?: string; reviewDigest?: string },
 ): Promise<CollectionOutcome> {
-	const { cwd, agentDir } = options;
+	const { cwd } = options;
 	// Check before acquiring the lock too: creating a lock file must not follow a replacement root.
 	try {
 		checkedWorkspaceIdentity(cwd, rootId, report.entry, dirId);
@@ -125,7 +126,9 @@ async function revalidateAndRemoveWorkspace(
 			}
 
 			// Read after the potentially long scan. A new owner may have acquired even a zero-TTL workspace.
-			const current = (await readRegistry(cwd)).find((item) => item.name === report.entry.name);
+			const entries = await readRegistry(cwd);
+			assertNoMovedHold(entries, report.entry.name, dirId);
+			const current = entries.find((item) => item.name === report.entry.name);
 			if (!current) throw new Error("registration disappeared");
 			const retention = workspaceRetention(current, options);
 			if (retention) return { report: { ...fresh, entry: current, ...retention }, removed: false };
@@ -136,18 +139,19 @@ async function revalidateAndRemoveWorkspace(
 			return { report: blockWorkspaceRemoval(report, error), removed: false };
 		}
 
-		const entries = await readRegistry(cwd);
+		const { entries, lastSweepAt } = await readRegistryState(cwd);
 		const remaining = entries.filter((entry) => !isDeepStrictEqual(entry, report.entry));
-		if (entries.length !== remaining.length) await writeRegistryUnlocked(cwd, remaining, agentDir);
+		if (entries.length !== remaining.length) writeRegistryStateUnlocked(cwd, { entries: remaining, lastSweepAt });
 		return { report, removed: true };
 	});
 }
 
-async function collectWorkspace(options: GcOptions, rootId: string, entry: WorkspaceEntry): Promise<CollectionOutcome> {
+async function collectWorkspace(options: GcOptions, rootId: string, entry: WorkspaceEntry, entries: WorkspaceEntry[]): Promise<CollectionOutcome> {
 	const { cwd, agentDir } = options;
 	let dirId: string;
 	try {
 		dirId = checkedWorkspaceIdentity(cwd, rootId, entry);
+		assertNoMovedHold(entries, entry.name, dirId);
 	} catch (error) {
 		const report = blockWorkspaceRemoval({ entry, status: "REVIEW", reasons: [], sizeBytes: 0, isWorktree: false }, error);
 		return { report, removed: false };
@@ -218,7 +222,7 @@ export async function runWorkspaceGc(options: GcOptions): Promise<GcResult> {
 			options.agentDir,
 		);
 		for (const entry of entries) {
-			const outcome = await collectWorkspace({ ...options, cwd: projectCwd }, rootId, entry);
+			const outcome = await collectWorkspace({ ...options, cwd: projectCwd }, rootId, entry, entries);
 			if (outcome.pinned) pinned.push(outcome.report);
 			if (outcome.removed) removed.push(outcome.report);
 			else kept.push(outcome.report);
@@ -245,6 +249,7 @@ export async function releaseAndCollectWorkspace(options: {
 	cwd: string;
 	name: string;
 	sessionId?: string;
+	owner?: string;
 	agentDir?: string;
 	activeSessionIds?: ReadonlySet<string>;
 	now?: number;
@@ -260,13 +265,16 @@ export async function releaseAndCollectWorkspace(options: {
 		options.agentDir,
 		{
 			sessionId: options.sessionId,
+			owner: options.owner,
 			activeSessionIds: options.activeSessionIds,
 			checkPid: options.checkPid,
 		},
 	);
 	if (!entry) return undefined;
 	const { agentDir, activeSessionIds, now, checkPid } = options;
-	const { report, removed } = await collectWorkspace({ cwd: projectCwd, agentDir, activeSessionIds, now, checkPid }, rootId, entry);
+	const { report, removed } = await collectWorkspace(
+		{ cwd: projectCwd, agentDir, activeSessionIds, now, checkPid }, rootId, entry, await readRegistry(projectCwd),
+	);
 	return { entry, report, removed };
 }
 
