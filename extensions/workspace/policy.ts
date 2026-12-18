@@ -5,9 +5,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { forEachChild, parse, type Command, type HereDoc, type SyntaxNode, type Word, type WordPart } from "unbash";
+import { isCurrentGrant, isGrant, type SandboxGrant } from "./sandbox-grants.ts";
 
 export interface ProjectPolicy {
 	allowedPaths: string[];
+	grants?: SandboxGrant[];
 	defaultTtlMs?: number;
 }
 
@@ -18,15 +20,19 @@ export interface PathAccessOptions {
 	literal?: boolean;
 	sessionAllowed?: Iterable<string>;
 	projectAllowed?: Iterable<string>;
+	grants?: Iterable<SandboxGrant>;
+	protectParentCheckout?: boolean;
 }
 
 export interface PathAccessEvaluation {
 	allowed: boolean;
 	resolvedPath: string;
 	reason?: string;
+	/** Only this exact checkout directory can be approved for subsequent writes. */
+	requiredCheckout?: string;
 }
 
-function expandHomeTokens(input: string): string {
+export function expandHomeTokens(input: string): string {
 	const home = os.homedir();
 	let expanded = input.trim();
 	if ((expanded.startsWith('"') && expanded.endsWith('"')) || (expanded.startsWith("'") && expanded.endsWith("'"))) {
@@ -135,17 +141,19 @@ export function workspaceGitFilePath(cwd: string): string {
  */
 export async function ensureWorkspacesClosure(cwd: string): Promise<string> {
 	const dir = workspacesDir(cwd);
+	for (const entry of [path.dirname(dir), dir]) {
+		const stat = fs.lstatSync(entry, { throwIfNoEntry: false });
+		if (stat && !stat.isDirectory()) throw new Error(`Invalid workspace directory: ${entry}`);
+	}
 	await mkdir(dir, { recursive: true });
 	const gitignorePath = path.join(dir, ".gitignore");
-	try {
+	const stat = fs.lstatSync(gitignorePath, { throwIfNoEntry: false });
+	if (stat) {
+		if (!stat.isFile() || stat.nlink !== 1) throw new Error(`Invalid workspace .gitignore: ${gitignorePath}`);
 		const existing = await readFile(gitignorePath, "utf8");
-		if (existing.split(/\r?\n/).some((line) => line.trim() === "*")) {
-			return dir;
-		}
-	} catch {
-		// Create .gitignore below.
+		if (existing.split(/\r?\n/).some((line) => line.trim() === "*")) return dir;
 	}
-	await writeFile(gitignorePath, "*\n", "utf8");
+	await writeFile(gitignorePath, "*\n", { flag: fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW });
 	return dir;
 }
 
@@ -176,47 +184,76 @@ export function writeJsonAtomicSync(filePath: string, data: unknown): void {
 	}
 }
 
-export async function readProjectPolicy(cwd: string): Promise<ProjectPolicy> {
+/** The protected resolver also uses this inside the synchronous, locked launch callback. */
+export function readProjectPolicySync(cwd: string): ProjectPolicy {
 	const file = policyFilePath(cwd);
+	const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+	if (!stat) return { allowedPaths: [] };
+	if (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync.native(file) !== file) {
+		throw new Error(`Invalid Workspace policy file at "${file}".`);
+	}
+	let raw: { grants?: unknown; allowedPaths?: unknown; defaultTtlMs?: unknown };
 	try {
-		const raw = JSON.parse(await readFile(file, "utf8")) as {
-			allowedPaths?: unknown;
-			defaultTtlMs?: unknown;
-		} | null;
-		const allowedPaths = Array.isArray(raw?.allowedPaths)
-			? [
-					...new Set(
-						raw.allowedPaths
-							.filter((item): item is string => typeof item === "string" && item.length > 0)
-							.map((item) => resolveLiteralPath(item, cwd)),
-					),
-				]
-			: [];
-		const defaultTtlMs = typeof raw?.defaultTtlMs === "number" && Number.isFinite(raw.defaultTtlMs) && raw.defaultTtlMs >= 0
-			? raw.defaultTtlMs
-			: undefined;
-		return { allowedPaths, defaultTtlMs };
+		raw = JSON.parse(fs.readFileSync(file, "utf8"));
+	} catch {
+		throw new Error(`Cannot read Workspace policy at "${file}".`);
+	}
+	if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
+		(raw.grants !== undefined && !Array.isArray(raw.grants)) ||
+		(raw.allowedPaths !== undefined && !Array.isArray(raw.allowedPaths))) {
+		throw new Error(`Invalid Workspace policy at "${file}".`);
+	}
+	const entries: unknown[] = raw.allowedPaths ?? [];
+	const allowedPaths = [...new Set(entries
+		.filter((item): item is string => typeof item === "string" && item.length > 0)
+		.map((item) => resolveLiteralPath(item, cwd)))];
+	const grants = (raw.grants as unknown[] | undefined)?.filter(isGrant);
+	const defaultTtlMs = typeof raw.defaultTtlMs === "number" && Number.isFinite(raw.defaultTtlMs) && raw.defaultTtlMs >= 0
+		? raw.defaultTtlMs : undefined;
+	return { allowedPaths, defaultTtlMs, ...(grants?.length ? { grants } : {}) };
+}
+
+export async function readProjectPolicy(cwd: string): Promise<ProjectPolicy> {
+	try {
+		return readProjectPolicySync(cwd);
 	} catch {
 		return { allowedPaths: [] };
 	}
 }
 
+/** Serialize legacy and typed approvals with each other and with the final launch check. */
+export async function updateProjectPolicy(cwd: string, update: (policy: ProjectPolicy) => void): Promise<void> {
+	const { withRegistryLock } = await import("./registry.ts");
+	await withRegistryLock(cwd, () => {
+		const policy = readProjectPolicySync(cwd);
+		update(policy);
+		writeJsonAtomicSync(policyFilePath(cwd), policy);
+	});
+}
+
 export async function allowProjectPath(cwd: string, targetPath: string, literal = false): Promise<string> {
 	const canonical = literal ? resolveLiteralPath(targetPath, cwd) : resolveCanonicalPath(targetPath, cwd);
-	await ensureWorkspacesClosure(cwd);
-	const policy = await readProjectPolicy(cwd);
-	const allowedPaths = [...new Set([...policy.allowedPaths, canonical])];
-	writeJsonAtomicSync(policyFilePath(cwd), { ...policy, allowedPaths });
+	await updateProjectPolicy(cwd, (policy) => {
+		if (!policy.allowedPaths.includes(canonical)) policy.allowedPaths.push(canonical);
+	});
 	return canonical;
 }
 
-export async function denyProjectPath(cwd: string, targetPath: string): Promise<string> {
-	const canonical = resolveCanonicalPath(targetPath, cwd);
-	await ensureWorkspacesClosure(cwd);
-	const policy = await readProjectPolicy(cwd);
-	const allowedPaths = policy.allowedPaths.filter((entry) => entry !== canonical);
-	writeJsonAtomicSync(policyFilePath(cwd), { ...policy, allowedPaths });
-	return canonical;
+/** Revoke a stale approval by its original name even after the last component became a link. */
+export function revocationPaths(cwd: string, targetPath: string): string[] {
+	const entry = path.resolve(resolveCanonicalPath(cwd), expandHomeTokens(targetPath));
+	const parent = resolveLiteralPath(path.dirname(entry), cwd);
+	return [resolveLiteralPath(entry, cwd), entry, path.join(parent, path.basename(entry))];
+}
+
+export async function denyProjectPath(cwd: string, targetPath: string, assertCurrent?: () => void): Promise<string> {
+	const paths = revocationPaths(cwd, targetPath);
+	await updateProjectPolicy(cwd, (policy) => {
+		assertCurrent?.();
+		policy.allowedPaths = policy.allowedPaths.filter((file) => !paths.includes(file));
+		if (policy.grants) policy.grants = policy.grants.filter((grant) => !paths.includes(grant.path));
+	});
+	return paths[0]!;
 }
 
 function isExistingDirectory(targetPath: string): boolean {
@@ -276,7 +313,7 @@ function resolveValidatedGitDirs(gitDir: string): string[] {
 	return isValidGitCommonDir(gitDir) ? [gitDir] : [];
 }
 
-function resolveGitCommonDirsFromCanonical(canonicalCwd: string): string[] {
+function findGitCheckout(canonicalCwd: string): { top: string; dirs: string[] } | undefined {
 	let current = canonicalCwd;
 	while (true) {
 		const dotGit = path.join(current, ".git");
@@ -287,7 +324,7 @@ function resolveGitCommonDirsFromCanonical(canonicalCwd: string): string[] {
 			try {
 				fs.lstatSync(dotGit);
 				// Broken symlink at .git: stop rather than walking past it.
-				return [];
+				return undefined;
 			} catch {
 				const parent = path.dirname(current);
 				if (parent === current) break;
@@ -297,7 +334,7 @@ function resolveGitCommonDirsFromCanonical(canonicalCwd: string): string[] {
 		}
 
 		if (stat.isDirectory()) {
-			return resolveValidatedGitDirs(resolveSymlinks(dotGit, new Set<string>()));
+			return { top: current, dirs: resolveValidatedGitDirs(resolveSymlinks(dotGit, new Set<string>())) };
 		}
 		if (stat.isFile()) {
 			try {
@@ -306,20 +343,20 @@ function resolveGitCommonDirsFromCanonical(canonicalCwd: string): string[] {
 				const match = /^gitdir:\s*(.+)$/.exec(firstLine);
 				const rawGitDir = match?.[1]?.trim();
 				if (rawGitDir) {
-					return resolveValidatedGitDirs(resolveSymlinks(path.resolve(current, rawGitDir), new Set<string>()));
+					const dirs = resolveValidatedGitDirs(resolveSymlinks(path.resolve(current, rawGitDir), new Set<string>()));
+					return { top: current, dirs };
 				}
 			} catch {
-				return [];
+				return undefined;
 			}
-			return [];
 		}
-		return [];
+		return undefined;
 	}
-	return [];
+	return undefined;
 }
 
 export function resolveGitCommonDirs(cwd: string): string[] {
-	return resolveGitCommonDirsFromCanonical(resolveCanonicalPath(cwd));
+	return findGitCheckout(resolveCanonicalPath(cwd))?.dirs ?? [];
 }
 
 function isRelativeParentTraversal(rawTarget: string, literal = false): boolean {
@@ -340,12 +377,21 @@ export function evaluatePathAccess(options: PathAccessOptions): PathAccessEvalua
 		return { allowed: true, resolvedPath };
 	}
 
-	// 2. Always allow git common dir of <cwd> when <cwd> is a git repo/worktree.
-	for (const gitDir of resolveGitCommonDirsFromCanonical(canonicalCwd)) {
-		if (isInside(gitDir)) {
-			return { allowed: true, resolvedPath };
+	// 2. Below the checkout root, shared temp and broader grants must not implicitly
+	// authorize the parent checkout or its Git directories for protected file tools.
+	const checkout = findGitCheckout(canonicalCwd);
+	if (options.protectParentCheckout && checkout && checkout.top !== canonicalCwd) {
+		const roots = [checkout.top, ...checkout.dirs];
+		// As in the shell guard, fold case for restrictions only, never for approvals.
+		if (roots.some((root) => containsPath(root.toLowerCase(), resolvedPath.toLowerCase()))) {
+			for (const grant of options.grants ?? []) {
+				const matches = grant.kind === "file" ? grant.path === resolvedPath : grant.path === checkout.top && roots.some(isInside);
+				if (matches && isCurrentGrant(grant)) return { allowed: true, resolvedPath };
+			}
+			return { allowed: false, resolvedPath, requiredCheckout: checkout.top };
 		}
 	}
+	if (checkout?.dirs.some(isInside)) return { allowed: true, resolvedPath };
 
 	// 3. Always allow sessionAllowed and projectAllowed roots.
 	for (const group of [options.sessionAllowed, options.projectAllowed]) {
@@ -355,6 +401,12 @@ export function evaluatePathAccess(options: PathAccessOptions): PathAccessEvalua
 			if (containsPath(canonicalAllowed, resolvedPath)) {
 				return { allowed: true, resolvedPath };
 			}
+		}
+	}
+
+	for (const grant of options.grants ?? []) {
+		if (isCurrentGrant(grant) && (grant.kind === "directory" ? isInside(grant.path) : grant.path === resolvedPath)) {
+			return { allowed: true, resolvedPath };
 		}
 	}
 
@@ -735,13 +787,13 @@ function extractGitPositionals(args: string[], valueFlags: ReadonlySet<string>):
 	return positionals;
 }
 
-function extractGitTargets(args: string[], baseCwd: string): string[] {
+function gitCommand(args: string[], baseCwd: string) {
 	let gitCwd = baseCwd;
 	let idx = 0;
 	while (idx < args.length) {
 		const arg = args[idx]!;
-		if (arg === "-C" && args[idx + 1]) {
-			gitCwd = resolveBashWord(args[idx + 1]!, gitCwd);
+		if (["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(arg) && args[idx + 1] !== undefined) {
+			if (arg === "-C") gitCwd = resolveBashWord(args[idx + 1]!, gitCwd);
 			idx += 2;
 			continue;
 		}
@@ -757,9 +809,11 @@ function extractGitTargets(args: string[], baseCwd: string): string[] {
 		break;
 	}
 
-	const subcommand = args[idx];
-	if (!subcommand) return [];
-	const rest = args.slice(idx + 1);
+	return { gitCwd, subcommand: args[idx], rest: args.slice(idx + 1) };
+}
+
+function extractGitTargets(args: string[], baseCwd: string): string[] {
+	const { gitCwd, subcommand, rest } = gitCommand(args, baseCwd);
 
 	if (subcommand === "clone") {
 		const positionals = extractGitPositionals(rest, GIT_CLONE_VALUE_FLAGS);
@@ -1184,20 +1238,41 @@ function matchesStatePath(state: BashStateFile, target: string): boolean {
 }
 
 /** Moving a directory away can destroy a managed tree. Moving an ordinary file into its parent is harmless. */
-function removesStateAncestor(words: string[], effectiveCwd: string, state: BashStateFile): boolean {
-	const verb = path.basename(words[0]!);
-	if (verb !== "mv" && !DELETING_VERBS.has(verb)) return false;
-	const args = words.slice(1);
-	let sources = args;
-	if (verb === "mv") {
-		const { positionals, targetDirs } = scanTargetDirArgs(args, CP_LN_MV_OTHER_VALUE_SHORT);
-		const replacesTarget = args.includes("-T") || args.includes("--no-target-directory");
-		sources = targetDirs.length || replacesTarget ? positionals : positionals.slice(0, -1);
+function removalSources(verb: string, args: string[]): string[] {
+	if (DELETING_VERBS.has(verb) || verb === "unlink") {
+		const end = args.indexOf("--");
+		return args.filter((word, index) => (end >= 0 && index > end) || !word.startsWith("-"));
 	}
-	return sources.some((source) =>
+	if (verb !== "mv") return [];
+	const { positionals, targetDirs } = scanTargetDirArgs(args, CP_LN_MV_OTHER_VALUE_SHORT);
+	const replacesTarget = args.includes("-T") || args.includes("--no-target-directory");
+	return targetDirs.length || replacesTarget ? positionals : positionals.slice(0, -1);
+}
+
+function removesStateAncestor(words: string[], effectiveCwd: string, state: BashStateFile): boolean {
+	return removalSources(path.basename(words[0]!), words.slice(1)).some((source) =>
 		containsPath(path.resolve(effectiveCwd, source).toLowerCase(), state.file.toLowerCase()) ||
 		containsPath(resolveBashWord(source, effectiveCwd).toLowerCase(), state.resolved),
 	);
+}
+
+/** Extra context for protected launches. Keep the legacy inspection result and its path deduplication unchanged. */
+export interface BashGuard {
+	target(target: string, verb: string, args: string[], effectiveCwd: string): void;
+	removing(target: string, worktreeArgument?: string): void;
+}
+
+function inspectRemovals(guard: BashGuard, verb: string, args: string[], cwd: string): void {
+	for (const source of removalSources(verb, args)) {
+		guard.removing(path.resolve(cwd, source));
+		guard.removing(resolveBashWord(source, cwd));
+	}
+	if (verb !== "git") return;
+	const { gitCwd, subcommand, rest } = gitCommand(args, cwd);
+	if (subcommand !== "worktree" || (rest[0] !== "remove" && rest[0] !== "move")) return;
+	const source = rest.slice(1).find((word, index) => !word.startsWith("-") || rest[index] === "--");
+	// Git also accepts an unambiguous trailing component of a registered worktree path.
+	if (source) guard.removing(resolveBashWord(source, gitCwd), source);
 }
 
 function findNamedStateFile(
@@ -1241,6 +1316,7 @@ export function inspectBashCommand(
 	cwd: string,
 	projectCwd?: string,
 	stateFiles: readonly (string | { tree: string })[] = [],
+	guard?: BashGuard,
 ): BashCommandInspection {
 	const startCwd = resolveCanonicalPath(cwd);
 	const canonicalCwd = projectCwd !== undefined && projectCwd !== cwd ? resolveCanonicalPath(projectCwd) : startCwd;
@@ -1266,7 +1342,10 @@ export function inspectBashCommand(
 		command: (words, effectiveCwd) => {
 			const verb = path.basename(words[0]!);
 			const deletes = DELETING_VERBS.has(verb);
-			for (const target of extractCommandTargets(verb, words.slice(1), effectiveCwd, canonicalCwd)) {
+			const args = words.slice(1);
+			if (guard) inspectRemovals(guard, verb, args, effectiveCwd);
+			for (const target of extractCommandTargets(verb, args, effectiveCwd, canonicalCwd)) {
+				guard?.target(target, verb, args, effectiveCwd);
 				recordTarget(target, deletes);
 			}
 			if (!namedStateFile) namedStateFile = findNamedStateFile(words, effectiveCwd, states);
@@ -1282,7 +1361,10 @@ export function inspectBashCommand(
 					matchesStatePath(state, resolved.toLowerCase()) || (state.tree && containsPath(state.file.toLowerCase(), entry)),
 				)?.file;
 			}
-			if (!endpoint) recordTarget(resolved, false);
+			if (!endpoint) {
+				guard?.target(resolved, ">", [target], effectiveCwd);
+				recordTarget(resolved, false);
+			}
 		},
 	});
 
