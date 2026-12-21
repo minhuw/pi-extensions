@@ -56,6 +56,21 @@ describe("bash override", () => {
 		expect(manager.list()).toEqual([]);
 	});
 
+	it("rejects a timeout above Node's timer limit without starting a process", async () => {
+		const { manager, events, bash } = setup();
+		await expect(bash({ command: "sleep 30", timeout: 3_600_000 })).rejects.toThrow("timeout is in seconds and must be at most 2147483.647, got 3600000.");
+		expect(events).toEqual([]);
+		expect(manager.list()).toEqual([]);
+	});
+
+	it("runs a command with the largest allowed timeout", async () => {
+		const { bash } = setup();
+		// Runs past START_SETTLE_MS so the timeout timer is set while the command is still running.
+		const result = await bash({ command: "sleep 0.4; echo done", timeout: 2_147_483.647 });
+		expect(text(result)).toContain("done");
+		expect(result.structuredContent.exit_code).toBe(0);
+	});
+
 	it("kills the process group on abort", async () => {
 		const { manager, cwd, bash } = setup();
 		const controller = new AbortController();

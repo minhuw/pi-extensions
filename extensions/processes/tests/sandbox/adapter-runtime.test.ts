@@ -151,6 +151,17 @@ describe("unmanaged child Bash", () => {
 		expect(groupAlive(started.mock.calls[0]![0])).toBe(false);
 	});
 
+	it.each([
+		[0, "expected a positive number of seconds"],
+		[-1, "expected a positive number of seconds"],
+		[3_600_000, "timeout is in seconds and must be at most 2147483.647, got 3600000."],
+	])("rejects a timeout of %s before asking for authorization", async (timeout, message) => {
+		const { run, calls, started } = await runtime(foregroundFactory);
+		await expect(run("bash", { command: "sleep 30", timeout })).rejects.toThrow(message);
+		expect(calls).toEqual([]);
+		expect(started).not.toHaveBeenCalled();
+	});
+
 	it("rolls back a failed spawn and never tries the local shell outside protection", async () => {
 		const { run, started, finish } = await runtime(foregroundFactory);
 		vi.mocked(backend.prepare).mockImplementation((_policy, launch) => ({ ...launch, file: join(root, "missing") }));

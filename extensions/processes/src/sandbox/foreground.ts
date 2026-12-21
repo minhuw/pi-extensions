@@ -7,6 +7,7 @@ import { createBashToolDefinition, createLocalBashOperations, getShellConfig, ty
 import type { LaunchGate } from "../../../sandbox-contract.ts";
 import { groupAlive, terminateGroup } from "../core/group.ts";
 import { attachWatchdog, launchGroup } from "../core/launch.ts";
+import { assertTimerLimit } from "../core/timeout.ts";
 import { OFF_KEY, registerSandbox } from "./adapter.ts";
 
 const GRACE_MS = 1000;
@@ -15,8 +16,9 @@ function foregroundOperations(gate: LaunchGate, shellPath?: string): BashOperati
 	return {
 		async exec(command, cwd, options) {
 			const { onData, signal, timeout, env } = options;
-			if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0 || timeout * 1000 > 2_147_483_647)) {
-				throw new Error("Invalid timeout: expected a positive number of seconds up to 2147483.647.");
+			if (timeout !== undefined) {
+				if (!Number.isFinite(timeout) || timeout <= 0) throw new Error("Invalid timeout: expected a positive number of seconds.");
+				assertTimerLimit(timeout, "timeout");
 			}
 			const shell = getShellConfig(shellPath);
 			const operation = { kind: "bash" as const, command, cwd: realpathSync.native(cwd) };

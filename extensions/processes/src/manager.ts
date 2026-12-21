@@ -10,6 +10,7 @@ import { attachWatchdog, launchGroup } from "./core/launch.ts";
 import { LogFile } from "./core/logfile.ts";
 import { httpUp, pollUntil, tcpOpen } from "./core/probes.ts";
 import { compilePattern, findLocalUrls, LineSplitter, urlPort } from "./core/text.ts";
+import { assertTimerLimit } from "./core/timeout.ts";
 import {
 	isLiveStatus,
 	type LogQuery,
@@ -638,6 +639,7 @@ function createManagerCore(options: ManagerOptions) {
 			}
 			const seconds = waitOptions.timeoutSeconds ?? DEFAULT_WAIT_TIMEOUT_SECONDS;
 			if (!Number.isFinite(seconds) || seconds <= 0) throw new Error(`timeoutSeconds must be a positive number, got ${seconds}.`);
+			assertTimerLimit(seconds, "timeoutSeconds");
 			const id = uniqueId("w", (candidate) => waits.has(candidate));
 			const wait: Wait = { id, record, options: { ...waitOptions }, pattern, timer: setTimeout(() => finishWait(wait, "timeout"), seconds * 1000) };
 			waits.set(id, wait);
@@ -730,6 +732,7 @@ function compile(start: StartOptions): Plan {
 	if (spec.url !== undefined && !/^https?:$/.test(URL.canParse(spec.url) ? new URL(spec.url).protocol : "")) throw new Error(`ready.url must be an http(s) URL, got "${spec.url}".`);
 	const seconds = spec.timeoutSeconds ?? DEFAULT_READY_TIMEOUT_SECONDS;
 	if (!Number.isFinite(seconds) || seconds <= 0) throw new Error(`ready.timeoutSeconds must be a positive number, got ${seconds}.`);
+	assertTimerLimit(seconds, "ready.timeoutSeconds");
 	return {
 		disabled: false,
 		pattern: spec.pattern === undefined ? undefined : compilePattern(spec.pattern, "ready.pattern"),

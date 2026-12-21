@@ -6,6 +6,7 @@ import { realpathSync } from "node:fs";
 import { constants } from "node:os";
 import { createBashToolDefinition, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { LaunchGate } from "../../sandbox-contract.ts";
+import { assertTimerLimit } from "./core/timeout.ts";
 import type { GateFor } from "./sandbox/adapter.ts";
 import type { ProcessInfo, ProcessManager, StopResult } from "./types.ts";
 
@@ -55,6 +56,7 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: 
 	return {
 		exec: (command, cwd, { onData, signal, timeout, env }) =>
 			new Promise((resolve, reject) => {
+				if (timeout !== undefined) assertTimerLimit(timeout, "timeout");
 				const processes = manager();
 				const directory = realpathSync.native(cwd);
 				const timers: NodeJS.Timeout[] = [];

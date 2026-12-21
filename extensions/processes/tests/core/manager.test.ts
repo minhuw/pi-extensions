@@ -476,6 +476,13 @@ describe("readiness", () => {
 		expect(events.filter((event) => event.type === "ready_timeout")).toHaveLength(1);
 		expect(manager.get(info.id).status).toBe("starting");
 	});
+
+	it("rejects a timeout above Node's timer limit without starting a process", async () => {
+		const { manager, start, events } = setup();
+		await expect(start("sleep 30", { ready: { timeoutSeconds: 3_600_000 } })).rejects.toThrow("ready.timeoutSeconds is in seconds and must be at most 2147483.647, got 3600000.");
+		expect(events).toEqual([]);
+		expect(manager.list()).toEqual([]);
+	});
 });
 
 it("rate-limits error output with a suppressed count", async () => {
@@ -633,6 +640,16 @@ describe("wait", () => {
 		expect((await next(events, "wait_done", 3000, (event) => event.waitId === exited)).outcome).toBe("exited");
 		await sleep(100);
 		expect(events.some((event) => event.type === "wait_done" && event.waitId === cancelled)).toBe(false);
+	});
+
+	it("rejects a timeout above Node's timer limit without leaving a wait behind", async () => {
+		const { manager, start, events } = setup();
+		const { process: info } = await start("sleep 30", { ready: false });
+		expect(() => manager.wait(info.id, { until: "exit", timeoutSeconds: 3_600_000 })).toThrow("timeoutSeconds is in seconds and must be at most 2147483.647, got 3600000.");
+		expect(manager.get(info.id).status).toBe("running");
+		// The exit would satisfy any wait that was registered.
+		await manager.stop(info.id);
+		expect(events.filter((event) => event.type === "wait_done")).toEqual([]);
 	});
 });
 
