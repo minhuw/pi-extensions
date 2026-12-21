@@ -1,6 +1,6 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 export interface PikaConfig {
 	url: string;
@@ -125,8 +125,19 @@ function expandHome(pattern: string): string {
 	return pattern === "~" ? homedir() : pattern.startsWith("~/") ? join(homedir(), pattern.slice(2)) : pattern;
 }
 
-function globToRegExp(glob: string): RegExp {
-	let source = "";
+/** `path` with its symbolic links resolved, as far as it exists. */
+function realPath(path: string): string {
+	try { return realpathSync.native(path); } catch {
+		const parent = dirname(path);
+		return parent === path ? path : join(realPath(parent), basename(path));
+	}
+}
+
+const withSep = (dir: string) => dir.endsWith(sep) ? dir : dir + sep;
+
+/** Matches `glob` below `directory`, whose own characters are all literal. */
+function globToRegExp(glob: string, directory = ""): RegExp {
+	let source = directory.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 	for (let i = 0; i < glob.length; i++) {
 		const char = glob[i]!;
 		if (char === "*" && glob[i + 1] === "*") { source += ".*"; i++; }
@@ -137,27 +148,37 @@ function globToRegExp(glob: string): RegExp {
 	return new RegExp(`^${source}$`);
 }
 
+function matchesSelfOrAncestor(path: string, regexp: RegExp): boolean {
+	for (let dir = path; ; ) {
+		if (regexp.test(dir)) return true;
+		const parent = resolve(dir, "..");
+		if (parent === dir) return false;
+		dir = parent;
+	}
+}
+
 /**
  * A cwd is excluded when a pattern is a prefix directory of it, or a glob matching it or one of its
  * ancestors. Relative patterns resolve against pi's start directory, except globs starting with `**`.
+ * Both are compared as written and with symbolic links resolved, in a glob only those of the
+ * directories before its first wildcard segment.
  */
 export function isExcluded(cwd: string, patterns: readonly string[]): boolean {
 	const target = resolve(cwd);
+	const realTarget = realPath(target);
 	for (const rawPattern of patterns) {
 		const pattern = expandHome(rawPattern.trim());
 		if (!pattern) continue;
 		if (/[*?]/.test(pattern)) {
-			const regexp = globToRegExp(pattern.startsWith("**") || isAbsolute(pattern) ? pattern : resolve(pattern));
-			for (let dir = target; ; ) {
-				if (regexp.test(dir)) return true;
-				const parent = resolve(dir, "..");
-				if (parent === dir) break;
-				dir = parent;
-			}
+			const glob = pattern.startsWith("**") || isAbsolute(pattern) ? pattern : resolve(pattern);
+			if (matchesSelfOrAncestor(target, globToRegExp(glob))) return true;
+			// Empty for a pattern that starts with `**`.
+			const lead = glob.slice(0, glob.lastIndexOf(sep, glob.search(/[*?]/)) + 1);
+			if (matchesSelfOrAncestor(realTarget, globToRegExp(glob.slice(lead.length), lead && withSep(realPath(lead))))) return true;
 			continue;
 		}
 		const prefix = resolve(pattern);
-		if (target === prefix || target.startsWith(prefix.endsWith(sep) ? prefix : prefix + sep)) return true;
+		if (withSep(target).startsWith(withSep(prefix)) || withSep(realTarget).startsWith(withSep(realPath(prefix)))) return true;
 	}
 	return false;
 }
