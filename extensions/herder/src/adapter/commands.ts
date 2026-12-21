@@ -305,7 +305,7 @@ export function registerCommands(pi: ExtensionAPI, herder: Herder): void {
 					case "deliver": {
 						const held = command.runId ? herder.hold(s, command.runId) : herder.current(s);
 						const outcome = await herder.deliver(s, held, { mode: command.mode, curate: command.curate });
-						ctx.ui.notify(describeDelivery(outcome), outcome.status === "delivered" ? "info" : "warning");
+						ctx.ui.notify(describeDelivery(outcome), outcome.status === "delivered" && !outcome.warning ? "info" : "warning");
 						break;
 					}
 				}

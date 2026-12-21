@@ -154,6 +154,29 @@ describe("real runtime through the adapter", () => {
 		expect(h.statuses.has("herder")).toBe(false);
 	});
 
+	it.each([false, true])("/herder deliver notifies at the level its cleanup calls for (cleanup fails: %s)", async (fails) => {
+		let fail = false;
+		const { fixture, h, runId, run } = await approvedRun((vcs) => ({ ...vcs, deleteRefs: (prefix) => { if (fail) throw new Error("refs are busy"); vcs.deleteRefs(prefix); } }));
+		const step = await h.tool("herder_step", { prompt: "create done.txt", task: "T1" });
+		await h.tool("herder_integrate", { source: step.details.key, message: "Add done marker", task: "T1" });
+		await expect(h.tool("herder_verify", {})).resolves.toMatchObject({ details: { verdict: "met" } });
+		fail = fails;
+		await h.command("deliver");
+		const { text, level } = h.lastNotice()!;
+		expect(run.state().status).toBe("delivered");
+		expect(text).toContain("Delivered (series) to main");
+		expect(level).toBe(fails ? "warning" : "info");
+		if (!fails) {
+			expect(text).not.toContain("Warning:");
+			return;
+		}
+		expect(text).toMatch(/^Warning: cleanup failed .*refs are busy; \/herder clean removes what remains\.$/m);
+		expect(refsOf(fixture, runId)).not.toBe("");
+		await h.command("clean");
+		expect(h.lastNotice()).toEqual({ text: `Deleted 1 Herder run(s): ${runId}.`, level: "info" });
+		expect(refsOf(fixture, runId)).toBe("");
+	});
+
 	it("returns journaled check results when removing the check worktree fails", async () => {
 		let added = false;
 		const { h, run } = await approvedRun((vcs) => ({

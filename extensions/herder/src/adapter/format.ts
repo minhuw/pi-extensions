@@ -16,6 +16,7 @@ export function describeChecks(checks: readonly CheckResult[]): string {
 export function describeStep(result: StepResult): string {
 	const lines = [`Step ${result.key}: ${result.status}${result.reused ? " (reused)" : ""}${result.commit ? `, commit ${result.commit}` : ""}`];
 	if (result.error) lines.push(`Error (${result.error.class}): ${result.error.message}`);
+	if (result.warning) lines.push(`Warning: ${result.warning}`);
 	if (result.checks?.length) lines.push("Gates:", describeChecks(result.checks));
 	if (result.data !== undefined) lines.push(`Data: ${JSON.stringify(result.data)}`);
 	if (result.text) lines.push(`Text:\n${result.text.length > INLINE_TEXT_LIMIT ? `${result.text.slice(0, INLINE_TEXT_LIMIT)}\n[truncated]` : result.text}`);
@@ -43,6 +44,7 @@ export function describeDelivery(outcome: DeliveryOutcome): string {
 	if (outcome.curation) lines.push(`Kept the original series (${outcome.curation}).`);
 	if (outcome.conflicts?.length) lines.push(`Conflicting paths: ${outcome.conflicts.join(", ")}`);
 	if (outcome.status !== "delivered") return lines.join("\n");
+	if (outcome.warning) lines.push(`Warning: ${outcome.warning}; /herder clean removes what remains.`);
 	if (outcome.rebasedOnto) lines.push(`Replayed onto ${short(outcome.rebasedOnto)}; checks at the new tip:`, describeChecks(outcome.checks ?? []));
 	return lines.join("\n");
 }
