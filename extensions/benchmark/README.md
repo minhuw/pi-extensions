@@ -50,7 +50,7 @@ benchmark_compare({
 | `timeoutSeconds` | 1–1,800, default 120, for each run. |
 | `files` | 0–16 project-relative harness files, each at most 4 MiB. |
 
-With one command, the tool runs it `repetitions` times. With two, it runs them alternately, A, B, A, B, for `repetitions` rounds. Alternating exposes both sides to load that drifts during measurement. Every run goes through Pi's `bash` tool and its normal hooks and permissions. A failed command, a missing, duplicate, or non-finite metric, or a timeout fails the whole call. When bash truncates a run's output, the metrics are read from its full output file.
+With one command, the tool runs it `repetitions` times. With two, it runs them alternately, A, B, A, B, for `repetitions` rounds. Alternating exposes both sides to load that drifts during measurement. Every run goes through Pi's `bash` tool and its normal hooks and permissions. A failed command, a command that bash moves to the background, a missing, duplicate, or non-finite metric, or a timeout fails the whole call. When bash truncates a run's output, the metrics are read from its full output file.
 
 The tool fingerprints the `files` with SHA-256 before the first run and checks them again after the last. It rejects paths and symlinks that escape the project, and a changed file fails the call. The extension adds no persistent report, status, or files of its own; the commands still run through bash.
 

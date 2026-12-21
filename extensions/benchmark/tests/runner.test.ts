@@ -5,7 +5,8 @@ import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
 import { fingerprint, measure, runRounds, type Rounds } from "../core.ts";
 
-type Reply = (command: string, call: number) => Promise<{ text: string; isError?: boolean }> | { text: string; isError?: boolean };
+interface Output { text: string; isError?: boolean; structuredContent?: Record<string, string> }
+type Reply = (command: string, call: number) => Promise<Output> | Output;
 
 async function fixture(reply: Reply) {
 	const directory = await mkdtemp(join(tmpdir(), "pi-benchmark-rounds-"));
@@ -16,8 +17,8 @@ async function fixture(reply: Reply) {
 		executeTool: async (name: string, input: { command: string; timeout: number }) => {
 			expect(name).toBe("bash");
 			calls.push(input);
-			const { text, isError = false } = await reply(input.command, calls.length);
-			return { isError, result: { content: [{ type: "text", text }], details: undefined } };
+			const { text, isError = false, structuredContent } = await reply(input.command, calls.length);
+			return { isError, result: { content: [{ type: "text", text }], details: undefined, structuredContent } };
 		},
 	} as unknown as ExtensionToolContext;
 	const rounds = async (commands: string[], repetitions: number): Promise<Rounds> => ({
@@ -73,6 +74,20 @@ it("fails on a failing command in the style of measure, and names the side", asy
 		expect(f.calls).toHaveLength(2);
 		const harness = { ...await f.rounds([], 1), command: "run b" };
 		await expect(measure(f.ctx, harness, ["ms"], undefined, () => {})).rejects.toThrow("Benchmark/check command failed: boom");
+	} finally { await f.cleanup(); }
+});
+
+it("fails when bash moves a benchmark command or correctness check to the background", async () => {
+	const structuredContent = { process_id: "p1", process_name: "serve", background_reason: "it printed http://localhost:3000 and kept running" };
+	const moved = "command moved to the background as process serve (p1) because it printed http://localhost:3000 and kept running";
+	const f = await fixture(command => ({ text: "METRIC ms=1", ...(command === "serve" ? { structuredContent } : {}) }));
+	try {
+		const harness = { ...await f.rounds([], 1), command: "run a", checkCommand: "serve" };
+		await expect(measure(f.ctx, harness, ["ms"], undefined, () => {})).rejects.toThrow(`Benchmark/check ${moved}`);
+		expect(f.calls.map(call => call.command)).toEqual(["run a", "serve"]);
+		await expect(measure(f.ctx, { ...harness, command: "serve", checkCommand: undefined }, ["ms"], undefined, () => {})).rejects.toThrow(`Benchmark/check ${moved}`);
+		await expect(runRounds(f.ctx, await f.rounds(["run a", "serve"], 3), ["ms"], undefined)).rejects.toThrow(`Benchmark B ${moved}`);
+		expect(f.calls).toHaveLength(5);
 	} finally { await f.cleanup(); }
 });
 

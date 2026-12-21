@@ -414,6 +414,26 @@ it("pauses when a failed latest measurement follows an earlier successful measur
 	} finally { await h.cleanup(); }
 });
 
+it("does not record a measurement whose correctness check moved to the background, and pauses", async () => {
+	vi.useFakeTimers(); const h = await fixture();
+	try {
+		await h.command("compile faster"); await vi.advanceTimersByTimeAsync(1); await h.enter(); await h.baseline(); await h.settle();
+		await h.command("approve"); await vi.advanceTimersByTimeAsync(1); await h.enter();
+		const stored = h.state(); const saved = h.entries.length;
+		vi.mocked(h.ctx.executeTool).mockImplementation(async (_name, input) => ({
+			isError: false,
+			result: (input as { command: string }).command === "check"
+				? { content: [{ type: "text", text: "Command still running" }], details: undefined, structuredContent: { process_id: "p1", process_name: "check", background_reason: "the user sent a new message" } }
+				: { content: [{ type: "text", text: "METRIC compile_ms=1" }], details: undefined },
+		}) as any);
+		await expect(h.tool("autoresearch_measure", {})).rejects.toThrow("command moved to the background as process check (p1) because the user sent a new message");
+		expect(h.entries).toHaveLength(saved); expect(h.state()).toEqual(stored);
+		await h.settle(); await vi.advanceTimersByTimeAsync(10_000);
+		expect(h.state()?.campaign?.state).toBe("paused");
+		expect(h.messages.filter(message => message.customType === ITERATION)).toHaveLength(2);
+	} finally { await h.cleanup(); }
+});
+
 it("times out an unstarted pass and pauses when the approved campaign lifetime expires", async () => {
 	vi.useFakeTimers(); const h = await fixture();
 	try {

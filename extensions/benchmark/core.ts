@@ -143,6 +143,11 @@ async function bash(ctx: ExtensionToolContext, command: string, timeoutSeconds: 
 	assertOwner(); signal?.throwIfAborted();
 	const text = result.result.content.filter(part => part.type === "text").map(part => part.text).join("\n");
 	if (result.isError) throw new Error(`${what} command failed: ${text.slice(-1500)}`);
+	const structured: unknown = result.result.structuredContent;
+	// The Processes extension's bash returns a still-running command as a success; it has no exit status or complete output yet.
+	if (record(structured) && typeof structured.background_reason === "string") {
+		throw new Error(`${what} command moved to the background as process ${structured.process_name} (${structured.process_id}) because ${structured.background_reason}; it did not finish. Stop that process before measuring again.`);
+	}
 	const details: unknown = result.result.details;
 	if (record(details) && record(details.truncation) && details.truncation.truncated === true) {
 		// Bash's display tail can omit metrics or hide duplicates; parse the saved full output.
