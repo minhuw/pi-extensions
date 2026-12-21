@@ -178,6 +178,8 @@ interface Runtime {
 	decision?: Decision;
 	/** A kickoff or continuation was sent and no run has started or settled since. */
 	unstarted?: boolean;
+	/** The activation aborted the run in progress: its settle is not Esc, and sends the kickoff. */
+	kickoffHeld?: boolean;
 	idleRuns: number;
 	failedRuns: number;
 	/** A compaction happened: the next continuation repeats the rules. */
@@ -379,7 +381,7 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 		publishSessionMode(r.id, ENTRY, false);
 		if (r.timer) clearTimeout(r.timer);
 		if (r.interval) clearInterval(r.interval);
-		r.timer = r.interval = r.dueAt = r.waitUntil = r.run = r.decision = r.unstarted = undefined;
+		r.timer = r.interval = r.dueAt = r.waitUntil = r.run = r.decision = r.unstarted = r.kickoffHeld = undefined;
 		try { r.awake?.kill(); } catch {}
 		r.awake = undefined;
 		withdrawGrant(r.id);
@@ -394,6 +396,13 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 		if (!r.on) return;
 		pi.appendEntry<ModeEntry>(ENTRY, { active: false, reason, ended: new Date().toISOString() });
 		disengage(r);
+	}
+
+	/** The mode's first message: joins a run in progress, or starts one. */
+	function sendKickoff(r: Runtime): void {
+		try {
+			pi.sendMessage<Details>({ customType: ENTRY, content: `${rules(r.focus)}\n\n${KICKOFF}`, display: true, details: r.focus ? { kind: "start", focus: r.focus } : { kind: "start" } }, { triggerTurn: true, deliverAs: "followUp" });
+		} catch {}
 	}
 
 	function reportLines(r: Runtime | undefined, ctx: ExtensionContext): string[] | undefined {
@@ -527,11 +536,12 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 			if (r.on || r.closed) return;
 			Object.assign(r, { since: new Date().toISOString(), focus, done: undefined, idleRuns: 0, failedRuns: 0, compacted: false, unstarted: true });
 			pi.appendEntry<ModeEntry>(ENTRY, focus ? { active: true, focus, since: r.since } : { active: true, since: r.since });
+			const entries = ctx.sessionManager.getEntries().length;
 			if (!engage(r, ctx, true)) ctx.ui.notify("Not in a git repository: self-driving mode is on, but Herder runs are unavailable.", "warning");
-			try {
-				pi.sendMessage<Details>({ customType: ENTRY, content: `${rules(focus)}\n\n${KICKOFF}`, display: true, details: focus ? { kind: "start", focus } : { kind: "start" } },
-					ctx.isIdle() ? { triggerTurn: true } : { deliverAs: "followUp", triggerTurn: true });
-			} catch {}
+			// A mode listener can abort its own run on activation; a kickoff queued on that run would wait for the user's next
+			// prompt. Between requests (starting, retry, compaction) Pi has no signal: an entry the listener wrote tells instead.
+			r.kickoffHeld = !ctx.isIdle() && (ctx.signal?.aborted ?? ctx.sessionManager.getEntries().length > entries);
+			if (!r.kickoffHeld) sendKickoff(r);
 		},
 	});
 
@@ -561,6 +571,14 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 		const { run, decision } = r;
 		// A kickoff queued as a follow-up runs inside the current run, without a start of its own.
 		r.run = r.decision = r.unstarted = undefined;
+		if (r.kickoffHeld) {
+			r.kickoffHeld = undefined;
+			r.unstarted = true;
+			r.dueAt = Date.now() + timing.startMs;
+			arm(r);
+			sendKickoff(r);
+			return;
+		}
 		if (event.aborted) {
 			end(r, "esc");
 			sendReport(r, ctx, "esc", false);

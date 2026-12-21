@@ -9,6 +9,7 @@ import { Type } from "typebox";
 import { type ToolCall } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { sessionModes, unsubscribeModeListener } from "../../session-modes.ts";
 import { grants } from "../grants.ts";
 import selfdriveExtension, { timing } from "../index.ts";
 import {
@@ -67,6 +68,24 @@ function registerProbe(pi: ExtensionAPI): void {
 		async execute() { return { content: [{ type: "text", text: "probed" }], details: {} }; },
 	});
 }
+
+/** Aborts the running turn when self-driving mode turns on, as Goal does with its own. */
+function registerAborter(pi: ExtensionAPI): void {
+	let listener: (id: string) => void = () => {};
+	pi.on("session_start", (_event, ctx) => {
+		listener = (id) => { if (sessionModes().modes.get(id)?.has("selfdrive")) ctx.abort(); };
+		sessionModes().listeners.add(listener);
+	});
+	pi.on("session_shutdown", () => unsubscribeModeListener(listener));
+}
+
+/** A response that ends only when its run is aborted, and not before `gate`. */
+const untilAborted = (gate?: Promise<void>): FauxResponseStep => (_context, options) => new Promise((resolve) => {
+	options?.signal?.addEventListener("abort", async () => {
+		await gate;
+		resolve(fauxAssistantMessage("", { stopReason: "aborted" }));
+	});
+});
 
 async function start(options: { mode?: ExtensionContext["mode"]; bindAsChild?: boolean; script?: FauxResponseStep[]; register?: (pi: ExtensionAPI) => void } = {}) {
 	const harness = await startSelfdriveSession({
@@ -508,6 +527,59 @@ describe("user return", () => {
 		expect(h.grant).toBeUndefined();
 		await sleep(100);
 		expect(h.requests).toHaveLength(1);
+	});
+
+	it("starts after the run its activation aborted, and still ends on Esc", async () => {
+		const h = await start({ register: registerAborter, script: [untilAborted(), untilAborted()] });
+		const turn = h.command("a long turn");
+		await until(() => h.requests.length === 1);
+		await h.command("/selfdrive");
+		await until(() => h.requests.length === 2);
+		expect(h.requests[1]!.texts.at(-1)!.startsWith(RULES_START)).toBe(true);
+		expect(h.entries()).toHaveLength(1);
+		expect(h.status).toMatch(/^🚗 selfdrive/);
+		await h.session.abort();
+		await turn;
+		expect(h.entries().at(-1)).toMatchObject({ active: false, reason: "esc" });
+		await h.command("hello");
+		await h.settle(3);
+		expect(h.messages().map((message) => message.details.kind)).toEqual(["start", "report"]);
+	});
+
+	it("drops the kickoff when turned off before the run its activation aborted settles", async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		const h = await start({ register: registerAborter, script: [untilAborted(gate)] });
+		const turn = h.command("a long turn");
+		await until(() => h.requests.length === 1);
+		await h.command("/selfdrive");
+		await h.command("/selfdrive off");
+		expect(h.entries().at(-1)).toMatchObject({ active: false, reason: "off" });
+		release();
+		await turn;
+		await sleep(100);
+		expect(h.requests).toHaveLength(1);
+		await h.command("hello");
+		await h.session.waitForIdle();
+		expect(h.requests.flatMap((request) => request.texts).some((text) => text.startsWith(RULES_START))).toBe(false);
+		expect(h.messages().map((message) => message.details.kind)).toEqual(["report"]);
+		expect(h.entries()).toHaveLength(2);
+	});
+
+	it("joins a running turn its activation did not abort, and ends on Esc", async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		const h = await start({ script: [async () => { await gate; return fauxAssistantMessage("working"); }, untilAborted()] });
+		const turn = h.command("a long turn");
+		await until(() => h.requests.length === 1);
+		await h.command("/selfdrive");
+		release();
+		await until(() => h.requests.length === 2);
+		expect(h.requests[1]!.texts.at(-1)!.startsWith(RULES_START)).toBe(true);
+		await h.session.abort();
+		await turn;
+		expect(h.entries().at(-1)).toMatchObject({ active: false, reason: "esc" });
+		expect(h.messages().map((message) => message.details.kind)).toEqual(["start", "report"]);
 	});
 });
 
