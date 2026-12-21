@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LogFile } from "../../src/core/logfile.ts";
 import { displayLines, findLocalUrls, LineSplitter } from "../../src/core/text.ts";
 
@@ -14,6 +14,22 @@ afterEach(() => {
 });
 
 const numbered = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) => `line ${from + index}`);
+
+const BLOCK = 64 * 1024;
+const SCAN = 8 * 1024 * 1024;
+
+/** The tail read over the whole scan window at once: `data` is the full output, `retained` its oldest offset on disk. */
+function referenceTail(data: Buffer, retained: number, query: { tail: number; maxBytes: number; filter?: string }, ended: boolean) {
+	const start = Math.max(retained, data.length - SCAN);
+	const raw = data.subarray(start);
+	let lines = displayLines(raw.at(-1) === 10 ? raw.subarray(0, -1) : raw);
+	if (start > retained) lines = lines.slice(1);
+	const filter = new RegExp(query.filter ?? "");
+	lines = lines.filter((line) => filter.test(line)).slice(-query.tail);
+	let size = lines.reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+	while (size > query.maxBytes) size -= Buffer.byteLength(lines.shift()!) + 1;
+	return { lines, nextCursor: ended ? data.length : start + raw.lastIndexOf(10) + 1, truncated: false, more: false };
+}
 
 describe("LogFile", () => {
 	it("rotates into .1, keeps absolute cursors, and flags truncation", () => {
@@ -65,6 +81,83 @@ describe("LogFile", () => {
 		expect(log.read({ tail: 2, filter: "7$" }, true).lines).toEqual(["line 87", "line 97"]);
 		expect(() => log.read({ filter: "(" }, true)).toThrow(/not a valid regular expression/);
 		expect(() => log.read({ filter: "a".repeat(501) }, true)).toThrow(/longer than 500/);
+		log.close();
+	});
+
+	const filler = (bytes: number) => `${"x".repeat(99)}\n`.repeat(Math.ceil(bytes / 100)).slice(-bytes);
+	it.each<[name: string, text: string, maxLogBytes?: number]>([
+		["an empty log", ""],
+		["a single newline", "\n"],
+		["short lines", `${numbered(1, 15_000).join("\n")}\n`],
+		["no newline at the end", numbered(1, 15_000).join("\n")],
+		["lines longer than a block", ["line 7", "a".repeat(3 * BLOCK), "line 17", `${"b".repeat(BLOCK)}\rline 27`, "c".repeat(BLOCK - 1), ""].join("\n")],
+		["one unterminated line longer than a block", `line 7${"a".repeat(2 * BLOCK)}`],
+		["multi-byte text across boundaries", numbered(1, 9_000).map((line) => `é€😀 ${line} 😀€é`).join("\n")],
+		["a multi-byte line longer than a block", `line 7\n${"€".repeat(BLOCK)}\rline 17 €\n${filler(BLOCK)}`],
+		["an empty line at a block boundary", `line 7\n\n${filler(BLOCK - 1)}`],
+		["a block boundary at a line start", `line 7\nline 17\n${filler(BLOCK)}`],
+		["redraws and escapes", numbered(1, 9_000).map((line) => `10%\r\x1b[32m${line}\x1b[0m\r\r`).join("\n")],
+		["a rotated log", numbered(1, 30_000).map((line) => `€ ${line}`).join("\n"), 100_001],
+	])("reads the same tail block by block as in one pass: %s", (_name, text, maxLogBytes = 1 << 24) => {
+		const data = Buffer.from(text);
+		const log = new LogFile(path.join(dir, "p.log"), maxLogBytes);
+		log.append(data);
+		expect(log.retainedStart > 0).toBe(maxLogBytes < data.length);
+		for (const filter of [undefined, "no such line", "7$", "^line 7$", "line 1.*7", "^$", "€", "\ufffd"]) {
+			for (const [tail, maxBytes] of [[1, 1 << 20], [50, 32 * 1024], [500, 1 << 20], [500, 100]]) {
+				for (const ended of [false, true]) {
+					const query = { tail, maxBytes, filter };
+					expect(log.read(query, ended), JSON.stringify({ ...query, ended })).toEqual(referenceTail(data, log.retainedStart, query, ended));
+				}
+			}
+		}
+		log.close();
+	});
+
+	it.each([
+		["cut by the scan limit", SCAN - 4, []],
+		["starting at the scan limit", SCAN - 8, []],
+		["after the scan limit", SCAN - 9, ["line 17"]],
+	])("drops the first line of the scan window: %s", (_name, bytes, lines) => {
+		const data = Buffer.from(`line 7\nline 17\n${filler(bytes)}`);
+		const log = new LogFile(path.join(dir, "p.log"), 1 << 24);
+		log.append(data);
+		const query = { tail: 50, maxBytes: 1024, filter: "7$" };
+		const read = log.read(query, true);
+		expect(read.lines).toEqual(lines);
+		expect(read).toEqual(referenceTail(data, 0, query, true));
+		log.close();
+	});
+
+	it.each([
+		["short lines", `${"x".repeat(1023)}\n`.repeat(2048)],
+		["one long line", `${"x".repeat(2 * 1024 * 1024 - 1)}\n`],
+	])("decodes and filters each byte once in a filtered tail read: %s", (_name, text) => {
+		const log = new LogFile(path.join(dir, "p.log"), 1 << 24);
+		log.append(Buffer.from(text));
+		let decoded = 0;
+		let filtered = 0;
+		const { toString } = Buffer.prototype;
+		const { test } = RegExp.prototype;
+		const decode = vi.spyOn(Buffer.prototype, "toString").mockImplementation(function (this: Buffer, ...args) {
+			decoded += this.length;
+			return toString.apply(this, args);
+		});
+		const match = vi.spyOn(RegExp.prototype, "test").mockImplementation(function (this: RegExp, line) {
+			filtered += Buffer.byteLength(line);
+			return test.call(this, line);
+		});
+		try {
+			expect(log.read({ filter: "no such line" }, true).lines).toEqual([]);
+		} finally {
+			decode.mockRestore();
+			match.mockRestore();
+		}
+		// Both were counted, and one newline per block may be decoded twice.
+		expect(filtered).toBeGreaterThan(0);
+		expect(filtered).toBeLessThanOrEqual(text.length);
+		expect(decoded).toBeGreaterThanOrEqual(text.length - 1);
+		expect(decoded).toBeLessThanOrEqual(text.length + text.length / BLOCK);
 		log.close();
 	});
 

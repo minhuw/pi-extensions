@@ -111,26 +111,35 @@ export class LogFile {
 		if (!Number.isInteger(wanted) || wanted <= 0) throw new Error(`tail must be a positive integer, got ${tail}.`);
 		const total = this.bytes;
 		let start = total;
-		let raw: Buffer = Buffer.alloc(0);
 		let lines: string[] = [];
-		while (start > this.retainedStart && total - start < MAX_TAIL_SCAN) {
+		/** Undecoded pieces of the line cut by the last block boundary, without its newline. */
+		let cut: Buffer[] = [];
+		/** Absolute offset after the last newline, once a block has one. */
+		let completeEnd: number | undefined;
+		while (start > this.retainedStart && total - start < MAX_TAIL_SCAN && lines.length < wanted) {
 			const from = Math.max(this.retainedStart, start - TAIL_BLOCK);
-			raw = Buffer.concat([this.range(from, start), raw]);
+			let block = this.range(from, start);
+			const lastNewline = block.lastIndexOf(10);
+			if (completeEnd === undefined && lastNewline >= 0) completeEnd = from + lastNewline + 1;
+			if (start === total && block.at(-1) === 10) block = block.subarray(0, -1);
 			start = from;
-			const text = raw.at(-1) === 10 ? raw.subarray(0, -1) : raw;
-			lines = displayLines(text);
 			// The first line may be cut by the block boundary unless the scan reached the start.
-			if (start > this.retainedStart) lines = lines.slice(1);
-			lines = keep(lines);
-			if (lines.length >= wanted) break;
+			const reachedStart = start === this.retainedStart;
+			const head = reachedStart ? 0 : block.indexOf(10);
+			if (head < 0) {
+				cut.unshift(block);
+				continue;
+			}
+			const found = displayLines(Buffer.concat([block.subarray(head), ...cut]));
+			// A cut block is decoded from the newline ending its first line, which adds an empty line.
+			lines = [...keep(reachedStart ? found : found.slice(1)), ...lines];
+			cut = [block.subarray(0, head)];
 		}
 		lines = lines.slice(-wanted);
 		let size = 0;
 		let first = lines.length;
 		while (first > 0 && size + Buffer.byteLength(lines[first - 1]) + 1 <= maxBytes) size += Buffer.byteLength(lines[--first]) + 1;
-		const lastNewline = raw.lastIndexOf(10);
-		const nextCursor = ended ? total : lastNewline < 0 ? start : start + lastNewline + 1;
-		return { lines: lines.slice(first), nextCursor, truncated: false, more: false };
+		return { lines: lines.slice(first), nextCursor: ended ? total : (completeEnd ?? start), truncated: false, more: false };
 	}
 
 	/** Bytes in [from, to) across both generations. */
