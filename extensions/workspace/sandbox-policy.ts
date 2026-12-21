@@ -68,6 +68,20 @@ function gitPointer(file: string): string {
 	return text;
 }
 
+/** The checkout that standalone Git metadata records as its own. Any failure leaves it unverified, never writable. */
+function recordedWorktree(git: string): string | undefined {
+	try {
+		// Read this one file only, without includes, user configuration or repository discovery.
+		const worktree = execFileSync("git", ["config", "--file", path.join(git, "config"), "--null", "--get", "core.worktree"], {
+			cwd: "/", encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000,
+			env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+		});
+		return realpath(path.resolve(git, worktree.replace(/\0$/, "")));
+	} catch {
+		return undefined;
+	}
+}
+
 /** A .git file alone is not evidence that an arbitrary external directory belongs to this worktree. */
 function gitLayout(root: string, searchParents: boolean) {
 	let top = root;
@@ -84,11 +98,15 @@ function gitLayout(root: string, searchParents: boolean) {
 		const match = /^gitdir: (.+)$/.exec(gitPointer(entry));
 		if (!match) throw new Error(`Invalid Git worktree pointer at "${entry}".`);
 		git = realpath(path.resolve(top, match[1]!));
-		common = realpath(path.resolve(git, gitPointer(path.join(git, "commondir"))));
-		const backlink = path.resolve(git, gitPointer(path.join(git, "gitdir")));
-		if (path.dirname(git) !== path.join(common, "worktrees") || realpath(backlink) !== entry ||
-			!fs.lstatSync(backlink).isFile() || !fs.lstatSync(path.join(git, "HEAD")).isFile()) {
-			throw new Error(`Git worktree registration does not match "${entry}".`);
+		common = git;
+		// Only linked worktrees have a commondir. Submodules and --separate-git-dir checkouts do not.
+		if (optionalStat(path.join(git, "commondir"))) {
+			common = realpath(path.resolve(git, gitPointer(path.join(git, "commondir"))));
+			const backlink = path.resolve(git, gitPointer(path.join(git, "gitdir")));
+			if (path.dirname(git) !== path.join(common, "worktrees") || realpath(backlink) !== entry ||
+				!fs.lstatSync(backlink).isFile() || !fs.lstatSync(path.join(git, "HEAD")).isFile()) {
+				throw new Error(`Git worktree registration does not match "${entry}".`);
+			}
 		}
 	}
 	const gitId = canonicalDirectoryIdentity(git);
@@ -101,7 +119,7 @@ function gitLayout(root: string, searchParents: boolean) {
 	const herder = path.join(common, "herder");
 	if (inside(herder, root)) {
 		const parts = path.relative(herder, top).split(path.sep);
-		if (!pointer || parts.length !== 3 || parts[0] !== "worktrees") {
+		if (git === common || parts.length !== 3 || parts[0] !== "worktrees") {
 			throw new Error(`Unverified Herder worktree at "${root}".`);
 		}
 	} else if (inside(common, root)) {
@@ -109,7 +127,9 @@ function gitLayout(root: string, searchParents: boolean) {
 	}
 	const stat = fs.lstatSync(entry, { bigint: true });
 	const identity = [top, canonicalDirectoryIdentity(top), git, gitId, common, commonId, `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`];
-	return { top, entry, pointer, git, common, commonId, herder, identity };
+	const standalone = pointer && git === common;
+	const owned = !standalone || recordedWorktree(git) === top;
+	return { top, entry, pointer, standalone, owned, git, common, commonId, herder, identity };
 }
 
 /** The caller supplies its verified, caller-first chain. Git metadata alone cannot nominate a policy file. */
@@ -117,7 +137,8 @@ function projectApprovals(cwd: string, sessions: readonly { root?: string }[]) {
 	const roots = new Set([cwd]);
 	const identities: string[][] = [];
 	if (sessions[0]?.root === cwd && sessions.some(({ root }) => root && root !== cwd)) {
-		// A scratch directory inside a checkout is not another registered worktree.
+		// A scratch directory inside a checkout is not another registered worktree. Neither is an
+		// unverified pointer, which a copy could share with the real checkout.
 		const local = gitLayout(cwd, false);
 		if (local) {
 			identities.push(local.identity);
@@ -125,7 +146,7 @@ function projectApprovals(cwd: string, sessions: readonly { root?: string }[]) {
 				if (!root) break;
 				if (roots.has(root)) continue;
 				const parent = gitLayout(root, false);
-				if (!parent || parent.common !== local.common || parent.commonId !== local.commonId) break;
+				if (!local.owned || !parent?.owned || parent.common !== local.common || parent.commonId !== local.commonId) break;
 				roots.add(root);
 				identities.push(parent.identity);
 			}
@@ -165,6 +186,7 @@ function layout(cwd: string, roots: string[], grants: SandboxGrant[], policyRoot
 	}
 	const gitEntries = new Set([path.join(cwd, ".git")]);
 	const repositories: string[][] = [];
+	const unverified = new Set<string>();
 	let restricted: ReturnType<typeof gitLayout>;
 	const protectAncestors = (dir: string) => {
 		for (let item = dir; path.dirname(item) !== item; item = path.dirname(item)) {
@@ -206,16 +228,29 @@ function layout(cwd: string, roots: string[], grants: SandboxGrant[], policyRoot
 				readOnly.add(git.git);
 			}
 		}
+		// Standalone metadata kept in a side workspace follows that workspace's ownership, unless the checkout is in there too.
+		const holder = git.standalone ? /^.+\/\.pi\/workspaces\/[^/]+(?=\/|$)/.exec(git.common)?.[0] : undefined;
 		for (const dir of [git.git, git.common]) {
-			if (git.common !== restricted?.common) directories.add(dir);
+			if (!git.owned) unverified.add(dir);
+			else if (git.common !== restricted?.common && (!holder || containsPath(holder, root))) directories.add(dir);
 			protectAncestors(dir);
 		}
 		// A linked checkout nested inside its own main checkout may need to reopen
 		// that checkout's metadata under an enclosing workspace store, never its peers.
-		if (git.pointer && directories.has(git.common) && containsPath(path.dirname(git.common), root)) reopen.add(git.common);
+		// A submodule's own metadata lies within its superproject's, which can be read-only too.
+		if (git.pointer && directories.has(git.common) &&
+			(git.standalone ? git.owned : containsPath(path.dirname(git.common), root))) reopen.add(git.common);
 		if (path.basename(git.common) === ".git") protectSecondary(path.join(path.dirname(git.common), ".pi", "workspaces"), true);
 		protectSecondary(git.herder);
+		// Only the superproject can verify the Herder worktree around a submodule.
+		let outer: ReturnType<typeof gitLayout> = git;
+		while (outer?.standalone && outer.top.includes(`${path.sep}.git${path.sep}herder${path.sep}`)) {
+			outer = gitLayout(path.dirname(outer.top), true);
+			if (outer) protectSecondary(outer.herder);
+		}
 	}
+	// Another project root may still verify the same metadata.
+	for (const dir of unverified) if (!directories.has(dir)) readOnly.add(dir);
 	for (const dir of fixed) {
 		if (dir.endsWith(`${path.sep}.git${path.sep}herder`) && !readOnly.has(dir)) {
 			throw new Error(`Cannot verify the active Herder worktree under "${dir}".`);

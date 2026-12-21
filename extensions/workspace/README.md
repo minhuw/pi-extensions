@@ -43,6 +43,8 @@ Manual shell commands (including Pi's `!`) and programs launched directly by ext
 
 For checkout-wide writes, start Pi at the checkout root or approve that exact directory with protection on. For example, if Pi starts in `/src/app/web`, run `/workspace allow /src/app` to open the `/src/app` checkout and its Git metadata. Approving `/src`, a sibling, or `.git` alone cannot lift this restriction. Workspace state and linked worktree pointers stay protected. Approving a separate checkout directory covers its files and leaves unrelated Git metadata read-only.
 
+**Submodules and separate Git directories.** A submodule's own Git metadata is writable from its root because `core.worktree` in that metadata names the checkout; this opens nothing else in the superproject's `.git`. Metadata that does not name the checkout, as after `git init --separate-git-dir`, stays read-only, so `git commit` fails there until you run `git config core.worktree <checkout>` in your own terminal.
+
 ### Linux Bubblewrap
 
 Run `/sandbox status` to test Bubblewrap before opting in with `/sandbox on`. Pi requires a regular executable at `/usr/bin/bwrap` without setuid or setgid. The probe fails if the host or container blocks unprivileged user namespaces, PID namespaces or bind mounts. Pi never raises privileges or changes host settings.
