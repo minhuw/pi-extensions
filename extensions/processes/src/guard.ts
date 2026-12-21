@@ -1,6 +1,7 @@
 // Blocks `bash` tool calls that background a process (a job-control `&`, or nohup/setsid/disown as a command word):
 // such jobs outlive the call unobserved, so they belong in process_start. The scanner approximates shell syntax:
-// quotes, backslash escapes, comments, heredoc bodies, arithmetic, `${...}`, and redirections such as `2>&1` and `&>`.
+// quotes, backslash escapes, comments, heredoc bodies, arithmetic, `${...}`, substitutions (also inside double quotes),
+// and redirections such as `2>&1` and `&>`.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export const BACKGROUND_REASON =
@@ -13,10 +14,60 @@ const WORD_BREAK = new Set([" ", "\t", "\n", ";", "&", "|", "(", ")", "<", ">"])
 
 /** The backgrounding construct in `command` ("&", "nohup", ...), or undefined. */
 export function findBackgrounding(command: string): string | undefined {
-	const s = command;
-	let i = 0;
+	const result = scan(command, 0, false);
+	return typeof result === "string" ? result : undefined;
+}
+
+// The functions below return the index just past what they consumed, or the backgrounding construct found in it.
+
+function skipQuoted(s: string, from: number, quote: string, escapes = quote !== "'"): number {
+	let j = from;
+	while (j < s.length && s[j] !== quote) {
+		if (escapes && s[j] === "\\") j++;
+		j++;
+	}
+	return j + 1;
+}
+
+/** Text in which only quotes and expansions matter: a double-quoted string, a `${...}` body, or parenthesized arithmetic. */
+function skipText(s: string, from: number, close: '"' | "}" | ")", quoted: boolean): number | string {
+	let j = from;
+	while (j < s.length && s[j] !== close) {
+		let end: number | string;
+		if (s[j] === "\\") end = j + 2;
+		else if (close === ")" && s[j] === "(") end = skipText(s, j + 1, ")", quoted);
+		else end = skipNested(s, j, quoted) ?? j + 1;
+		if (typeof end === "string") return end;
+		j = end;
+	}
+	return j + 1;
+}
+
+/** The quotation or expansion starting at `i`, if any. Inside double quotes (`quoted`) a single quote is literal. */
+function skipNested(s: string, i: number, quoted: boolean): number | string | undefined {
+	if (s[i] === '"') return skipText(s, i + 1, '"', true);
+	if (s[i] === "`") {
+		const end = skipQuoted(s, i + 1, "`");
+		// The shell removes one level of backslashes before it parses a backquoted body.
+		const body = s.slice(i + 1, end - 1).replace(quoted ? /\\([$`\\"])/g : /\\([$`\\])/g, "$1");
+		return findBackgrounding(body) ?? end;
+	}
+	if (s.startsWith("${", i)) return skipText(s, i + 2, "}", quoted);
+	if (s.startsWith("$((", i)) return skipText(s, i + 2, ")", quoted);
+	if (s.startsWith("$(", i)) return scan(s, i + 2, true);
+	if (quoted) return undefined;
+	if (s[i] === "'") return skipQuoted(s, i + 1, "'");
+	if (s.startsWith("$'", i)) return skipQuoted(s, i + 2, "'", true);
+	return undefined;
+}
+
+/** Commands up to the end of `s` or, in a `$(...)` body (`substitution`), through its closing parenthesis. */
+function scan(s: string, from: number, substitution: boolean): number | string {
+	let i = from;
 	let commandPosition = true;
 	let word = "";
+	/** Open subshells and `case` commands, whose patterns end in an unpaired `)`. */
+	const open: ("(" | "case")[] = [];
 	const heredocs: { delimiter: string; stripTabs: boolean }[] = [];
 
 	const endWord = (): string | undefined => {
@@ -26,32 +77,11 @@ export function findBackgrounding(command: string): string | undefined {
 		if (!commandPosition) return undefined;
 		const name = current.slice(current.lastIndexOf("/") + 1);
 		if (DETACHERS.has(name)) return name;
+		if (current === "case") open.push("case");
+		else if (current === "esac") open.pop();
 		// Assignments (`FOO=1 cmd`) and prefix keywords keep the next word in command position.
 		if (!PREFIXES.has(current) && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(current)) commandPosition = false;
 		return undefined;
-	};
-	/** Index just past the `close` that balances the `open` already consumed, counting nested pairs. */
-	const skipBalanced = (from: number, open: string, close: string): number => {
-		let depth = 1;
-		let j = from;
-		while (j < s.length && depth > 0) {
-			if (s[j] === "\\") j++;
-			else if (s.startsWith(open, j)) depth++;
-			else if (s.startsWith(close, j)) {
-				depth--;
-				if (depth === 0) return j + close.length;
-			}
-			j++;
-		}
-		return s.length;
-	};
-	const skipQuoted = (from: number, quote: string): number => {
-		let j = from;
-		while (j < s.length && s[j] !== quote) {
-			if (quote === '"' && s[j] === "\\") j++;
-			j++;
-		}
-		return j + 1;
 	};
 	const readHeredocDelimiter = (from: number): number => {
 		let j = from;
@@ -62,7 +92,7 @@ export function findBackgrounding(command: string): string | undefined {
 		while (j < s.length && !WORD_BREAK.has(s[j]!)) {
 			const c = s[j]!;
 			if (c === "'" || c === '"') {
-				const end = skipQuoted(j + 1, c);
+				const end = skipQuoted(s, j + 1, c);
 				delimiter += s.slice(j + 1, end - 1);
 				j = end;
 			} else {
@@ -78,10 +108,13 @@ export function findBackgrounding(command: string): string | undefined {
 		let j = from;
 		for (const { delimiter, stripTabs } of heredocs.splice(0)) {
 			while (j < s.length) {
-				const end = s.indexOf("\n", j);
-				const line = s.slice(j, end === -1 ? s.length : end);
-				j = end === -1 ? s.length : end + 1;
-				if ((stripTabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
+				const newline = s.indexOf("\n", j);
+				const end = newline === -1 ? s.length : newline;
+				const line = stripTabs ? s.slice(j, end).replace(/^\t+/, "") : s.slice(j, end);
+				// The shell also accepts `EOF)`, with the substitution closed on the delimiter's line.
+				if (substitution && line.startsWith(`${delimiter})`)) return end - line.length + delimiter.length;
+				j = Math.min(end + 1, s.length);
+				if (line === delimiter) break;
 			}
 		}
 		return j;
@@ -95,40 +128,16 @@ export function findBackgrounding(command: string): string | undefined {
 			i += 2;
 			continue;
 		}
-		if (c === "'" || c === '"') {
-			const end = skipQuoted(i + 1, c);
-			word += s.slice(i, end);
-			i = end;
+		const nested = skipNested(s, i, false);
+		if (typeof nested === "string") return nested;
+		if (nested !== undefined) {
+			word += s.slice(i, nested);
+			i = nested;
 			continue;
 		}
 		if (c === "#" && !word) {
 			const end = s.indexOf("\n", i);
 			i = end === -1 ? s.length : end;
-			continue;
-		}
-		if (c === "$" && s.startsWith("$((", i)) {
-			i = skipBalanced(i + 3, "((", "))");
-			word += "$";
-			continue;
-		}
-		if (c === "$" && s[i + 1] === "{") {
-			i = skipBalanced(i + 2, "{", "}");
-			word += "$";
-			continue;
-		}
-		if (c === "`") {
-			// Backquoted substitution: scan its body as commands.
-			const found = endWord();
-			if (found) return found;
-			commandPosition = true;
-			i++;
-			continue;
-		}
-		if (c === "$" && s[i + 1] === "(") {
-			const found = endWord();
-			if (found) return found;
-			commandPosition = true;
-			i += 2;
 			continue;
 		}
 		if (!WORD_BREAK.has(c)) {
@@ -148,13 +157,19 @@ export function findBackgrounding(command: string): string | undefined {
 			// `case` terminators `;;`, `;&`, `;;&`
 			i += s[i + 1] === ";" && s[i + 2] === "&" ? 3 : 2;
 			commandPosition = true;
-		} else if (c === ";" || c === "(" || c === ")") {
-			if (c === "(" && s[i + 1] === "(" && commandPosition) {
-				i = skipBalanced(i + 2, "((", "))");
-				commandPosition = false;
-				continue;
-			}
-			commandPosition = c !== ")";
+		} else if (c === "(" && s[i + 1] === "(" && commandPosition) {
+			const end = skipText(s, i + 1, ")", false);
+			if (typeof end === "string") return end;
+			i = end;
+			commandPosition = false;
+		} else if (c === ")") {
+			i++;
+			if (open.length === 0 && substitution) return i;
+			if (open.at(-1) === "(") open.pop();
+			commandPosition = open.at(-1) === "case";
+		} else if (c === ";" || c === "(") {
+			if (c === "(") open.push("(");
+			commandPosition = true;
 			i++;
 		} else if (c === "|") {
 			// `|`, `||`, `|&`
@@ -183,7 +198,7 @@ export function findBackgrounding(command: string): string | undefined {
 			}
 		}
 	}
-	return endWord();
+	return endWord() ?? s.length;
 }
 
 export function registerBashGuard(pi: ExtensionAPI): void {
