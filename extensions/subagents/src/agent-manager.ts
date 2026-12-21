@@ -1015,7 +1015,6 @@ export class AgentManager {
 
     try { this.onStart?.(record); } catch { /* ignore start side-effect errors */ }
 
-    this.inFlightRuns.add(id);
     const promise = runAgent(ctx, type, prompt, {
       pi,
       agentId: id,
@@ -1181,6 +1180,9 @@ export class AgentManager {
         return "";
       });
 
+    // Marked together with the promise, once the call has returned: an in-flight
+    // id always has something to wait on, and a synchronous throw leaves none.
+    this.inFlightRuns.add(id);
     record.promise = promise;
 
     // Notify caller that spawn is complete (record is in the map, promise is set).
@@ -1404,6 +1406,16 @@ export class AgentManager {
   }
 
   /**
+   * Whether `id`'s run has yet to settle. Outlasts the running status: a stop,
+   * or the run's own end, makes the record terminal while it still unwinds or
+   * cleans up its worktree, and until then its result lacks the worktree note
+   * and its session is still in use.
+   */
+  isInFlight(id: string): boolean {
+    return this.inFlightRuns.has(id);
+  }
+
+  /**
    * Resume an existing agent session with a new prompt.
    */
   async resume(
@@ -1414,7 +1426,7 @@ export class AgentManager {
   ): Promise<AgentRecord | undefined> {
     const record = this.agents.get(id);
     if (!record || !this.canResume(record)) return undefined;
-    if (record.status === "running" || record.status === "queued") return undefined;
+    if (record.status === "running" || record.status === "queued" || this.isInFlight(id)) return undefined;
 
     // A retained session is already bound to its original caller. Changing
     // parents requires a fresh binding on a fork, just like a cold resume.
@@ -1507,6 +1519,20 @@ export class AgentManager {
     // holds for a resume issued on a call that was cancelled first.
     if (signal?.aborted) this.abort(id);
 
+    // This run's own promise, so a waiter does not read the previous run's settled one.
+    record.promise = this.runForegroundResume(id, record, prompt, abortController, options);
+    await record.promise;
+    return record;
+  }
+
+  /** Run a foreground resume to its settle. Never rejects: a failure lands on the record. */
+  private async runForegroundResume(
+    id: string,
+    record: AgentRecord,
+    prompt: string,
+    abortController: AbortController,
+    options?: ResumeOptions,
+  ): Promise<string> {
     this.inFlightRuns.add(id);
     try {
       const outcome = record.session
@@ -1538,7 +1564,7 @@ export class AgentManager {
     record.resultConsumed = true;
     try { this.onComplete?.(record); } catch { /* ignore completion side-effect errors */ }
 
-    return record;
+    return record.result ?? "";
   }
 
   /**
@@ -1578,7 +1604,9 @@ export class AgentManager {
     }
     record.activeTools = [];
     record.completedAt ??= Date.now();
-    this.onUpdate?.(record);
+    // Guarded, as the last step before the settle tail: a throw here would skip
+    // it and leave the run in flight for good.
+    try { this.onUpdate?.(record); } catch { /* ignore update side-effect errors */ }
   }
 
   /** Reopen a completed record's persisted session file to run a resumed prompt. */
@@ -1760,7 +1788,6 @@ export class AgentManager {
       this.drainQueue();
     };
 
-    this.inFlightRuns.add(id);
     const runPromise = record.session
       ? resumeAgent(record.session, prompt, {
           type: record.type,
@@ -1782,6 +1809,7 @@ export class AgentManager {
         return "";
       });
 
+    this.inFlightRuns.add(id);
     record.promise = promise;
   }
 
@@ -2007,7 +2035,8 @@ export class AgentManager {
   private cleanup() {
     const cutoff = Date.now() - 10 * 60_000;
     for (const [id, record] of this.agents) {
-      if (record.status === "running" || record.status === "queued") continue;
+      // In flight too: evicting would leave a tombstone that reopens a session still in use.
+      if (record.status === "running" || record.status === "queued" || this.isInFlight(id)) continue;
       // Kept for its owner to message or reopen; session boundaries and
       // disposal still remove it.
       if (record.retain) continue;

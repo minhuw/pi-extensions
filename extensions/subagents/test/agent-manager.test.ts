@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentManager, type CompactionInfo } from "../src/agent-manager.js";
 import { registerAgents } from "../src/agent-types.js";
 import type { AgentRecord } from "../src/types.js";
@@ -2711,6 +2711,133 @@ describe("AgentManager — background resume", () => {
     expect(manager.abort(id)).toBe(true);
     expect(manager.getRecord(id)!.status).toBe("stopped");
     expect(onStarted).not.toHaveBeenCalled();
+  });
+});
+
+// The status turns terminal before the run is over: abort() sets "stopped" while
+// the tool call may still be unwinding, and a finished run cleans up its
+// worktree after its status is set. The session stays in use until the settle.
+describe("AgentManager — resuming a terminal run that has not settled", () => {
+  let manager: AgentManager;
+
+  beforeEach(() => {
+    vi.mocked(runAgent).mockReset();
+    vi.mocked(resumeAgent).mockReset();
+  });
+  afterEach(() => manager?.dispose());
+
+  /** Spawn a background agent whose session is live and whose run ends on `finish`. */
+  function spawnHeld(session = mockSession()) {
+    let finish!: () => void;
+    vi.mocked(runAgent).mockImplementationOnce((_ctx, _type, _prompt, opts) => new Promise<RunResult>((resolve) => {
+      opts.onSessionCreated?.(session);
+      finish = () => resolve({ responseText: "partial", session, aborted: true, steered: false });
+    }));
+    const id = manager.spawn(mockPi, mockCtx, "worker", "task", { description: "task", isBackground: true });
+    return { id, record: manager.getRecord(id)!, finish };
+  }
+
+  it.each([
+    ["foreground", false],
+    ["background", true],
+  ])("refuses a %s resume after a stop until the run settles", async (_mode, isBackground) => {
+    manager = new AgentManager();
+    const { id, record, finish } = spawnHeld();
+    vi.mocked(resumeAgent).mockResolvedValue({ text: "resumed", aborted: false, steered: false });
+    const executionId = record.executionId;
+
+    expect(manager.abort(id)).toBe(true);
+    expect(manager.isInFlight(id)).toBe(true);
+    expect(await manager.resume(id, "go on", undefined, { isBackground })).toBeUndefined();
+    expect(resumeAgent).not.toHaveBeenCalled();
+    expect(record).toMatchObject({ status: "stopped", executionId });
+
+    finish();
+    await record.promise;
+    expect(manager.isInFlight(id)).toBe(false);
+    expect(record).toMatchObject({ status: "stopped", result: "partial" });
+
+    const resumed = await manager.resume(id, "go on", undefined, { isBackground });
+    await resumed!.promise;
+    expect(resumed).toMatchObject({ status: "completed", result: "resumed" });
+    expect(manager.isInFlight(id)).toBe(false);
+  });
+
+  it("tracks a foreground resume's own promise, so a stopped one can be waited on", async () => {
+    manager = new AgentManager();
+    const { id, record, finish } = spawnHeld();
+    finish();
+    await record.promise;
+
+    let finishResume!: () => void;
+    vi.mocked(resumeAgent).mockImplementationOnce(() => new Promise((resolve) => {
+      finishResume = () => resolve({ text: "late", aborted: false, steered: false });
+    }));
+    const resuming = manager.resume(id, "go on");
+    const settled = vi.fn();
+    const waiting = record.promise!.then(settled);
+
+    manager.abort(id);
+    await new Promise((r) => setImmediate(r));
+    expect(settled).not.toHaveBeenCalled();
+    expect(await manager.resume(id, "again")).toBeUndefined();
+    expect(resumeAgent).toHaveBeenCalledTimes(1);
+
+    finishResume();
+    await waiting;
+    expect(await resuming).toMatchObject({ status: "stopped", result: "late" });
+    expect(manager.isInFlight(id)).toBe(false);
+  });
+
+  it.each([
+    ["foreground", false],
+    ["background", true],
+  ])("settles a %s resume whose update observer throws", async (_mode, isBackground) => {
+    let stale = false;
+    const onUpdate = () => { if (stale) throw new Error("ctx is stale"); };
+    manager = new AgentManager(undefined, 1, undefined, undefined, onUpdate);
+    const { id, record, finish } = spawnHeld();
+    finish();
+    await record.promise;
+
+    stale = true;
+    vi.mocked(resumeAgent).mockRejectedValueOnce(new Error("provider exploded"));
+    const resumed = await manager.resume(id, "go on", undefined, { isBackground });
+    await resumed!.promise;
+
+    expect(resumed).toMatchObject({ status: "error", error: "provider exploded" });
+    expect(manager.isInFlight(id)).toBe(false);
+    expect((manager as any).runningBackground).toBe(0);
+  });
+
+  it("leaves nothing in flight when a queued run throws before it starts", async () => {
+    manager = new AgentManager(undefined, 1);
+    const blocker = spawnHeld();
+    const id = manager.spawn(mockPi, mockCtx, "worker", "later", { description: "later", isBackground: true });
+    vi.mocked(runAgent).mockImplementationOnce(() => { throw new Error("no runner"); });
+
+    blocker.finish();
+    await blocker.record.promise;
+    await vi.waitFor(() => expect(manager.getRecord(id)).toMatchObject({ status: "error", error: "no runner" }));
+
+    expect(manager.isInFlight(id)).toBe(false);
+  });
+
+  // An evicted record leaves a tombstone, which `@handle` reopens from the same
+  // session file the unwinding run still writes to.
+  it("keeps a stopped run's record through the 10-minute cleanup until it settles", async () => {
+    manager = new AgentManager();
+    const { id, record, finish } = spawnHeld();
+    manager.abort(id);
+    record.completedAt = Date.now() - 11 * 60_000;
+
+    (manager as any).cleanup();
+    expect(manager.getRecord(id)).toBe(record);
+
+    finish();
+    await record.promise;
+    (manager as any).cleanup();
+    expect(manager.getRecord(id)).toBeUndefined();
   });
 });
 

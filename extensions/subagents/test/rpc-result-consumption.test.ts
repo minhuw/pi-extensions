@@ -24,8 +24,14 @@ vi.mock("../src/agent-runner.js", async () => {
   return { ...actual, runAgent: vi.fn() };
 });
 
+vi.mock("../src/worktree.js", async () => {
+  const actual = await vi.importActual<typeof import("../src/worktree.js")>("../src/worktree.js");
+  return { ...actual, createWorktree: vi.fn(), cleanupWorktree: vi.fn() };
+});
+
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
+import { cleanupWorktree, createWorktree } from "../src/worktree.js";
 import { ctx as baseCtx, makePi } from "./helpers/boot-extension.js";
 
 /** pi-subagents holds a completion notification for NUDGE_HOLD_MS (200ms). */
@@ -99,14 +105,14 @@ describe("subagents:rpc:consume", () => {
   }
 
   /** Spawn a background agent over the bus, the way pi-tasks' TaskExecute does. */
-  async function spawnOverRpc(bus: ReturnType<typeof makeBus>, requestId: string): Promise<string> {
+  async function spawnOverRpc(bus: ReturnType<typeof makeBus>, requestId: string, options: Record<string, unknown> = {}): Promise<string> {
     let id = "";
     bus.on(`subagents:rpc:spawn:reply:${requestId}`, (reply: any) => { id = reply.data.id; });
     bus.emit("subagents:rpc:spawn", {
       requestId,
       type: "worker",
       prompt: "go",
-      options: { description: "task #1", isBackground: true },
+      options: { description: "task #1", isBackground: true, ...options },
     });
     await vi.waitFor(() => expect(id).toBeTruthy());
     return id;
@@ -150,6 +156,37 @@ describe("subagents:rpc:consume", () => {
 
     await vi.waitFor(() => expect(reply).toHaveBeenCalled());
     expect(reply).toHaveBeenCalledWith({ success: false, error: "Agent not found or still running" });
+  });
+
+  it("refuses to consume a finished agent whose worktree is still being cleaned up", async () => {
+    // The notification is what carries the branch note, which cleanup appends.
+    vi.mocked(runAgent).mockResolvedValue({ responseText: "edited", session: { dispose: vi.fn() }, aborted: false, steered: false } as any);
+    vi.mocked(createWorktree).mockResolvedValue({ path: "/wt/a", workPath: "/wt/a", branch: "pi-agent-a", baseSha: "abc" });
+    let finishCleanup!: () => void;
+    vi.mocked(cleanupWorktree).mockImplementation(() => new Promise(resolve => {
+      finishCleanup = () => resolve({ hasChanges: true, branch: "pi-agent-a" });
+    }));
+    const { pi, bus, lifecycle } = await boot();
+    const consume = async (requestId: string, agentId: string) => {
+      const reply = vi.fn();
+      bus.on(`subagents:rpc:consume:reply:${requestId}`, reply);
+      bus.emit("subagents:rpc:consume", { requestId, agentId });
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      return reply.mock.calls[0][0];
+    };
+    const settled = new Promise<void>(resolve => bus.on("subagents:completed", () => resolve()));
+
+    const id = await spawnOverRpc(bus, "req-spawn-wt", { isolation: "worktree" });
+    await vi.waitFor(() => expect(cleanupWorktree).toHaveBeenCalled());
+    expect(await consume("req-consume-early", id)).toEqual({ success: false, error: "Agent not found or still running" });
+
+    finishCleanup();
+    await settled;
+    await lifecycle.get("turn_end")({ message: { role: "assistant", stopReason: "stop" } });
+    expect(notifications(pi)).toEqual([[expect.objectContaining({
+      content: expect.stringContaining("Changes saved to branch `pi-agent-a`"),
+    }), expect.anything()]]);
+    expect(await consume("req-consume-late", id)).toEqual({ success: true });
   });
 
   it("reports an unknown agent rather than silently succeeding", async () => {

@@ -1113,6 +1113,7 @@ export default function (pi: ExtensionAPI) {
       if (!manager.steer(record.id, text)) throw new Error("Agent is not running");
       return "steered";
     }
+    if (manager.isInFlight(record.id)) throw new Error("Agent is still finishing its last run");
     const ctx = currentCtx;
     if (!ctx) throw new Error("No active session");
     if (!manager.canResume(record)) throw new Error(`Agent "${id}" has no session to resume`);
@@ -1272,10 +1273,10 @@ export default function (pi: ExtensionAPI) {
           consumeResult: (id) => {
             const record = resolveAgentRef(id);
             // Same guard as get_subagent_result: a running agent has no result
-            // to consume, and its notification is still the caller's only
-            // signal that it finished.
+            // to consume, one still settling has no final result yet, and the
+            // notification is still the caller's only signal that it finished.
             if (!record || record.owner || !isTopLevelAgent(record)) return false;
-            if (record.status === "running" || record.status === "queued") return false;
+            if (record.status === "running" || record.status === "queued" || manager.isInFlight(record.id)) return false;
             record.resultConsumed = true;
             cancelCompletion(record);
             return true;
@@ -1399,6 +1400,11 @@ export default function (pi: ExtensionAPI) {
         record.resultConsumed = false;
         manager.steer(record.id, mention.message);
         ctx.ui.notify(`Sent to ${target}`, "info");
+        return { action: "handled" };
+      }
+
+      if (manager.isInFlight(record.id)) {
+        ctx.ui.notify(`Could not resume ${target} — it is still finishing its last run.`, "warning");
         return { action: "handled" };
       }
 
@@ -2735,6 +2741,12 @@ Terse command-style prompts produce shallow, generic work.
           }
           return textResult(`Failed to resume agent "${params.resume}".`);
         }
+        if (manager.isInFlight(existing.id)) {
+          return textResult(
+            `Agent "${params.resume}" is still finishing its last run (status: ${existing.status}) — it can only be resumed once that run settles.\n` +
+            `Use get_subagent_result with wait: true to wait for it.`,
+          );
+        }
         if (!manager.canResume(existing)) {
           if (worktreeLost(existing)) {
             return textResult(`Agent "${params.resume}" cannot be resumed — its worktree no longer exists.`);
@@ -3616,11 +3628,12 @@ Terse command-style prompts produce shallow, generic work.
         return textResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
       }
 
-      // Wait for completion if requested. Cancellation stops only this tool
-      // call; the background agent keeps running and remains unconsumed so its
-      // completion notification can still be delivered. Top-level swallows a
-      // startup failure and reports the record's error status below.
-      if (params.wait && (record.status === "running" || record.status === "queued")) {
+      // Wait for completion if requested, or for a terminal run to settle.
+      // Cancellation stops only this tool call; the background agent keeps
+      // running and remains unconsumed so its completion notification can still
+      // be delivered. Top-level swallows a startup failure and reports the
+      // record's error status below.
+      if (params.wait && (record.status === "running" || record.status === "queued" || manager.isInFlight(record.id))) {
         await waitForAgent(record, manager, signal);
       }
 
@@ -3651,14 +3664,17 @@ Terse command-style prompts produce shallow, generic work.
 
       if (record.status === "running") {
         output += "Agent is still running. Use wait: true or check back later.";
+      } else if (manager.isInFlight(record.id)) {
+        output += "Agent is still finishing its run; its final result is not ready. Use wait: true or check back later.";
       } else if (record.status === "error") {
         output += `Error: ${record.error}${partialOutputSuffix(record)}`;
       } else {
         output += record.result?.trim() || "No output.";
       }
 
-      // Mark result as consumed — suppresses the completion notification
-      if (record.status !== "running" && record.status !== "queued") {
+      // Mark result as consumed — suppresses the completion notification, which
+      // is what carries the worktree note of a run that is still settling
+      if (record.status !== "running" && record.status !== "queued" && !manager.isInFlight(record.id)) {
         record.resultConsumed = true;
         cancelCompletion(record);
       }
