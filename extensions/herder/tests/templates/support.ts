@@ -20,7 +20,7 @@ export const sha = (label: string) => Buffer.from(label).toString("hex").padEnd(
 export const check = (id: string, passed: boolean, tail = passed ? "ok" : "FAIL"): CheckResult =>
 	({ id, commit: sha("check"), exitCode: passed ? 0 : 1, timedOut: false, durationMs: 1200, tail, logRef: `outputs/${id}.txt`, passed });
 
-/** What a scripted agent returns; `key`, `reused`, and (for writers that are not `no_changes`) `commit` are filled in. */
+/** What a scripted agent returns; `key`, `reused`, and (for writers that are not `no_changes`) `commit` are filled in; `commit: undefined` scripts a writer that changed nothing. */
 export type Reply = Partial<StepResult> & { status: StepResult["status"] };
 export interface AgentCall { prompt: string; opts: AgentOptions; result: StepResult }
 export interface IntegrateCall { source: StepResult | string; opts: IntegrateOptions; from: string; result: IntegrateResult }

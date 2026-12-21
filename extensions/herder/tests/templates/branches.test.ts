@@ -3,6 +3,8 @@ import { check, runTemplate, ScriptedBridge, sha } from "./support.ts";
 import type { TemplateName } from "./support.ts";
 
 const failing = (tail: string) => ({ status: "gate_failed" as const, checks: [check("unit-tests", false, tail)] });
+/** A writer that changed nothing while its gate failed: the executor returns no commit. */
+const failingUnchanged = (tail: string) => ({ ...failing(tail), commit: undefined });
 const passing = { status: "ok" as const, checks: [check("unit-tests", true)] };
 
 /** Runs a template, requires it to complete with a JSON value and no id misuse, and returns that value. */
@@ -52,6 +54,30 @@ describe("sequential.js", () => {
 		expect(value).toMatchObject({ status: "gate_failed", attempts: 2, failures: ["unit-tests"] });
 	});
 
+	it("bases the next fix on the last real commit when a fix changes nothing and its gate fails", async () => {
+		const bridge = new ScriptedBridge({ "impl-T1": failing("FAIL a.test.ts:1:1"), "fix-T1-1": failingUnchanged("FAIL a.test.ts:2:1"), "fix-T1-2": failingUnchanged("FAIL a.test.ts:3:1"), "fix-T1-3": passing });
+		const value = await run("sequential", args, bridge);
+		expect(bridge.call("fix-T1-1").result.commit).toBeUndefined();
+		for (const [id, tail] of [["fix-T1-2", "FAIL a.test.ts:2:1"], ["fix-T1-3", "FAIL a.test.ts:3:1"]] as const) {
+			expect(bridge.call(id).opts.base, id).toBe(sha("impl-T1"));
+			expect(bridge.call(id).prompt).toContain(tail);
+			expect(bridge.call(id).prompt).not.toContain("undefined");
+		}
+		expect(bridge.integrations.map(call => (call.source as { key: string }).key)).toEqual(["fix-T1-3-0"]);
+		expect(value).toEqual({ task: "T1", status: "integrated", attempts: 3, head: bridge.head });
+	});
+
+	it("omits the base while the task has no commit and probes the whole change from its first one", async () => {
+		const bridge = new ScriptedBridge({ "impl-T1": failingUnchanged("FAIL a.test.ts:1:1"), "fix-T1-1": failing("FAIL a.test.ts:2:1"), "fix-T1-2": passing, "probe-T1": passing });
+		const value = await run("sequential", { ...args, probe: true }, bridge);
+		expect(bridge.call("fix-T1-1").opts).not.toHaveProperty("base");
+		expect(bridge.call("fix-T1-2").opts.base).toBe(sha("fix-T1-1"));
+		const probe = bridge.call("probe-T1");
+		expect(probe.opts.base).toBe(sha("fix-T1-2"));
+		expect(probe.prompt).toContain(` ${sha("fix-T1-1")}^ HEAD`);
+		expect(value).toMatchObject({ status: "integrated", attempts: 2, probe: "ok" });
+	});
+
 	it("probes the gated change with a tester and integrates its passing tests with the change", async () => {
 		const bridge = new ScriptedBridge({ "impl-T1": passing, "probe-T1": passing });
 		const value = await run("sequential", { ...args, probe: true }, bridge);
@@ -84,6 +110,27 @@ describe("sequential.js", () => {
 		expect(fix.prompt).toContain(`A tester wrote tests for this task from its contract: \`git diff ${sha("impl-T1")} ${sha("probe-T1")}\``);
 		expect(bridge.integrations.map(call => (call.source as { key: string }).key)).toEqual(["fix-T1-1-0"]);
 		expect(value).toEqual({ task: "T1", status: "integrated", attempts: 1, probe: "gate_failed", head: bridge.head });
+	});
+
+	it("bases the fix on the gated change, without a tester note, when the probe adds nothing and the gate fails", async () => {
+		const bridge = new ScriptedBridge({ "impl-T1": passing, "probe-T1": failingUnchanged("FAIL a.test.ts:1:1"), "fix-T1-1": passing });
+		const value = await run("sequential", { ...args, probe: true }, bridge);
+		expect(bridge.ids()).toEqual(["impl-T1", "probe-T1", "fix-T1-1"]);
+		const fix = bridge.call("fix-T1-1");
+		expect(fix.opts.base).toBe(sha("impl-T1"));
+		expect(fix.prompt).toContain("FAIL a.test.ts:1:1");
+		expect(fix.prompt).not.toContain("A tester wrote tests");
+		expect(fix.prompt).not.toContain("undefined");
+		expect(bridge.integrations.map(call => (call.source as { key: string }).key)).toEqual(["fix-T1-1-0"]);
+		expect(value).toEqual({ task: "T1", status: "integrated", attempts: 1, probe: "gate_failed", head: bridge.head });
+	});
+
+	it("keeps the tester's tests in the base when a fix of them changes nothing and its gate fails", async () => {
+		const bridge = new ScriptedBridge({ "impl-T1": passing, "probe-T1": failing("FAIL a.test.ts:1:1"), "fix-T1-1": failingUnchanged("FAIL a.test.ts:2:1"), "fix-T1-2": passing });
+		await run("sequential", { ...args, probe: true }, bridge);
+		const fix = bridge.call("fix-T1-2");
+		expect(fix.opts.base).toBe(sha("probe-T1"));
+		expect(fix.prompt).toContain(` ${sha("impl-T1")} ${sha("probe-T1")}\``);
 	});
 
 	it("reports the tester's failing tests without integrating when the fixes run out", async () => {
@@ -161,6 +208,29 @@ describe("disjoint.js", () => {
 		expect(bridge.call("fix-T2-1").opts).toMatchObject({ base: sha("impl-T2"), task: "T2" });
 		expect(bridge.integrations.map(call => (call.source as { key: string }).key)).toEqual(["impl-T1-0", "fix-T2-1-0", "impl-T3-0"]);
 		expect(value).toMatchObject({ integrated: ["T1", "T2", "T3"], failed: [] });
+	});
+
+	it("bases the next fix on the last real commit when a fix changes nothing and its gate fails", async () => {
+		const bridge = new ScriptedBridge({ "impl-T1": failing("FAIL a.test.ts:1:1"), "fix-T1-1": failingUnchanged("FAIL a.test.ts:2:1"), "fix-T1-2": passing });
+		const value = await run("disjoint", { tasks: [task("T1")] }, bridge);
+		const fix = bridge.call("fix-T1-2");
+		expect(fix.opts.base).toBe(sha("impl-T1"));
+		expect(fix.prompt).toContain("FAIL a.test.ts:2:1");
+		expect(bridge.integrations.map(call => (call.source as { key: string }).key)).toEqual(["fix-T1-2-0"]);
+		expect(value).toEqual({ head: bridge.head, integrated: ["T1"], failed: [] });
+	});
+
+	it("gives the resolver the range from the first real commit when the implementation step has none", async () => {
+		const bridge = new ScriptedBridge(
+			{ "impl-T1": failingUnchanged("FAIL a.test.ts:1:1"), "fix-T1-1": failing("FAIL a.test.ts:2:1"), "fix-T1-2": passing, "resolve-T1": passing },
+			[{ status: "conflict", conflicts: ["src/shared/index.ts"] }],
+		);
+		const value = await run("disjoint", { tasks: [task("T1")] }, bridge);
+		expect(bridge.call("fix-T1-1").opts).not.toHaveProperty("base");
+		expect(bridge.call("fix-T1-1").prompt).toContain("FAIL a.test.ts:1:1");
+		expect(bridge.call("fix-T1-2").opts.base).toBe(sha("fix-T1-1"));
+		expect(bridge.call("resolve-T1").prompt).toContain(` ${sha("fix-T1-1")}^ ${sha("fix-T1-2")}`);
+		expect(value).toMatchObject({ integrated: ["T1"], failed: [] });
 	});
 });
 

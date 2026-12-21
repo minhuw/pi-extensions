@@ -43,8 +43,14 @@ const done = (status, extra) => ({ task, status, attempts, ...(probeStatus ? { p
 phase(`${task}: implement`);
 const impl = await agent(args.prompt, { id: `impl-${task}`, task, ...gateOpts });
 let step = impl;
+// A gate_failed step that changed nothing has no commit, so the next fix builds on the task's last real one.
+// The task's whole change runs from its first commit's parent.
+let firstCommit;
+let lastCommit;
 
 for (;;) {
+	firstCommit ??= step.commit;
+	lastCommit = step.commit ?? lastCommit;
 	if (step.status === "failed" || step.status === "stopped") return done(step.status, { error: step.error });
 	if (step.status === "no_changes") return done("no_changes", { note: step === impl ? "the worker changed nothing" : "the fix changed nothing" });
 	if (step.status === "ok") {
@@ -52,15 +58,16 @@ for (;;) {
 		probed = true;
 		phase(`${task}: probe`);
 		const probe = await agent(
-			`Test the change for task ${task} against its contract. It is the diff \`git diff ${impl.commit}^ HEAD\` in your worktree. The checks ${[].concat(args.gate).join(", ")} run your tests afterwards.\n\nContract:\n${args.prompt}`,
-			{ id: `probe-${task}`, role: "tester", base: step.commit, task, ...gateOpts },
+			`Test the change for task ${task} against its contract. It is the diff \`git diff ${firstCommit}^ HEAD\` in your worktree. The checks ${[].concat(args.gate).join(", ")} run your tests afterwards.\n\nContract:\n${args.prompt}`,
+			{ id: `probe-${task}`, role: "tester", base: lastCommit, task, ...gateOpts },
 		);
 		probeStatus = probe.status;
 		// A probe that did not finish is not a pass; let the main model decide.
 		if (probe.status === "failed" || probe.status === "stopped") return done(probe.status === "stopped" ? "stopped" : "probe_failed", { error: probe.error, note: "the probe step did not finish; the change was not integrated" });
 		// No new tests leaves the gated change as it was.
 		if (probe.status === "no_changes") break;
-		testsNote = `\n\nA tester wrote tests for this task from its contract: \`git diff ${step.commit} ${probe.commit}\`. Fix the implementation; change one of those tests only where it asserts something the contract does not require, and say which and why.`;
+		if (probe.commit) testsNote = `\n\nA tester wrote tests for this task from its contract: \`git diff ${lastCommit} ${probe.commit}\`. Fix the implementation; change one of those tests only where it asserts something the contract does not require, and say which and why.`;
+		lastCommit = probe.commit ?? lastCommit;
 		step = probe;
 		if (step.status === "ok") break;
 	}
@@ -74,7 +81,7 @@ for (;;) {
 	phase(`${task}: fix ${attempts}`);
 	step = await agent(
 		`${args.prompt}\n\nYour worktree already contains an attempt at this task.\n\nThese checks fail on your change:\n\n${describeChecks(failed)}\n\nFix the cause.${testsNote}`,
-		{ id: `fix-${task}-${attempts}`, task, base: step.commit, ...gateOpts },
+		{ id: `fix-${task}-${attempts}`, task, ...(lastCommit ? { base: lastCommit } : {}), ...gateOpts },
 	);
 }
 

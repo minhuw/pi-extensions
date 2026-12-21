@@ -64,7 +64,9 @@ const firstCommit = new Map();
 async function build(t) {
 	phase(`${t.id}: implement`);
 	let step = await agent(contract(t), { id: `impl-${t.id}`, task: t.id, ...gateOpts(t) });
-	firstCommit.set(t.id, step.commit);
+	// A gate_failed step that changed nothing has no commit, so the next fix builds on the task's last real one.
+	let lastCommit = step.commit;
+	if (step.commit) firstCommit.set(t.id, step.commit);
 	let lastFailure = null;
 	for (let attempt = 1; step.status === "gate_failed" && attempt <= maxAttempts; attempt++) {
 		const failed = failedChecks(step.checks);
@@ -74,10 +76,12 @@ async function build(t) {
 		phase(`${t.id}: fix ${attempt}`);
 		const fix = await agent(
 			`${contract(t)}\n\nYour worktree already contains an attempt at this task. These checks fail on it:\n\n${describeChecks(failed)}\n\nFix the cause.`,
-			{ id: `fix-${t.id}-${attempt}`, task: t.id, base: step.commit, ...gateOpts(t) },
+			{ id: `fix-${t.id}-${attempt}`, task: t.id, ...(lastCommit ? { base: lastCommit } : {}), ...gateOpts(t) },
 		);
 		if (fix.status === "no_changes") break;
 		step = fix;
+		lastCommit = fix.commit ?? lastCommit;
+		if (fix.commit && !firstCommit.has(t.id)) firstCommit.set(t.id, fix.commit);
 	}
 	return step;
 }

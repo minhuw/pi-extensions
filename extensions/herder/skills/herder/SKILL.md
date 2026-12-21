@@ -146,7 +146,7 @@ Results are values. Invalid options (including a reused id), cap breaches, and h
 - Step result: `{ status, key, text, data, commit, checks, error, reused }`, with `status` one of:
   - `ok` — finished; for writers, `commit` holds the change and any gates passed.
   - `no_changes` — a writer changed nothing.
-  - `gate_failed` — gates failed; `commit` still holds the change, and `checks` holds each check's `{ id, passed, exitCode, timedOut, tail }`.
+  - `gate_failed` — gates failed; `commit` still holds the change, but a step that changed nothing has no `commit`, so base the next fix on the task's last real commit. `checks` holds each check's `{ id, passed, exitCode, timedOut, tail }`.
   - `failed` — the agent failed after the runtime's own retries; `error` is `{ class, message }`. `class` `usage_limit` means stop and tell the user.
   - `stopped` — the launch was stopped.
 - Integration result: `{ status, head, conflicts, checks }` with `status` one of `integrated` (the new `head`), `conflict` (the conflicting paths; the head did not move), or `checks_failed` (the head did not move).
