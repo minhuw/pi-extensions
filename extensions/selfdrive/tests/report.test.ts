@@ -119,4 +119,28 @@ describe("ledger", () => {
 		];
 		expect(costOf(entries)).toEqual({ cost: 1.75, subagentCost: 0.5 });
 	});
+
+	const subagentCost = (...details: unknown[]) =>
+		costOf(details.map((each) => ({ type: "custom_message", customType: "subagent-notification", details: each }))).subagentCost;
+
+	it("counts every agent of a grouped notification", () => {
+		expect(subagentCost({ id: "a", totalCost: 1, others: [{ id: "b", totalCost: 2 }, { id: "c", totalCost: 4 }] })).toBe(7);
+		expect(subagentCost({ totalCost: 1, others: [{ totalCost: 1 }] }, { totalCost: 1 })).toBe(3);
+	});
+
+	it("counts a resumed agent's cumulative cost once", () => {
+		expect(subagentCost({ id: "a", totalCost: 1 }, { id: "a", totalCost: 3 })).toBe(3);
+		expect(subagentCost({ id: "a", totalCost: 1, others: [{ id: "b", totalCost: 2 }] }, { id: "c", totalCost: 4, others: [{ id: "b", totalCost: 2.5 }] })).toBe(7.5);
+	});
+
+	it("adds a reopened agent whose total restarts", () => {
+		expect(subagentCost({ id: "a", totalCost: 4 }, { id: "a", totalCost: 1 }, { id: "a", totalCost: 1.5 })).toBe(5.5);
+	});
+
+	it("skips malformed notification details", () => {
+		expect(subagentCost(undefined, null, "details", { id: "a", totalCost: 1, others: "b" }, { id: "b", totalCost: 2, others: { id: "c", totalCost: 9 } })).toBe(3);
+		expect(subagentCost({ others: [null, undefined, 7, "c", [], { id: "c", totalCost: "9" }, { id: "c", totalCost: Number.NaN }, { id: 5, totalCost: 2 }, { id: "d", totalCost: 4 }] })).toBe(6);
+		// A missing total is not a restart from zero.
+		expect(subagentCost({ id: "a", totalCost: 4 }, { id: "a" }, { id: "a", totalCost: 5 })).toBe(5);
+	});
 });

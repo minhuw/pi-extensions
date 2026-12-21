@@ -48,14 +48,27 @@ export type CostEntry =
 	| { type: "custom_message"; customType: string; details?: unknown }
 	| { type: string };
 
-/** What the entries cost: the session's own assistant messages, and subagents by their completion notifications. */
+/**
+ * What the entries cost: the session's own assistant messages, and subagents by their completion notifications.
+ * An agent's total keeps growing when it is resumed, so only the growth is added; a lower total is a new record that
+ * reuses the id and started from zero.
+ */
 export function costOf(entries: readonly CostEntry[]): { cost: number; subagentCost: number } {
 	let cost = 0;
 	let subagentCost = 0;
+	const totals = new Map<string, number>();
 	for (const entry of entries) {
 		if (entry.type === "message" && "message" in entry && entry.message.role === "assistant") cost += finite(entry.message.usage?.cost?.total);
 		if (entry.type === "custom_message" && "customType" in entry && entry.customType === "subagent-notification") {
-			subagentCost += finite((entry.details as { totalCost?: unknown } | undefined)?.totalCost);
+			// Agents that finish together share one message: the first in `details`, the rest in `details.others`.
+			const others = (entry.details as { others?: unknown } | null | undefined)?.others;
+			for (const agent of [entry.details, ...(Array.isArray(others) ? others : [])]) {
+				const { id, totalCost } = (agent ?? {}) as { id?: unknown; totalCost?: unknown };
+				if (typeof totalCost !== "number" || !Number.isFinite(totalCost)) continue;
+				const counted = typeof id === "string" ? totals.get(id) ?? 0 : 0;
+				subagentCost += totalCost < counted ? totalCost : totalCost - counted;
+				if (typeof id === "string") totals.set(id, totalCost);
+			}
 		}
 	}
 	return { cost: cost + subagentCost, subagentCost };
