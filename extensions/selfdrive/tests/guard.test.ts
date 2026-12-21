@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, 
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { grants, publishGrant, repositoryOf, standingRegistry, withdrawGrant, type StandingApproval } from "../grants.ts";
@@ -519,6 +519,89 @@ describe("bash", () => {
 		["find . -name '*.orig' -exec rm {} \\;", "repo", "checkout"],
 		["rsync -a /tmp/a/ src/", "repo", "checkout"],
 		["echo x > vendor/lib/file", "repo", "checkout"],
+		// Jujutsu: pushing anywhere, reading, and changing the checkout.
+		["jj git push", "out", "remote"],
+		["jj git push --bookmark main", "repo", "remote"],
+		["jj -R /somewhere --config ui.color=never --at-op @ git push", "out", "remote"],
+		["cd .pi/workspaces/side && jj git push", "repo", "remote"],
+		...["", " --version", " --help", " log -r @", " diff", " show @-", " status", " st", " root", " version", " help squash", " evolog", " interdiff --from a --to b",
+			" file list", " file show src/a.ts", " file annotate src/a.ts", " op log -n 1", " op show", " op diff", " operation log", " bookmark list", " tag list",
+			" config list", " config get user.name", " workspace list", " workspace root", " git remote list", " -R . log", " log -R .", " --repository=. st",
+			" --at-op abc --color never diff -r @", " --at-operation abc log", " --config ui.paginate=never log", " --ignore-working-copy --no-pager log"]
+			.map((sub): [string, "repo", Verdict] => [`jj${sub}`, "repo", "allow"]),
+		...["abandon @", "squash", "new main", "new log", "restore", "restore src/a.ts", "commit -m x", "describe -m log", "edit @-", "rebase -d main", "undo",
+			"op restore abc", "operation restore abc", "op abandon ..@-", "bookmark set main", "file untrack x", "config set --repo user.name x", "workspace add ../x",
+			"git fetch", "git import", "git remote add o url", "git init", "unknown-subcommand", "--at-op log new", "--color never squash", "--config log=1 undo"]
+			.map((sub): [string, "repo", Verdict] => [`jj ${sub}`, "repo", "checkout"]),
+		["jj new main", "out", "allow"],
+		["cd REPO/src && jj squash", "out", "checkout"],
+		["jj -R REPO new main", "out", "checkout"],
+		["jj -RREPO new main", "out", "checkout"],
+		["jj abandon @ --repository ALIAS", "out", "checkout"],
+		["jj --repository=REPO squash", "out", "checkout"],
+		["R=REPO; jj -R \"$R\" squash", "out", "checkout"],
+		["jj -R REPO log", "out", "allow"],
+		["jj -R OUT new main", "repo", "allow"],
+		["jj -R .pi/workspaces/side squash", "repo", "allow"],
+		["cd .pi/workspaces/side && jj commit -m x", "repo", "allow"],
+		// Known variables lead into the checkout.
+		["R=REPO; cd \"$R\" && git commit -am x", "out", "checkout"],
+		["R=REPO; cd $R && git commit -am x", "out", "checkout"],
+		["R=REPO && cd \"${R}/src\" && git commit -am x", "out", "checkout"],
+		["R=REPO; git -C \"$R\" reset --hard", "out", "checkout"],
+		["R=REPO; rm -rf \"$R/src\"", "out", "checkout"],
+		["R=REPO; rm -rf \"$R\"/{src,dist}", "out", "checkout"],
+		["R=REPO; echo x > ${R}/src/a.ts", "out", "checkout"],
+		["R=REPO; { echo a; } > \"$R/b.ts\"", "out", "checkout"],
+		["R=REPO S=$R/src; rm -rf \"$S\"", "out", "checkout"],
+		["R=REPO; F=\"$R/a $R/b\"; rm $F", "out", "checkout"],
+		["F='/tmp/a src/a.ts'; rm $F", "repo", "checkout"],
+		["R=REPO; GIT_DIR=\"$R/.git\" git commit -m x", "out", "checkout"],
+		["R=REPO; dd if=/tmp/x of=\"$R/img\"", "out", "checkout"],
+		["R=REPO; npm --prefix=\"$R\" install", "out", "checkout"],
+		["R=REPO git -C \"$R\" reset --hard", "out", "checkout"],
+		["R=REPO bash -c 'cd \"$R\" && git commit -am x'", "out", "checkout"],
+		["export R=REPO; bash -c 'rm -rf \"$R/src\"'", "out", "checkout"],
+		["R=REPO; bash -c \"rm -rf $R/src\"", "out", "checkout"],
+		["R=REPO; bash <<EOF\nrm -rf $R/src\nEOF", "out", "checkout"],
+		["R=REPO; bash <<< \"rm -rf $R/src\"", "out", "checkout"],
+		["R=REPO; env -C \"$R\" sh <<< 'rm -rf src'", "out", "checkout"],
+		["readonly R=REPO; rm -rf \"$R/src\"", "out", "checkout"],
+		["D=/tmp/x; f() { local D=src; rm -rf \"$D\"; }; f", "repo", "checkout"],
+		["cd REPO && rm -rf \"$PWD/src\"", "out", "checkout"],
+		// Known variables lead out of the checkout.
+		["O=/tmp/o.txt; npm test > $O", "repo", "allow"],
+		["O=/tmp/o.txt; npm test > \"${O}\" 2>&1", "repo", "allow"],
+		["O=/dev/null; npm test > $O", "repo", "allow"],
+		["W=REPO/.pi/workspaces/x; cd \"$W\" && git commit -m x", "repo", "allow"],
+		["W=REPO/.pi/workspaces/x && cd \"$W\" && export O=/tmp/o && npm test > \"$O\"", "repo", "allow"],
+		["W=.pi/workspaces/side; cd \"$W\" && echo x > \"$PWD/notes.md\"", "repo", "allow"],
+		["R=REPO; O=/tmp; rm -rf \"$O/src\" && git -C \"$R\" status", "repo", "allow"],
+		// Literal text, unknown variables, and other expansions stay unexpanded.
+		["R=REPO; cd '$R' && git commit -am x", "out", "allow"],
+		["R=REPO; rm -rf \\$R/src \"\\$R/src\"", "out", "allow"],
+		["O=/tmp/o; echo x > '$O'", "repo", "checkout"],
+		["O=/tmp/o; echo x > \\$O", "repo", "checkout"],
+		["rm -rf \"$SELFDRIVE_GUARD_UNSET/src\"", "repo", "checkout"],
+		["rm -rf \"$SELFDRIVE_GUARD_UNSET/src\"", "out", "allow"],
+		["O=/tmp/o; rm -rf \"${O%/o}\"", "repo", "checkout"],
+		["O=/tmp/o; rm -rf \"${O:-/tmp}\"", "repo", "checkout"],
+		["O=/tmp; rm -rf \"$O/$(date)\"", "repo", "checkout"],
+		["O=/tmp/$(date); rm -rf \"$O\"", "repo", "checkout"],
+		["TMPDIR=$(mktemp -d); rm -rf \"$TMPDIR/x\"", "repo", "checkout"],
+		["export O=/tmp/`date`; bash -c 'rm -rf \"$O\"'", "repo", "checkout"],
+		// So do names whose value is not settled: subshells, loops, branches, arrays, and variables the shell sets.
+		["(O=/tmp/o); echo x > \"$O\"", "repo", "checkout"],
+		["O=/tmp/o; for O in src/a.ts; do rm \"$O\"; done", "repo", "checkout"],
+		["O=out.txt; [ -n \"$CI\" ] && O=/tmp/o; npm test > \"$O\"", "repo", "checkout"],
+		["O=out.txt; test -d x && O=/tmp/o || echo x > \"$O\"", "repo", "checkout"],
+		["if test -d x; then O=out.txt; else O=/tmp/o; fi; npm test > \"$O\"", "repo", "checkout"],
+		["O=(src); echo x > \"$O/a.ts\"", "repo", "checkout"],
+		["O=src; O+=/a.ts; echo x > \"$O\"", "repo", "checkout"],
+		["TMPDIR=src bash -c 'rm -rf \"$TMPDIR/x\"'", "repo", "checkout"],
+		["TMPDIR=src; bash -c 'rm -rf \"$TMPDIR/x\"'", "repo", "checkout"],
+		["mkdir -p src/x && cd $_ && git commit -am x", "repo", "checkout"],
+		["cd /tmp && rm -rf \"$OLDPWD/src\"", "out", "allow"],
 	];
 
 	it.each(table)("%j in %s: %s", (command, where, expected) => {
@@ -541,6 +624,36 @@ describe("bash", () => {
 		const home = realpathSync(homedir());
 		expect(bashBlockReason("echo x > ~/selfdrive-guard-x", repo, [home])).toContain("would change your user's checkout");
 		expect(bashBlockReason("rm -f \"$HOME/selfdrive-guard-x\"", repo, [home])).toContain("would change your user's checkout");
+	});
+
+	it("judges $NAME by the process environment, after the command's own variables", () => {
+		vi.stubEnv("SELFDRIVE_GUARD_DIR", repo);
+		vi.stubEnv("TMPDIR", "/tmp");
+		try {
+			expect(verdict('mkdir -p "$TMPDIR/x"', repo)).toBe("allow");
+			expect(verdict('rm -rf "$SELFDRIVE_GUARD_DIR/src"', outside)).toBe("checkout");
+			expect(verdict('bash -c \'rm -rf "$SELFDRIVE_GUARD_DIR/src"\'', outside)).toBe("checkout");
+			expect(verdict('SELFDRIVE_GUARD_DIR=/tmp; rm -rf "$SELFDRIVE_GUARD_DIR/src"', repo)).toBe("allow");
+			expect(verdict('unset SELFDRIVE_GUARD_DIR; rm -rf "$SELFDRIVE_GUARD_DIR/src"', outside)).toBe("allow");
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("refuses mutating jj in a Git worktree without its own .jj, where jj acts on the checkout's workspace", () => {
+		const workspace = join(repo, ".pi", "workspaces", "side");
+		const herderWorktree = join(repo, ".git", "herder", "worktrees", "w1");
+		mkdirSync(join(repo, ".jj"));
+		mkdirSync(join(workspace, ".jj"));
+		try {
+			expect(bashBlockReason("jj squash", herderWorktree, [repo])).toBe(reasons.checkout(`jj squash in ${repo}`));
+			expect(verdict("jj new", join(repo, "nested-wt"))).toBe("checkout");
+			expect(verdict("jj log", herderWorktree)).toBe("allow");
+			expect(verdict("jj squash", workspace)).toBe("allow");
+		} finally {
+			rmSync(join(repo, ".jj"), { recursive: true });
+			rmSync(join(workspace, ".jj"), { recursive: true });
+		}
 	});
 
 	it("blocks GIT_DIR/GIT_WORK_TREE targeting the checkout even from a workspace or Herder worktree", () => {

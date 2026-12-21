@@ -2,12 +2,12 @@
 // that would deliver a Herder run, edit the user's checkout, push or publish, or need privileges, another machine, or
 // system settings. It runs in every session of the process (subagent and Herder children load this extension in-process
 // too). It is a heuristic that prevents accidents, not a sandbox: a determined command can get past it.
-import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { forEachChild, parse, type Assignment, type Command, type SyntaxNode } from "unbash";
+import { forEachChild, parse, type Assignment, type Command, type SyntaxNode, type Word, type WordPart } from "unbash";
 import { grants, type StandingApproval } from "./grants.ts";
 
 /** Runtime seams for tests. */
@@ -234,6 +234,14 @@ function inProtectedGitDir(path: string, gitDirs: string[]): boolean {
 	});
 }
 
+/** The jj workspace a command in `dir` acts on: the nearest one upwards, even across a Git worktree's top level; `dir` without one. */
+function jjWorkspaceOf(dir: string): string {
+	for (let cur = dir; ; cur = dirname(cur)) {
+		if (existsSync(join(cur, ".jj"))) return cur;
+		if (dirname(cur) === cur) return dir;
+	}
+}
+
 /** True when the nearest directory between `path` and `toplevel` (exclusive) holding a `.git` is a linked worktree. */
 function inLinkedWorktree(toplevel: string, path: string): boolean {
 	for (let dir = path; dir !== toplevel && within(toplevel, dir); dir = dirname(dir)) {
@@ -276,6 +284,17 @@ const GIT_CONFIG_OPTIONS_WITH_VALUE = new Set(["-f", "--file", "--blob", "--type
 const GIT_CONFIG_READ_FLAGS = new Set(["--list", "-l", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool"]);
 const GIT_CONFIG_WRITE_FLAGS = new Set(["--add", "--replace-all", "--unset", "--unset-all"]);
 const GIT_CONFIG_SECTION_FLAGS = new Set(["--remove-section", "--rename-section"]);
+const JJ_OPTIONS_WITH_VALUE = new Set(["-R", "--repository", "--at-op", "--at-operation", "--config", "--config-file", "--color"]);
+/** jj subcommands that only read; every other one counts as mutating. */
+const READ_ONLY_JJ = new Set([
+	"log", "diff", "show", "status", "st", "root", "version", "help", "evolog", "evolution-log", "interdiff",
+	"file list", "file show", "file annotate", "file search", "op log", "op show", "op diff", "operation log", "operation show", "operation diff",
+	"bookmark list", "b list", "tag list", "config list", "config get", "config path", "workspace list", "workspace root", "sparse list",
+	"git remote list", "git root",
+]);
+const DECLARATIONS = new Set(["export", "declare", "typeset", "local", "readonly"]);
+/** Variables the shell sets itself as it runs, so the inherited value is stale. */
+const SHELL_SET_VARS = new Set(["_", "OLDPWD"]);
 const PACKAGE_INSTALLS: Record<string, Set<string>> = {
 	npm: new Set(["install", "i", "in", "add", "ci", "clean-install", "ic", "install-clean", "isntall", "remove", "rm", "r", "un", "uninstall", "unlink", "update", "up", "upgrade", "dedupe", "prune", "link", "ln"]),
 	pnpm: new Set(["install", "i", "add", "remove", "rm", "uninstall", "un", "update", "up", "upgrade", "prune", "link", "unlink"]),
@@ -332,9 +351,10 @@ const optionValue = (args: string[], names: string[]): string | undefined => {
 
 /**
  * Why the guard refuses a `bash` command, or undefined. A heuristic over the parsed command: always `git push`,
- * mutating `gh`, publishing, privileges, other machines, and system settings; and, in a grant's checkout (see
- * `insideCheckout`; the directory is the cwd as changed by `cd` and `git -C`), mutating git and package installs, and
- * file writes (`sed -i`, `perl -i`, redirections, `tee`, `rm`, `mv`, `cp`, `truncate`, …) whose targets are inside it.
+ * `jj git push`, mutating `gh`, publishing, privileges, other machines, and system settings; and, in a grant's checkout
+ * (see `insideCheckout`; the directory is the cwd as changed by `cd`, `git -C`, and `jj -R`), mutating git and jj,
+ * package installs, and file writes (`sed -i`, `perl -i`, redirections, `tee`, `rm`, `mv`, `cp`, `truncate`, …) whose
+ * targets are inside it. `$NAME` and `${NAME}` count as their value when it is known (see `valueIn`).
  */
 export function bashBlockReason(command: string, cwd: string, toplevels: string[], commonDirs: string[] = []): string | undefined {
 	const found: string[] = [];
@@ -348,6 +368,29 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 	let stdinCwd: string | undefined;
 	let shellVars = new Map<string, string>();
 	let exportedEnv = new Map<string, string>();
+	// Names whose value depends on what runs (loop variables, branches) or is not a plain string; they stay unknown.
+	const unsettled = new Set<string>();
+
+	/**
+	 * Looks up what a variable expands to: the value the command assigned, then `env`'s, then the inherited one. Undefined
+	 * when unknown; a value with `$` or a backtick left in it holds an expansion the guard could not resolve.
+	 */
+	const valueIn = (env?: Map<string, string>): ValueOf => (name) => {
+		if (name === "PWD") return effectiveCwd;
+		if (SHELL_SET_VARS.has(name) || unsettled.has(name)) return undefined;
+		const value = shellVars.get(name) ?? env?.get(name) ?? process.env[name];
+		return value === undefined || /[$`]/.test(value) ? undefined : value;
+	};
+
+	/** Runs `body` over commands that may not run: a variable they change is unknown afterwards. */
+	const maybe = (body: () => void): void => {
+		const before = new Map(shellVars);
+		body();
+		for (const [name, value] of shellVars) {
+			const old = before.get(name) ?? process.env[name];
+			if (old !== undefined && old !== value) unsettled.add(name);
+		}
+	};
 
 	const writes = (what: string, targets: string[], dir: string): void => {
 		const hit = targets.map((target) => at(dir, target)).find(inCheckout);
@@ -408,7 +451,8 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 			return;
 		}
 
-		if (verb === "export" || ((verb === "declare" || verb === "typeset") && args.some((arg) => /^-[A-Za-z]*x[A-Za-z]*$/.test(arg)))) {
+		if (DECLARATIONS.has(verb)) {
+			const exports = verb === "export" || args.some((arg) => /^-[A-Za-z]*x[A-Za-z]*$/.test(arg));
 			const unexport = verb === "export" && args.some((arg) => /^-[A-Za-z]*n[A-Za-z]*$/.test(arg));
 			let options = true;
 			for (const arg of args) {
@@ -423,10 +467,10 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 					const val = arg.slice(eq + 1);
 					shellVars.set(name, val);
 					if (unexport) exportedEnv.delete(name);
-					else exportedEnv.set(name, val);
+					else if (exports) exportedEnv.set(name, val);
 				} else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(arg)) {
 					if (unexport) exportedEnv.delete(arg);
-					else if (shellVars.has(arg)) exportedEnv.set(arg, shellVars.get(arg)!);
+					else if (exports && shellVars.has(arg)) exportedEnv.set(arg, shellVars.get(arg)!);
 				}
 			}
 			return;
@@ -439,7 +483,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 					continue;
 				}
 				if (options && arg.startsWith("-")) continue;
-				shellVars.delete(arg);
+				shellVars.set(arg, "");
 				exportedEnv.delete(arg);
 			}
 			return;
@@ -528,6 +572,17 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 				const hit = targets.find(inCheckout);
 				if (hit) found.push(reasons.checkout(`git ${sub} in ${hit}`));
 			}
+			return;
+		}
+
+		if (verb === "jj") {
+			const sub = positionals(args, JJ_OPTIONS_WITH_VALUE);
+			if (sub[0] === "git" && sub[1] === "push") return void found.push(reasons.remote("jj git push"));
+			if (sub.length === 0 || [1, 2, 3].some((count) => READ_ONLY_JJ.has(sub.slice(0, count).join(" ")))) return;
+			const repository = optionValue(args, ["-R", "--repository"]);
+			const where = repository ? at(dir, repository) : dir;
+			const hit = [where, jjWorkspaceOf(where)].find(inCheckout);
+			if (hit) found.push(reasons.checkout(`jj ${sub[0]} in ${hit}`));
 			return;
 		}
 
@@ -665,7 +720,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 					exportedEnv: new Map(exportedEnv),
 				};
 				for (const stage of node.commands) {
-					const stageShell = shellCommandContext(stage, saved.exportedEnv, saved.cwd, depth);
+					const stageShell = shellCommandContext(stage, valueIn, saved.exportedEnv, saved.cwd, depth);
 					if (stageShell) {
 						shellReadsStdin = true;
 						stdinEnv = stageShell.env;
@@ -687,6 +742,41 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 				exportedEnv = saved.exportedEnv;
 				return;
 			}
+			case "AndOr": {
+				visit(node.commands[0]!, depth);
+				// A command after `&&` runs only when the one before it did, so it sees that one's variables; one after `||` may not.
+				for (let i = 1; i < node.commands.length; ) {
+					maybe(() => {
+						do visit(node.commands[i++]!, depth);
+						while (node.operators[i - 1] === "&&");
+					});
+				}
+				return;
+			}
+			case "If": {
+				visit(node.clause, depth);
+				maybe(() => visit(node.then, depth));
+				for (const branch of node.elif) visit(branch, depth);
+				const otherwise = node.else;
+				if (otherwise) maybe(() => visit(otherwise, depth));
+				return;
+			}
+			case "For":
+			case "Select":
+				unsettled.add(node.name.value);
+				maybe(children);
+				return;
+			case "ArithmeticFor":
+			case "CaseItem":
+			case "Elif":
+			case "Function":
+			case "While":
+				maybe(children);
+				return;
+			case "Assignment":
+				if (node.append || node.index || node.value.type !== "Word") unsettled.add(node.name);
+				children();
+				return;
 			case "Redirected": {
 				// A compound command's redirections open before its body runs.
 				const before = effectiveCwd;
@@ -698,7 +788,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 				return;
 			}
 			case "Redirect": {
-				const target = node.target?.value;
+				const target = node.target && wordText(node.target, valueIn());
 				if (!target || !WRITE_REDIRECTS.has(node.operator) || PSEUDO_DEVICE.test(target)) return;
 				if (node.operator === ">&" && /^(?:\d+|-)$/.test(target)) return;
 				writes(`a redirection to`, [target], effectiveCwd);
@@ -707,7 +797,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 			case "HereDoc":
 			case "HereString": {
 				children();
-				const script = node.type === "HereDoc" ? node.body.text : node.target?.value;
+				const script = node.type === "HereDoc" ? (partsText(node.body.parts ?? [], valueIn()) || node.body.text) : node.target && wordText(node.target, valueIn());
 				if (shellReadsStdin && script) run(script, depth + 1, stdinEnv, stdinCwd);
 				return;
 			}
@@ -715,7 +805,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 				const savedStdin = shellReadsStdin;
 				const savedStdinEnv = stdinEnv;
 				const savedStdinCwd = stdinCwd;
-				const stageShell = shellCommandContext(node, exportedEnv, effectiveCwd, depth);
+				const stageShell = shellCommandContext(node, valueIn, exportedEnv, effectiveCwd, depth);
 				if (stageShell) {
 					shellReadsStdin = true;
 					stdinEnv = stageShell.env;
@@ -725,15 +815,18 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 				shellReadsStdin = savedStdin;
 				stdinEnv = savedStdinEnv;
 				stdinCwd = savedStdinCwd;
-				const prefix = prefixEnv(node);
 				if (node.name === undefined) {
-					for (const [name, value] of prefix) {
-						shellVars.set(name, value);
-						if (exportedEnv.has(name)) exportedEnv.set(name, value);
+					for (const item of node.prefix) {
+						if (item.type !== "Assignment") continue;
+						const value = assignmentValue(item, valueIn());
+						shellVars.set(item.name, value);
+						// An inherited variable is already exported.
+						if (exportedEnv.has(item.name) || process.env[item.name] !== undefined) exportedEnv.set(item.name, value);
 					}
 					return;
 				}
-				inspect(commandWords(node), depth, prefix);
+				const prefix = prefixEnv(node, valueIn);
+				inspect(commandWords(node, valueIn(prefix)), depth, prefix);
 				return;
 			}
 			default:
@@ -745,24 +838,63 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 	return found[0];
 }
 
-function assignmentValue(assignment: Assignment): string {
-	return assignment.value.type === "Word" ? assignment.value.value : "";
+/** The value a variable expands to, or undefined when it is unknown. */
+type ValueOf = (name: string) => string | undefined;
+
+/** The parts' text with `$NAME` and `${NAME}` expanded, or undefined when any variable is unknown or another expansion is left. */
+function partsText(parts: readonly WordPart[], valueOf: ValueOf): string | undefined {
+	let text = "";
+	for (const part of parts) {
+		let value: string | undefined;
+		if (part.type === "SimpleExpansion") value = valueOf(part.text.slice(1));
+		else if (part.type === "ParameterExpansion") value = part.prefix || part.index || part.operation ? undefined : valueOf(part.parameter);
+		else if (part.type === "DoubleQuoted" || part.type === "LocaleString") value = partsText(part.parts, valueOf);
+		else if (part.type === "BraceExpansion") value = part.parts ? undefined : part.text;
+		else if ("value" in part) value = part.value;
+		if (value === undefined) return undefined;
+		text += value;
+	}
+	return text;
 }
 
-function prefixEnv(command: Command): Map<string, string> {
+/** A word's text with its variables expanded; as written (quotes removed) when one is unknown. */
+function wordText(word: Word, valueOf: ValueOf): string {
+	return (word.parts && partsText(word.parts, valueOf)) ?? word.value;
+}
+
+/** `wordText` as the arguments the shell makes of it: an unquoted variable's value splits at blanks, and disappears when empty. */
+function wordFields(word: Word, valueOf: ValueOf): string[] {
+	if (!word.parts || partsText(word.parts, valueOf) === undefined) return [word.value];
+	const unquoted = (part: WordPart) => part.type === "SimpleExpansion" || part.type === "ParameterExpansion";
+	const fields = [""];
+	for (const part of word.parts) {
+		const text = partsText([part], valueOf)!;
+		const [first, ...rest] = unquoted(part) ? text.split(/[ \t\n]+/) : [text];
+		fields[fields.length - 1] += first!;
+		fields.push(...rest);
+	}
+	const kept = fields.filter((field) => field !== "");
+	return kept.length > 0 || word.parts.every(unquoted) ? kept : [""];
+}
+
+function assignmentValue(assignment: Assignment, valueOf: ValueOf): string {
+	return assignment.value.type === "Word" ? wordText(assignment.value, valueOf) : "";
+}
+
+function prefixEnv(command: Command, valueIn: (env: Map<string, string>) => ValueOf): Map<string, string> {
 	const env = new Map<string, string>();
 	for (const item of command.prefix) {
-		if (item.type === "Assignment") env.set(item.name, assignmentValue(item));
+		if (item.type === "Assignment") env.set(item.name, assignmentValue(item, valueIn(env)));
 	}
 	return env;
 }
 
-function commandWords(command: Command): string[] {
+function commandWords(command: Command, valueOf: ValueOf): string[] {
 	const out: string[] = [];
-	if (command.name?.type === "Word") out.push(command.name.value);
+	if (command.name?.type === "Word") out.push(...wordFields(command.name, valueOf));
 	for (const arg of command.args) {
-		if (arg.type === "Word") out.push(arg.value);
-		else if (arg.type === "Assignment") out.push(`${arg.name}=${assignmentValue(arg)}`);
+		if (arg.type === "Word") out.push(...wordFields(arg, valueOf));
+		else if (arg.type === "Assignment") out.push(`${arg.name}=${assignmentValue(arg, valueOf)}`);
 	}
 	return out;
 }
@@ -1112,14 +1244,16 @@ function unwrapCommandWrappers(
 
 function shellCommandContext(
 	node: SyntaxNode,
+	valueIn: (env: Map<string, string>) => ValueOf,
 	baseEnv: Map<string, string>,
 	baseCwd: string,
 	initialDepth = 0,
 ): { env: Map<string, string>; cwd: string } | undefined {
 	if (node.type !== "Command") return undefined;
 	const env = new Map(baseEnv);
-	for (const [name, value] of prefixEnv(node)) env.set(name, value);
-	const unwrapped = unwrapCommandWrappers(commandWords(node), env, baseCwd, initialDepth, { unwrapSudo: true });
+	const prefix = prefixEnv(node, valueIn);
+	for (const [name, value] of prefix) env.set(name, value);
+	const unwrapped = unwrapCommandWrappers(commandWords(node, valueIn(prefix)), env, baseCwd, initialDepth, { unwrapSudo: true });
 	if (!unwrapped.ok) return undefined;
 	const first = unwrapped.words[0];
 	return first !== undefined && LOCAL_SHELLS.has(basename(first)) ? { env, cwd: unwrapped.dir } : undefined;
