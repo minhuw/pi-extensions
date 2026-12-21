@@ -1,4 +1,4 @@
-import { appendFile, writeFile } from "node:fs/promises";
+import { appendFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { acquireUploader, currentUploader, releaseUploader, type Uploader } from "../uploader.ts";
@@ -60,4 +60,14 @@ it("replaces an uploader a 401 stopped, even for the same login", async () => {
 	expect(acquireUploader(options)).toBe(second);
 	await waitFor(async () => ingest.data(key) === await readText(file), 5_000, "upload after the replacement");
 	expect(second.status().halted).toBeUndefined();
+}, 20_000);
+
+it("keeps a session stream open through a replacement when another process removed its cursor", async () => {
+	const { file, options } = await openSession();
+	await rm(join(workspace.pikaDir, "streams", `${encodeURIComponent(key)}.json`));
+	const second = acquireUploader({ ...options }, true);
+	await second.ready;
+	await second.flush();
+	await appendFile(file, line(2));
+	await waitFor(async () => ingest.data(key) === await readText(file), 5_000, "lines after the replacement");
 }, 20_000);

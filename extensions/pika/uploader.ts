@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
 import { sha256, splitPayload } from "./blocks.ts";
-import { MAX_ACKED, Store, type RequestRecord, type SpooledRequest, type StreamKind, type StreamState } from "./store.ts";
+import { MAX_ACKED, Store, type HoldRecord, type RequestRecord, type SpooledRequest, type StreamKind, type StreamState } from "./store.ts";
 
 export const PIKA_VERSION = "0.4.0";
 /** Uncompressed batch body limit; the server accepts 32 MiB by default. */
@@ -34,11 +34,12 @@ const MAX_GAP_RETRIES = 3;
 const STOP_WAIT_MS = 1_000;
 /** Unreferenced spooled blobs younger than this may belong to a request another process is spooling. */
 const ORPHAN_BLOB_AGE_MS = 60_000;
-/** How long a verdict on whether the process holding a request is alive stands before it is checked again. */
+/** How long a verdict on whether the process holding a request or stream is alive stands before it is checked again. */
 const HELD_CHECK_MS = 5_000;
 /**
  * A held request whose process cannot be verified from here, because it ran on another machine or
- * has no start time to rule out a reused pid, is uploaded as it is after this.
+ * has no start time to rule out a reused pid, is uploaded as it is after this. A stream such a
+ * process has open is taken over this long after its last update.
  */
 const MAX_UNVERIFIED_HOLD_MS = 6 * 60 * 60 * 1000;
 /** Start times `processStart` reports: epoch seconds, or Linux's boot id and clock ticks. Earlier versions stored a localized date. */
@@ -55,18 +56,12 @@ export interface UploaderOptions {
 	/** `<agentDir>/pika` */
 	dir: string;
 	piVersion?: string;
-	/** This process as recorded in the requests it holds; tests substitute another one. */
+	/** This process as recorded in the requests and streams it holds; tests substitute another one. */
 	owner?: OwnerProcess;
 }
 
-/** A process that holds requests: its pid, machine, and start time as `processStart` reports it, when known. */
-interface OwnerProcess {
-	pid: number;
-	machine?: string;
-	/** What earlier versions recorded instead of `machine`. */
-	host?: string;
-	started?: string;
-}
+/** A process that holds requests and streams: its pid, machine, and start time as `processStart` reports it, when known. */
+type OwnerProcess = Omit<HoldRecord, "owner">;
 
 interface UploaderStatus {
 	url: string;
@@ -98,6 +93,8 @@ interface Stream {
 	open: number;
 	size?: number;
 	gapRetries: number;
+	/** Another live process had it open when last checked. */
+	held?: boolean;
 }
 
 interface PendingDocument {
@@ -141,7 +138,7 @@ interface Batch {
 }
 
 type Outcome = "progress" | "retry" | "stop";
-/** What can be told from here about the process holding a request; `unverified` holds are capped by age. */
+/** What can be told from here about the process holding a request or stream; `unverified` holds are capped by age. */
 type Holder = "alive" | "dead" | "unverified";
 
 /**
@@ -259,7 +256,7 @@ const localOwners = (): Set<string> => (globalThis as { [OWNERS]?: Set<string> }
 export class Uploader {
 	readonly store: Store;
 	readonly ready: Promise<void>;
-	/** Owner of the requests this uploader spools while their call is still streaming. */
+	/** Owner of the requests this uploader spools while their call is still streaming, and of the streams it has open. */
 	readonly id = randomUUID();
 	private readonly streams = new Map<string, Stream>();
 	private readonly requests = new Map<string, PendingRequest>();
@@ -273,7 +270,7 @@ export class Uploader {
 	/** The server of the acknowledged hashes as loaded, which also acknowledged documents saved without `docsUrl`. */
 	private ackedUrl?: string;
 	private self: OwnerProcess = { pid: process.pid };
-	/** Whether the processes holding requests read from the spool were alive when last checked, and when. */
+	/** Whether the processes holding requests and streams read from the store were alive when last checked, and when. */
 	private readonly owners = new Map<string, { verdict: Holder; at: number }>();
 	private heldElsewhere = false;
 	private heldCheckedAt = 0;
@@ -340,9 +337,14 @@ export class Uploader {
 			this.streams.set(state.key, { state, open: 0, gapRetries: 0 });
 			if (state.kind === "herder-journal") this.queueDocuments(state);
 		}
-		for (const [key, { open }] of previous?.streams ?? []) {
-			const stream = this.streams.get(key);
-			if (!stream) continue;
+		for (const [key, { open, state }] of previous?.streams ?? []) {
+			let stream = this.streams.get(key);
+			if (!stream) {
+				if (open === 0) continue;
+				// Another process removed the cursor of a stream that is open here.
+				stream = { state, open: 0, gapRetries: 0 };
+				this.streams.set(key, stream);
+			}
 			stream.open += open;
 			if (previous!.herderRuns.has(key)) this.herderRuns.add(key);
 		}
@@ -384,6 +386,20 @@ export class Uploader {
 		return this.spool;
 	}
 
+	/**
+	 * Writes a cursor with this uploader's claim while the stream is open here. Every process writes
+	 * the whole file, so the claims of others are taken from the current file, not from this copy. Two
+	 * writes at the same moment can still drop a claim; its holder's next write records it again, and
+	 * `closeStream` writes the cursor whatever happened to the file.
+	 */
+	private async saveStream(stream: Stream, closing = false): Promise<void> {
+		const { state } = stream;
+		const recorded = (await this.store.loadStream(state.key))?.holders ?? [];
+		state.holders = recorded.filter((holder) => !this.holds(holder));
+		if (stream.open > 0 && !closing) state.holders.push({ ...this.self, owner: this.id });
+		await this.store.saveStream(state);
+	}
+
 	openStream(descriptor: StreamDescriptor): Promise<void> {
 		return this.task(async () => {
 			let stream = this.streams.get(descriptor.key);
@@ -398,7 +414,7 @@ export class Uploader {
 			stream.state.path = descriptor.path;
 			if (descriptor.meta) stream.state.meta = descriptor.meta;
 			stream.state.updatedAt = new Date().toISOString();
-			await this.store.saveStream(stream.state);
+			await this.saveStream(stream);
 			this.poke();
 		});
 	}
@@ -409,15 +425,20 @@ export class Uploader {
 			const stream = this.streams.get(key);
 			if (!stream) return;
 			stream.state.meta = meta;
-			await this.store.saveStream(stream.state);
+			await this.saveStream(stream);
 			this.poke();
 		});
 	}
 
+	/** Closes a stream; the last close releases its claim and leaves the cursor for whoever uploads the rest. */
 	closeStream(key: string): Promise<void> {
 		return this.task(async () => {
 			const stream = this.streams.get(key);
-			if (stream) stream.open = Math.max(0, stream.open - 1);
+			if (stream && stream.open > 0) {
+				// Still open while it is written, so that a running flush does not archive the stream first.
+				if (stream.open === 1) await this.saveStream(stream, true);
+				stream.open--;
+			}
 			this.poke(0);
 		});
 	}
@@ -655,42 +676,72 @@ export class Uploader {
 		}
 	}
 
-	/** Whether a call is still streaming in this process; its assistant message comes through `completeRequest`. */
-	private holds(awaiting: NonNullable<SpooledRequest["awaiting"]>): boolean {
-		return awaiting.owner === this.id || (!this.options.owner && awaiting.pid === process.pid && localOwners().has(awaiting.owner));
+	/**
+	 * Whether an uploader in this process holds a request or stream. A call that is still streaming
+	 * here gets its assistant message through `completeRequest`; `open` counts who uses a stream.
+	 */
+	private holds(hold: HoldRecord): boolean {
+		return hold.owner === this.id || (!this.options.owner && hold.pid === process.pid && localOwners().has(hold.owner));
 	}
 
 	/**
-	 * Whether the process holding a request may still complete it. The verdict on its process stands
-	 * for `HELD_CHECK_MS`; the cap on unverified holds applies to each request's own age.
+	 * Whether the process holding a request or stream may still complete or close it. The verdict on
+	 * the process stands for `HELD_CHECK_MS`; the cap on unverified holds counts from `at`, which is
+	 * each request's or stream's own.
 	 */
-	private async holderAlive(record: SpooledRequest): Promise<boolean> {
-		const awaiting = record.awaiting!;
-		const known = this.owners.get(awaiting.owner);
+	private async holderAlive(hold: HoldRecord, at: string): Promise<boolean> {
+		const known = this.owners.get(hold.owner);
 		let verdict = known && Date.now() - known.at < HELD_CHECK_MS ? known.verdict : undefined;
 		if (!verdict) {
-			verdict = await this.checkHolder(awaiting);
-			this.owners.set(awaiting.owner, { verdict, at: Date.now() });
+			verdict = await this.checkHolder(hold);
+			this.owners.set(hold.owner, { verdict, at: Date.now() });
 		}
-		if (verdict === "unverified") return Date.now() - Date.parse(record.at) < MAX_UNVERIFIED_HOLD_MS;
+		if (verdict === "unverified") return Date.now() - Date.parse(at) < MAX_UNVERIFIED_HOLD_MS;
 		return verdict === "alive";
 	}
 
-	private async checkHolder(awaiting: NonNullable<SpooledRequest["awaiting"]>): Promise<Holder> {
-		const comparable = awaiting.started !== undefined && COMPARABLE_START.test(awaiting.started);
-		const sameStart = async () => comparable && alive(awaiting.pid) && await processStart(awaiting.pid) === awaiting.started;
-		const local = awaiting.machine !== undefined ? awaiting.machine === this.self.machine
+	private async checkHolder(hold: HoldRecord): Promise<Holder> {
+		const comparable = hold.started !== undefined && COMPARABLE_START.test(hold.started);
+		const sameStart = async () => comparable && alive(hold.pid) && await processStart(hold.pid) === hold.started;
+		const local = hold.machine !== undefined ? hold.machine === this.self.machine
 			// Earlier versions recorded the hostname, which can change while the process runs.
-			: awaiting.host === undefined || awaiting.host === hostname() || await sameStart();
+			: hold.host === undefined || hold.host === hostname() || await sameStart();
 		if (!local) return "unverified";
-		if (!alive(awaiting.pid)) return "dead";
+		if (!alive(hold.pid)) return "dead";
 		// Uploaders in this process are known; another one with this pid has exited.
-		if (awaiting.pid === process.pid) return localOwners().has(awaiting.owner) ? "alive" : "dead";
+		if (hold.pid === process.pid) return localOwners().has(hold.owner) ? "alive" : "dead";
 		if (comparable) {
-			const started = await processStart(awaiting.pid);
-			if (started !== undefined) return started === awaiting.started ? "alive" : "dead";
+			const started = await processStart(hold.pid);
+			if (started !== undefined) return started === hold.started ? "alive" : "dead";
 		}
 		return "unverified";
+	}
+
+	/**
+	 * Whether this uploader may send and archive a stream. One not open here is re-read first, since
+	 * other processes write the same cursor: it is left to a live process that has it open, and
+	 * forgotten once another process archived it. A holder's end is noticed at the next flush.
+	 */
+	private async available(stream: Stream): Promise<boolean> {
+		if (stream.state.stopped) return false;
+		if (stream.open > 0) return true;
+		const state = await this.store.loadStream(stream.state.key);
+		// Opened here meanwhile.
+		if (stream.open > 0) return true;
+		if (!state) { this.streams.delete(stream.state.key); return false; }
+		stream.state = state;
+		if (state.stopped) return false;
+		for (const holder of state.holders ?? []) {
+			if (this.holds(holder) || !(await this.holderAlive(holder, state.updatedAt))) continue;
+			stream.held = true;
+			return false;
+		}
+		if (stream.held) {
+			stream.held = false;
+			// The holder may have left changed documents behind too.
+			if (state.kind === "herder-journal") this.queueDocuments(state);
+		}
+		return true;
 	}
 
 	/**
@@ -703,7 +754,7 @@ export class Uploader {
 		const { record } = pending;
 		if (!record.awaiting) return true;
 		if (this.holds(record.awaiting)) return false;
-		if (!(await this.holderAlive(record))) return true;
+		if (!(await this.holderAlive(record.awaiting, record.at))) return true;
 		this.heldElsewhere = true;
 		return false;
 	}
@@ -795,14 +846,14 @@ export class Uploader {
 		const add = (bytes: number, item: Item, units = 1) => { size += bytes; batch.units += units; batch.first ??= item; };
 
 		for (const stream of this.streams.values()) {
+			if (!(await this.available(stream))) continue;
 			const { state } = stream;
-			if (state.stopped) continue;
 			const info = await stat(state.path).catch(() => undefined);
 			if (!info) continue;
 			stream.size = info.size;
 			if (info.size < state.length) {
 				state.stopped = `the source file is shorter (${info.size} bytes) than the uploaded length (${state.length} bytes)`;
-				await this.store.saveStream(state);
+				await this.saveStream(stream);
 				continue;
 			}
 			const overhead = STREAM_OVERHEAD + jsonBytes(state.path) + (state.meta ? jsonBytes(state.meta) : 0);
@@ -960,7 +1011,7 @@ export class Uploader {
 				return "retry";
 			}
 			stream.state.updatedAt = new Date().toISOString();
-			await this.store.saveStream(stream.state);
+			await this.saveStream(stream);
 			return "progress";
 		}
 		if (response.status === 413) return await this.tooLarge(batch);
@@ -999,7 +1050,7 @@ export class Uploader {
 				// Later lines of the stream depend on this one, so the stream stops here.
 				stream.state.stopped = `the line at byte ${item.offset} is larger than the server accepts (413)`;
 				stream.state.updatedAt = new Date().toISOString();
-				await this.store.saveStream(stream.state);
+				await this.saveStream(stream);
 			}
 		} else if (item.kind === "blob") {
 			what = `block ${item.hash}`;
@@ -1025,7 +1076,7 @@ export class Uploader {
 				const stream = this.streams.get(document.streamKey);
 				if (stream) {
 					this.ackDocument(stream.state, document.key, document.sha256);
-					await this.store.saveStream(stream.state);
+					await this.saveStream(stream);
 				}
 			}
 		}
@@ -1072,7 +1123,7 @@ export class Uploader {
 			stream.state.length = length;
 			stream.gapRetries = 0;
 			stream.state.updatedAt = new Date().toISOString();
-			await this.store.saveStream(stream.state);
+			await this.saveStream(stream);
 		}
 		for (const document of batch.documents) {
 			progressed = true;
@@ -1081,7 +1132,7 @@ export class Uploader {
 			if (this.documents.get(document.key)?.sha256 === document.sha256) this.documents.delete(document.key);
 			if (stream) {
 				this.ackDocument(stream.state, document.key, document.sha256);
-				await this.store.saveStream(stream.state);
+				await this.saveStream(stream);
 			}
 		}
 		const missing = new Set(Array.isArray(body.missingBlobs) ? body.missingBlobs.filter((hash): hash is string => typeof hash === "string") : []);
@@ -1148,14 +1199,15 @@ export class Uploader {
 		return "progress";
 	}
 
-	/** Moves closed, fully uploaded streams out of the startup scan. */
+	/** Moves fully uploaded streams that no live process has open out of the startup scan. */
 	private async archive(): Promise<void> {
 		for (const stream of [...this.streams.values()]) {
+			if (stream.open > 0 || !(await this.available(stream))) continue;
 			const { state } = stream;
-			if (stream.open > 0 || state.stopped) continue;
 			if ([...this.documents.values()].some((document) => document.streamKey === state.key)) continue;
 			const info = await stat(state.path).catch(() => undefined);
-			if (info && info.size !== state.length) continue;
+			// It may have been opened here since the first check.
+			if (stream.open > 0 || (info && info.size !== state.length)) continue;
 			this.streams.delete(state.key);
 			this.herderRuns.delete(state.key);
 			// Pi never wrote a file for a session without a conversation.

@@ -4,6 +4,19 @@ import { writeFileAtomic } from "./atomic-write.ts";
 
 export type StreamKind = "session" | "herder-journal";
 
+/**
+ * An uploader (`owner`) that holds a request or stream, and its process. `machine` and `started`
+ * (the process start time from `processStart`) tell that process apart from a later one with the
+ * same pid; earlier versions recorded `host` instead of `machine`.
+ */
+export interface HoldRecord {
+	pid: number;
+	owner: string;
+	machine?: string;
+	host?: string;
+	started?: string;
+}
+
 /** Durable cursor of one stream. `length` only advances when the server acknowledges it. */
 export interface StreamState {
 	key: string;
@@ -17,6 +30,8 @@ export interface StreamState {
 	docs?: Record<string, string>;
 	/** The server URL that acknowledged `docs`; another server gets every document again. */
 	docsUrl?: string;
+	/** The uploaders that have this stream open; earlier versions recorded none. A process that crashed leaves its own behind. */
+	holders?: HoldRecord[];
 	updatedAt: string;
 }
 
@@ -43,14 +58,9 @@ export interface RequestRecord {
 	blocks: string[];
 }
 
-/**
- * A spooled request. `awaiting` is local: the capturing uploader (`owner`) still waits for the
- * assistant message. `machine` and `started` (the process start time from `processStart`) tell
- * the process that holds it apart from a later one with the same pid; earlier versions recorded
- * `host` instead of `machine`.
- */
+/** A spooled request. `awaiting` is local: the capturing uploader still waits for the assistant message. */
 export interface SpooledRequest extends RequestRecord {
-	awaiting?: { pid: number; owner: string; machine?: string; host?: string; started?: string };
+	awaiting?: HoldRecord;
 }
 
 export const MAX_ACKED = 100_000;
@@ -147,8 +157,13 @@ export class Store {
 		return states;
 	}
 
+	/** The cursor of a stream that is not archived. */
+	async loadStream(key: string): Promise<StreamState | undefined> {
+		return await readJson<StreamState>(this.streamFile(this.streams, key));
+	}
+
 	async findStream(key: string): Promise<StreamState | undefined> {
-		return await readJson<StreamState>(this.streamFile(this.streams, key)) ?? await readJson<StreamState>(this.streamFile(this.done, key));
+		return await this.loadStream(key) ?? await readJson<StreamState>(this.streamFile(this.done, key));
 	}
 
 	async saveStream(state: StreamState): Promise<void> {

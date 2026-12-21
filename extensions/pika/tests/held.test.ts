@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readdir, utimes } from "node:fs/promises";
+import { appendFile, mkdir, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -9,7 +9,7 @@ import { acquireUploader, currentUploader, machineId, processStart, releaseUploa
 
 type OwnerProcess = NonNullable<UploaderOptions["owner"]>;
 import { MockIngest, TOKEN } from "./support/ingest-server.ts";
-import { exitedPid, waitFor, Workspace } from "./support/runtime.ts";
+import { exitedPid, readText, waitFor, Workspace } from "./support/runtime.ts";
 
 // Several pi processes share one spool; these uploaders stand in for them, each with its own owner process.
 let workspace: Workspace;
@@ -235,4 +235,184 @@ it("holds a call that is still streaming when the uploader in its process is rep
 		expect(other.payload(id)).toEqual(payload);
 		expect(await spooled()).toEqual([]);
 	} finally { await other.stop(); }
+}, 20_000);
+
+const line = (n: number) => `${JSON.stringify({ type: "message", n })}\n`;
+const cursorFile = (key: string) => join(workspace.pikaDir, "streams", `${encodeURIComponent(key)}.json`);
+/** The keys of the cursors in `streams/`, or of those archived in `streams/done/`. */
+const cursors = async (dir = "") => (await readdir(join(workspace.pikaDir, "streams", dir)))
+	.filter((name) => name.endsWith(".json")).map((name) => decodeURIComponent(name.slice(0, -".json".length))).sort();
+
+const key = "session:shared";
+const session = () => ({ key, kind: "session" as const, path: join(workspace.root, "session.jsonl") });
+
+async function exit(child: ChildProcess): Promise<void> {
+	const exited = once(child, "exit");
+	child.kill();
+	await exited;
+}
+
+/** Ends the process `a` stands for, after it closed its stream or, crashing, without closing it. */
+async function end(how: string, a: Uploader, child: ChildProcess): Promise<void> {
+	if (how === "quits") await a.closeStream(key);
+	await a.stop();
+	await exit(child);
+}
+
+it.each(["quits", "crashes"])("uploads a session started offline, which another process saw before it had a file, once its process %s", async (how) => {
+	const { child, owner } = await liveProcess();
+	const { path } = session();
+	const a = uploader((await new MockIngest().reserve()).url, owner);
+	await a.openStream(session());
+
+	const b = uploader(ingest.url);
+	await b.flush();
+	expect(await cursors()).toEqual([key]);
+	await b.stop();
+
+	await writeFile(path, line(1) + line(2));
+	await end(how, a, child);
+	expect(await cursors()).toEqual([key]);
+
+	const later = uploader(ingest.url);
+	await later.flush();
+	expect(ingest.data(key)).toBe(await readText(path));
+	expect(await cursors()).toEqual([]);
+	expect(await cursors("done")).toEqual([key]);
+}, 20_000);
+
+it.each(["quits", "crashes"])("uploads what an idle session, uploaded when another process started, adds offline before its process %s", async (how) => {
+	const { child, owner } = await liveProcess();
+	const { path } = session();
+	await writeFile(path, line(1));
+	const a = uploader(ingest.url, owner);
+	await a.openStream(session());
+	await a.flush();
+	expect(ingest.data(key)).toBe(line(1));
+
+	const b = uploader(ingest.url);
+	await b.flush();
+	expect(await cursors()).toEqual([key]);
+	expect(await cursors("done")).toEqual([]);
+	await b.stop();
+
+	await ingest.stop();
+	await appendFile(path, line(2));
+	await end(how, a, child);
+
+	await ingest.start();
+	const later = uploader(ingest.url);
+	await later.flush();
+	expect(ingest.data(key)).toBe(line(1) + line(2));
+	expect(ingest.gaps).toEqual([]);
+	expect(await cursors()).toEqual([]);
+	expect(await cursors("done")).toEqual([key]);
+}, 20_000);
+
+it("leaves an open stream to its live process, and takes it over once that process is gone", async () => {
+	const { child, owner } = await liveProcess();
+	const { path } = session();
+	await writeFile(path, line(1));
+	const a = uploader((await new MockIngest().reserve()).url, owner);
+	await a.openStream(session());
+
+	const b = uploader(ingest.url);
+	await b.flush();
+	expect(ingest.streams.has(key)).toBe(false);
+
+	await appendFile(path, line(2));
+	await a.stop();
+	await exit(child);
+	// The verdict that the process is alive stands for a while.
+	await waitFor(async () => { await b.flush(); return ingest.data(key) === line(1) + line(2); }, 10_000, "the takeover", 200);
+	await b.flush();
+	expect(await cursors()).toEqual([]);
+	expect(await cursors("done")).toEqual([key]);
+}, 20_000);
+
+it("uploads a goal changed after it started along with the Herder run it takes over", async () => {
+	const { child, owner } = await liveProcess();
+	const runDir = join(workspace.root, "run-1");
+	await mkdir(runDir);
+	const run = { runId: "run-1", journalPath: join(runDir, "journal.jsonl"), goalPath: join(runDir, "goal.md") };
+	await writeFile(run.journalPath, line(1));
+	await writeFile(run.goalPath, "first");
+	const a = uploader(ingest.url, owner);
+	a.herderRun(run);
+	await waitFor(() => ingest.documents.size === 1 && ingest.streams.has("herder:run-1"), 5_000, "the run");
+	await a.flush();
+
+	const b = uploader(ingest.url);
+	await b.flush();
+	await a.stop();
+	await writeFile(run.goalPath, "second");
+	await exit(child);
+	await waitFor(async () => { await b.flush(); return ingest.documents.get("herder:run-1:goal.md")?.content === "second"; }, 10_000, "the changed goal", 200);
+}, 20_000);
+
+it("keeps the claim of one process when another that has the same session open closes it", async () => {
+	const { owner: first } = await liveProcess();
+	const { owner: second } = await liveProcess();
+	await writeFile(session().path, line(1));
+	const a = uploader(ingest.url, first);
+	const c = uploader(ingest.url, second);
+	await a.openStream(session());
+	await c.openStream(session());
+	await a.flush();
+	await c.flush();
+
+	await c.closeStream(key);
+	await c.flush();
+	const b = uploader(ingest.url);
+	await b.flush();
+	expect(await cursors()).toEqual([key]);
+
+	await a.closeStream(key);
+	await a.flush();
+	expect(await cursors()).toEqual([]);
+	expect(await cursors("done")).toEqual([key]);
+}, 20_000);
+
+it("writes the cursor back at the close when another process removed it", async () => {
+	const { owner } = await liveProcess();
+	const a = uploader((await new MockIngest().reserve()).url, owner);
+	await a.openStream(session());
+	// As a pika version that recorded no holders does.
+	await rm(cursorFile(key));
+	await writeFile(session().path, line(1));
+	await a.closeStream(key);
+	await a.stop();
+
+	const later = uploader(ingest.url);
+	await later.flush();
+	expect(ingest.data(key)).toBe(line(1));
+}, 20_000);
+
+it.each(["a process that is gone", "a version that recorded no holder"])("cleans up the cursors %s left behind", async (left) => {
+	const path = join(workspace.root, "uploaded.jsonl");
+	await writeFile(path, line(1));
+	const streams = [
+		{ key: "session:uploaded", kind: "session" as const, path },
+		{ key: "session:empty", kind: "session" as const, path: join(workspace.root, "never-written.jsonl") },
+	];
+	const { owner } = await liveProcess();
+	const a = uploader(ingest.url, { ...owner, pid: exitedPid() });
+	for (const stream of streams) await a.openStream(stream);
+	await a.flush();
+	await a.stop();
+	expect(await cursors()).toEqual(["session:empty", "session:uploaded"]);
+	for (const { key } of streams) {
+		const state = JSON.parse(await readText(cursorFile(key)));
+		expect(state.holders).toEqual([{ ...owner, pid: expect.any(Number), owner: a.id }]);
+		if (left === "a process that is gone") continue;
+		delete state.holders;
+		await writeFile(cursorFile(key), JSON.stringify(state));
+	}
+	await appendFile(path, line(2));
+
+	const b = uploader(ingest.url);
+	await b.flush();
+	expect(ingest.data("session:uploaded")).toBe(line(1) + line(2));
+	expect(await cursors()).toEqual([]);
+	expect(await cursors("done")).toEqual(["session:uploaded"]);
 }, 20_000);
