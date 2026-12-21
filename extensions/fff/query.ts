@@ -2,6 +2,34 @@ import fs from "node:fs";
 import path from "node:path";
 import { HOME_DIR } from "./paths.ts";
 
+// FFF expands braces before it reads character classes and splits the query on
+// spaces, so `[{]` and `[ ]` do not work. Match those characters by negating the
+// rest of ASCII instead.
+const GLOB_ESCAPES: Record<string, string> = {
+	" ": "[!\x01-\x1f!-\x7f]",
+	"{": "[!\x01-z|-\x7f]",
+	"}": "[!\x01-|~-\x7f]",
+};
+
+// Constraint matching exactly one file, or null when `relativePath` is not an
+// existing file under `cwd`. The parser reads a bare `LICENSE` as search text and
+// `LICENSE/` as a directory; the empty `{,}` alternation makes it a glob, and the
+// leading `./` makes ffgrep honor that glob for root-level files too.
+function exactFileConstraint(relativePath: string, cwd: string): string | null {
+	const absolute = path.resolve(cwd, relativePath);
+	const relative = path.relative(cwd, absolute);
+	if (isOutsideWorkspaceRelativePath(relative)) return null;
+	try {
+		if (!fs.statSync(absolute).isFile()) return null;
+	} catch {
+		return null;
+	}
+	const escaped = relative
+		.replaceAll(path.sep, "/")
+		.replace(/[*?[\\{} ]/g, (char) => GLOB_ESCAPES[char] ?? `[${char}]`);
+	return `./${escaped}{,}`;
+}
+
 export function normalizePathConstraint(pathConstraint: string, cwd = process.cwd()): string | null {
 	let trimmed = pathConstraint.trim();
 	if (!trimmed) return trimmed;
@@ -35,11 +63,18 @@ export function normalizePathConstraint(pathConstraint: string, cwd = process.cw
 
 	// Already signals path-constraint syntax to the parser.
 	if (trimmed.startsWith("/") || trimmed.endsWith("/")) return trimmed;
+	const lastSegment = trimmed.split("/").pop() ?? "";
+	const hasExtension = /\.[a-zA-Z][a-zA-Z0-9]{0,9}$/.test(lastSegment);
+	// Existing file without an extension (`Dockerfile`). Checked before globs
+	// because a real path may contain glob characters (`app/[id]/Dockerfile`).
+	if (!hasExtension) {
+		const exactFile = exactFileConstraint(trimmed, cwd);
+		if (exactFile) return exactFile;
+	}
 	// Globs (`*.ts`, `src/**/*.cc`, `{src,lib}`) are handled by the parser.
 	if (/[*?[{]/.test(trimmed)) return trimmed;
 	// Filename with extension (`main.rs`, `config.json`) -> FilePath constraint.
-	const lastSegment = trimmed.split("/").pop() ?? "";
-	if (/\.[a-zA-Z][a-zA-Z0-9]{0,9}$/.test(lastSegment)) return trimmed;
+	if (hasExtension) return trimmed;
 	// Bare directory prefix -> append `/` so the parser sees a PathSegment.
 	return `${trimmed}/`;
 }

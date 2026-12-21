@@ -835,6 +835,68 @@ describe("pi-fff extension integration", () => {
 			await session.emit("session_shutdown");
 		});
 
+		it("searches exactly the extensionless file named by path and excludes exactly the one named by exclude", async () => {
+			const repoDir = path.join(sandboxDir, "extensionless-repo");
+			const siblingDir = path.join(sandboxDir, "extensionless-sibling");
+			const content = "FROM one\nFROM two\nFROM three\n";
+			const oddFiles = ["app/[id]/Dockerfile", "st*r", "q?m", "a{b}c", "back\\slash", "with space", "文档", "!bang"];
+			// Files the odd names would also match if their characters stayed glob syntax.
+			const decoys = ["app/i/Dockerfile", "stXr", "qXm", "abc", "a b c", "withXspace"];
+			const files = [
+				"Dockerfile",
+				"docker/Dockerfile",
+				"docker/nested/Dockerfile",
+				"other/docker/Dockerfile",
+				...oddFiles,
+				...decoys,
+			];
+			initGitRepo(repoDir, Object.fromEntries(files.map((file) => [file, content])));
+			for (const file of ["Dockerfile", "nested/Dockerfile"]) {
+				mkdirSync(path.dirname(path.join(siblingDir, file)), { recursive: true });
+				writeFileSync(path.join(siblingDir, file), content, "utf8");
+			}
+
+			const session = createSessionHarness({
+				backend: trackBackend(),
+				agentDir,
+				cwd: repoDir,
+				mode: "tui",
+			});
+			await session.emit("session_start");
+
+			const grepFiles = async (params: Record<string, unknown>) => {
+				const { text, result } = await session.callTool("ffgrep", { pattern: "FROM", limit: 100, ...params });
+				const headers = text.split("\n").filter((line) => line && !/^ \d+: /.test(line));
+				return { headers, totalMatched: (result.details as { totalMatched: number }).totalMatched };
+			};
+
+			for (const file of ["Dockerfile", "docker/Dockerfile", ...oddFiles]) {
+				expect(await grepFiles({ path: file })).toEqual({ headers: [file], totalMatched: 3 });
+				const found = await session.callTool("fffind", { pattern: "", path: file });
+				expect(found.text).toBe(file);
+			}
+
+			// Directories without an extension still select everything below them.
+			expect((await grepFiles({ path: "docker/nested" })).headers).toEqual(["docker/nested/Dockerfile"]);
+
+			for (const file of ["Dockerfile", "docker/Dockerfile", "st*r"]) {
+				const { headers } = await grepFiles({ exclude: file });
+				expect(headers.sort()).toEqual(files.filter((other) => other !== file).sort());
+			}
+
+			// Same rule on an auxiliary root, created for the file's directory...
+			expect((await grepFiles({ path: "../extensionless-sibling/Dockerfile" })).headers).toEqual(["Dockerfile"]);
+			expect(
+				(await grepFiles({ path: "../extensionless-sibling", exclude: "Dockerfile" })).headers,
+			).toEqual(["nested/Dockerfile"]);
+			// ...or reused from a covering directory.
+			expect(
+				(await grepFiles({ path: "../extensionless-sibling/nested/Dockerfile" })).headers,
+			).toEqual(["nested/Dockerfile"]);
+
+			await session.emit("session_shutdown");
+		});
+
 		it("caps weak scattered fuzzy matches and paginates strong matches in fffind", async () => {
 			const repoDir = path.join(sandboxDir, "find-repo");
 			const files: Record<string, string> = {};

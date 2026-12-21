@@ -567,7 +567,7 @@ function renderPreviewResult(
 const pathConstraintSchema = Type.Optional(
 	Type.String({
 		description:
-			"Path constraint. Directory prefix (src/ or src/foo/), bare filename with extension (main.rs), or glob (*.ts, src/**/*.cc, {src,lib}/**). Applied to the full repo-relative path. Absolute, ~/, and ../ paths outside the workspace are also supported and searched with a separate index.",
+			"Path constraint. Directory prefix (src/ or src/foo/), bare filename with extension (main.rs), existing file without one (docker/Dockerfile), or glob (*.ts, src/**/*.cc, {src,lib}/**). Applied to the full repo-relative path. Absolute, ~/, and ../ paths outside the workspace are also supported and searched with a separate index.",
 	}),
 );
 
