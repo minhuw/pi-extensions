@@ -591,9 +591,6 @@ export default function councilExtension(pi: ExtensionAPI): void {
 		pi.on("session_shutdown", () => {
 			cancelAllActiveRuns("Council deliberation cancelled: session shutdown.");
 		});
-		pi.on("session_before_switch", () => {
-			cancelAllActiveRuns("Council deliberation cancelled: session switched.");
-		});
 		pi.on("before_agent_start", (event) => {
 			if (
 				event.messageType === "user" &&

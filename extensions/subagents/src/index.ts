@@ -1568,13 +1568,12 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_before_switch", (_event, ctx) => {
-    // The claim stays: the switch can still be cancelled, and the
-    // `session_shutdown` that follows a real one releases it.
+    // The claim and the armed schedules stay: the switch can still be cancelled,
+    // and the `session_shutdown` that follows a real one releases both.
     const id = sessionIdOf(ctx);
     if (id !== undefined && mayClearSession(id)) clearSessionModelOverrides(id);
     reloadCustomAgents();
     manager.clearCompleted(true);
-    scheduler.stop();
   });
 
   // On shutdown, abort all agents immediately and clean up.

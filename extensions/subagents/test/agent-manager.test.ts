@@ -598,6 +598,31 @@ describe("AgentManager — Bug 3 clearCompleted", () => {
     expect(manager.getRecord(id)).toBeUndefined();
   });
 
+  // An announced switch can be cancelled, and the owner of a retained agent
+  // still means to message it after reading its result.
+  it("clearCompleted(true) preserves a consumed record with retain, and only that one", async () => {
+    manager = new AgentManager();
+    resolvedRun();
+
+    const [retained, plain] = [true, false].map(retain => manager.spawn(mockPi, mockCtx, "worker", "test", {
+      description: "test",
+      isBackground: true,
+      retain,
+    }));
+    for (const id of [retained, plain]) {
+      const record = manager.getRecord(id)!;
+      await record.promise;
+      record.resultConsumed = true;
+    }
+
+    manager.clearCompleted(true);
+    expect(manager.getRecord(retained)).toBeDefined();
+    expect(manager.getRecord(plain)).toBeUndefined();
+
+    manager.clearCompleted();
+    expect(manager.getRecord(retained)).toBeUndefined();
+  });
+
   it("clearCompleted(true) still removes running=false queued=false records when resultConsumed=false for error status", async () => {
     manager = new AgentManager();
     vi.mocked(runAgent).mockRejectedValue(new Error("boom"));

@@ -2037,8 +2037,7 @@ export class AgentManager {
     for (const [id, record] of this.agents) {
       // In flight too: evicting would leave a tombstone that reopens a session still in use.
       if (record.status === "running" || record.status === "queued" || this.isInFlight(id)) continue;
-      // Kept for its owner to message or reopen; session boundaries and
-      // disposal still remove it.
+      // Kept for its owner to message or reopen, until `release` or disposal.
       if (record.retain) continue;
       if ((record.completedAt ?? 0) >= cutoff) continue;
       this.removeRecord(id, record);
@@ -2050,13 +2049,16 @@ export class AgentManager {
    * Called on session start/switch so tasks from a prior session don't persist.
    * Pass skipUnconsumed=true to preserve records the LLM hasn't read yet
    * (resultConsumed=false) — they will be evicted by the 10-minute cleanup timer instead.
+   * It also preserves records with `retain`, read or not: an announced switch can
+   * still be cancelled, and their owner then goes on messaging them. A switch that
+   * happens removes both kinds, because `session_shutdown` disposes the manager.
    * A nested child is spared only while its parent stays: the parent is its
    * only reader, and nothing marks it consumed when the parent collects it.
    */
   clearCompleted(skipUnconsumed = false): void {
     for (const [id, record] of this.agents) {
       if (record.status === "running" || record.status === "queued") continue;
-      if (skipUnconsumed && !record.resultConsumed) continue;
+      if (skipUnconsumed && (!record.resultConsumed || record.retain)) continue;
       this.removeRecord(id, record);
     }
     // One pass reaches grandchildren too: the map is in spawn order, so a
@@ -2068,10 +2070,10 @@ export class AgentManager {
     }
     // Unconditional: both callers are session boundaries (`session_start` and
     // `session_before_switch`), and `skipUnconsumed` only spares records whose
-    // results the LLM has yet to read — it does not make the sweep partial in
-    // the sense that matters here. A new session means new handles, or
-    // `@explore` would silently reach an agent the user never started. Claude
-    // Code resets its registry on `/clear` for the same reason.
+    // results the LLM has yet to read or whose owner retains them — it does not
+    // make the sweep partial in the sense that matters here. A new session means
+    // new handles, or `@explore` would silently reach an agent the user never
+    // started. Claude Code resets its registry on `/clear` for the same reason.
     this.tombstones.clear();
   }
 

@@ -1488,32 +1488,61 @@ describe("council tool execution and RPC deliberation", () => {
 		expect(harness.activeTools).toEqual(["bash"]);
 	});
 
-	it.each(["session_shutdown", "session_before_switch"] as const)(
-		"cancels active background council runs cleanly on %s without sending a follow-up report",
-		async (lifecycleEvent) => {
-			const harness = bootCouncilHarness({
-				round1Handler: () => "hang",
-			});
+	it("cancels active background council runs cleanly on session_shutdown without sending a follow-up report", async () => {
+		const harness = bootCouncilHarness({
+			round1Handler: () => "hang",
+		});
 
-			const receipt = await harness.tool.execute(
-				`tc-${lifecycleEvent}`,
-				{ topic: `Lifecycle cancel on ${lifecycleEvent}` },
-				undefined,
-				undefined,
-				harness.ctx,
-			);
-			expect(receipt.details.status).toBe("running");
-			expect(harness.setStatus).toHaveBeenLastCalledWith("council", "council R1 (0/3)");
+		const receipt = await harness.tool.execute(
+			"tc-session_shutdown",
+			{ topic: "Lifecycle cancel on session_shutdown" },
+			undefined,
+			undefined,
+			harness.ctx,
+		);
+		expect(receipt.details.status).toBe("running");
+		expect(harness.setStatus).toHaveBeenLastCalledWith("council", "council R1 (0/3)");
 
-			await harness.emitPiEvent(lifecycleEvent, { type: lifecycleEvent });
+		await harness.emitPiEvent("session_shutdown", { type: "session_shutdown" });
 
-			const expectedIds = harness.spawns.map((s) => s.id).sort();
-			expect(harness.stops.map((s) => s.agentId).sort()).toEqual(expectedIds);
-			expect(harness.releases.map((r) => r.agentId).sort()).toEqual(expectedIds);
-			expect(harness.setStatus).toHaveBeenLastCalledWith("council", undefined);
-			expect(harness.sentMessages).toHaveLength(0);
-		},
-	);
+		const expectedIds = harness.spawns.map((s) => s.id).sort();
+		expect(harness.stops.map((s) => s.agentId).sort()).toEqual(expectedIds);
+		expect(harness.releases.map((r) => r.agentId).sort()).toEqual(expectedIds);
+		expect(harness.setStatus).toHaveBeenLastCalledWith("council", undefined);
+		expect(harness.sentMessages).toHaveLength(0);
+	});
+
+	it("keeps a council running through a session switch that is announced but does not happen, and delivers its report", async () => {
+		const harness = bootCouncilHarness({
+			round1Handler: () => "hang",
+		});
+
+		const receipt = await harness.tool.execute(
+			"tc-cancelled-switch",
+			{ topic: "Survive a cancelled session switch" },
+			undefined,
+			undefined,
+			harness.ctx,
+		);
+		const statusCalls = harness.setStatus.mock.calls.length;
+
+		await harness.emitPiEvent("session_before_switch", { type: "session_before_switch", reason: "resume" });
+
+		expect(harness.stops).toHaveLength(0);
+		expect(harness.releases).toHaveLength(0);
+		expect(harness.setStatus).toHaveBeenCalledTimes(statusCalls);
+		expect(harness.setStatus).toHaveBeenLastCalledWith("council", "council R1 (0/3)");
+
+		for (const agentId of receipt.details.agentIds as string[]) {
+			harness.settleAgent(agentId, { event: "completed", result: `Proposal from ${agentId}` });
+		}
+		await vi.waitFor(() => expect(harness.sentMessages).toHaveLength(1));
+		const { message } = harness.sentMessages[0]!;
+		expect(message.customType).toBe(COUNCIL_REPORT_MESSAGE_TYPE);
+		expect(message.details.councilId).toBe(receipt.details.councilId);
+		expect(message.details.status).toBe("completed");
+		expect(harness.stops).toHaveLength(0);
+	});
 });
 
 describe("/council command and package contracts", () => {

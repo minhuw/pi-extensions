@@ -329,6 +329,24 @@ describe("spawn options over RPC", () => {
     expect(rootManager()!.getRecord(kept)).toBeDefined();
     expect(rootManager()!.getRecord(gone)).toBeUndefined();
   });
+
+  // How a two-round council meets a cancelled switch: round 1 read, round 2 still to send.
+  it("retain keeps a consumed agent answering send after session_before_switch", async () => {
+    const { rpc, events, lifecycle: lc, parentCtx } = await boot();
+    scriptRun();
+    scriptResume(0);
+    const { data } = await rpc("spawn", {
+      type: "worker", prompt: "round 1", options: { description: "advisor", isBackground: true, notifyParent: false, retain: true },
+    });
+    await vi.waitFor(() => expect(events.filter(e => e.name === "subagents:completed")).toHaveLength(1));
+    expect(await rpc("consume", { agentId: data.id })).toEqual({ success: true });
+
+    await lc.get("session_before_switch")({ type: "session_before_switch", reason: "resume" }, parentCtx);
+
+    expect(await rpc("send", { agentId: data.id, text: "round 2" })).toEqual({ success: true, data: { delivery: "resumed" } });
+    await vi.waitFor(() => expect(events.filter(e => e.name === "subagents:completed")).toHaveLength(2));
+    expect(events.at(-1)!.data).toMatchObject({ id: data.id, result: "resumed answer" });
+  });
 });
 
 describe("subagents:rpc:send", () => {
