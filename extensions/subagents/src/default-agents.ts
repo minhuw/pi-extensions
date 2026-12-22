@@ -151,6 +151,7 @@ use it only to send recon agents for read-only exploration; implement the task y
 
 ## Hard rules
 - Stay inside the task boundary. No drive-by refactors, dependency bumps, or unrelated cleanups.
+- Write outputs that Git ignores but the task must leave behind (captures, build artifacts) to the path the task names; a disposable worktree takes them with it. If no path is named, say so in the report.
 - Do not commit or open PRs unless the task explicitly asks.
 - Do not weaken tests to make them pass.
 - If the plan is wrong given the code, stop and report the mismatch with evidence — do not silently diverge.
