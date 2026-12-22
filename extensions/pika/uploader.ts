@@ -7,8 +7,12 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
+import { processStart } from "../process-start.ts";
 import { sha256, splitPayload } from "./blocks.ts";
 import { MAX_ACKED, Store, type HoldRecord, type RequestRecord, type SpooledRequest, type StreamKind, type StreamState } from "./store.ts";
+
+/** Test seam: held-request tests fingerprint the current and child processes directly. */
+export { processStart };
 
 export const PIKA_VERSION = "0.4.0";
 /** Uncompressed batch body limit; the server accepts 32 MiB by default. */
@@ -174,37 +178,6 @@ const itemId = (item: Item) => item.kind === "line" ? `line:${item.key}:${item.o
 function alive(pid: number): boolean {
 	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
 	try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
-}
-
-let bootId: Promise<string> | undefined;
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const LSTART = /^\w{3}\s+(\w{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+(\d{4})$/;
-
-/**
- * Test seam: held-request tests fingerprint the current and child processes directly.
- * When `pid` started, so a reused pid does not pass for an exited process; undefined if unknown.
- * Linux: boot id and clock ticks; other platforms with `ps`: epoch seconds; Windows: unknown.
- */
-export async function processStart(pid: number): Promise<string | undefined> {
-	if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
-	try {
-		if (process.platform === "linux") {
-			const stat = await readFile(`/proc/${pid}/stat`, "utf8");
-			// Field 22, counted after the command name, which may contain spaces and parentheses.
-			const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
-			bootId ??= readFile("/proc/sys/kernel/random/boot_id", "utf8").then((text) => text.trim(), () => "");
-			return ticks ? `${await bootId}:${ticks}` : undefined;
-		}
-		if (process.platform === "win32") return undefined;
-		// `lstart` is in the caller's time zone and locale; fixing both makes it the same for every caller.
-		const { stdout } = await execFileAsync("ps", ["-o", "lstart=", "-p", String(pid)], { env: { ...process.env, TZ: "UTC0", LC_ALL: "C" }, timeout: 5_000 });
-		const match = LSTART.exec(stdout.trim());
-		const month = match ? MONTHS.indexOf(match[1]!) : -1;
-		if (!match || month < 0) return undefined;
-		return String(Date.UTC(Number(match[6]), month, Number(match[2]), Number(match[3]), Number(match[4]), Number(match[5])) / 1000);
-	} catch {
-		return undefined;
-	}
 }
 
 /** This machine's id, and whether the OS gave it (`fromOs`) or it is the hostname fallback. */
