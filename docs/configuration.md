@@ -4,7 +4,7 @@ Start with the defaults, then configure the services and workflows you need. Eac
 
 | Feature | Default | Optional setup |
 | --- | --- | --- |
-| Prompts and individual agents | Available after installation; `Agent` runs in the foreground by default. | Use `/agents` to inspect the fleet and settings. |
+| Prompts and individual agents | Available after installation. Swarm mode, on by default in new sessions, runs `Agent` in the background; with it off, `Agent` runs in the foreground. | Use `/agents` to inspect the fleet and settings. Use `/swarm off` for this session or `/swarm default off` for new sessions. |
 | Response language | No configured default. | Use `/language English` for this session or `/language default English` for new sessions. |
 | Spokesman model | Off until configured (`auto` mode by default). | Use `/spokesman <model>` for this session or `/spokesman default <model>` for new sessions. |
 | Magpie models | Discovers a gateway at `http://127.0.0.1:3425` by default; needs a running gateway. | Run `/login magpie`, then `/model`. |

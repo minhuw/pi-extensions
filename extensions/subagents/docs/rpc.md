@@ -94,7 +94,7 @@ Every failure reaches the caller as `{ success: false, error }`, where `error` i
 | `Agent not found` | stop handler, `src/cross-extension-rpc.ts` |
 | `Agent is owned by another agent or workflow` | stop handler |
 | `Agent is not running` | stop handler. The record exists, so it has already settled |
-| `Agent not found or still running` | consume handler |
+| `Agent not found or still running` | consume handler — also for a run that is still settling |
 | `Steer message must be a non-empty string` | steer handler — `message` missing, not a string, or whitespace |
 | `Agent not found` / `Agent is owned by another agent or workflow` / `Agent is not running` | steer handler — same lookup, ownership guard and settled check as stop |
 | `parentToolCallId must be a string` / `notifyParent must be a boolean` / `retain must be a boolean` | `spawnTopLevel`, `src/index.ts` |
@@ -105,6 +105,7 @@ Every failure reaches the caller as `{ success: false, error }`, where `error` i
 | `Unknown agent "<id>"` | send handler (`sendToAgent`, `src/index.ts`) — never existed, evicted, or from before a restart |
 | `Agent is owned by another agent or workflow` | send handler, as for stop |
 | `text must be a string` | send handler |
+| `Agent is still finishing its last run` | send handler — the status is already terminal, but the run has not settled (a stop still unwinding, a worktree still being cleaned up) |
 | `Agent "<id>" has no session to resume` | send handler — a settled record whose run never created a session (a startup failure, a stop while queued) |
 | `Agent is still running` | send handler — a resume raced a run that started after the status check |
 | `Unknown or disabled agent type: <json>. Available: <list>.` | reopen handler (`reopenAgent`, `src/index.ts`). Strict: no fallback |
@@ -190,6 +191,8 @@ When a background agent finishes, pi-subagents sends the user a completion notif
 | Synchronously, inside your `subagents:completed` handler | The notification is never scheduled. This is the clean path |
 | After an `await`, before the notification is sent | Still suppressed. The notification waits in the outbox (`src/completion-outbox.ts`), and consuming the result cancels it there. It is sent about 200 ms after the completion when the parent is idle (`NOTIFICATION_HOLD_MS`), and at the end of the parent's current tool batch when it is busy |
 | After it was sent | Too late. pi has queued it with `triggerTurn: true`, and it costs the parent a model call |
+
+A run that is still settling cannot be consumed, even though its status is already terminal: its final result is not ready, so `consume` refuses it like a running one and does not suppress the notification.
 
 Fire-and-forget is the intended use: the reply carries nothing to act on, and the channel sits outside the `subagents:rpc:ping` version handshake on purpose (the comment on the consume handler, `src/cross-extension-rpc.ts`), so you can send it unconditionally and an older pi-subagents with no handler simply keeps notifying.
 

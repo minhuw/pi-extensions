@@ -113,19 +113,13 @@ See [Autoresearch](../autoresearch/README.md) for baseline review, approved iter
 
 ## Background processes
 
-The footer optionally integrates with [`@aliou/pi-processes`](https://github.com/aliou/pi-processes). Install it separately:
+The footer counts the background processes of the bundled [Processes](../processes/README.md) extension. The collection loads both, so there is nothing else to install.
 
-```bash
-pi install npm:@aliou/pi-processes
-```
+The footer shows a summary such as `bg 2 running · 1 failed · 3 done`. Full mode lists it after the Magpie quota wait, research, Herder, and Goal; a problem or attention state takes priority over routine statuses when space is tight. Compact mode includes it alongside workflow summaries when the model and context percentage still fit. Starting and ready services count as running, a nonzero exit code or an unrequested signal as failed, and a process stopped on request as killed; stopping processes have a separate count. A `bash` command is counted once it moves to the background.
 
-Restart Pi, or use `/reload` to load both extensions. No fork or additional footer dependency is required. Compatibility is based on the package's in-process request/event protocol, verified against version 0.13.2.
+Process changes update the summary through Pi's event bus. While processes are live, the footer also rereads their metadata every two seconds; this does not invoke the model. Without Processes, nothing is displayed and no refresh timer runs. The footer only reads process metadata; execution, notifications, and logs remain owned by Processes. `/footer off` leaves the summary available through Pi's default footer.
 
-The footer shows a summary such as `bg 2 running · 1 failed · 3 done`. Full mode places it on the activity row after the Magpie quota wait, research, Herder, and Goal; a problem or attention state takes priority over routine statuses when space is tight. Compact mode includes it alongside workflow summaries when the model and context percentage still fit. Stopping, stuck (termination timed out), and killed processes have separate counts. Finished counts remain until pi-processes clears or expires those entries; `/ps:clear` clears finished entries.
-
-Process changes update the summary through Pi's event bus. While jobs are live, a lightweight metadata refresh every two seconds also catches termination states that upstream does not broadcast; this does not invoke the model. Without pi-processes, nothing is displayed and no refresh timer runs. The adapter only reads process metadata; process execution, completion notifications, cancellation, and logs remain owned by pi-processes. `/ps` and `/ps:logs` continue to work. `/footer off` leaves the summary available through Pi's default footer.
-
-For a single status display, leave pi-processes' **status widget** disabled in `/ps:settings` (its default), and use `/ps:dock close` if its log dock is open. Set its dock default to closed in `/ps:settings` to keep it closed on subsequent sessions. The footer does not change upstream UI settings or hide its panels.
+Use `/ps` to view a process's log, restart it, or stop it. Finished counts remain until `/ps` → **Clear finished** removes those entries, and the footer drops them at its next refresh: within two seconds while a process is live, otherwise at the next process change.
 
 ## Commands
 

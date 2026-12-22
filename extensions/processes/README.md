@@ -73,6 +73,7 @@ A `bash` tool call that backgrounds a process itself is blocked, since a foregro
 ## Limits and logs
 
 - At most 16 live processes.
+- A timeout above 2147483.647 seconds (Node's timer limit, about 24.8 days) is rejected for `bash`, `ready`, and `process_wait`.
 - Logs live under `<agentDir>/processes/<pi pid>-<start time>/<id>.log`. Each keeps 32 MiB plus one previous generation, and logs of earlier Pi runs are deleted after 7 days.
 - `/ps` → **Clear finished** removes exited and stopped processes together with their logs.
 

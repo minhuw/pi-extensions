@@ -180,7 +180,7 @@ State lives in `<agentDir>/pika/`, normally `~/.pi/agent/pika/`:
 
 | Path | Contents |
 | --- | --- |
-| `streams/` | One cursor per stream: the byte length the server has acknowledged, written atomically. Session lines are read again from the session file itself, so the file is the queue. |
+| `streams/` | One cursor per stream: the byte length the server has acknowledged and [which pi processes hold the stream open](#several-pi-processes), written atomically. Session lines are read again from the session file itself, so the file is the queue. |
 | `streams/done/` | Cursors of fully uploaded, closed streams. |
 | `spool/requests/` | Captured requests, until the server accepts them with none of their blocks missing. A payload is written when the provider request starts; a `fidelity: "context"` call, when its response starts. |
 | `spool/blobs/` | Block texts of spooled requests, so pika can always answer `missingBlobs`. A block is deleted once every request that references it is complete. |
@@ -194,7 +194,7 @@ Delete `~/.pi/agent/pika/` to forget all local state, including the device key, 
 
 ### Several pi processes
 
-All pi processes on a machine share `<agentDir>/pika/`, and any of them uploads what another spooled. A request held for its assistant message records the process that holds it: its pid, a machine id, and the process start time. Another process uploads the request without waiting once that process is gone, and checks again every 5 s while it runs.
+All pi processes on a machine share `<agentDir>/pika/`, and any of them uploads what another spooled. A request held for its assistant message records the process that holds it: its pid, a machine id, and the process start time. Another process uploads the request without waiting once that process is gone, and checks again every 5 s while it runs. A stream's cursor records the pi processes that hold the stream open in the same way, and another process leaves the stream alone while one of them is alive.
 
 - The machine id is `/etc/machine-id` (or `/var/lib/dbus/machine-id`) on Linux and `IOPlatformUUID` on macOS, so it survives hostname changes from DHCP or a VPN. Other platforms use the hostname.
 - The start time rules out a reused pid. It is the boot id and start ticks on Linux and the `ps` start time in epoch seconds on macOS and other Unix systems. Requests held by an earlier pika version, which recorded a localized start time, are checked by pid alone, within the 6-hour limit below.
