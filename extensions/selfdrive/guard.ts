@@ -285,12 +285,14 @@ const GIT_CONFIG_READ_FLAGS = new Set(["--list", "-l", "--get", "--get-all", "--
 const GIT_CONFIG_WRITE_FLAGS = new Set(["--add", "--replace-all", "--unset", "--unset-all"]);
 const GIT_CONFIG_SECTION_FLAGS = new Set(["--remove-section", "--rename-section"]);
 const JJ_OPTIONS_WITH_VALUE = new Set(["-R", "--repository", "--at-op", "--at-operation", "--config", "--config-file", "--color"]);
-/** jj subcommands that only read; every other one counts as mutating. */
+/** jj subcommands that only read, with jj's own aliases; every other one counts as mutating (see `mutatingJj`). */
 const READ_ONLY_JJ = new Set([
-	"log", "diff", "show", "status", "st", "root", "version", "help", "evolog", "evolution-log", "interdiff",
+	"log", "diff", "show", "status", "st", "root", "version", "help", "evolog", "evolution-log", "obslog", "interdiff",
 	"file list", "file show", "file annotate", "file search", "op log", "op show", "op diff", "operation log", "operation show", "operation diff",
-	"bookmark list", "b list", "tag list", "config list", "config get", "config path", "workspace list", "workspace root", "sparse list",
-	"git remote list", "git root",
+	"bookmark list", "bookmark l", "b list", "b l", "tag list", "tag l", "workspace list", "workspace root", "sparse list",
+	"config list", "config l", "config get", "config g", "config path", "config p",
+	"git remote list", "git root", "git colocation status",
+	"util backend name", "util completion", "util config-schema", "util diff", "util markdown-help",
 ]);
 const DECLARATIONS = new Set(["export", "declare", "typeset", "local", "readonly"]);
 /** Variables the shell sets itself as it runs, so the inherited value is stale. */
@@ -578,7 +580,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 		if (verb === "jj") {
 			const sub = positionals(args, JJ_OPTIONS_WITH_VALUE);
 			if (sub[0] === "git" && sub[1] === "push") return void found.push(reasons.remote("jj git push"));
-			if (sub.length === 0 || [1, 2, 3].some((count) => READ_ONLY_JJ.has(sub.slice(0, count).join(" ")))) return;
+			if (!mutatingJj(sub, args)) return;
 			const repository = optionValue(args, ["-R", "--repository"]);
 			const where = repository ? at(dir, repository) : dir;
 			const hit = [where, jjWorkspaceOf(where)].find(inCheckout);
@@ -1400,6 +1402,15 @@ function mutatingGit(sub: string, rest: string[]): boolean {
 	if (sub === "apply") return !rest.includes("--check") && !rest.includes("--stat") && !rest.includes("--numstat") && !rest.includes("--summary");
 	if (sub === "clean" || sub === "add") return !rest.some((arg) => arg === "-n" || arg === "--dry-run" || (/^-[A-Za-z]+$/.test(arg) && arg.includes("n")));
 	return true;
+}
+
+function mutatingJj(sub: string[], args: string[]): boolean {
+	if (sub[0] === "resolve") {
+		// `--list` only lists the conflicts; after `--` it is a path.
+		const end = args.indexOf("--");
+		return !(end < 0 ? args : args.slice(0, end)).some((arg) => arg === "--list" || arg.startsWith("-l"));
+	}
+	return sub.length > 0 && ![1, 2, 3].some((count) => READ_ONLY_JJ.has(sub.slice(0, count).join(" ")));
 }
 
 function ghReason(args: string[], dir: string, inCheckout: (path: string) => boolean, found: string[]): void {

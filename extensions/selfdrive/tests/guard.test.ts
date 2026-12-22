@@ -527,11 +527,16 @@ describe("bash", () => {
 		...["", " --version", " --help", " log -r @", " diff", " show @-", " status", " st", " root", " version", " help squash", " evolog", " interdiff --from a --to b",
 			" file list", " file show src/a.ts", " file annotate src/a.ts", " op log -n 1", " op show", " op diff", " operation log", " bookmark list", " tag list",
 			" config list", " config get user.name", " workspace list", " workspace root", " git remote list", " -R . log", " log -R .", " --repository=. st",
-			" --at-op abc --color never diff -r @", " --at-operation abc log", " --config ui.paginate=never log", " --ignore-working-copy --no-pager log"]
+			" --at-op abc --color never diff -r @", " --at-operation abc log", " --config ui.paginate=never log", " --ignore-working-copy --no-pager log",
+			" resolve --list", " resolve -l", " resolve -lr @- src", " bookmark l", " b l", " tag l", " obslog", " config l", " config g user.name", " config p --user",
+			" git colocation status", " util backend name", " util completion bash", " util config-schema", " util diff a b", " util markdown-help"]
 			.map((sub): [string, "repo", Verdict] => [`jj${sub}`, "repo", "allow"]),
 		...["abandon @", "squash", "new main", "new log", "restore", "restore src/a.ts", "commit -m x", "describe -m log", "edit @-", "rebase -d main", "undo",
 			"op restore abc", "operation restore abc", "op abandon ..@-", "bookmark set main", "file untrack x", "config set --repo user.name x", "workspace add ../x",
-			"git fetch", "git import", "git remote add o url", "git init", "unknown-subcommand", "--at-op log new", "--color never squash", "--config log=1 undo"]
+			"git fetch", "git import", "git remote add o url", "git init", "unknown-subcommand", "--at-op log new", "--color never squash", "--config log=1 undo",
+			"resolve", "resolve src/a.ts", "resolve --tool :ours", "resolve -rl", "resolve -- --list", "bookmark set", "bookmark s main", "b c", "b d main", "tag d v1",
+			"ci -m x", "desc -m x", "config e --repo", "config gc", "git colocation enable", "git colocation disable", "util exec -- git status", "util gc",
+			"util install-man-pages man", "util snapshot", "workspace update-stale", "l"]
 			.map((sub): [string, "repo", Verdict] => [`jj ${sub}`, "repo", "checkout"]),
 		["jj new main", "out", "allow"],
 		["cd REPO/src && jj squash", "out", "checkout"],
