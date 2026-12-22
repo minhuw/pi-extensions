@@ -121,6 +121,17 @@ describe("createNotifier", () => {
 		expect(sharedState().userStops.size).toBe(0);
 	});
 
+	it("tells the runs of a restarted process apart by startedAt", () => {
+		const { pi, notifier } = setup();
+		notifier.handle(crash);
+		notifier.handle({ ...crash, process: { ...crash.process, startedAt: 40_000, endedAt: 41_000, restarts: 1 } } as ProcessEvent);
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(pi.sent[0]!.message.details.events).toMatchObject([
+			{ type: "exit", id: "p_1", startedAt: 1_000 },
+			{ type: "exit", id: "p_1", startedAt: 40_000 },
+		]);
+	});
+
 	it("a batch with any unrequested event triggers a turn", () => {
 		const { pi, notifier } = setup();
 		sharedState().userStops.set("p_1", 1);

@@ -13,6 +13,8 @@ export interface EventSummary {
 	type: ProcessEvent["type"];
 	process: string;
 	id: string;
+	/** ProcessInfo.startedAt of the run this event belongs to; a restart keeps the id. */
+	startedAt: number;
 	text: string;
 }
 
@@ -94,7 +96,7 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage">, ctx: Pick<
 		);
 	};
 	const queue = (event: ProcessEvent, text: string, trigger: boolean) => {
-		pending.push({ summary: { type: event.type, process: event.process.name, id: event.process.id, text }, trigger, ...(event.type === "ready" ? { readyKey: readyKey(event.process) } : {}) });
+		pending.push({ summary: { type: event.type, process: event.process.name, id: event.process.id, startedAt: event.process.startedAt, text }, trigger, ...(event.type === "ready" ? { readyKey: readyKey(event.process) } : {}) });
 		timer ??= setTimeout(flush, COALESCE_MS);
 	};
 

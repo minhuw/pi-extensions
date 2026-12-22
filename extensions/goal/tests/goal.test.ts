@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import goalExtension from "../index.ts";
 import { CompletionOutbox } from "../../subagents/src/completion-outbox.ts";
 
@@ -339,6 +340,76 @@ describe("exact Subagents waits", () => {
   const pairs = [{ id: "a", executionId: "one" }];
   await expect(execute({ state: "waiting", reason: "x", subagentIds: ["a"], subagentExecutions: pairs })).rejects.toThrow(/one wake target/);
   await expect(execute({ state: "completed", reason: "x", subagentExecutions: pairs })).rejects.toThrow(/one wake target/);
+ });
+});
+
+describe("managed process waits", () => {
+ const exit = (id: string, startedAt = 1_000) => ({ type: "exit", process: "build", id, startedAt, text: "[process build] exited with code 0" });
+ const message = (...events: any[]) => ({ role: "custom", customType: "process-event", details: { events } });
+ const execute = (h: ReturnType<typeof fixture>, params: any) => h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", ...params }, undefined, undefined, h.ctx);
+ const wait = (h: ReturnType<typeof fixture>, ...processIds: string[]) => execute(h, { processIds });
+ it("wakes once on the exit of any awaited process", async () => {
+  const h = fixture(); await h.command("objective"); h.start();
+  await wait(h, "p_1", "p_2"); h.boundary(); h.handlers.agent_settled({ aborted: false }, h.ctx);
+  const result = h.handlers.before_agent_start({ messageType: "custom", message: message(exit("p_2")) }, h.ctx);
+  expect(result.message.content).toContain("objective"); expect(h.statuses.at(-1)).toContain("active");
+  h.handlers.message_start({ message: message(exit("p_2")) }, h.ctx);
+  await wait(h, "p_2"); expect(h.statuses.at(-1)).toContain("waiting");
+  h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(1);
+ });
+ it("consumes an exit delivered earlier in the same run once", async () => {
+  const h = fixture(); await h.command("objective"); h.start();
+  h.handlers.message_start({ message: message(exit("p_1")) }, h.ctx);
+  expect((await wait(h, "p_1")).content[0].text).toContain("already arrived"); expect(h.statuses.at(-1)).toContain("active");
+  await wait(h, "p_1"); expect(h.statuses.at(-1)).toContain("waiting");
+ });
+ it("ignores other processes, non-exit events and malformed details", async () => {
+  const h = fixture(); await h.command("objective"); h.start();
+  const others = [exit("p_2"), ...["ready", "ready_timeout", "error_output", "wait_done"].map(type => ({ ...exit("p_1"), type }))];
+  const malformed = [null, "exit", { type: "exit" }, { type: "exit", id: "p_1" }];
+  h.handlers.message_start({ message: message(...others, ...malformed) }, h.ctx);
+  await wait(h, "p_1"); expect(h.statuses.at(-1)).toContain("waiting");
+  for (const event of [...others, ...malformed]) h.handlers.before_agent_start({ messageType: "custom", message: message(event) }, h.ctx);
+  for (const details of [undefined, {}, { events: exit("p_1") }]) h.handlers.message_start({ message: { role: "custom", customType: "process-event", details } }, h.ctx);
+  h.handlers.agent_settled({ aborted: false }, h.ctx);
+  expect(h.sent).toHaveLength(1); expect(h.statuses.at(-1)).toContain("waiting");
+ });
+ it("consumes the exits of one batch independently", async () => {
+  const h = fixture(); await h.command("objective"); h.start(); await wait(h, "p_1");
+  h.handlers.message_start({ message: message({ ...exit("p_3"), type: "ready" }, exit("p_2"), exit("p_1")) }, h.ctx);
+  h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(2); h.start();
+  expect((await wait(h, "p_3", "p_2")).content[0].text).toContain("already arrived");
+  await wait(h, "p_1", "p_2", "p_3"); expect(h.statuses.at(-1)).toContain("waiting");
+ });
+ it("wakes on the second exit of a restarted process but not on a redelivered first", async () => {
+  const h = fixture(); await h.command("objective"); h.start(); await wait(h, "p_1");
+  h.handlers.message_start({ message: message(exit("p_1")) }, h.ctx);
+  h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(2); h.start();
+  await wait(h, "p_1");
+  h.handlers.message_start({ message: message(exit("p_1")) }, h.ctx);
+  h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(2);
+  h.handlers.message_start({ message: message(exit("p_1", 2_000)) }, h.ctx);
+  h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(3); expect(h.statuses.at(-1)).toContain("active");
+ });
+ it("treats blank ids and an empty list as omitted", async () => {
+  const h = fixture(); await h.command("objective"); h.start();
+  const blank = { state: "waiting", reason: "waiting", processIds: ["", " "] };
+  expect(validateToolArguments(h.tools.goal_update, { type: "toolCall", id: "call", name: "goal_update", arguments: blank })).toEqual(blank);
+  await execute(h, { subagentIds: ["a"], processIds: ["", " "] }); expect(h.statuses.at(-1)).toContain("waiting");
+  h.handlers.message_start({ message: { role: "custom", customType: "subagent-notification", details: { id: "a" } } }, h.ctx);
+  h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(2); h.start();
+  await wait(h, "", "p_1");
+  h.handlers.message_start({ message: message(exit("")) }, h.ctx);
+  h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(2);
+  h.handlers.message_start({ message: message(exit("p_1")) }, h.ctx);
+  h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(3); h.start();
+  await execute(h, { state: "completed", processIds: [] }); expect(h.statuses.at(-1)).toContain("completed");
+ });
+ it("rejects processIds beside another target or without waiting", async () => {
+  const h = fixture(); await h.command("objective"); h.start();
+  await expect(execute(h, { processIds: ["p_1"], subagentIds: ["a"] })).rejects.toThrow(/one wake target/);
+  await expect(execute(h, { processIds: ["p_1"], herder: { runId: "r", launch: 1 } })).rejects.toThrow(/one wake target/);
+  await expect(execute(h, { state: "blocked", processIds: ["p_1"] })).rejects.toThrow(/one wake target/);
  });
 });
 

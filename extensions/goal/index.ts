@@ -19,7 +19,7 @@ function readGoal(ctx: ExtensionContext): Goal | undefined {
  return { ...g };
 }
 function instruction(g: Goal): string {
- return `Work toward the user's goal: ${g.objective}\nGather evidence, perform useful work, and report genuine blockers honestly. Call goal_update with completed and an honest summary only when you believe the objective is complete; this is your claim, not independent verification. Call goal_update with blocked and a reason for a real blocker, or waiting with a reason if external background work must finish. To wake on a completion, provide subagentExecutions [{id, executionId}] using the execution IDs returned by background spawn or resume (wake on any); use subagentIds only when execution IDs are unavailable, because resumed IDs are ambiguous; or provide herder {runId, launch}; without a target, the user must resume. Do not poll or sleep waiting. Existing permissions and approval requirements still apply; this goal grants no Selfdrive or Herder approval.`;
+ return `Work toward the user's goal: ${g.objective}\nGather evidence, perform useful work, and report genuine blockers honestly. Call goal_update with completed and an honest summary only when you believe the objective is complete; this is your claim, not independent verification. Call goal_update with blocked and a reason for a real blocker, or waiting with a reason if external background work must finish. To wake on a completion, provide subagentExecutions [{id, executionId}] using the execution IDs returned by background spawn or resume (wake on any); use subagentIds only when execution IDs are unavailable, because resumed IDs are ambiguous; or provide herder {runId, launch}; or provide processIds [id] using managed process IDs from process_start or from a bash command that moved to the background (wake when any exits); without a target, the user must resume. Do not poll or sleep waiting. Existing permissions and approval requirements still apply; this goal grants no Selfdrive or Herder approval.`;
 }
 const inactive = (g: Goal) => `The goal is ${g.state}, not active. Do not continue pursuing it automatically. Respect the user's input and other extensions' instructions. Reason: ${g.reason}`;
 function tokens(value: string): number {
@@ -46,9 +46,10 @@ type Completion = { target: string; identity: string };
 function agentKey(id: string) { return `agent:${id}`; }
 function executionKey(id: string, executionId: string) { return `execution:${digest([id, executionId])}`; }
 function herderKey(runId: string, launch: number) { return `herder:${runId}:${launch}`; }
+function processKey(id: string) { return `process:${id}`; }
 function notification(type: string, raw: unknown): Completion[] {
  if (!raw || typeof raw !== "object") return [];
- const d = raw as { id?: unknown; others?: unknown; runId?: unknown; launch?: unknown };
+ const d = raw as { id?: unknown; others?: unknown; runId?: unknown; launch?: unknown; events?: unknown };
  if (type === "subagent-notification") {
   const all = [d, ...(Array.isArray(d.others) ? d.others : [])];
   return all.flatMap(v => {
@@ -63,6 +64,13 @@ function notification(type: string, raw: unknown): Completion[] {
  if (type === "herder:launch" && typeof d.runId === "string" && typeof d.launch === "number" && Number.isSafeInteger(d.launch) && d.launch > 0) {
   const key = herderKey(d.runId, d.launch);
   return [{ target: key, identity: key }];
+ }
+ if (type === "process-event" && Array.isArray(d.events)) {
+  return d.events.flatMap(v => {
+   if (!v || typeof v !== "object" || v.type !== "exit" || typeof v.id !== "string" || !v.id || typeof v.startedAt !== "number") return [];
+   // A restarted process keeps its ID; startedAt tells its exits apart.
+   return [{ target: processKey(v.id), identity: `exit:${digest([v.id, v.startedAt])}` }];
+  });
  }
  return [];
 }
@@ -181,14 +189,17 @@ export default function goalExtension(pi: ExtensionAPI): void {
    goal = { version: 1, objective, state: "active", budget, usage: 0, reason: "" }; save(ctx); activateTool(); dispatch();
   } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
  } });
- pi.registerTool({ name: "goal_update", label: "Goal Update", defaultActive: false, executionMode: "sequential", description: "Report the active goal completed, blocked, or waiting for external background work. Give an honest evidence-based summary or reason. For waiting, use subagentExecutions with id and executionId returned by background spawn or resume for exact matching, or herder runId and launch. Legacy subagentIds match any execution of an ID and are ambiguous after resume.", parameters: Type.Object({ state: Type.Union([Type.Literal("completed"), Type.Literal("blocked"), Type.Literal("waiting")]), reason: Type.String({ minLength: 1, maxLength: 2000 }), subagentIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, description: "Legacy agent IDs; ambiguous when an agent is resumed." })), subagentExecutions: Type.Optional(Type.Array(Type.Object({ id: Type.String({ minLength: 1 }), executionId: Type.String({ minLength: 1 }) }), { minItems: 1, description: "Exact agent and execution ID pairs from background spawn or resume; wake on any." })), herder: Type.Optional(Type.Object({ runId: Type.String({ minLength: 1 }), launch: Type.Integer({ minimum: 1 }) })) }), async execute(_id, params, _signal, _update, ctx) {
+ pi.registerTool({ name: "goal_update", label: "Goal Update", defaultActive: false, executionMode: "sequential", description: "Report the active goal completed, blocked, or waiting for external background work. Give an honest evidence-based summary or reason. For waiting, use subagentExecutions with id and executionId returned by background spawn or resume for exact matching, herder runId and launch, or processIds of managed processes to wake when any exits. Legacy subagentIds match any execution of an ID and are ambiguous after resume.", parameters: Type.Object({ state: Type.Union([Type.Literal("completed"), Type.Literal("blocked"), Type.Literal("waiting")]), reason: Type.String({ minLength: 1, maxLength: 2000 }), subagentIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, description: "Legacy agent IDs; ambiguous when an agent is resumed." })), subagentExecutions: Type.Optional(Type.Array(Type.Object({ id: Type.String({ minLength: 1 }), executionId: Type.String({ minLength: 1 }) }), { minItems: 1, description: "Exact agent and execution ID pairs from background spawn or resume; wake on any." })), herder: Type.Optional(Type.Object({ runId: Type.String({ minLength: 1 }), launch: Type.Integer({ minimum: 1 }) })), processIds: Type.Optional(Type.Array(Type.String(), { description: "Managed process IDs from process_start or from a bash command that moved to the background; wake when any exits." })) }), async execute(_id, params, _signal, _update, ctx) {
   if (!owned || !goal || goal.state !== "active") throw new Error("No active goal owns this run.");
   if (!params.reason.trim()) throw new Error("An honest summary or reason is required.");
-  if ([params.subagentIds, params.subagentExecutions, params.herder].filter(Boolean).length > 1 || params.state !== "waiting" && (params.subagentIds || params.subagentExecutions || params.herder)) throw new Error("Supply one wake target only when waiting.");
+  const processIds = params.processIds?.filter(id => id.trim()) ?? [];
+  const targets = [params.subagentIds, params.subagentExecutions, params.herder, processIds.length].filter(Boolean).length;
+  if (targets > 1 || params.state !== "waiting" && targets) throw new Error("Supply one wake target only when waiting.");
   let keys: WaitKeys | undefined;
   if (params.subagentIds) keys = new Set(params.subagentIds.map(agentKey));
   else if (params.subagentExecutions) keys = new Set(params.subagentExecutions.map(({ id, executionId }) => executionKey(id, executionId)));
   else if (params.herder) keys = new Set([herderKey(params.herder.runId, params.herder.launch)]);
+  else if (processIds.length) keys = new Set(processIds.map(processKey));
   const early = keys && findCompletion(keys);
   if (early) {
    // The notification was already delivered during this goal run. Consume it once.
