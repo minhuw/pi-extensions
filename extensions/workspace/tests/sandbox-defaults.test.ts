@@ -9,6 +9,7 @@ import {
 	createWorkspaceSandbox, startWorkspaceSession, type StartWorkspaceSessionOptions, type WorkspaceSandbox, type WorkspaceSessionHarness,
 } from "./support/session-harness.ts";
 
+const defaultOn = process.platform === "darwin" || process.platform === "linux";
 let fixture: WorkspaceSandbox;
 let config: string;
 const sessions: WorkspaceSessionHarness[] = [];
@@ -48,17 +49,26 @@ describe("sandbox defaults", () => {
 		vi.stubEnv("PI_SANDBOX", "off");
 		await mkdir(join(fixture.projectCwd, ".pi"));
 		for (const dir of [fixture.projectCwd, join(fixture.projectCwd, ".pi")]) {
-			await writeFile(join(dir, "sandbox.json"), JSON.stringify({ enabled: process.platform !== "darwin" }));
+			await writeFile(join(dir, "sandbox.json"), JSON.stringify({ enabled: !defaultOn }));
 		}
 		expect(sandboxDefault("darwin")).toEqual({ enabled: true, source: "default", platform: "darwin" });
-		expect(sandboxDefault("linux")).toEqual({ enabled: false, source: "default", platform: "linux" });
+		expect(sandboxDefault("linux")).toEqual({ enabled: true, source: "default", platform: "linux" });
 		expect(sandboxDefault("win32")).toEqual({ enabled: false, source: "default", platform: "win32" });
 		expect(sandboxBackend("darwin")).toContain("macOS sandbox-exec");
 		expect(sandboxBackend("linux")).toBe("Linux Bubblewrap");
 		expect(sandboxBackend("win32")).toMatch(/unsupported.*win32/);
 		const h = await start();
-		expect(switches(h)).toEqual([{ enabled: process.platform === "darwin", source: "default", platform: process.platform }]);
+		expect(switches(h)).toEqual([{ enabled: defaultOn, source: "default", platform: process.platform }]);
 		await expect(readFile(config)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	it("lets sandbox.json and a saved switch override the Linux default", async () => {
+		await writeFile(config, '{"enabled":false}');
+		expect(sandboxDefault("linux")).toEqual({ enabled: false, source: "default", platform: "linux", configured: true });
+		await unlink(config);
+		const h = await start({ sandbox: false });
+		expect(switches(h)).toEqual([{ enabled: false }]);
+		expect(await check(h)).toBeUndefined();
 	});
 
 	it.each(["print", "json"] as const)("applies global opt-in to a %s root and rejects slash switches", async (mode) => {
@@ -147,10 +157,12 @@ describe("sandbox defaults", () => {
 		expect(h.errors).toEqual([]);
 	});
 
-	it("rejects wrong types and non-file configurations even on default-off platforms", async () => {
+	it("rejects wrong types and non-file configurations on every platform", async () => {
 		for (const value of [null, false, [], {}, { enabled: "false" }, { enabled: 1 }]) {
 			await writeFile(config, JSON.stringify(value));
-			expect(sandboxDefault("linux")).toMatchObject({ failure: expect.stringContaining("sandbox.json") });
+			for (const platform of ["linux", "win32"] as const) {
+				expect(sandboxDefault(platform)).toMatchObject({ failure: expect.stringContaining("sandbox.json") });
+			}
 		}
 		await unlink(config);
 		await symlink(join(fixture.projectCwd, "missing"), config);

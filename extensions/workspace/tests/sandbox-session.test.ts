@@ -15,6 +15,8 @@ import {
 } from "./support/session-harness.ts";
 import { backdate } from "./support/backdate.ts";
 
+/** Without a saved switch or sandbox.json, the sandbox is on wherever a backend exists. */
+const defaultOn = process.platform === "darwin" || process.platform === "linux";
 let fixture: WorkspaceSandbox;
 let bus: EventBus;
 let cwd: string;
@@ -80,10 +82,10 @@ describe("root command sandbox lifecycle", () => {
 	it("persists the platform default, probes lazily and remains controllable when Processes is missing, ambiguous or unavailable", async () => {
 		const h = await start();
 		const manager = h.session.sessionManager;
-		expect(switches(manager)).toEqual([{ enabled: process.platform === "darwin", source: "default", platform: process.platform }]);
+		expect(switches(manager)).toEqual([{ enabled: defaultOn, source: "default", platform: process.platform }]);
 		const current = authority(h);
 		expect(authority(h)).toBe(current);
-		expect(current.required()).toBe(process.platform === "darwin");
+		expect(current.required()).toBe(defaultOn);
 		await h.session.prompt("/sandbox on");
 		expect(h.notes.at(-1)).toMatch(/on \(required\).*\n.*\nBlocked.*Processes/);
 		for (const tool of ["bash", "process_start", "process_restart"]) {
@@ -219,7 +221,7 @@ describe("root command sandbox lifecycle", () => {
 		await h.runtime.session.reload();
 		expect(authority(h).required()).toBe(false);
 		await h.runtime.newSession();
-		expect(authority(h).required()).toBe(process.platform === "darwin");
+		expect(authority(h).required()).toBe(defaultOn);
 		expect(h.errors).toEqual([]);
 	});
 

@@ -1,4 +1,5 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { join } from "node:path";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	SANDBOX_ENTRY, SANDBOX_EVENT, type LaunchGate, type SandboxAuthority, type SandboxExecutor,
 	type SandboxPolicy, type SandboxRequest,
@@ -22,6 +23,12 @@ function policyKey(policy: SandboxPolicy): string {
 	return JSON.stringify(["on", ...rules.map((paths) => [...new Set(paths)].sort())]);
 }
 
+/** Only the global file reaches headless and child sessions, which have no /sandbox command. */
+function unavailable(error: unknown): Error {
+	const cause = error instanceof Error ? error.message : String(error);
+	return new Error(`${cause}\nCommands stay blocked while the sandbox is on. To run them without write protection, use /sandbox off for this session, or put {"enabled": false} in ${join(getAgentDir(), "sandbox.json")} for new sessions on this machine, including headless and child sessions.`, { cause: error });
+}
+
 function checkManager(manager: ProcessManager): void {
 	if (manager.sandboxVersion !== 1) throw new Error("This process manager cannot enforce the sandbox. Restart Pi to update it.");
 }
@@ -42,7 +49,7 @@ export function bindSandbox(events: ExtensionAPI["events"], session: Session, ma
 			if (manager) checkManager(manager());
 			await (probing ??= backend.probe().catch((error) => {
 				probing = undefined;
-				throw error;
+				throw unavailable(error);
 			}));
 			checkLive();
 			if (manager) checkManager(manager());

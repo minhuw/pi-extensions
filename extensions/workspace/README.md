@@ -16,7 +16,7 @@ Workspace checks the files that agent tools write, manages side checkouts and sc
 
 ## `/sandbox`
 
-The operating system enforces command write protection. It is **on by default on macOS** and **opt-in on Linux** with [Bubblewrap](#linux-bubblewrap). Other platforms default to off and have no backend. Workspace never reads the text of a command: **with the sandbox off, nothing checks what commands write.** Only interactive top-level sessions (TUI or RPC) accept these commands.
+The operating system enforces command write protection. It is **on by default on macOS and Linux** ([Bubblewrap](#linux-bubblewrap)). Other platforms default to off and have no backend. Workspace never reads the text of a command: **with the sandbox off, nothing checks what commands write.** Only interactive top-level sessions (TUI or RPC) accept these commands.
 
 | Command | Effect |
 | --- | --- |
@@ -24,7 +24,7 @@ The operating system enforces command write protection. It is **on by default on
 | `/sandbox on` | Require protection for this session. |
 | `/sandbox off` | Run commands without any write checks in this session. The [argument checks](#tool-argument-checks) for file, browser and desktop tools still apply. |
 
-If the backend is unavailable or its probe fails while protection is on, Pi blocks launches and reports the cause. It never retries outside the sandbox.
+If the backend is unavailable or its probe fails while protection is on, Pi blocks launches and reports the cause. It never retries outside the sandbox. To run commands anyway, use `/sandbox off` in the session or set the global default below. Headless sessions have no `/sandbox` and children follow their root session, so a headless run needs the global default.
 
 To set the default for this machine, put `{"enabled":true}` or `{"enabled":false}` in `<agentDir>/sandbox.json` (normally `~/.pi/agent/sandbox.json`). Top-level sessions without a saved setting record this choice, including in print and JSON modes. An absent file selects the platform default. An invalid or unreadable file blocks launches in those sessions until you fix it and run `/reload` or choose `/sandbox on` or `/sandbox off`.
 
@@ -51,9 +51,9 @@ For checkout-wide writes, start Pi at the checkout root or approve that exact di
 
 ### Linux Bubblewrap
 
-Run `/sandbox status` to test Bubblewrap before opting in with `/sandbox on`. Pi requires a regular executable at `/usr/bin/bwrap` without setuid or setgid. The probe fails if the host or container blocks unprivileged user namespaces, PID namespaces or bind mounts. Pi never raises privileges or changes host settings.
+Install Bubblewrap from your distribution and run `/sandbox status` to test it. Pi requires a regular executable at `/usr/bin/bwrap` without setuid or setgid. The probe fails if the host or container blocks unprivileged user namespaces, PID namespaces or bind mounts. Pi then blocks commands until you fix the host or turn protection off. It never raises privileges or changes host settings.
 
-Bubblewrap mounts the host filesystem read-only and reopens writable paths at launch. It supplies a minimal `/dev` instead of the host device tree. Do not assume GPU or CUDA access. Each launch has its own PID namespace but shares the host network. See [process signals and shutdown](../processes/README.md#lifecycle).
+Bubblewrap mounts the host filesystem read-only and reopens writable paths at launch. It supplies a minimal `/dev` instead of the host device tree. Do not assume GPU or CUDA access. On machines that need it, turn protection off. Each launch has its own PID namespace but shares the host network. See [process signals and shutdown](../processes/README.md#lifecycle).
 
 Bubblewrap can mount only existing paths. An exact file approval permits in-place writes. It cannot create a missing file or replace the file with a temporary one. If a nested `.pi/workspaces/` or `<git-common-dir>/herder/` is absent at launch, it gets no separate read-only mount, and commands can create the directory under a writable parent. Restart running commands after these directories are initialized.
 

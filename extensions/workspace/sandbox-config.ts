@@ -10,7 +10,7 @@ export interface SandboxSwitch {
 	configured?: true;
 }
 
-/** Only an absent global file selects the platform default. Never echo malformed JSON. */
+/** Only an absent global file selects the platform default: on wherever a backend exists. Never echo malformed JSON. */
 export function sandboxDefault(platform = process.platform): SandboxSwitch | { failure: string } {
 	const file = join(getAgentDir(), "sandbox.json");
 	const invalid = {
@@ -19,7 +19,7 @@ export function sandboxDefault(platform = process.platform): SandboxSwitch | { f
 	if (!isAbsolute(file)) return invalid;
 	try {
 		const stat = lstatSync(file, { throwIfNoEntry: false });
-		if (!stat) return { enabled: platform === "darwin", source: "default", platform };
+		if (!stat) return { enabled: platform === "darwin" || platform === "linux", source: "default", platform };
 		if (!stat.isFile()) return invalid;
 		const config: unknown = JSON.parse(readFileSync(file, "utf8"));
 		if (!config || typeof config !== "object" || !("enabled" in config) || typeof config.enabled !== "boolean") return invalid;

@@ -54,6 +54,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
 	resetShared();
 });
 
@@ -194,6 +195,16 @@ describe("Processes sandbox activation", () => {
 		const prepared = await prepare();
 		await expect(prepared.commit(spawn)).rejects.toThrow(/Restart Pi/);
 		expect(spawn).not.toHaveBeenCalled();
+	});
+
+	it("blocks without a fallback when the backend is unavailable, naming the cause and both ways out", async () => {
+		const { pi, ctx, prepare } = setup();
+		vi.stubEnv("PI_CODING_AGENT_DIR", "/agent-dir");
+		vi.mocked(backend.probe).mockRejectedValue(new Error("Linux Bubblewrap requires an executable /usr/bin/bwrap."));
+		const reason = /^Linux Bubblewrap requires an executable \/usr\/bin\/bwrap\.\n.*\/sandbox off .*\{"enabled": false\} in \/agent-dir\/sandbox\.json .*headless and child sessions/;
+		await expect(prepare()).rejects.toThrow(reason);
+		await expect(executors(pi, ctx.sessionManager)[0]!.probe()).rejects.toThrow(reason);
+		expect(backend.prepare).not.toHaveBeenCalled();
 	});
 
 	it("keeps an old manager's list available and blocks all four protected launch paths before dispatch", async () => {

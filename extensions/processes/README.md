@@ -26,7 +26,7 @@ Every process runs in its own process group through Pi's shell (`getShellConfig(
 
 ## Command write protection
 
-[Workspace's `/sandbox`](../workspace/README.md#sandbox) is on by default on macOS. On Linux, opt in with `/sandbox on` or set `{"enabled":true}` in `<agentDir>/sandbox.json` for new sessions. Check `/sandbox status` for the current setting and probe result. If the required backend is unavailable, Processes blocks the launch. It never retries outside the sandbox.
+[Workspace's `/sandbox`](../workspace/README.md#sandbox) is on by default on macOS and Linux. Check `/sandbox status` for the current setting and probe result. If the required backend is unavailable, Processes blocks the launch and says how to turn protection off: `/sandbox off` for the session, or `{"enabled":false}` in `<agentDir>/sandbox.json` for new sessions on the machine, including headless and child sessions. It never retries outside the sandbox.
 
 Protection covers the agent's `bash`, `process_start`, and restarts through `process_restart` or `/ps`. Moving Bash to the background keeps the same process and permissions. Changes to the sandbox or approved paths apply on the next launch or restart.
 
