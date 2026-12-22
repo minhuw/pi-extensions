@@ -545,6 +545,16 @@ describe("bash", () => {
 		["jj abandon @ --repository ALIAS", "out", "checkout"],
 		["jj --repository=REPO squash", "out", "checkout"],
 		["R=REPO; jj -R \"$R\" squash", "out", "checkout"],
+		["jj -R=REPO new main", "out", "checkout"],
+		["jj -R=OUT new main", "repo", "allow"],
+		["jj -R=REPO log", "out", "allow"],
+		["R=REPO; jj squash -R=\"$R\"", "out", "checkout"],
+		["jj -R=OUT -R=REPO squash", "out", "checkout"],
+		["jj -R=REPO git push", "out", "remote"],
+		// One "=" only, and for no other option.
+		["jj -R==REPO new main", "out", "allow"],
+		["jj -R =REPO new main", "out", "allow"],
+		["patch -d=REPO -i x", "out", "allow"],
 		["jj -R REPO log", "out", "allow"],
 		["jj -R OUT new main", "repo", "allow"],
 		["jj -R .pi/workspaces/side squash", "repo", "allow"],
@@ -607,6 +617,51 @@ describe("bash", () => {
 		["TMPDIR=src; bash -c 'rm -rf \"$TMPDIR/x\"'", "repo", "checkout"],
 		["mkdir -p src/x && cd $_ && git commit -am x", "repo", "checkout"],
 		["cd /tmp && rm -rf \"$OLDPWD/src\"", "out", "allow"],
+		// So does every name assigned in a loop, function, or coprocess, wherever the command reads it.
+		["F=/tmp/a; for i in 1 2; do rm \"$F\"; F=src/x; done", "repo", "checkout"],
+		...["for i in 1 2; do rm $D/x; D=src; done", "select D in src; do rm $D/x; done", "select i in src; do rm $D/x; D=src; done",
+			"while true; do rm $D/x; D=src; done", "until false; do rm $D/x; D=src; done", "for ((i = 0; i < 2; i++)); do rm $D/x; D=src; done",
+			"while true; do rm $D/x; export D=src; done", "while true; do rm $D/x; declare \"D=src\"; done", "while true; do rm $D/x; eval D=src; done",
+			"while true; do rm $D/x; export \"$n=src\"; done",
+			"f() { D=src; }; f; rm $D/x", "coproc D=src; rm $D/x", "coproc C { D=src; }; rm $D/x",
+			// Or by a builtin, arithmetic, or an expansion.
+			"read D < f; rm $D/x", "IFS= read -r -p 'dir? ' D; rm $D/x", "read -ra D < f; rm $D/x", "command read D < f; rm $D/x", "read \"$n\" < f; rm $D/x",
+			"echo \"$(read D < f; rm $D/x)\"", "readarray D < f; rm $D/x", "mapfile -t D < f; rm $D/x", "printf -v D %s src; rm $D/x", "printf -vD src; rm $D/x",
+			"getopts ab D; rm $D/x", "unset D; rm $D/x", "unset -v D; rm $D/x", "declare -n D=E; rm $D/x", "typeset -gn D=E; rm $D/x",
+			"declare -n r=D; r=src; rm $D/x", "f() { local -n D=$1; rm $D/x; }; f E",
+			"let D=1; rm $D/x", "let 'i = 1' 'D += 1'; rm $D/x", "((D = 1)); rm $D/x", "((i = 1, D++)); rm $D/x", "echo $((D += 1)); rm $D/x", "echo $((--D)); rm $D/x",
+			"echo ${D=src}; rm $D/x", "echo \"${D:=src}\"; rm $D/x",
+			// Every name after a sourced file or evaluated text that is not literal.
+			"source env.sh; rm $D/x", ". ./env.sh; rm $D/x", "eval \"$(cat f)\"; rm $D/x", "eval $E; rm $D/x",
+			"eval 'D=src'; rm $D/x", "eval 'read D < f'; rm $D/x", "eval 'rm $D/x; read D < f'",
+			// Nested scripts have their own, and get the outer ones.
+			"bash -c 'D=/tmp/x; read D < f; rm $D/x'", "export D; read D < f; bash -c 'rm $D/x'", "read D < f; bash -c \"rm $D/x\"", "source env.sh; bash <<< \"rm $D/x\""]
+			.map((rest): [string, "repo", Verdict] => [`D=/tmp/x; ${rest}`, "repo", "checkout"]),
+		// The same wherever the assignment is nested, and after `--`.
+		...["((a[D = 1] = 2)); rm $D/x", "echo $((a[D = 1])); rm $D/x", "let 'a[D = 1] = 2'; rm $D/x", "let -- D=1; rm $D/x",
+			"eval -- 'D=src'; rm $D/x", "eval -- 'read D < f'; rm $D/x",
+			"for ((D = 0; D < 2; D++)); do rm $D/x; done", "((a ? (D = 1) : 0)); rm $D/x", "((a = D <<= 1)); rm $D/x", "echo ${a:-$((D = 1))}; rm $D/x",
+			"cat <<E\n${D:=src}\nE\nrm $D/x", "echo \"${a:-\"${D:=src}\"}\"; rm $D/x", "case ${D:=src} in *) ;; esac; rm $D/x",
+			"while D=src; do rm $D/x; done", "f() { g() { D=src; }; }; f; g; rm $D/x", "for i in 1; do rm $D/x; if a; then D=src; fi; done",
+			"if read -d '' -r a D; then :; fi < f; rm $D/x", "cat <(read D; rm $D/x)", "mapfile -C cb -c 1 -d '' D < f; rm $D/x", "eval \"eval 'D=src'\"; rm $D/x"]
+			.map((rest): [string, "repo", Verdict] => [`D=/tmp/x; ${rest}`, "repo", "checkout"]),
+		["REPLY=/tmp/x; read < f; rm $REPLY/x", "repo", "checkout"],
+		["REPLY=/tmp/x; select i in a; do rm $REPLY/x; done", "repo", "checkout"],
+		["MAPFILE=/tmp/x; mapfile -t < f; rm $MAPFILE/x", "repo", "checkout"],
+		// Other names keep their known value.
+		["DIR=REPO; cd \"$DIR\" && git commit -m x", "out", "checkout"],
+		["LOG=/tmp/o; npm test > $LOG", "repo", "allow"],
+		["O=/tmp/o; for i in 1 2; do echo \"$i\" > /tmp/o; done", "repo", "allow"],
+		["O=/tmp/o; for i in 1 2; do echo \"$i\" > \"$O\"; done", "repo", "allow"],
+		["O=/tmp/o; read -r -p O i < f; ((i == O)); echo ${O:-x} > \"$O\"", "repo", "allow"],
+		["O=/tmp/o; bash -c 'read O'; npm test > \"$O\"", "repo", "allow"],
+		["eval 'O=/tmp/o; npm test > \"$O\"'", "repo", "allow"],
+		["source env.sh; rm -rf /tmp/x", "repo", "allow"],
+		["eval -- 'git commit -am x'", "repo", "checkout"],
+		["D=/tmp/x; ((a[b[D = 1]]++)); rm $D/x", "repo", "checkout"],
+		["O=/tmp/o; ((a[O] = b[@] + a[O == 1])); echo x > \"$O\"", "repo", "allow"],
+		["O=/tmp/o; ((O >= 1 && O != 2)); let 'i = O <= 3'; echo x > \"$O\"", "repo", "allow"],
+		["O=/tmp/o; printf '%s' -v O; getopts O i; read -t O i; echo x > \"$O\"", "repo", "allow"],
 	];
 
 	it.each(table)("%j in %s: %s", (command, where, expected) => {
@@ -629,6 +684,7 @@ describe("bash", () => {
 		const home = realpathSync(homedir());
 		expect(bashBlockReason("echo x > ~/selfdrive-guard-x", repo, [home])).toContain("would change your user's checkout");
 		expect(bashBlockReason("rm -f \"$HOME/selfdrive-guard-x\"", repo, [home])).toContain("would change your user's checkout");
+		expect(bashBlockReason("source env.sh; rm -f \"$HOME/selfdrive-guard-x\"", outside, [home])).toContain("would change your user's checkout");
 	});
 
 	it("judges $NAME by the process environment, after the command's own variables", () => {
@@ -640,6 +696,11 @@ describe("bash", () => {
 			expect(verdict('bash -c \'rm -rf "$SELFDRIVE_GUARD_DIR/src"\'', outside)).toBe("checkout");
 			expect(verdict('SELFDRIVE_GUARD_DIR=/tmp; rm -rf "$SELFDRIVE_GUARD_DIR/src"', repo)).toBe("allow");
 			expect(verdict('unset SELFDRIVE_GUARD_DIR; rm -rf "$SELFDRIVE_GUARD_DIR/src"', outside)).toBe("allow");
+			// A name the scan collects does not fall back to the environment either.
+			for (const command of ["read TMPDIR < f", "source env.sh", "for TMPDIR in src; do :; done", "f() { TMPDIR=src; }; f"]) {
+				expect(verdict(`${command}; rm -rf "$TMPDIR/x"`, repo), command).toBe("checkout");
+				expect(verdict(`${command}; bash -c 'rm -rf "$TMPDIR/x"'`, repo), command).toBe("checkout");
+			}
 		} finally {
 			vi.unstubAllEnvs();
 		}

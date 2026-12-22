@@ -370,16 +370,16 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 	let stdinCwd: string | undefined;
 	let shellVars = new Map<string, string>();
 	let exportedEnv = new Map<string, string>();
-	// Names whose value depends on what runs (loop variables, branches) or is not a plain string; they stay unknown.
-	const unsettled = new Set<string>();
+	// Variables whose value the guard cannot know: those `scanUnknown` finds, and those a branch may change or that are not a plain string.
+	let unknown: Unknown = { all: false, names: new Set() };
 
 	/**
 	 * Looks up what a variable expands to: the value the command assigned, then `env`'s, then the inherited one. Undefined
 	 * when unknown; a value with `$` or a backtick left in it holds an expansion the guard could not resolve.
 	 */
 	const valueIn = (env?: Map<string, string>): ValueOf => (name) => {
+		if (unknown.all || unknown.names.has(name) || SHELL_SET_VARS.has(name)) return undefined;
 		if (name === "PWD") return effectiveCwd;
-		if (SHELL_SET_VARS.has(name) || unsettled.has(name)) return undefined;
 		const value = shellVars.get(name) ?? env?.get(name) ?? process.env[name];
 		return value === undefined || /[$`]/.test(value) ? undefined : value;
 	};
@@ -390,7 +390,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 		body();
 		for (const [name, value] of shellVars) {
 			const old = before.get(name) ?? process.env[name];
-			if (old !== undefined && old !== value) unsettled.add(name);
+			if (old !== undefined && old !== value) unknown.names.add(name);
 		}
 	};
 
@@ -445,11 +445,13 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 		}
 
 		if (LOCAL_SHELLS.has(verb) || verb === "eval") {
-			const script = verb === "eval" ? args.join(" ") : (() => {
+			const script = verb === "eval" ? afterDashes(args).join(" ") : (() => {
 				const flag = args.findIndex((arg) => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
 				return flag >= 0 ? args.slice(flag + 1).find((arg) => !arg.startsWith("-")) : undefined;
 			})();
 			if (script) run(script, depth + 1, cmdEnv, dir);
+			// `run` drops what the script assigned, but `eval` assigns in this shell.
+			if (script && verb === "eval") unknown = scanUnknown(guardRuntime.parse(script), unknown, true);
 			return;
 		}
 
@@ -485,7 +487,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 					continue;
 				}
 				if (options && arg.startsWith("-")) continue;
-				shellVars.set(arg, "");
+				shellVars.delete(arg);
 				exportedEnv.delete(arg);
 			}
 			return;
@@ -581,7 +583,8 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 			const sub = positionals(args, JJ_OPTIONS_WITH_VALUE);
 			if (sub[0] === "git" && sub[1] === "push") return void found.push(reasons.remote("jj git push"));
 			if (!mutatingJj(sub, args)) return;
-			const repository = optionValue(args, ["-R", "--repository"]);
+			// jj also reads `-R=path`.
+			const repository = optionValue(args.map((arg) => arg.replace(/^-R=/, "--repository=")), ["-R", "--repository"]);
 			const where = repository ? at(dir, repository) : dir;
 			const hit = [where, jjWorkspaceOf(where)].find(inCheckout);
 			if (hit) found.push(reasons.checkout(`jj ${sub[0]} in ${hit}`));
@@ -668,6 +671,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 		const savedStdinCwd = stdinCwd;
 		const savedShellVars = new Map(shellVars);
 		const savedExported = new Map(exportedEnv);
+		const savedUnknown = unknown;
 		if (nextCwd !== undefined) effectiveCwd = nextCwd;
 		if (nextEnv) {
 			shellVars = new Map(nextEnv);
@@ -677,7 +681,9 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 		stdinEnv = undefined;
 		stdinCwd = undefined;
 		try {
-			visit(guardRuntime.parse(script), depth);
+			const parsed = guardRuntime.parse(script);
+			unknown = scanUnknown(parsed, unknown);
+			visit(parsed, depth);
 		} catch {
 			found.push(reasons.analysis);
 		}
@@ -687,6 +693,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 		stdinCwd = savedStdinCwd;
 		shellVars = savedShellVars;
 		exportedEnv = savedExported;
+		unknown = savedUnknown;
 	};
 
 	const visit = (node: SyntaxNode, depth: number): void => {
@@ -763,20 +770,12 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 				if (otherwise) maybe(() => visit(otherwise, depth));
 				return;
 			}
-			case "For":
-			case "Select":
-				unsettled.add(node.name.value);
-				maybe(children);
-				return;
-			case "ArithmeticFor":
 			case "CaseItem":
 			case "Elif":
-			case "Function":
-			case "While":
 				maybe(children);
 				return;
 			case "Assignment":
-				if (node.append || node.index || node.value.type !== "Word") unsettled.add(node.name);
+				if (node.append || node.index || node.value.type !== "Word") unknown.names.add(node.name);
 				children();
 				return;
 			case "Redirected": {
@@ -838,6 +837,114 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 
 	run(command, 0);
 	return found[0];
+}
+
+/** The arguments of `eval` or `let`, which take no option but a leading `--`. */
+function afterDashes(args: string[]): string[] {
+	return args[0] === "--" ? args.slice(1) : args;
+}
+
+/** Variables whose value the guard cannot know: `names`, or every one. */
+interface Unknown {
+	all: boolean;
+	names: Set<string>;
+}
+
+/**
+ * `known` plus the variables whose value `script` leaves unknown wherever it reads them: assigned in a loop, function, or
+ * coprocess (anywhere with `everyAssignment`), or by a builtin, arithmetic, or `${X=…}`. All of them when it sources a
+ * file, evaluates text that is not literal, or assigns to a name that is not literal.
+ */
+function scanUnknown(script: SyntaxNode, known: Unknown, everyAssignment = false): Unknown {
+	const found: Unknown = { all: known.all, names: new Set(known.names) };
+	const assign = (target: string): void => {
+		const name = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[.*)?$/s.exec(target)?.[1];
+		if (name === undefined) found.all = true;
+		else found.names.add(name);
+	};
+	/** The operands after a builtin's options; `valued` options take a value, and `naming`'s is a variable to assign. */
+	const operands = (args: string[], valued = "", naming = ""): string[] => {
+		let i = 0;
+		for (; i < args.length && /^-./.test(args[i]!); i++) {
+			const arg = args[i]!;
+			if (arg === "--") return args.slice(i + 1);
+			const at = [...arg].findIndex((flag, k) => k > 0 && valued.includes(flag));
+			if (at < 0) continue;
+			const value = arg.slice(at + 1) || args[++i];
+			if (arg[at] === naming && value !== undefined) assign(value);
+		}
+		return args.slice(i);
+	};
+	const command = (node: Command, repeated: boolean): void => {
+		let words = commandWords(node, () => undefined);
+		while (words[0] === "command" || words[0] === "builtin") words = operands(words.slice(1));
+		const [verb, ...args] = words;
+		if (verb === "source" || verb === ".") found.all = true;
+		else if (verb === "eval") {
+			const literal = node.args.every((arg) => arg.type === "Word" && (!arg.parts || partsText(arg.parts, () => undefined) !== undefined));
+			if (literal) walk(guardRuntime.parse(afterDashes(args).join(" ")), repeated);
+			else found.all = true;
+		} else if (verb === "read") {
+			const names = operands(args, "adinNptu", "a");
+			for (const name of names.length > 0 ? names : ["REPLY"]) assign(name);
+		} else if (verb === "readarray" || verb === "mapfile") assign(operands(args, "dnOsuCc")[0] ?? "MAPFILE");
+		else if (verb === "printf") operands(args, "v", "v");
+		else if (verb === "getopts") {
+			const name = operands(args)[1];
+			if (name !== undefined) assign(name);
+		} else if (verb === "unset") operands(args).forEach(assign);
+		else if (verb === "let") walk(guardRuntime.parse(`((${afterDashes(args).join(",")}))`), repeated);
+		else if (verb !== undefined && DECLARATIONS.has(verb)) {
+			const nameref = verb !== "export" && verb !== "readonly" && args.some((arg) => /^-[A-Za-z]*n/.test(arg));
+			for (const arg of args) {
+				if (/^[-+]/.test(arg)) continue;
+				const eq = arg.indexOf("=");
+				if (nameref || (repeated && eq > 0)) assign(eq > 0 ? arg.slice(0, eq).replace(/\+$/, "") : arg);
+				// Assigning to the reference assigns to the variable it names.
+				if (nameref && eq > 0) assign(arg.slice(eq + 1));
+			}
+		}
+	};
+	const walk = (node: SyntaxNode, repeated: boolean): void => {
+		switch (node.type) {
+			case "For":
+			case "Select":
+				assign(node.name.value);
+				if (node.type === "Select") assign("REPLY");
+				repeated = true;
+				break;
+			case "ArithmeticFor":
+			case "While":
+			case "Function":
+			case "Coproc":
+				repeated = true;
+				break;
+			case "Assignment":
+				if (repeated) assign(node.name);
+				break;
+			case "ParameterExpansion":
+				if (node.operation?.type === "Default" && /^:?=$/.test(node.operation.operator)) assign(`${node.prefix ?? ""}${node.parameter}`);
+				break;
+			case "ArithmeticBinary":
+				if (node.operator.endsWith("=") && !["==", "!=", "<=", ">="].includes(node.operator)) assign(node.left.type === "ArithmeticWord" ? node.left.value : "");
+				break;
+			case "ArithmeticUnary":
+				if (node.operator === "++" || node.operator === "--") assign(node.operand.type === "ArithmeticWord" ? node.operand.value : "");
+				break;
+			case "ArithmeticWord": {
+				// The parser leaves a subscript as text, but it is an expression too.
+				const subscript = /^[A-Za-z_][A-Za-z0-9_]*\[(.+)\]$/s.exec(node.value)?.[1];
+				if (subscript !== undefined) walk(guardRuntime.parse(`((${subscript}))`), repeated);
+				break;
+			}
+			case "Command":
+				command(node, repeated);
+				break;
+		}
+		forEachChild(node, (child) => walk(child, repeated));
+	};
+	walk(script, everyAssignment);
+	return found;
 }
 
 /** The value a variable expands to, or undefined when it is unknown. */
