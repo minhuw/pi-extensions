@@ -256,7 +256,9 @@ function createManagerCore(options: ManagerOptions) {
 		const occupied = new Set([...live(), ...reservations]);
 		const clash = [...occupied].find((other) => other !== record && other.info.name === name);
 		if (clash) throw new Error(`Another live process (${clash.info.id}) is named "${name}".`);
-		if (!occupied.has(record) && occupied.size >= maxLive) throw new Error(`Live process limit reached (${maxLive}); stop one first.`);
+		// An attached run belongs to the call waiting for it; it takes a slot only once detached, even if that exceeds the limit.
+		const counted = [...occupied].filter((other) => !other.info.attached);
+		if (!record.info.attached && !occupied.has(record) && counted.length >= maxLive) throw new Error(`Live process limit reached (${maxLive}); stop one first.`);
 		reservations.add(record);
 		const validate = () => {
 			assertNotShuttingDown();
@@ -300,7 +302,11 @@ function createManagerCore(options: ManagerOptions) {
 			record.policyKey = permit?.key;
 			const { info } = record;
 			records.set(info.id, record);
-			if (restart) info.restarts++;
+			if (restart) {
+				info.restarts++;
+				// The call that waited for an attached run ended with the run this one replaces.
+				info.attached = false;
+			}
 			info.pid = pid;
 			info.status = plan.disabled ? "running" : "starting";
 			info.startedAt = Date.now();
@@ -561,7 +567,7 @@ function createManagerCore(options: ManagerOptions) {
 				if (!path.isAbsolute(start.cwd)) throw new Error(`cwd must be absolute, got "${start.cwd}".`);
 				const plan = compile(start);
 				const twin = start.reuse === false ? undefined : [...live(), ...reservations].find((record) =>
-					start.name === undefined ? record.options.command === start.command && record.options.cwd === start.cwd : record.info.name === start.name,
+					!record.info.attached && (start.name === undefined ? record.options.command === start.command && record.options.cwd === start.cwd : record.info.name === start.name),
 				);
 				if (twin) {
 					if (twin.options.command !== start.command || twin.options.cwd !== start.cwd) {

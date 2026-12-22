@@ -80,7 +80,7 @@ export function registerPsCommand(pi: ExtensionAPI, manager: () => ProcessManage
 		description: "Managed processes: logs, restart, stop, clear finished",
 		handler: async (_args, ctx) => {
 			pi.appendEntry("pi-extensions.command", { command: "ps", kind: "extension", extension: "processes" });
-			const processes = manager().list();
+			const processes = manager().list().filter((process) => !process.attached);
 			if (!ctx.hasUI) {
 				ctx.ui.notify(processTable(processes), "info");
 				return;

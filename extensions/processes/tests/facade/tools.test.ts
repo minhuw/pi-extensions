@@ -120,6 +120,18 @@ describe("other tools", () => {
 		expect((await run("process_list", {})).content[0].text).toBe("No processes.");
 	});
 
+	it("lists an attached run only once it is detached", async () => {
+		const { manager, run } = setup();
+		manager.processes = [info(), info({ id: "p_2", name: "build", attached: true })];
+		const before = await run("process_list", {});
+		expect(before.content[0].text).not.toContain("p_2");
+		expect(before.details.processes).toEqual([manager.get("p_1")]);
+		manager.detach("p_2");
+		const after = await run("process_list", {});
+		expect(after.content[0].text).toMatch(/build\s+p_2/);
+		expect(after.details.processes).toHaveLength(2);
+	});
+
 	it("reads logs with the cursor and paging notes", async () => {
 		const { run } = setup();
 		const text = (await run("process_logs", { name: "dev", cursor: 0 })).content[0].text;

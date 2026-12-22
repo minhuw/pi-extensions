@@ -600,6 +600,70 @@ describe("names and limits", () => {
 	});
 });
 
+describe("attached runs", () => {
+	const attached = { ready: false, reuse: false, attached: true } as const;
+
+	it("starts more attached runs than the limit without blocking other starts", async () => {
+		const { manager, start } = setup();
+		// Started together, so the later ones see both reservations and live runs.
+		const pending = Array.from({ length: 17 }, () => start("sleep 30", attached));
+		await start("sleep 31", { ready: false });
+		await Promise.all(pending);
+		await start("sleep 32", { ready: false });
+		expect(manager.list().filter((info) => info.status === "running")).toHaveLength(19);
+	});
+
+	it("starts at the limit and counts a run once detached, even beyond the limit", async () => {
+		const { manager, start } = setup({ maxLive: 1 });
+		await start("sleep 30", { ready: false });
+		const { process: run } = await start("sleep 31", attached);
+		expect(manager.detach(run.id)).toMatchObject({ attached: false, status: "running" });
+		expect(manager.list().map((info) => info.status)).toEqual(["running", "running"]);
+		await manager.stop("sleep");
+		await expect(start("sleep 32", { ready: false })).rejects.toThrow(/limit reached \(1\)/);
+		await manager.stop(run.id);
+		await start("sleep 32", { ready: false });
+	});
+
+	it("is never reused by a start with the same command and cwd until detached", async () => {
+		const { manager, start } = setup();
+		const pending = start("sleep 30", attached);
+		const other = await start("sleep 30", { ready: false, owner: "other" });
+		const { process: run } = await pending;
+		await manager.stop(other.process.id);
+		const own = await start("sleep 30", { ready: false });
+		for (const { process: info, reused } of [other, own]) {
+			expect(reused).toBe(false);
+			expect(info.pid).not.toBe(run.pid);
+		}
+		expect(manager.get(run.id)).toMatchObject({ attached: true, status: "running" });
+		await manager.stop(own.process.id);
+		manager.detach(run.id);
+		expect(await start("sleep 30", { ready: false })).toMatchObject({ reused: true, process: { id: run.id } });
+	});
+
+	it("keeps its name taken", async () => {
+		const { start } = setup();
+		await start("sleep 30", attached);
+		await expect(start("sleep 30", { ready: false, name: "sleep" })).rejects.toThrow(/Another live process \(p_[0-9a-f]+\) is named "sleep"/);
+	});
+
+	it("is no longer attached after a restart, which ends the call waiting for it", async () => {
+		const { manager, start } = setup({ maxLive: 1 });
+		const { process: run } = await start("sleep 30", attached);
+		expect(await manager.restart(run.id)).toMatchObject({ attached: false, status: "running" });
+		await expect(start("sleep 31", { ready: false })).rejects.toThrow(/limit reached \(1\)/);
+	});
+
+	it("is stopped by shutdown", async () => {
+		const { manager, start } = setup();
+		const { process: run } = await start("sleep 30", attached);
+		await manager.shutdown();
+		expect(manager.get(run.id).status).toBe("stopped");
+		expect(groupAlive(run.pid!)).toBe(false);
+	});
+});
+
 describe("wait", () => {
 	it("is satisfied by ready, or immediately when already ready", async () => {
 		const { manager, start, events } = setup();

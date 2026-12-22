@@ -121,7 +121,7 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, g
 		description: "List managed processes with status, pid, uptime, URLs, and exit code.",
 		parameters: Type.Object({}),
 		async execute() {
-			const processes = manager().list();
+			const processes = manager().list().filter((process) => !process.attached);
 			return { content: text(processTable(processes)), details: { processes } };
 		},
 	});
