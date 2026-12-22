@@ -94,7 +94,7 @@ const commandEntries: [string, string, string, string?][] = [
 	["vcs", "vcs", "Show this session's mode, disable Jujutsu guidance with /vcs off, or re-enable it with /vcs jj."],
 	["spokesman", "spokesman", "Configure the secondary communicator model, rewrite mode, or main-model filter."],
 	["workspace", "workspace", "Inspect project workspaces, manage external write rules, and run workspace garbage collection."],
-	["sandbox", "workspace", "Check or switch command write protection for this session. On by default on macOS, opt-in on Linux.", "sandbox"],
+	["sandbox", "workspace", "Check or switch command write protection for this session. On by default on macOS and Linux.", "sandbox"],
 	["ps", "processes", "List managed background processes, view logs, restart, or stop them."],
 	["fff-health", "fff", "Inspect FFF sidecar, index, and database health."],
 	["fff-rescan", "fff", "Trigger a fresh FFF file scan for the current workspace."],
