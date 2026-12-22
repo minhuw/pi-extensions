@@ -318,11 +318,10 @@ describe("nested delegation e2e (real pi-mono, faux model)", () => {
 
   // The runner drops these paths (agent-runner-e2e.test.ts covers the rules). Here: that a
   // nested spawn and an RPC spawn reach that check with the project's own trust answer.
-  describe("extension files named by a project agent", () => {
+  describe("extension files named by an agent file", () => {
     /** Files whose loading leaves a marker: `leaf` names one in its `extensions:`. */
-    function writeProbe(cwd: string): string {
+    function writeProbe(cwd: string, dir = join(cwd, ".pi", "agents")): string {
       const marker = join(cwd, "extension-loaded");
-      const dir = join(cwd, ".pi", "agents");
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, "orchestrator.md"), "---\ndescription: Delegates\ntools: read\nextensions: false\nallowed_subagents: leaf\n---\nDelegate.\n");
       writeFileSync(join(dir, "leaf.md"), "---\ndescription: Leaf\ntools: read\nextensions: ./probe.js\n---\nDo the work.\n");
@@ -340,16 +339,19 @@ describe("nested delegation e2e (real pi-mono, faux model)", () => {
       { project: "that repository after a saved decision", projectTrusted: true, saved: true, loads: true },
     ];
 
-    it.each(PROJECTS)("nested spawn in $project: loads = $loads", async ({ projectTrusted, saved, loads }) => {
+    it.each(PROJECTS.flatMap(p => [{ ...p, origin: "project" }, { ...p, origin: "global" }]))(
+      "nested spawn of a $origin agent in $project: loads = $loads", async ({ projectTrusted, saved, loads, origin }) => {
       const cwd = mkdtempSync(join(tmpdir(), "nested-e2e-trust-"));
       tmpDirs.push(cwd);
-      const marker = writeProbe(cwd);
+      const marker = join(cwd, "extension-loaded");
+      if (origin === "project") writeProbe(cwd);
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       try {
         run = await runPrintMode({
           prompt: "Delegate the work.",
           cwd,
           projectTrusted,
+          prepare: (agentDir) => { if (origin === "global") writeProbe(cwd, join(agentDir, "agents")); },
           beforeRun: () => { if (saved) new ProjectTrustStore(getAgentDir()).set(cwd, true); },
           respond: (context) => {
             const text = firstUserText(context);

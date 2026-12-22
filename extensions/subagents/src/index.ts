@@ -63,7 +63,7 @@ import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { awaitAgentStartup, startupWaiterFor, waitForAgent } from "./wait-for-agent.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
 import { getPackageAgentsGate, getPackageWorkflowsGate, invalidatePackageCache, seedProjectTrust, setPackageAgentsGate, setPackageWorkflowsGate, setProjectTrusted } from "./package-resources.js";
-import { hasSavedTrust, projectTrustOf, trustsChildProject, trustsProject } from "./project-trust.js";
+import { hasSavedTrust, projectTrustOf, startedElsewhere, trustsChildProject, trustsProject } from "./project-trust.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveSpawnModel } from "./spawn-model.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
@@ -1257,10 +1257,12 @@ export default function (pi: ExtensionAPI) {
     // resumed session all land here, and any of them may follow a `pi install`
     // that added a package the cached root list predates.
     invalidatePackageCache();
+    const appliedBefore = isProjectSettingsApplied();
     const settingsChanged = settleProjectSettings(ctx);
     // Strict as at activation, for a project whose `strictAgentFiles` counts only now.
     reloadCustomAgents(settingsChanged && strictAgentFiles);
-    if (settingsChanged) registerConfiguredTools();
+    // Activation knew nothing of a session of another project, and may have listed packages that do not count now.
+    if (settleToolDescription(ctx, appliedBefore) || settingsChanged || startedElsewhere(ctx)) registerConfiguredTools();
     const sessionId = sessionIdOf(ctx);
     if (sessionId !== undefined) {
       if (mayClearSession(sessionId)) clearSessionModelOverrides(sessionId);
@@ -2226,7 +2228,9 @@ Terse command-style prompts produce shallow, generic work.
   // `toolDescriptionMode: "custom"` — user-authored description with live
   // dynamic parts. Project file wins over global; missing/empty falls back to
   // "full" (a stale fallback beats a blank tool description). Only the prose
-  // is customizable — the parameter schema stays code-owned.
+  // is customizable — the parameter schema stays code-owned. The project file
+  // counts when the settings beside it do.
+  const projectToolDescriptionFile = () => join(process.cwd(), ".pi", "agent-tool-description.md");
   const renderToolDescriptionTemplate = (template: string): string => {
     const vars: Record<string, () => string> = {
       typeList: buildTypeListText,
@@ -2245,7 +2249,7 @@ Terse command-style prompts produce shallow, generic work.
 
   const loadCustomToolDescription = (): string | undefined => {
     for (const path of [
-      join(process.cwd(), ".pi", "agent-tool-description.md"),
+      ...(isProjectSettingsApplied() ? [projectToolDescriptionFile()] : []),
       join(getAgentDir(), "agent-tool-description.md"),
     ]) {
       try {
@@ -2266,7 +2270,10 @@ Terse command-style prompts produce shallow, generic work.
     if (mode === "custom") {
       const custom = loadCustomToolDescription();
       if (custom) return custom.includes(MODEL_SELECTION_GUIDANCE) ? custom : `${custom}\n\n${MODEL_SELECTION_GUIDANCE}`;
-      console.warn('[pi-subagents] toolDescriptionMode is "custom" but no agent-tool-description.md found — using "full"');
+      // A project file that does not count is reported on `session_start` (`settleToolDescription`).
+      if (isProjectSettingsApplied() || !existsSync(projectToolDescriptionFile())) {
+        console.warn('[pi-subagents] toolDescriptionMode is "custom" but no agent-tool-description.md found — using "full"');
+      }
     }
     return fullAgentToolDescription();
   };
@@ -4172,6 +4179,16 @@ Terse command-style prompts produce shallow, generic work.
     savedSnapshot = snapshotSettings();
     pi.events.emit("subagents:settings_loaded", { settings });
     return true;
+  }
+
+  /**
+   * The same for the project's `agent-tool-description.md`, which only counts in `custom` mode.
+   * `appliedBefore` is what the activation went by. Returns whether the description changed.
+   */
+  function settleToolDescription(ctx: ExtensionContext, appliedBefore: boolean): boolean {
+    const file = projectToolDescriptionFile();
+    if (getToolDescriptionMode() !== "custom" || !existsSync(file)) return false;
+    return trustsProject(ctx, process.cwd(), `Ignoring the tool description in ${file}`) !== appliedBefore;
   }
 
   /**

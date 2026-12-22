@@ -650,6 +650,110 @@ describe("package-provided agents, wired through the extension", () => {
     });
   });
 
+  // `--session` and `/resume` open a session where it was made, while the process stays where
+  // pi was started. That directory's agents are listed, so its files need its own decision.
+  describe("a session of another project than the directory pi was started in", () => {
+    const DESCRIPTION = "DESCRIPTION OF THE PROJECT";
+    let project: string;
+    let notify: ReturnType<typeof vi.fn>;
+    let session: ReturnType<typeof ctx>;
+
+    beforeEach(() => {
+      project = mkdtempSync(join(tmpdir(), "pi-boot-session-"));
+      mkdirSync(join(project, ".pi"));
+      writeFileSync(join(project, ".pi", "settings.json"), "{}"); // pi asked about it
+    });
+
+    afterEach(async () => {
+      await booted.lifecycle.get("session_shutdown")?.({ type: "session_shutdown" }, session);
+      rmSync(project, { recursive: true, force: true });
+    });
+
+    /** Every file of the started-in directory that index.ts reads there. */
+    function prepare(): void {
+      env = hermeticDir({
+        globalSettings: { packageAgents: true, toolDescriptionMode: "custom" },
+        settings: { workflowsEnabled: true },
+        agentFiles: { local: "---\ndescription: Local\n---\nWork.\n" },
+        trusted: false,
+      });
+      writePiSettings("project", [makePackage()]);
+      writeFileSync(join(env.dir, ".pi", "agent-tool-description.md"), `${DESCRIPTION}\n{{typeList}}`);
+    }
+
+    async function start(cwd: string, projectTrusted = true): Promise<void> {
+      await activate();
+      notify = vi.fn();
+      session = ctx({ cwd, isProjectTrusted: () => projectTrusted, hasUI: true });
+      session.ui = { ...session.ui, notify, select: vi.fn(async () => undefined), onTerminalInput: vi.fn(() => () => {}) };
+      await booted.lifecycle.get("session_start")?.({ type: "session_start", reason: "resume" }, session);
+    }
+
+    const description = () => String(booted.tools.get("Agent").description);
+    const counted = () => ({
+      agentFile: getAllTypes().includes("local"),
+      package: getAllTypes().includes("pkg-researcher"),
+      settings: booted.pi.getActiveTools().includes("SubagentWorkflow"),
+      description: description().includes(DESCRIPTION),
+    });
+    const NONE = { agentFile: true, package: false, settings: false, description: false };
+    const ALL = { agentFile: true, package: true, settings: true, description: true };
+
+    it("counts none of them by the trust of the session's project, and says so once each", async () => {
+      prepare();
+      trustProject(project);
+      await start(project);
+      expect(counted()).toEqual(NONE);
+      await booted.commands.get("agents").handler("", session); // loads the agent files again
+      expect(counted()).toEqual(NONE);
+
+      const messages = notify.mock.calls.map(c => String(c[0]));
+      expect(messages.map(m => /^Ignoring the (\S+)/.exec(m)?.[1]).sort()).toEqual(["packages", "settings", "tool"]);
+      for (const message of messages) {
+        expect(message).toContain(`because ${process.cwd()} has no explicit trust decision`);
+        expect(message).toContain("/trust");
+      }
+
+      // Packages are asked about at every load, as before.
+      trustProject(env.dir);
+      await booted.commands.get("agents").handler("", session);
+      expect(counted()).toEqual({ ...NONE, package: true });
+      expect(notify).toHaveBeenCalledTimes(3);
+    });
+
+    it("counts all of them after a decision for that directory", async () => {
+      prepare();
+      trustProject(env.dir);
+      await start(project);
+      expect(counted()).toEqual(ALL);
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it("counts all of them as before in a session of that directory, trusted when it started", async () => {
+      prepare();
+      await start(process.cwd());
+      expect(counted()).toEqual(ALL);
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it("names the session's project when that is the one not trusted", async () => {
+      prepare();
+      trustProject(env.dir);
+      await start(project, false);
+      expect(counted()).toEqual(NONE);
+      for (const [message] of notify.mock.calls) expect(message).toContain(`because ${project} is not trusted`);
+      expect(description()).not.toContain("- pkg-researcher:");
+    });
+
+    it("does not list its packages to the model under defaultProjectTrust: always", async () => {
+      prepare();
+      writeFileSync(join(getAgentDir(), "settings.json"), JSON.stringify({ defaultProjectTrust: "always" }));
+      await start(project);
+      expect(counted()).toEqual(NONE);
+      expect(description()).not.toContain("- pkg-researcher:");
+    });
+  });
+
   it("lets a project agent file take the name from the package", async () => {
     env = hermeticDir({
       globalSettings: { packageAgents: true, packageWorkflows: true },

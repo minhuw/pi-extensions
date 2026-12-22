@@ -516,6 +516,30 @@ describe("tools follow a project's settings only when the user trusts it", () =>
     expect(notify).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ["trusted at pi's prompt", true, true],
+    ["that pi never asked about", false, false],
+  ])("a project's own description file counts in a project %s: %s", async (_name, asked, counts) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      activate({ globalSettings: { toolDescriptionMode: "custom" }, trusted: false });
+      const file = join(process.cwd(), ".pi", "agent-tool-description.md");
+      writeFileSync(file, "PROJECT DESCRIPTION");
+      if (asked) writeFileSync(join(env.dir, ".pi", "settings.json"), "{}");
+      subagentsExtension(booted.pi);
+      const description = () => String(booted.tools.get("Agent").description);
+      expect(description()).not.toContain("PROJECT DESCRIPTION");
+
+      await start(true);
+      expect(description().includes("PROJECT DESCRIPTION")).toBe(counts);
+      expect(notify).toHaveBeenCalledTimes(counts ? 0 : 1);
+      if (!counts) expect(notify).toHaveBeenCalledWith(expect.stringContaining(`Ignoring the tool description in ${file}`), "warning");
+      expect(warn).not.toHaveBeenCalled(); // the file is there, so not "no agent-tool-description.md found"
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("says nothing when the project has no settings file", async () => {
     activate({ trusted: false });
     subagentsExtension(booted.pi);

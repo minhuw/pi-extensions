@@ -15,7 +15,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Context, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
+import { getAgentDir, ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { setFallbackSubagent } from "../src/agent-types.js";
 import {
   agentCall,
   agentToolResults,
@@ -227,6 +229,49 @@ describe("subagents print-mode e2e (scripted faux, real pi-mono)", () => {
     expect(toolResults[0]).toContain(MARKER);
     expect(toolResults[0]).not.toContain("MISSING");
     expect(toolResults[0]).not.toMatch(/Unknown agent type/i);
+  });
+
+  // `pi --session <file>` and `/resume` keep the session's own directory and leave the process
+  // in the one pi was started in, whose agents are listed. package-agents-wiring.test.ts has the rules.
+  it.each([false, true])("packages of the directory pi was started in count by its own decision (saved: %s)", async (savedForLaunch) => {
+    const [project, launch, pkg] = ["project", "launch", "pkg"].map(name => mkdtempSync(join(tmpdir(), `subagents-${name}-`)));
+    tmpDirs.push(project, launch, pkg);
+    for (const [dir, settings] of [[project, {}], [launch, { packages: [pkg] }]] as const) {
+      mkdirSync(join(dir, ".pi"));
+      writeFileSync(join(dir, ".pi", "settings.json"), JSON.stringify(settings));
+    }
+    mkdirSync(join(pkg, "agents"));
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "pkg", pi: { subagents: { agents: ["./agents"] } } }));
+    writeFileSync(join(pkg, "agents", "from-pkg.md"), "---\ndescription: From a package\n---\nWork.\n");
+    const file = join(project, "session.jsonl");
+    writeFileSync(file, `${JSON.stringify({ type: "session", version: 3, id: "s-project", timestamp: new Date().toISOString(), cwd: project })}\n`);
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      run = await runPrintMode({
+        prompt: "Delegate.",
+        cwd: project,
+        startedIn: launch,
+        sessionManager: SessionManager.open(file),
+        prepare: (agentDir) => {
+          writeFileSync(join(agentDir, "subagents.json"), JSON.stringify({ packageAgents: true, fallbackSubagent: "none" }));
+          if (savedForLaunch) new ProjectTrustStore(getAgentDir()).set(launch, true);
+        },
+        respond: routeBySession({
+          parentInitial: agentCall({ subagent_type: "from-pkg", description: "d", prompt: "p", run_in_background: false }),
+          parentFinal: "done",
+          subagent: "PACKAGE_AGENT_RAN",
+        }),
+      });
+      expect(run.parentSession.sessionManager.getCwd()).toBe(project);
+      const result = agentToolResults(run.parentSession).join("\n");
+      expect(result).toContain(savedForLaunch ? "PACKAGE_AGENT_RAN" : 'Unknown or disabled agent type: "from-pkg"');
+      const named = warn.mock.calls.filter(c => String(c[0]).includes("Ignoring the packages named in"));
+      expect(named).toHaveLength(savedForLaunch ? 0 : 1);
+    } finally {
+      setFallbackSubagent(undefined); // settings that a later run does not name stay as they are
+      warn.mockRestore();
+    }
   });
 
   it("a colored agent's name badge never reaches print-mode text", async () => {

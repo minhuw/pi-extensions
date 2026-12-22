@@ -92,6 +92,8 @@ export interface RunPrintModeOptions {
    * removes. Pass a fixtures dir to make project custom agents discoverable.
    */
   cwd?: string;
+  /** Directory pi is started in, where the session is one of another project (`cwd`), as with `--session`. */
+  startedIn?: string;
   /** Parent host system prompt. Default: a minimal orchestrator prompt. */
   systemPrompt?: string;
   /**
@@ -255,7 +257,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
   // is only spawnable if process.cwd() points at the dir holding it. Restored on
   // dispose. (Vitest isolates test files per process, so this doesn't race.)
   const prevCwd = process.cwd();
-  process.chdir(cwd);
+  process.chdir(options.startedIn ?? cwd);
 
   // --- isolate global discovery so the dev env can't bleed in ---
   const prevAgentDir = process.env.PI_CODING_AGENT_DIR;

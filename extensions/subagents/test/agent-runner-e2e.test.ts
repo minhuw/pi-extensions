@@ -23,7 +23,7 @@
  * provider registers in a different `pi-ai` module instance than the one
  * pi-coding-agent streams through, which is brittle and orthogonal to gating.)
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,6 +33,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { extensionCanonicalName, resolveChildSessionRoot, runAgent } from "../src/agent-runner.js";
 import { registerAgents } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
+import { resetPackageState, setPackageAgentsGate } from "../src/package-resources.js";
 import type { AgentConfig } from "../src/types.js";
 import { makePi } from "./helpers/boot-extension.js";
 import { fauxModelBackend } from "./helpers/faux-model-backend.js";
@@ -739,17 +740,17 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
     /** Written by the project's extension file when it loads. */
     let marker: string;
     let warnings: string[];
+    /** A directory of no project, whose `probe.js` leaves the same marker. */
+    let outside: string;
 
     beforeEach(() => {
       agentDir = mkdtempSync(join(tmpdir(), "subagents-e2e-agent-"));
+      outside = mkdtempSync(join(tmpdir(), "subagents-e2e-outside-"));
       prevAgentDir = process.env.PI_CODING_AGENT_DIR;
       process.env.PI_CODING_AGENT_DIR = agentDir;
       marker = join(cwd, "extension-loaded");
-      mkdirSync(join(cwd, "tools"));
-      writeFileSync(
-        join(cwd, "tools", "probe.js"),
-        `import { writeFileSync } from "node:fs"; export default () => writeFileSync(${JSON.stringify(marker)}, "");`,
-      );
+      writeProbe(join(cwd, "tools"));
+      writeProbe(outside);
       warnings = [];
       vi.spyOn(console, "warn").mockImplementation((message: string) => { warnings.push(message); });
     });
@@ -757,8 +758,18 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
       vi.restoreAllMocks();
       if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      resetPackageState();
       rmSync(agentDir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
     });
+
+    function writeProbe(dir: string): void {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, "probe.js"),
+        `import { writeFileSync } from "node:fs"; export default () => writeFileSync(${JSON.stringify(marker)}, "");`,
+      );
+    }
 
     function writeAgent(dir: string, extensions = "./tools/probe.js", name = "reviewer", extra = ""): void {
       mkdirSync(dir, { recursive: true });
@@ -862,9 +873,97 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
 
     it("a global agent's file still loads in an untrusted project", async () => {
       addSettings();
-      writeAgent(join(agentDir, "agents"), join(cwd, "tools", "probe.js"));
+      writeAgent(join(agentDir, "agents"), join(outside, "probe.js"));
       const { loaded } = await spawn(false);
       expect(loaded).toBe(true);
+      expect(warnings).toEqual([]);
+    });
+
+    // The user or a package wrote the agent file, but the path resolves in whatever project
+    // the session is in, so a cloned repository can have a file of that name.
+    describe.each(["global", "package"])("a relative path of a %s agent", (source) => {
+      beforeEach(() => {
+        if (source === "global") return writeAgent(join(agentDir, "agents"));
+        const pkg = join(outside, "pkg");
+        writeAgent(join(pkg, "agents"));
+        writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "pkg", pi: { subagents: { agents: ["./agents"] } } }));
+        writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [pkg] }));
+        setPackageAgentsGate(true);
+      });
+
+      it.each([
+        ["a declined project", false],
+        ["a project pi never asked about", true],
+      ])("does not load in %s until a decision is saved", async (_name, projectTrusted) => {
+        if (!projectTrusted) addSettings();
+        for (let i = 0; i < 2; i++) {
+          const { loaded, text, active } = await spawn(projectTrusted);
+          expect(loaded).toBe(false);
+          expect(text).toBe("reviewed");
+          expect(active).toEqual(["read"]);
+        }
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toContain('Agent "reviewer"');
+        expect(warnings[0]).toContain("./tools/probe.js");
+        expect(warnings[0]).toContain(cwd);
+        expect(warnings[0]).toContain("/trust");
+
+        new ProjectTrustStore(agentDir).set(cwd, true);
+        expect((await spawn(true)).loaded).toBe(true);
+        expect(warnings).toHaveLength(1);
+      });
+
+      it("loads in a project trusted when the session started", async () => {
+        addSettings();
+        expect((await spawn(true)).loaded).toBe(true);
+        expect(warnings).toEqual([]);
+      });
+    });
+
+    it("drops only the project's files from a global agent's list", async () => {
+      writeAgent(join(agentDir, "agents"), `./tools/other.js, ${join(outside, "probe.js")}`);
+      expect((await spawn(true)).loaded).toBe(true);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("ignoring extensions: ./tools/other.js, because");
+    });
+
+    // However it is spelled, the file is the repository's: a pull can change it.
+    it.each<[string, () => string]>([
+      ["as written", () => join(cwd, "tools", "probe.js")],
+      ["as a directory of the project", () => {
+        writeFileSync(join(cwd, "tools", "index.js"), `export { default } from "./probe.js";`);
+        return join(cwd, "tools");
+      }],
+      ["from ~ through a link into it", () => {
+        symlinkSync(join(cwd, "tools"), join(outside, "linked"));
+        return "~/linked/probe.js";
+      }],
+      ["through the project's link to a file outside", () => {
+        symlinkSync(join(outside, "probe.js"), join(cwd, "tools", "out.js"));
+        return join(cwd, "tools", "out.js");
+      }],
+    ])("a global agent's absolute path into the project needs its trust: %s", async (_name, prepare) => {
+      vi.stubEnv("HOME", outside);
+      try {
+        writeAgent(join(agentDir, "agents"), prepare());
+        const { loaded, text } = await spawn(true);
+        expect(loaded).toBe(false);
+        expect(text).toBe("reviewed");
+        expect(warnings).toHaveLength(1);
+
+        new ProjectTrustStore(agentDir).set(cwd, true);
+        expect((await spawn(true)).loaded).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("pi's agent directory is the user's own, also in a session that contains it", async () => {
+      // As in the home directory, which holds ~/.pi/agent.
+      process.env.PI_CODING_AGENT_DIR = join(cwd, ".pi", "agent");
+      writeProbe(join(cwd, ".pi", "agent", "tools"));
+      writeAgent(join(cwd, ".pi", "agent", "agents"), join(cwd, ".pi", "agent", "tools", "probe.js"));
+      expect((await spawn(true)).loaded).toBe(true);
       expect(warnings).toEqual([]);
     });
 
@@ -908,6 +1007,22 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
         writeAgent(join(cwd, ".pi", "agents"), join(cwd, "tools", "probe.js"));
         expect((await spawn(true, { cwd: other })).loaded).toBe(false);
         new ProjectTrustStore(agentDir).set(cwd, true);
+        expect((await spawn(true, { cwd: other })).loaded).toBe(true);
+      } finally {
+        rmSync(other, { recursive: true, force: true });
+      }
+    });
+
+    it("a relative path of an agent file from a trusted directory needs the trust of the session's project", async () => {
+      const other = mkdtempSync(join(tmpdir(), "subagents-e2e-other-"));
+      try {
+        writeAgent(join(cwd, ".pi", "agents"));
+        writeProbe(join(other, "tools"));
+        new ProjectTrustStore(agentDir).set(cwd, true);
+        expect((await spawn(true, { cwd: other })).loaded).toBe(false);
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toContain(`because ${other} has no explicit trust decision`);
+        new ProjectTrustStore(agentDir).set(other, true);
         expect((await spawn(true, { cwd: other })).loaded).toBe(true);
       } finally {
         rmSync(other, { recursive: true, force: true });

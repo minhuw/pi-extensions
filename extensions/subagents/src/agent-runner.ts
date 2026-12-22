@@ -39,7 +39,7 @@ import { getSessionThinking, isCouncilAgentName } from "./model-overrides.js";
 import { resolveSpawnModel } from "./spawn-model.js";
 export { resolveDefaultModel, resolvePinnedCouncilModel } from "./spawn-model.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
-import { admitExtensionEntries, inheritProjectTrust, isExtensionPath, trustsChildProject } from "./project-trust.js";
+import { admitExtensionEntries, expandHome, inheritProjectTrust, isExtensionPath, trustsChildProject } from "./project-trust.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { applyServiceTier, modelSupportsServiceTier, type ServiceTierInput } from "./service-tier.js";
 import { formatConversationMessages } from "./session-transcript.js";
@@ -181,10 +181,7 @@ export function parseExtensionsSpec(
       names.add(entry.toLowerCase());
       continue;
     }
-    let p = entry;
-    if (p === "~" || p.startsWith("~/") || p.startsWith("~\\")) {
-      p = homedir() + p.slice(1);
-    }
+    const p = expandHome(entry);
     const abs = isAbsolute(p) ? p : resolve(cwd, p);
     paths.push(abs);
     names.add(extensionCanonicalName(abs));

@@ -1,6 +1,9 @@
 /**
  * project-trust.ts — Which of a project's own files may decide what runs.
  *
+ * A file counts by the decision for the project it is in. The session's project need not be
+ * the directory Pi was started in: `--session` and `/resume` open a session where it was made.
+ *
  * A path entry in an agent file's `extensions:` runs that file in this process. Pi's
  * project trust does not stop it: the loader takes such paths as temporary sources,
  * which trust does not cover. `.pi/subagents.json` can turn workflows on, a saved
@@ -12,7 +15,8 @@
  */
 
 import { realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   type ExtensionContext,
   getAgentDir,
@@ -74,10 +78,16 @@ export function isExtensionPath(entry: string): boolean {
   return entry.includes("/") || entry.includes("\\") || entry.startsWith("~");
 }
 
+/** An `extensions:` path with a leading `~` expanded. What is relative then resolves in the project. */
+export function expandHome(entry: string): string {
+  return entry === "~" || entry.startsWith("~/") || entry.startsWith("~\\") ? homedir() + entry.slice(1) : entry;
+}
+
 /**
- * `entries` without the paths this agent may not load. Only a project file is held
- * back; an agent of unknown origin counts as one. Reports what it drops once per
- * agent and session, on the console like the other agent-file warnings.
+ * `entries` without the paths this agent may not load. A project's agent file, or one of
+ * unknown origin, names files only once its own project is trusted. Whoever wrote the agent
+ * file, a path that leads into the session's project needs the trust of that one. Reports what
+ * it drops once per agent and session, on the console like the other agent-file warnings.
  */
 export function admitExtensionEntries(
   entries: string[],
@@ -85,21 +95,63 @@ export function admitExtensionEntries(
   ctx: ExtensionContext,
 ): string[] {
   const paths = entries.filter(isExtensionPath);
-  if (paths.length === 0 || agent.isDefault || agent.source === "global" || agent.source === "package") return entries;
+  if (paths.length === 0 || agent.isDefault) return entries;
 
-  // <project>/.pi/agents/<file>.md or <project>/.agents/agents/<file>.md
-  const project = agent.sourcePath && dirname(dirname(dirname(agent.sourcePath)));
   const trust = projectTrustOf(ctx);
-  const gap = project ? trustGap(project, trust) : "its project has no explicit trust decision";
+  let dropped = paths;
+  let gap: string | undefined;
+  if (agent.source !== "global" && agent.source !== "package") {
+    // <project>/.pi/agents/<file>.md or <project>/.agents/agents/<file>.md
+    const project = agent.sourcePath && dirname(dirname(dirname(agent.sourcePath)));
+    gap = project ? trustGap(project, trust) : "its project has no explicit trust decision";
+  }
+  if (gap === undefined) {
+    dropped = paths.filter(path => leadsIntoProject(path, trust.cwd));
+    if (dropped.length > 0) gap = trustGap(trust.cwd, trust);
+  }
   if (gap === undefined) return entries;
 
   warnOnce(
     trust,
-    `Agent "${agent.name}" (${agent.sourcePath ?? "unknown file"}): ignoring extensions: ${paths.join(", ")}, because ${gap}. ` +
+    `Agent "${agent.name}" (${agent.sourcePath ?? "unknown file"}): ignoring extensions: ${dropped.join(", ")}, because ${gap}. ` +
       'To load them, run /trust in that project, choose "Trust", and restart pi.',
     message => console.warn(`[pi-subagents] ${message}`),
   );
-  return entries.filter(entry => !isExtensionPath(entry));
+  return entries.filter(entry => !dropped.includes(entry));
+}
+
+/**
+ * Whether an `extensions:` path names a file of `project`. A relative one does: it resolves
+ * there, or in a worktree copy. Any other does when it passes through the project as written
+ * or with its symbolic links followed. Pi's agent directory stays the user's own where the
+ * project contains it, as for a session in the home directory.
+ */
+function leadsIntoProject(entry: string, project: string): boolean {
+  const path = expandHome(entry);
+  if (!isAbsolute(path)) return true;
+  const [root, agentDir] = [onDisk(project), onDisk(getAgentDir())];
+  return [resolve(path), onDisk(path)].some(start => {
+    for (let dir = start; ; dir = dirname(dir)) {
+      const real = onDisk(dir);
+      if (real === agentDir) return false;
+      if (real === root) return true;
+      if (dir === dirname(dir)) return false;
+    }
+  });
+}
+
+/** `path` without symbolic links, and in the case it has on disk. Itself when it does not exist. */
+function onDisk(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Whether Pi was started outside the session's project, whose files then need their own decision. */
+export function startedElsewhere(ctx: ExtensionContext): boolean {
+  return onDisk(process.cwd()) !== onDisk(projectTrustOf(ctx).cwd);
 }
 
 /**
@@ -129,7 +181,9 @@ export function trustsProject(ctx: ExtensionContext, project: string, ignored?: 
  * decision, on the session's own project: `project` may be a worktree copy of it.
  *
  * Package discovery asks the same about the packages those settings name, at every load. Its
- * `leavesOut` says whether a "no" costs anything; one warning per session covers both.
+ * `leavesOut` says whether a "no" costs anything; one warning per session covers both. It also
+ * asks about the directory Pi was started in, whose agents are the ones listed. That one needs
+ * its own decision when the session belongs to another project.
  */
 export function trustsChildProject(ctx: ExtensionContext, project: string, leavesOut = () => true): boolean {
   const trust = projectTrustOf(ctx);
@@ -137,13 +191,17 @@ export function trustsChildProject(ctx: ExtensionContext, project: string, leave
   // A child sent into another directory reports untrusted, and so do the agents it spawns.
   if (resolve(ctx.cwd) !== resolve(project) && ctx.isProjectTrusted?.() !== true) return false;
   if (!hasTrustRequiringProjectResources(project)) return true;
-  if (trustsProject(ctx, trust.cwd)) return true;
+  const elsewhere = startedElsewhere(ctx) && onDisk(project) === onDisk(process.cwd());
+  const decided = elsewhere ? project : trust.cwd;
+  if (trustsProject(ctx, decided)) return true;
   if (leavesOut()) {
     trustsProject(
       ctx,
-      trust.cwd,
-      "Pi did not ask about project files that appeared after it started. Agents run without the project's settings, " +
-        "extensions, skills and MCP servers, and packages named in those settings add no agents or workflows",
+      decided,
+      elsewhere
+        ? `Ignoring the packages named in ${join(project, ".pi", "settings.json")}`
+        : "Pi did not ask about project files that appeared after it started. Agents run without the project's settings, " +
+          "extensions, skills and MCP servers, and packages named in those settings add no agents or workflows",
       "start the agent or workflow again",
     );
   }
@@ -165,10 +223,11 @@ export function hasSavedTrust(project: string): boolean {
 /**
  * What keeps `project` from being explicitly trusted, or undefined when it is: Pi asked
  * about this very project, or a saved decision covers it. The saved one is read on every
- * call, so `/trust` in a repository Pi never asked about needs no restart.
+ * call, so `/trust` in a repository Pi never asked about needs no restart. While the session's
+ * own project is untrusted, no project counts: that can be `--no-approve`, which means all.
  */
 function trustGap(project: string, trust: ProjectTrust): string | undefined {
-  if (!trust.trusted) return `${project} is not trusted`;
+  if (!trust.trusted) return `${trust.cwd} is not trusted`;
   try {
     if (trust.decided && realpathSync(project) === realpathSync(trust.cwd)) return undefined;
     if (new ProjectTrustStore(getAgentDir()).get(project) === true) return undefined;
