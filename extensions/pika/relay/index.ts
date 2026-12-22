@@ -117,10 +117,8 @@ export default function relayExtension(pi: ExtensionAPI): void {
 	function disconnect(): void {
 		state.connection?.close();
 		state.connection = undefined;
-		// The next connection gets every unacknowledged message pushed again.
+		// The next connection gets every unacknowledged message pushed again, but no expiry: `settleTimer` stays for the held ones.
 		state.missed = false;
-		clearTimeout(state.settleTimer);
-		state.settleTimer = undefined;
 	}
 
 	/**
@@ -271,6 +269,9 @@ export default function relayExtension(pi: ExtensionAPI): void {
 			clearTimeout(state.fallback);
 			clearTimeout(state.leaveTimer);
 			state.leaveTimer = undefined;
+			clearTimeout(state.settleTimer);
+			state.settleTimer = undefined;
+			state.heldNotices.length = 0;
 			disconnect();
 			credentialsRegistry().listeners.delete(onCredentials);
 			leave(state.self);

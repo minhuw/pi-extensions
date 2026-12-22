@@ -35,13 +35,19 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 		return state.summarizing;
 	}
 
-	/** Restarts the connection once pi stopped summarizing, so the server pushes the held-back messages again. */
+	/**
+	 * Once pi stopped summarizing, delivers the held expiry notices, and restarts the connection if a
+	 * message was held back, so the server pushes it again.
+	 */
 	function settle(): void {
 		if (state.settleTimer) return;
 		state.settleTimer = setTimeout(() => guard(() => {
 			state.settleTimer = undefined;
+			if (!state.missed && !state.heldNotices.length) return;
+			// A session being replaced must not start a run; its notices wait in case the replacement does not happen.
+			if (state.leaving || isSummarizing()) { settle(); return; }
+			for (const frame of state.heldNotices.splice(0)) guard(() => notifyExpired(frame));
 			if (!state.missed) return;
-			if (isSummarizing()) { settle(); return; }
 			state.missed = false;
 			deps.evaluate(true);
 		}), timing.settlePollMs);
@@ -152,7 +158,13 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 		if (frame.status !== "expired") return;
 		state.notified.add(frame.id);
 		if (record) record.status = "expired";
-		const label = record?.label ?? targetLabel(frame.to);
+		// As in `receive`, pi would start a run for it. A later notice also waits for the ones still held.
+		if (state.heldNotices.length || isSummarizing()) { state.heldNotices.push(frame); settle(); return; }
+		notifyExpired(frame);
+	}
+
+	function notifyExpired(frame: StatusFrame): void {
+		const label = state.sent.find((item) => item.id === frame.id)?.label ?? targetLabel(frame.to);
 		pi.sendMessage<RelayNoticeDetails>(
 			{ customType: NOTICE_TYPE, content: expiredContent(frame.id, label, state.ttlSeconds, state.ctx?.isIdle() === true), display: true, details: { id: frame.id, to: frame.to, status: "expired", at: frame.at } },
 			{ deliverAs: "steer", triggerTurn: true },

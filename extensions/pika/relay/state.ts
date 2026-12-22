@@ -3,7 +3,7 @@ import { loadRelaySettings } from "../config.ts";
 import { credentialsRegistry } from "../credentials.ts";
 import type { RelayConnection } from "./connection.ts";
 import {
-	cut, headerField, type HelloSession, type MessageFrame, preview, type RelayRoom, type SentFrame, type SessionState, since, type Target, timing,
+	cut, headerField, type HelloSession, type MessageFrame, preview, type RelayRoom, type SentFrame, type SessionState, since, type StatusFrame, type Target, timing,
 } from "./protocol.ts";
 import { type Running, type SideAnswer, Transcript } from "./side.ts";
 
@@ -57,6 +57,8 @@ export interface RelayState {
 	summarizing: boolean;
 	/** A message arrived while pi was summarizing; the connection restarts once it is done. */
 	missed: boolean;
+	/** Expiries that arrived while pi was summarizing, in order; the server never repeats one, so they outlive a reconnect. */
+	readonly heldNotices: StatusFrame[];
 	settleTimer: ReturnType<typeof setTimeout> | undefined;
 	busy: boolean;
 	connection: RelayConnection | undefined;
@@ -112,6 +114,7 @@ export function createRelayState(): RelayState {
 		leaveTimer: undefined,
 		summarizing: false,
 		missed: false,
+		heldNotices: [],
 		settleTimer: undefined,
 		busy: false,
 		connection: undefined,

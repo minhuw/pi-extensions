@@ -4,7 +4,7 @@ import type { KeybindingHints } from "@earendil-works/pi-coding-agent";
 import { MESSAGE_TYPE, NOTICE_TYPE, RECEIVED_TYPE } from "../../relay/protocol.ts";
 import { plainTheme } from "../support/ui.ts";
 import type { FakeRelay } from "./support/relay-server.ts";
-import { relaySuite, sleep, texts, waitFor, type Harness } from "./support/runtime.ts";
+import { relaySuite, setCredentials, sleep, texts, waitFor, type Harness } from "./support/runtime.ts";
 
 let relay: FakeRelay;
 // Pi 1.5 injects the user's configured keybindings into renderer options.
@@ -197,6 +197,132 @@ it("holds back a message that arrives during a manual compaction, and gets it pu
 	expect(compacted).toBeGreaterThanOrEqual(0);
 	expect(message).toBeGreaterThan(compacted);
 	expect(relayMessages(h)).toHaveLength(1);
+	expect(h.errors).toEqual([]);
+});
+
+/** Three prompts long enough for pi to compact or summarize. */
+async function converse(h: Harness): Promise<void> {
+	for (const name of ["one", "two", "three"]) {
+		h.faux.setResponses([fauxAssistantMessage(`answer ${name}`)]);
+		await h.session.prompt(`prompt ${name}${" x".repeat(30_000)}`);
+	}
+}
+/** Pushes the expiry of a message this session sent. */
+const expire = (id: string, messageId: string) =>
+	relay.send(id, { type: "status", id: messageId, status: "expired", to: { sessionId: "offline-session" }, at: new Date().toISOString() });
+/** The relay messages and notices handed to pi, by message id, in order. */
+const handed = (h: Harness) => h.sent.map((sent) => [sent.message.customType, (sent.message.details as { id: string }).id]);
+const connections = (id: string) => relay.connections.filter((connection) => connection.hello?.id === id && connection.welcomed);
+
+it("holds expiry notices that arrive during a manual compaction, and delivers each once, in order, before it reconnects for a held-back message", async () => {
+	const h = await online();
+	const id = h.session.sessionId;
+	await converse(h);
+	relay.recorded.add("offline-session");
+	await h.session.prompt("/relay send offline-session first");
+	await h.session.prompt("/relay send offline-session second");
+	const [first, second] = relay.routed.map((message) => message.id) as [string, string];
+	const summary = gate();
+	h.faux.setResponses([summary.step, fauxAssistantMessage("noted"), fauxAssistantMessage("noted"), fauxAssistantMessage("noted")]);
+	const compaction = h.session.compact();
+	await summary.started;
+	expire(id, first);
+	expire(id, second);
+	// A repeated status does not notify twice.
+	expire(id, first);
+	const messageId = relay.queue(id, { text: "during compaction" });
+	await sleep(300);
+	expect(h.sent).toEqual([]);
+	expect(h.session.isStreaming).toBe(false);
+	// Only the message to the model waits.
+	const status = await h.session.extensionRunner.getToolDefinition("relay_status")!.execute("call-1", {} as never, undefined, undefined, undefined as never);
+	expect((status.content[0] as { text: string }).text.match(/^msg-\d+ to pi session offline-session: expired/gm)).toHaveLength(2);
+	summary.release();
+	await compaction;
+	await relay.waitForAck(id, messageId);
+	await h.session.waitForIdle();
+	await sleep(300);
+	expect(connections(id)).toHaveLength(2);
+	expect(handed(h)).toEqual([[NOTICE_TYPE, first], [NOTICE_TYPE, second], [MESSAGE_TYPE, messageId]]);
+	const entries = h.session.sessionManager.getEntries();
+	const notices = entries.flatMap((entry, index) => entry.type === "custom_message" && entry.customType === NOTICE_TYPE ? [index] : []);
+	expect(notices).toHaveLength(2);
+	expect(notices[0]).toBeGreaterThan(entries.findIndex((entry) => entry.type === "compaction"));
+	expect(h.errors).toEqual([]);
+});
+
+it("holds an expiry notice that arrives during a tree summary, and delivers it on the branch /tree went to", async () => {
+	const h = await online();
+	const id = h.session.sessionId;
+	await converse(h);
+	const target = h.session.sessionManager.getBranch().find((entry) => entry.type === "message" && entry.message.role === "assistant")!;
+	const summary = gate();
+	h.faux.setResponses([summary.step, fauxAssistantMessage("noted")]);
+	const navigation = h.session.navigateTree(target.id, { summarize: true });
+	await summary.started;
+	expire(id, "msg-expired");
+	await sleep(300);
+	expect(h.sent).toEqual([]);
+	expect(h.session.isStreaming).toBe(false);
+	summary.release();
+	expect(await navigation).toMatchObject({ cancelled: false });
+	await waitFor(() => texts(h.session, "assistant").includes("noted"), 5_000, "the notice's turn");
+	await sleep(300);
+	expect(handed(h)).toEqual([[NOTICE_TYPE, "msg-expired"]]);
+	const branch = h.session.sessionManager.getBranch();
+	const summarized = branch.findIndex((entry) => entry.type === "branch_summary");
+	expect(summarized).toBeGreaterThan(branch.findIndex((entry) => entry.id === target.id));
+	expect(branch.findIndex((entry) => entry.type === "custom_message" && entry.customType === NOTICE_TYPE)).toBeGreaterThan(summarized);
+	expect(h.errors).toEqual([]);
+});
+
+it("delivers a held expiry notice once when the session reconnects before the compaction ends", async () => {
+	const h = await online();
+	const id = h.session.sessionId;
+	await converse(h);
+	const summary = gate();
+	h.faux.setResponses([summary.step, fauxAssistantMessage("noted")]);
+	const compaction = h.session.compact();
+	await summary.started;
+	expire(id, "msg-expired");
+	await sleep(50);
+	relay.tokens.add("new-token");
+	setCredentials(relay.url, { token: "new-token" });
+	await waitFor(() => connections(id).length === 2, 5_000, "the reconnect");
+	await sleep(300);
+	expect(h.sent).toEqual([]);
+	summary.release();
+	await compaction;
+	await waitFor(() => texts(h.session, "assistant").includes("noted"), 5_000, "the notice's turn");
+	await sleep(300);
+	expect(handed(h)).toEqual([[NOTICE_TYPE, "msg-expired"]]);
+	expect(connections(id)).toHaveLength(2);
+	expect(h.errors).toEqual([]);
+});
+
+it("drops a held expiry notice when the session is replaced", async () => {
+	let replace: (() => void) | undefined;
+	const h = await online({ extensions: [(pi) => { pi.on("session_before_switch", async () => { await new Promise<void>((resolve) => { replace = resolve; }); }); }] });
+	const id = h.session.sessionId;
+	await converse(h);
+	const summary = gate();
+	h.faux.setResponses([summary.step]);
+	const compaction = h.session.compact();
+	await summary.started;
+	expire(id, "msg-expired");
+	await sleep(50);
+	const replaced = h.runtime.newSession();
+	await waitFor(() => replace !== undefined, 5_000, "session_before_switch");
+	summary.release();
+	await compaction;
+	// Nothing starts a run on the outgoing session, although its compaction ended.
+	await sleep(300);
+	expect(h.sent).toEqual([]);
+	replace!();
+	await replaced;
+	await waitFor(() => relay.online(h.session.sessionId) !== undefined, 5_000, "the new session");
+	await sleep(300);
+	expect(h.sent).toEqual([]);
 	expect(h.errors).toEqual([]);
 });
 
