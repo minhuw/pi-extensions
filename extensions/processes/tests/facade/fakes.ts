@@ -152,6 +152,7 @@ export function createPi(bus = createBus()): FakePi {
 		registerCommand: (name: string, command: any) => fake.commands.set(name, command),
 		appendEntry: vi.fn(),
 		registerMessageRenderer: vi.fn(),
+		registerEntryRenderer: vi.fn(),
 		getSettings: () => ({}),
 		on: (event: string, handler: Handler) => fake.handlers.set(event, [...(fake.handlers.get(event) ?? []), handler]),
 		sendMessage: (message: unknown, options: unknown) => fake.sent.push({ message, options }),

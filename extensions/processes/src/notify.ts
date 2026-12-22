@@ -1,12 +1,14 @@
 // Turns manager events into messages for the session that owns the process. Events within COALESCE_MS go out as one
 // `process-event` message, steered into a running turn or starting one when idle. Other sessions' processes only
-// raise a UI notification; they never start a turn here.
+// show in the UI, as a transcript entry the model never sees; they never start a turn here.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { duration, exitDescription, quoteTail } from "./format.ts";
 import { sharedState } from "./state.ts";
 import type { ProcessEvent, ProcessInfo } from "./types.ts";
 
 export const MESSAGE_TYPE = "process-event";
+/** The transcript entry for one event of another session's process; its data is an EventSummary. */
+export const OTHER_SESSION_ENTRY = "process-event-other-session";
 export const COALESCE_MS = 250;
 /**
  * Emitted on the session's own `pi.events` with the message's details when no event of a batch starts or steers a turn:
@@ -21,6 +23,8 @@ export interface EventSummary {
 	/** ProcessInfo.startedAt of the run this event belongs to; a restart keeps the id. */
 	startedAt: number;
 	text: string;
+	/** How the transcript marks the event; unset for a requested stop, which is neither. */
+	failed?: boolean;
 }
 
 export interface ProcessEventDetails {
@@ -69,6 +73,31 @@ export function describeEvent(event: ProcessEvent, now = Date.now()): string | u
 	}
 }
 
+function failed(event: ProcessEvent): boolean | undefined {
+	const p = event.process;
+	const exit = p.status === "stopped" ? undefined : p.exitCode !== 0;
+	switch (event.type) {
+		case "ready":
+			return false;
+		case "ready_timeout":
+		case "error_output":
+			return true;
+		case "exit":
+			return exit;
+		case "wait_done":
+			if (event.outcome !== "satisfied") return true;
+			return event.until === "exit" ? exit : false;
+		case "changed":
+			return undefined;
+	}
+}
+
+function summarize(event: ProcessEvent, text: string): EventSummary {
+	const { name, id, startedAt } = event.process;
+	const outcome = failed(event);
+	return { type: event.type, process: name, id, startedAt, text, ...(outcome === undefined ? {} : { failed: outcome }) };
+}
+
 interface Pending {
 	summary: EventSummary;
 	trigger: boolean;
@@ -85,7 +114,7 @@ export interface Notifier {
 }
 
 /** Routes events for the session `sessionId` running in `ctx`. */
-export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "events">, ctx: Pick<ExtensionContext, "hasUI" | "ui">, sessionId: string): Notifier {
+export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "appendEntry" | "events">, ctx: Pick<ExtensionContext, "hasUI" | "mode" | "ui">, sessionId: string): Notifier {
 	let pending: Pending[] = [];
 	let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -105,7 +134,7 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "events">,
 		if (!triggerTurn) pi.events.emit(QUIET_EVENTS, details);
 	};
 	const queue = (event: ProcessEvent, text: string, trigger: boolean) => {
-		pending.push({ summary: { type: event.type, process: event.process.name, id: event.process.id, startedAt: event.process.startedAt, text }, trigger, ...(event.type === "ready" ? { readyKey: readyKey(event.process) } : {}) });
+		pending.push({ summary: summarize(event, text), trigger, ...(event.type === "ready" ? { readyKey: readyKey(event.process) } : {}) });
 		timer ??= setTimeout(flush, COALESCE_MS);
 	};
 
@@ -123,7 +152,10 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "events">,
 			const text = describeEvent(event)!;
 			if (event.process.owner !== sessionId) {
 				if (event.type === "error_output" || (event.type === "exit" && event.requested)) return;
-				if (ctx.hasUI) ctx.ui.notify(text, event.type === "ready" ? "info" : "warning");
+				const summary = summarize(event, text);
+				// Only the TUI renders entries, which fold; a notification does not.
+				if (ctx.mode === "tui") pi.appendEntry<EventSummary>(OTHER_SESSION_ENTRY, summary);
+				else if (ctx.hasUI) ctx.ui.notify(text, summary.failed ? "warning" : "info");
 				return;
 			}
 			if (event.type === "exit" && event.requested) {

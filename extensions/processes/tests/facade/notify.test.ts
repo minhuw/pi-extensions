@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { COALESCE_MS, createNotifier, describeEvent, MESSAGE_TYPE, QUIET_EVENTS, readyKey } from "../../src/notify.ts";
+import { COALESCE_MS, createNotifier, describeEvent, MESSAGE_TYPE, OTHER_SESSION_ENTRY, QUIET_EVENTS, readyKey } from "../../src/notify.ts";
 import { sharedState, withUserStop } from "../../src/state.ts";
 import type { ProcessEvent } from "../../src/types.ts";
 import { createCtx, createPi, info, resetShared } from "./fakes.ts";
@@ -10,9 +10,9 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
-function setup(sessionId = "session-a") {
+function setup(sessionId = "session-a", overrides: Record<string, unknown> = {}) {
 	const pi = createPi();
-	const ctx = createCtx(sessionId);
+	const ctx = createCtx(sessionId, overrides);
 	const notifier = createNotifier(pi.api, ctx as never, sessionId);
 	return { pi, ctx, notifier };
 }
@@ -58,18 +58,66 @@ describe("createNotifier", () => {
 		expect(pi.sent).toHaveLength(2);
 	});
 
-	it("only notifies the UI about other sessions' processes, without errors or requested exits", () => {
+	const success: ProcessEvent = { ...crash, process: { ...crash.process, exitCode: 0 } } as ProcessEvent;
+	const othersEvents: ProcessEvent[] = [
+		ready,
+		{ type: "error_output", lines: ["ERR"], suppressed: 0, process: info() },
+		{ ...crash, requested: true } as ProcessEvent,
+		crash,
+		success,
+	];
+
+	it("only appends an entry for other sessions' processes, without errors or requested exits", () => {
 		const { pi, ctx, notifier } = setup("session-b");
-		notifier.handle(ready);
-		notifier.handle({ type: "error_output", lines: ["ERR"], suppressed: 0, process: info() });
-		notifier.handle({ ...crash, requested: true } as ProcessEvent);
-		notifier.handle(crash);
+		for (const event of othersEvents) notifier.handle(event);
 		vi.advanceTimersByTime(COALESCE_MS);
 		expect(pi.sent).toEqual([]);
+		expect(ctx.ui.notify).not.toHaveBeenCalled();
+		expect(vi.mocked(pi.api.appendEntry).mock.calls).toEqual([
+			[OTHER_SESSION_ENTRY, { type: "ready", process: "dev", id: "p_1", startedAt: 1_000, text: describeEvent(ready), failed: false }],
+			[OTHER_SESSION_ENTRY, { type: "exit", process: "build", id: "p_1", startedAt: 1_000, text: describeEvent(crash), failed: true }],
+			[OTHER_SESSION_ENTRY, { type: "exit", process: "build", id: "p_1", startedAt: 1_000, text: describeEvent(success), failed: false }],
+		]);
+	});
+
+	it("notifies a UI without a transcript instead, warning only about failures", () => {
+		const { pi, ctx, notifier } = setup("session-b", { mode: "rpc" });
+		for (const event of othersEvents) notifier.handle(event);
+		expect(pi.api.appendEntry).not.toHaveBeenCalled();
 		expect(ctx.ui.notify.mock.calls).toEqual([
 			[describeEvent(ready), "info"],
-			[describeEvent({ ...crash, process: { ...crash.process, owner: "session-a" } } as ProcessEvent), "warning"],
+			[describeEvent(crash), "warning"],
+			[describeEvent(success), "info"],
 		]);
+
+		const silent = setup("session-b", { mode: "print", hasUI: false });
+		silent.notifier.handle(crash);
+		expect(silent.pi.api.appendEntry).not.toHaveBeenCalled();
+		expect(silent.ctx.ui.notify).not.toHaveBeenCalled();
+	});
+
+	it("tells failures from successes, and requested stops from both", () => {
+		const { pi, notifier } = setup();
+		const outcome = (event: ProcessEvent) => {
+			if (event.type === "wait_done") sharedState().waits.set(event.waitId, "session-a");
+			notifier.handle(event);
+			vi.advanceTimersByTime(COALESCE_MS);
+			return pi.sent.at(-1)!.message.details.events[0].failed;
+		};
+		const wait = { type: "wait_done" as const, waitId: "w_1", tail: [] };
+		const stopped = info({ status: "stopped", signal: "SIGTERM" });
+		expect(outcome(ready)).toBe(false);
+		expect(outcome(success)).toBe(false);
+		expect(outcome(crash)).toBe(true);
+		expect(outcome({ type: "exit", requested: false, tail: [], process: info({ status: "exited", exitCode: null, signal: "SIGKILL" }) })).toBe(true);
+		expect(outcome({ type: "ready_timeout", tail: [], process: info() })).toBe(true);
+		expect(outcome({ type: "error_output", lines: ["ERR"], suppressed: 0, process: info() })).toBe(true);
+		expect(outcome({ ...wait, until: "match", outcome: "satisfied", line: "ok", process: info() })).toBe(false);
+		expect(outcome({ ...wait, until: "match", outcome: "timeout", process: info() })).toBe(true);
+		expect(outcome({ ...wait, until: "ready", outcome: "exited", process: success.process })).toBe(true);
+		expect(outcome({ ...wait, until: "exit", outcome: "satisfied", process: success.process })).toBe(false);
+		expect(outcome({ ...wait, until: "exit", outcome: "satisfied", process: crash.process })).toBe(true);
+		expect(outcome({ ...wait, until: "exit", outcome: "satisfied", process: stopped })).toBeUndefined();
 	});
 
 	it("skips unattributed requested exits and reports /ps user stops without a turn", async () => {

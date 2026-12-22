@@ -46,7 +46,7 @@ Events from a session's own processes arrive in that session as one `process-eve
   ...
 ```
 
-Reported: ready, readiness timeout (the process keeps running), error output matching `errorPattern` (at most one per 30 s per process), exits the agent did not ask for (with up to 20 last lines), and results of `process_wait` calls the session made. Exits caused by the agent's own `process_stop`/`process_restart` are not reported again. A stop or restart from `/ps` is reported without starting a turn; the message's details are then also emitted as `processes:quiet-events` on `pi.events`, where a waiting [Goal](../goal/README.md) picks up the exit and resumes. Other sessions' processes, a subagent's for example, only show a UI notification.
+Reported: ready, readiness timeout (the process keeps running), error output matching `errorPattern` (at most one per 30 s per process), exits the agent did not ask for (with up to 20 last lines), and results of `process_wait` calls the session made. Exits caused by the agent's own `process_stop`/`process_restart` are not reported again. A stop or restart from `/ps` is reported without starting a turn; the message's details are then also emitted as `processes:quiet-events` on `pi.events`, where a waiting [Goal](../goal/README.md) picks up the exit and resumes. Other sessions' processes, a subagent's for example, only show a folded transcript entry that the model never sees, or a UI notification in RPC mode.
 
 ## Lifecycle
 
@@ -87,7 +87,7 @@ The statusline footer counts processes through the in-process `processes:request
 
 ## Development
 
-`src/types.ts` is the contract between the substrate (`src/manager.ts`, `src/core/`, no Pi imports) and the Pi facade (`index.ts`, `src/extension.ts`, `src/bash.ts`, `src/tools.ts`, `src/notify.ts`, `src/guard.ts`, `src/ui.ts`, `src/footer.ts`).
+`src/types.ts` is the contract between the substrate (`src/manager.ts`, `src/core/`, no Pi imports) and the Pi facade (`index.ts`, `src/extension.ts`, `src/bash.ts`, `src/tools.ts`, `src/notify.ts`, `src/render.ts`, `src/guard.ts`, `src/ui.ts`, `src/footer.ts`).
 
 ```bash
 npm run test:processes                        # all offline suites
