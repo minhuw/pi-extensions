@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-c
 import { type Component, Key, type KeybindingsManager, matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { recordToolNames } from "./activation.ts";
+import { omitBlankOptionals } from "./optional-args.ts";
 import type { StandingApproval } from "./standing.ts";
 
 const optional = (description: string) => Type.Optional(Type.String({ description }));
@@ -22,6 +23,14 @@ export const PickParameters = Type.Object({
 	findings: Type.Array(FindingSchema, { minItems: 1, maxItems: 99, description: "The findings in table order" }),
 });
 export type Finding = Static<typeof FindingSchema>;
+
+/** Drops the blank optional fields of each finding; the top-level fields are required and stay as they are. */
+function prepareFindings(raw: unknown): Static<typeof PickParameters> {
+	const args = raw as Static<typeof PickParameters>;
+	if (!Array.isArray(args?.findings)) return args;
+	return { ...args, findings: args.findings.map((finding) => omitBlankOptionals(FindingSchema, finding)) };
+}
+
 /** `via: "standing"`: the user's standing authorization (self-driving mode) took the recommended set without asking. */
 interface PickDetails { selected: string[]; note?: string; cancelled: boolean; via: "picker" | "editor" | "standing"; grant?: string }
 /** Picker state shared across the picker instances of one interaction (each note edit reopens the picker). */
@@ -263,6 +272,7 @@ export function registerPickerTool(pi: ExtensionAPI, standing: (ctx: ExtensionCo
 		name, label: "Herder Pick Findings", defaultActive: false, executionMode: "sequential",
 		description: "Let the user pick which audit findings to resolve. Post the findings table and explanations in chat first, then pass the same findings in table order; recommended ones start selected. Returns the selected ids and an optional note: build the Herder run from exactly that selection, and start no run if none is selected or the user cancels. Needs no run.",
 		parameters: PickParameters,
+		prepareArguments: prepareFindings,
 		async execute(_id, params, signal, _update, ctx) {
 			validateFindings(params.findings);
 			const grant = standing(ctx);

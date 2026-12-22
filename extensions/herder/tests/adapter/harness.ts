@@ -1,3 +1,4 @@
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import { createEventBus, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { vi } from "vitest";
 import { registerHerder } from "../../src/adapter/extension.ts";
@@ -95,6 +96,13 @@ export class FakeRuntime implements HerderRuntime {
 	}
 }
 
+/** Calls `tool` as Pi does: `prepareArguments` on the raw arguments, then validation, then `execute`. */
+export async function callTool(tool: any, raw: unknown, ctx: ExtensionContext) {
+	const prepared = tool.prepareArguments ? tool.prepareArguments(raw) : raw;
+	const params = validateToolArguments(tool, { type: "toolCall", id: "call", name: tool.name, arguments: prepared });
+	return tool.execute("call", params, undefined, undefined, ctx);
+}
+
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 
 /** `context` replaces fields of the extension context, such as `modelRegistry` and `model`. */
@@ -140,6 +148,7 @@ export function harness({ cwd, sessionId = "session-a", sessionFile, hasUI = tru
 		pi, ctx, herder, commands, tools, handlers, statuses, sent, notices, snapshots, runtimes, confirm, events,
 		command: (args: string) => commands.get("herder").handler(args, ctx) as Promise<void>,
 		tool: (name: string, params: unknown, signal?: AbortSignal) => tools.get(name).execute("call", params, signal, undefined, ctx),
+		call: (name: string, raw: unknown) => callTool(tools.get(name), raw, ctx),
 		shutdown: async () => { for (const handler of handlers.get("session_shutdown") ?? []) await handler({ type: "session_shutdown" }, ctx); },
 		lastNotice: () => notices.at(-1),
 		runtime: () => runtimes.at(-1)!,

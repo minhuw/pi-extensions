@@ -6,6 +6,7 @@ import {
 	closure, FindingsPicker, initialState, parseChecklist, PickParameters, pickResult, recommendedSet, registerPickerTool, renderChecklist, toggle, validateFindings,
 	type Finding, type PickerAction, type PickState, VISIBLE_ROWS,
 } from "../../src/adapter/picker.ts";
+import { callTool } from "./harness.ts";
 
 const FINDINGS: Finding[] = [
 	{ id: "1", title: "Delete the unused v1 plan parser", kind: "deletion", effort: "S", risk: "low", confidence: "HIGH", summary: "The v1 parser has no callers since the v2 format landed.", evidence: "src/plan/v1.ts:1", recommended: true },
@@ -238,7 +239,7 @@ describe("herder_pick_findings", () => {
 		const ctx = { mode, hasUI, ui: { custom, editor } } as unknown as ExtensionContext;
 		const tool = tools.get("herder_pick_findings");
 		const run = (params: unknown = { title: "Simplify · standard · src/", findings: FINDINGS }, signal?: AbortSignal) => tool.execute("call", params, signal, undefined, ctx);
-		return { tool, custom, editor, run };
+		return { tool, custom, editor, run, call: (raw: unknown) => callTool(tool, raw, ctx) };
 	}
 
 	it("registers a sequential tool with compact renderers", () => {
@@ -334,6 +335,19 @@ describe("herder_pick_findings", () => {
 
 	it("needs an interactive session", async () => {
 		await expect(setup("print", false).run()).rejects.toThrow("herder_pick_findings needs an interactive session; ask the user in chat which findings to resolve.");
+	});
+
+	it("treats blank optional fields of a finding as omitted, and only those", async () => {
+		const { call, editor } = setup("rpc", true, { edits: ["[x] 1"] });
+		const finding = { id: "1", title: "Delete the parser", summary: "No callers." };
+		const raw = { title: "Simplify", findings: [{ ...finding, kind: "", evidence: " ", dependsOn: [""] }] };
+		const before = structuredClone(raw);
+		expect((await call(raw)).details).toEqual({ selected: ["1"], cancelled: false, via: "editor" });
+		expect(editor).toHaveBeenCalledWith("Simplify", renderChecklist("Simplify", [finding], new Set()));
+		expect(raw).toStrictEqual(before);
+		await expect(call({ title: "", findings: [finding] })).rejects.toThrow(/Validation failed.*\n  - title: /);
+		await expect(call({ title: "Simplify", findings: [{ ...finding, id: "" }] })).rejects.toThrow(/Validation failed.*\n  - findings\.0\.id: /);
+		await expect(call({ title: "Simplify", findings: [] })).rejects.toThrow(/Validation failed.*\n  - findings: /);
 	});
 
 	it("validates findings before asking", async () => {

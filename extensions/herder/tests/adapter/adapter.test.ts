@@ -373,6 +373,75 @@ describe("direct tools", () => {
 	});
 });
 
+describe("blank optional arguments", () => {
+	it.each([[[]], [[""]], [""]])("herder_integrate and herder_check with checks %j run the default checks", async (checks) => {
+		const { h, run } = await approved();
+		run.journal.append({ t: "step.completed", key: "impl-0", fingerprint: "f", status: "ok", commit: "e".repeat(40) });
+		await h.call("herder_integrate", { source: "impl-0", message: "Add greeting", task: "", checks });
+		expect(h.runtime().calls.at(-1)).toStrictEqual(["integrate", "e".repeat(40), { message: "Add greeting" }]);
+		await h.call("herder_check", { checks, commit: "" });
+		expect(h.runtime().calls.at(-1)).toStrictEqual(["check", {}]);
+	});
+
+	it("passes named checks on and still refuses unknown ones", async () => {
+		const { h, run } = await approved();
+		run.journal.append({ t: "step.completed", key: "impl-0", fingerprint: "f", status: "ok", commit: "e".repeat(40) });
+		await h.call("herder_integrate", { source: "impl-0", message: "Add greeting", checks: ["unit"] });
+		expect(h.runtime().calls.at(-1)).toStrictEqual(["integrate", "e".repeat(40), { message: "Add greeting", checks: ["unit"] }]);
+		await h.call("herder_check", { checks: ["", "unit"] });
+		expect(h.runtime().calls.at(-1)).toStrictEqual(["check", { checks: ["unit"] }]);
+		const before = h.runtime().calls.length;
+		await expect(h.call("herder_integrate", { source: "impl-0", message: "m", checks: ["nope"] })).rejects.toThrow(/Unknown check id/);
+		await expect(h.call("herder_check", { checks: ["nope"] })).rejects.toThrow(/Unknown check id/);
+		expect(h.runtime().calls).toHaveLength(before);
+	});
+
+	it("herder_step drops every blank option and keeps the others untrimmed", async () => {
+		const { h } = await approved();
+		const blanks = { id: "", label: "", phase: " \n", task: "", role: "", base: "", effort: "", gate: [""], timeoutMs: 0, stallMs: 0 };
+		await h.call("herder_step", { prompt: "implement", ...blanks });
+		expect(h.runtime().calls.at(-1)).toStrictEqual(["step", "implement", {}]);
+		await h.call("herder_step", { prompt: " implement ", ...blanks, label: " the parser ", write: false, gate: "unit", timeoutMs: 5 });
+		expect(h.runtime().calls.at(-1)).toStrictEqual(["step", " implement ", { label: " the parser ", write: false, gate: "unit", timeoutMs: 5 }]);
+	});
+
+	it.each([[0, 0], [[], []], [["", "x"], ["", "x"]], ["", undefined]])("herder_workflow launches with a blank scriptPath and resume, and args %j as %j", async (args, received) => {
+		const { h } = await approved();
+		await h.call("herder_workflow", { mode: "run", script: "return 1", scriptPath: "", resume: 0, args });
+		expect(h.runtime().launches[0]!.request).toStrictEqual({ source: "return 1", args: received, resume: undefined });
+	});
+
+	it("herder_run and herder_deliver use the held run and the default mode", async () => {
+		const { h, runId } = await approved();
+		const status = await h.call("herder_run", { action: "status", runId: "", goal: "", question: "", answer: "" });
+		expect(status.details).toMatchObject({ runId, status: "approved" });
+		await expect(h.call("herder_run", { action: "start", goal: "" })).rejects.toThrow("start needs the goal text.");
+		await expect(h.call("herder_run", { action: "record_decision", question: "q", answer: "" })).rejects.toThrow("record_decision needs a question and an answer.");
+		const delivered = await h.call("herder_deliver", { runId: "", mode: "" });
+		expect(delivered.details).toMatchObject({ status: "delivered", mode: "series" });
+	});
+
+	it.each([
+		["herder_step", { prompt: "" }, "prompt"],
+		["herder_step", { prompt: "x", timeoutMs: -1 }, "timeoutMs"],
+		["herder_integrate", { source: "", message: "m" }, "source"],
+		["herder_integrate", { source: "abc", message: "" }, "message"],
+		["herder_run", { action: "status", runId: "latest" }, "runId"],
+	])("%s still rejects %j", async (name, raw, field) => {
+		const { h } = setup();
+		await expect(h.call(name, raw)).rejects.toThrow(new RegExp(`Validation failed for tool "${name}":\\n  - ${field}: `));
+	});
+
+	it("leaves the raw arguments unchanged", async () => {
+		const { h } = await approved();
+		const raw = { prompt: "implement", label: "", gate: ["", "unit"], stallMs: 0 };
+		await h.call("herder_step", raw);
+		expect(h.runtime().calls.at(-1)).toStrictEqual(["step", "implement", { gate: ["unit"] }]);
+		expect(raw).toStrictEqual({ prompt: "implement", label: "", gate: ["", "unit"], stallMs: 0 });
+		for (const value of ["text", null, [""]]) expect(h.tools.get("herder_step").prepareArguments(value)).toBe(value);
+	});
+});
+
 describe("background launches", () => {
 	it("returns at once and sends exactly one follow-up when the launch settles", async () => {
 		const { h, run } = await approved();

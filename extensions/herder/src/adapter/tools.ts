@@ -13,6 +13,7 @@ import { recordToolNames } from "./activation.ts";
 import { startRun, statusReport } from "./commands.ts";
 import { confirmLong, reviewGoal } from "./confirm.ts";
 import { describeChecks, describeDelivery, describeIntegration, describeStep, describeVerification } from "./format.ts";
+import { omitBlankOptionals } from "./optional-args.ts";
 import { requireApproved, requireIdle, type Herder, type Held, type Session } from "./session.ts";
 import type { StatusReport } from "./runtime.ts";
 import { blockedCheckCommand, sinceGrant, standingGrant, type StandingApproval } from "./standing.ts";
@@ -185,7 +186,7 @@ async function abortRun(herder: Herder, s: Session, held: Held, ctx: ExtensionCo
 export function registerTools(pi: ExtensionAPI, herder: Herder): string[] {
 	const toolNames: string[] = [];
 	const register: ExtensionAPI["registerTool"] = (tool) => {
-		pi.registerTool(tool);
+		pi.registerTool({ ...tool, prepareArguments: (raw) => omitBlankOptionals(tool.parameters, raw) });
 		toolNames.push(tool.name);
 	};
 	register({
