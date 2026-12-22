@@ -69,6 +69,9 @@ export class SubagentScheduler {
   /** Enabled jobs that `start` left unarmed for want of trust. They stay in the store. */
   private held = new Set<string>();
 
+  /** `reloadAgents` loads the agent files again, as the Agent tool does before it resolves a type. */
+  constructor(private readonly reloadAgents: () => void = () => {}) {}
+
   /**
    * Start the scheduler: bind to a session's store and arm its enabled jobs, or hold
    * them all when the user does not explicitly trust the project they are stored in.
@@ -322,12 +325,11 @@ export class SubagentScheduler {
 
     let agentId: string;
     try {
-      // Re-resolve at fire time against the registry as it stands. This does not
-      // reload from disk (the scheduler has no reason to rebuild process-global
-      // state from a timer), so it catches changes that went through /agents or
-      // an Agent call — not a file deleted directly from a shell. The catch below turns
-      // this into lastStatus: "error" plus an error event, like any other
-      // fire-time failure.
+      // Re-resolve at fire time, after a reload: an agent file can be gone since the
+      // last one, and a package's agents go when its project stops being trusted. The
+      // catch below turns this into lastStatus: "error" plus an error event, like any
+      // other fire-time failure.
+      this.reloadAgents();
       const dispatch = resolveSpawnType(job.subagent_type);
       if (!dispatch.ok) throw new Error(dispatch.message);
       // Jobs stored before model overrides were removed may still name one.

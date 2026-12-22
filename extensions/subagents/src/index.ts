@@ -63,7 +63,7 @@ import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { awaitAgentStartup, startupWaiterFor, waitForAgent } from "./wait-for-agent.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
 import { getPackageAgentsGate, getPackageWorkflowsGate, invalidatePackageCache, seedProjectTrust, setPackageAgentsGate, setPackageWorkflowsGate, setProjectTrusted } from "./package-resources.js";
-import { hasSavedTrust, projectTrustOf, trustsProject } from "./project-trust.js";
+import { hasSavedTrust, projectTrustOf, trustsChildProject, trustsProject } from "./project-trust.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveSpawnModel } from "./spawn-model.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
@@ -921,6 +921,7 @@ export default function (pi: ExtensionAPI) {
     resolveType: descriptorFor,
     async spawnAndWait(piRef, ctx, request) {
       if (request.isolated !== true) throw new Error("Subagent host foreground delegation requires isolated: true.");
+      reloadCustomAgents();
       const sessionId = sessionIdOf(ctx);
       const descriptor = descriptorFor(request.type, sessionId);
       if (!descriptor) throw new Error(`Unknown or disabled agent type: ${JSON.stringify(request.type)}.`);
@@ -1221,7 +1222,7 @@ export default function (pi: ExtensionAPI) {
   // Session-scoped: store is constructed inside session_start once sessionId
   // is available. Mirrors pi-chonky-tasks's session-scoped task store —
   // schedules reset on /new, restore on /resume.
-  const scheduler = new SubagentScheduler();
+  const scheduler = new SubagentScheduler(reloadCustomAgents);
 
   function startScheduler(ctx: ExtensionContext) {
     try {
@@ -1245,12 +1246,13 @@ export default function (pi: ExtensionAPI) {
     currentCtx = ctx;
     hostRegistration ??= registerSubagentHost(host);
     updateActivity();
-    // Pi resolves project trust before the first session starts, so this is the
-    // earliest honest answer. The activation-time load defaulted to untrusted,
-    // so a trusted project's `packages[]` only becomes visible now.
-    setProjectTrusted(ctx.isProjectTrusted?.() === true);
     // Fixed now, for every project file that needs explicit trust (project-trust.ts).
     projectTrustOf(ctx);
+    // Pi resolves project trust before the first session starts, so this is the
+    // earliest honest answer. The activation-time load defaulted to untrusted,
+    // so a trusted project's `packages[]` only becomes visible now. Asked again
+    // at every load, for a settings file that appears later.
+    setProjectTrusted((project, leavesOut) => trustsChildProject(ctx, project, leavesOut));
     // Unconditional, and not folded into the call above: `/reload` and a new or
     // resumed session all land here, and any of them may follow a `pi install`
     // that added a package the cached root list predates.
@@ -3236,6 +3238,7 @@ Terse command-style prompts produce shallow, generic work.
           pi,
           ctx,
           manager,
+          reloadAgents: reloadCustomAgents,
           signal: task.abortController.signal,
           rootSessionId: ctx.sessionManager.getSessionId(),
           workflowId: task.id,

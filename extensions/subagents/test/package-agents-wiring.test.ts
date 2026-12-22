@@ -8,14 +8,19 @@
 // trust answer that decides whether a project's `packages[]` is visible arrives
 // afterwards.
 
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getAgentDir, ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getAgentConfig, getAllTypes } from "../src/agent-types.js";
+import { loadCustomAgents } from "../src/custom-agents.js";
+import { getSubagentHost } from "../src/host-registry.js";
 import subagentsExtension from "../src/index.js";
-import { packageNameForPath, resetPackageState } from "../src/package-resources.js";
+import { packageNameForPath, resetPackageState, setPackageAgentsGate, setPackageWorkflowsGate } from "../src/package-resources.js";
+import { trustsChildProject } from "../src/project-trust.js";
 import * as saved from "../src/workflow/saved.js";
-import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi } from "./helpers/boot-extension.js";
+import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi, trustProject } from "./helpers/boot-extension.js";
 
 const listSavedWorkflows = (cwd: string) => saved.listSavedWorkflows(ctx({ cwd }));
 const readSavedWorkflow = (name: string, cwd: string) => saved.readSavedWorkflow(name, ctx({ cwd }));
@@ -443,6 +448,205 @@ describe("package-provided agents, wired through the extension", () => {
       await boot(true);
       expect(getAllTypes()).toContain("pkg-researcher");
       expect(typeList()).not.toContain("- pkg-researcher:");
+    });
+  });
+
+  // pi asks about trust when a session starts, and only in a project that has something to
+  // ask about. A settings file that a pull or an agent adds later was never asked about,
+  // although `isProjectTrusted()` still says true.
+  describe("a project settings file that appears after the session started", () => {
+    const GATES = { packageAgents: true, packageWorkflows: true };
+    let session: ReturnType<typeof ctx>;
+    let notify: ReturnType<typeof vi.fn>;
+    let copy: string;
+
+    beforeEach(() => {
+      copy = mkdtempSync(join(tmpdir(), "pi-boot-copy-"));
+    });
+
+    afterEach(async () => {
+      await booted.lifecycle.get("session_shutdown")?.({ type: "session_shutdown" }, session);
+      rmSync(copy, { recursive: true, force: true });
+    });
+
+    /** Start a session with a UI; pi's default answer is "trusted". */
+    async function start(projectTrusted = true): Promise<void> {
+      await activate();
+      notify = vi.fn();
+      session = ctx({ isProjectTrusted: () => projectTrusted, hasUI: true });
+      session.ui = { ...session.ui, notify, select: vi.fn(async () => undefined), onTerminalInput: vi.fn(() => () => {}) };
+      await booted.lifecycle.get("session_start")?.({ type: "session_start", reason: "startup" }, session);
+    }
+
+    /** Opening `/agents` loads the agent files again, as every spawn does. */
+    const reload = () => booted.commands.get("agents").handler("", session);
+    /** What changing a setting does to the cached package list. */
+    const dropCache = () => {
+      setPackageAgentsGate(true);
+      setPackageWorkflowsGate(true);
+    };
+    const settingsIn = (dir: string, settings: object) => {
+      mkdirSync(join(dir, ".pi"), { recursive: true });
+      writeFileSync(join(dir, ".pi", "settings.json"), JSON.stringify(settings));
+    };
+    const offered = () => ({
+      agent: getAllTypes().includes("pkg-researcher"),
+      workflow: saved.listSavedWorkflows(session).includes("pkg-flow"),
+      agentInCopy: loadCustomAgents(copy).has("pkg-researcher"),
+    });
+    const NONE = { agent: false, workflow: false, agentInCopy: false };
+    const ALL = { agent: true, workflow: true, agentInCopy: true };
+
+    it("adds nothing until a decision is saved, and the user is told once", async () => {
+      env = hermeticDir({ globalSettings: GATES, trusted: false });
+      await start();
+      expect(offered()).toEqual(NONE);
+
+      const packages = [makePackage()];
+      writePiSettings("project", packages);
+      settingsIn(copy, { packages });
+      for (let i = 0; i < 2; i++) {
+        dropCache();
+        await reload();
+        expect(offered()).toEqual(NONE);
+        expect(readSavedWorkflow("pkg-flow", process.cwd()).ok).toBe(false);
+      }
+      expect(notify).toHaveBeenCalledTimes(1);
+      const [message, level] = notify.mock.calls[0];
+      expect(level).toBe("warning");
+      expect(message).toContain("packages named in those settings add no agents or workflows");
+      expect(message).toContain('run /trust in that project, choose "Trust", and start the agent or workflow again');
+      // The user can decide about the project, not about a copy that is removed again.
+      expect(message).toContain(process.cwd());
+      expect(message).not.toContain(copy);
+
+      // What `/trust` writes. The next load is enough: no restart, and no `/reload`.
+      trustProject(env.dir);
+      await reload();
+      expect(offered()).toEqual(ALL);
+      expect(notify).toHaveBeenCalledTimes(1);
+    });
+
+    it("adds nothing in a worktree copy, when only that has the file", async () => {
+      env = hermeticDir({ globalSettings: GATES, trusted: false });
+      await start();
+      settingsIn(copy, { packages: [makePackage()] });
+      expect(offered()).toEqual(NONE);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify.mock.calls[0][0]).toContain(process.cwd());
+
+      trustProject(env.dir);
+      expect(offered().agentInCopy).toBe(true);
+    });
+
+    it.each(["spawning a child", "loading packages"])("warns once in all when %s comes first", async (first) => {
+      env = hermeticDir({ globalSettings: GATES, trusted: false });
+      await start();
+      writePiSettings("project", [makePackage()]);
+      const child = () => expect(trustsChildProject(session, process.cwd())).toBe(false);
+      if (first === "spawning a child") child();
+      await reload();
+      expect(notify).toHaveBeenCalledTimes(1);
+      child();
+      expect(notify).toHaveBeenCalledTimes(1);
+    });
+
+    it("adds its packages as before in a project pi asked about when the session started", async () => {
+      env = hermeticDir({ globalSettings: GATES, trusted: false });
+      settingsIn(env.dir, {});
+      await start();
+      const packages = [makePackage()];
+      writePiSettings("project", packages);
+      settingsIn(copy, { packages });
+      dropCache();
+      await reload();
+      expect(offered()).toEqual(ALL);
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it("adds nothing in a declined project, without a warning", async () => {
+      env = hermeticDir({ globalSettings: GATES, trusted: false });
+      await start(false);
+      writePiSettings("project", [makePackage()]);
+      dropCache();
+      await reload();
+      expect(offered()).toEqual(NONE);
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])("leaves global packages alone (project trusted by default: %s)", async (projectTrusted) => {
+      env = hermeticDir({ globalSettings: GATES, trusted: false });
+      const packages = [makePackage()];
+      writePiSettings("user", packages);
+      await start(projectTrusted);
+      expect(offered()).toEqual(ALL);
+
+      // Named by the project too, it still counts: nothing is left out, so nothing is said.
+      writePiSettings("project", packages);
+      settingsIn(copy, { packages });
+      dropCache();
+      await reload();
+      expect(offered()).toEqual(ALL);
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it("says nothing about packages that would add nothing", async () => {
+      env = hermeticDir({ globalSettings: { packageAgents: ["another-package"] }, trusted: false });
+      await start();
+      writePiSettings("project", [makePackage()]);
+      setPackageAgentsGate(["another-package"]);
+      await reload();
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it("does not run the project's npmCommand to find out", async () => {
+      env = hermeticDir({ globalSettings: GATES, trusted: false });
+      const ran = join(env.dir, "npm-command-ran");
+      // pi asks npm where a global package is that its own directory does not have.
+      writeFileSync(join(getAgentDir(), "settings.json"), JSON.stringify({
+        packages: ["npm:not-installed-here"],
+        npmCommand: [process.execPath, "-e", "console.log('/nonexistent')"],
+      }));
+      await start();
+      settingsIn(env.dir, {
+        packages: [makePackage()],
+        npmCommand: [process.execPath, "-e", `require("fs").writeFileSync(${JSON.stringify(ran)}, "")`],
+      });
+      dropCache();
+      await reload();
+      expect(notify).toHaveBeenCalledTimes(1); // the project's list was looked at
+      expect(existsSync(ran)).toBe(false);
+    });
+
+    // None of these spawns goes through a tool that loads the agent files first.
+    it.each<[string, () => Promise<unknown>]>([
+      ["the subagent host", () => expect(getSubagentHost()!.spawnAndWait(booted.pi, session, {
+        type: "pkg-researcher", description: "d", prompt: "p", isolated: true, cwd: env.dir,
+      })).rejects.toThrow("Unknown or disabled agent type")],
+      ["a workflow", () => booted.tools.get("SubagentWorkflow").execute("tc", {
+        script: "export const meta = { name: 'w', description: 'd' }\nreturn await agent('p', { agentType: 'pkg-researcher' })\n",
+      }, undefined, undefined, session)],
+      ["a scheduled job", () => vi.advanceTimersByTimeAsync(2_000)],
+    ])("drops an agent registered before the project stopped counting: %s", async (_name, spawn) => {
+      env = hermeticDir({ globalSettings: { ...GATES, workflowsEnabled: true, fallbackSubagent: "none" }, trusted: false });
+      await start();
+      writePiSettings("project", [makePackage()]);
+      trustProject(env.dir);
+      dropCache();
+      await reload();
+      expect(getAllTypes()).toContain("pkg-researcher");
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+      try {
+        await booted.tools.get("Agent").execute("tc", {
+          subagent_type: "pkg-researcher", description: "d", prompt: "p", schedule: "+1s",
+        }, undefined, undefined, session);
+        new ProjectTrustStore(getAgentDir()).set(env.dir, false);
+        await spawn();
+      } finally {
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(getAllTypes()).not.toContain("pkg-researcher"));
     });
   });
 

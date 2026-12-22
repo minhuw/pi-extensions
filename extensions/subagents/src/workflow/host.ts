@@ -31,6 +31,8 @@ export interface WorkflowHostOptions {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
   manager: AgentManager;
+  /** Load the agent files again, as the Agent tool does before it resolves a type. */
+  reloadAgents?: () => void;
   /** The run's abort signal, so killing the workflow kills its children. */
   signal?: AbortSignal;
   /** Groups child transcripts under the parent session. */
@@ -218,6 +220,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
   ): Promise<WorkflowSpawnResult> {
     const kept = settled.get(id);
     if (kept === undefined) return { ok: false, error: `Agent ${id} cannot be resumed — it never finished a run to resume from.` };
+    deps.reloadAgents?.();
     const reopen = reopenTarget(kept.type, kept.sessionFile, kept.worktreeLost);
     if (!reopen.ok) return { ok: false, error: `Agent ${id} cannot be resumed — ${reopen.reason}.` };
     const config = getAgentConfig(reopen.type);
@@ -259,6 +262,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       // Old persisted scripts and raw requests must fail before any side effects.
       if ("model" in request) return { ok: false, error: MODEL_OVERRIDE_ERROR };
 
+      deps.reloadAgents?.();
       const dispatch = resolveSpawnType(request.agentType);
       if (!dispatch.ok) return { ok: false, error: dispatch.message };
 

@@ -102,8 +102,8 @@ export type PackageGate = boolean | string[] | undefined;
 
 export interface PackageDiscoveryOptions {
   /**
-   * Pi's project-trust state for `cwd`, from `ctx.isProjectTrusted()`. When
-   * false, `.pi/settings.json` is not read — so a package configured only by an
+   * Whether the packages named in `cwd`'s own `.pi/settings.json` count. When
+   * false, that file is not read — so a package configured only by an
    * untrusted project is invisible to us, exactly as it is to pi. Omitted falls
    * back to the session state set by {@link setProjectTrusted}.
    */
@@ -125,12 +125,18 @@ export interface PackageDiscoveryOptions {
 let agentsGate: PackageGate = false;
 let workflowsGate: PackageGate = false;
 /**
+ * Answers for `project` at every load, since its settings file can appear, and
+ * the user can decide, at any time. `leavesOut` tells whether a "no" leaves a
+ * package out that would count otherwise, which is when the user is told.
+ */
+export type ProjectTrustCheck = (project: string, leavesOut: () => boolean) => boolean;
+/**
  * Defaults to `false` — an extension activates before any session context
  * exists, and reading an untrusted project's package list only to take it away
- * again is the wrong direction to fail. `index.ts` corrects it from
- * `ctx.isProjectTrusted()` on `session_start`.
+ * again is the wrong direction to fail. `index.ts` replaces it with the
+ * session's check (`trustsChildProject`) on `session_start`.
  */
-let projectTrustedState = false;
+let projectTrust: ProjectTrustCheck = () => false;
 
 /** Apply the `packageAgents` setting. Drops the cache, since roots may change. */
 export function setPackageAgentsGate(gate: PackageGate): void {
@@ -173,6 +179,8 @@ export function getPackageWorkflowsGate(): PackageGate {
  * `session_start` still delivers pi's real answer either way.
  */
 export function seedProjectTrust(cwd: string): void {
+  // For the failures below too: after `/new`, this may still be the check of a session whose ctx is gone.
+  setProjectTrusted(false);
   try {
     if (typeof ProjectTrustStore !== "function") return;
     const agentDir = getAgentDir();
@@ -189,14 +197,11 @@ export function seedProjectTrust(cwd: string): void {
 }
 
 /**
- * Record pi's project-trust answer. Drops the cache when the answer changes,
- * since a project's `packages[]` becomes visible or invisible with it. A repeat
- * of the same answer is a no-op — `session_start` fires on every new, resumed
- * and forked session, and it has its own reason to invalidate.
+ * Record pi's project-trust answer, or how to ask for it. Drops the cache,
+ * since a project's `packages[]` becomes visible or invisible with it.
  */
-export function setProjectTrusted(trusted: boolean): void {
-  if (projectTrustedState === trusted) return;
-  projectTrustedState = trusted;
+export function setProjectTrusted(trusted: boolean | ProjectTrustCheck): void {
+  projectTrust = typeof trusted === "boolean" ? () => trusted : trusted;
   invalidatePackageCache();
 }
 
@@ -204,7 +209,7 @@ export function setProjectTrusted(trusted: boolean): void {
 export function resetPackageState(): void {
   agentsGate = false;
   workflowsGate = false;
-  projectTrustedState = false;
+  projectTrust = () => false;
   invalidatePackageCache();
 }
 
@@ -399,11 +404,11 @@ interface ConfiguredPackageRow {
  * so a later pi that drops or renames this API contributes no packages instead
  * of failing activation.
  */
-function configuredPackages(cwd: string, projectTrusted: boolean): ConfiguredPackageRow[] {
+function configuredPackages(cwd: string, settingsFrom: (agentDir: string) => SettingsManager): ConfiguredPackageRow[] {
   try {
     if (typeof DefaultPackageManager !== "function") return [];
     const agentDir = getAgentDir();
-    const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
+    const settingsManager = settingsFrom(agentDir);
     const manager = new DefaultPackageManager({ cwd, agentDir, settingsManager });
     if (typeof manager.listConfiguredPackages !== "function") return [];
     return manager.listConfiguredPackages();
@@ -418,9 +423,13 @@ function configuredPackages(cwd: string, projectTrusted: boolean): ConfiguredPac
  * a package listed in both scopes is one package on disk.
  */
 export function listPiPackages(cwd: string, projectTrusted = false): PiPackage[] {
+  return declaringPackages(configuredPackages(cwd, agentDir => SettingsManager.create(cwd, agentDir, { projectTrusted })));
+}
+
+function declaringPackages(rows: ConfiguredPackageRow[]): PiPackage[] {
   const seen = new Set<string>();
   const out: PiPackage[] = [];
-  for (const entry of configuredPackages(cwd, projectTrusted)) {
+  for (const entry of rows) {
     const root = entry.installedPath;
     if (!root || seen.has(root)) continue;
     const manifest = readPackageJson(root);
@@ -457,6 +466,25 @@ export function packageAllowed(pkg: PiPackage, gate: PackageGate): boolean {
   return gate.some(allowed => candidates.has(allowed.trim().toLowerCase()));
 }
 
+/**
+ * Whether the project's own settings name a package that would add something of
+ * `kind`. Asked while the project does not count, so only their `packages` are
+ * taken over: to find a global npm package, pi may run the `npmCommand` beside them.
+ */
+function projectAddsPackages(cwd: string, kind: PackageResourceKind, gate: PackageGate): boolean {
+  const named = declaringPackages(configuredPackages(cwd, agentDir => {
+    const packagesOnly = SettingsManager.inMemory();
+    packagesOnly.setProjectPackages(SettingsManager.create(cwd, agentDir).getProjectSettings().packages ?? []);
+    return packagesOnly;
+  })).filter(pkg => {
+    const { dirs, files } = resolveDeclaredPaths(pkg.root, pkg.declared[kind], kind);
+    return packageAllowed(pkg, gate) && dirs.length + files.length > 0;
+  });
+  if (named.length === 0) return false;
+  const counted = new Set(listPiPackages(cwd).map(pkg => pkg.root));
+  return named.some(pkg => !counted.has(pkg.root));
+}
+
 // ---- Caching ----
 
 /** An admitted package's install root and the name to show for it. */
@@ -475,10 +503,13 @@ interface PackageOwner {
  * package's agent still takes effect immediately.
  *
  * Keyed by cwd because nested subagents load from `context.configCwd`, which is
- * not necessarily the main session's directory, and by the gate because a
- * settings change must not be served a stale allowlist.
+ * not necessarily the main session's directory, by the gate because a settings
+ * change must not be served a stale allowlist, and by kind because each warns
+ * about its own packages. An entry holds only while the project's trust does.
  */
 interface CacheEntry {
+  /** Whether the project's own packages were read. */
+  projectTrusted: boolean;
   agents: ResolvedResourcePaths;
   workflows: ResolvedResourcePaths;
   /**
@@ -497,8 +528,8 @@ function emptyPaths(): ResolvedResourcePaths {
 }
 
 /** A whole cache entry with nothing in it, for a gate that admits no package. */
-function emptyEntry(): CacheEntry {
-  return { agents: emptyPaths(), workflows: emptyPaths(), owners: [] };
+function emptyEntry(projectTrusted = false): CacheEntry {
+  return { projectTrusted, agents: emptyPaths(), workflows: emptyPaths(), owners: [] };
 }
 const cache = new Map<string, CacheEntry>();
 
@@ -508,7 +539,7 @@ export function invalidatePackageCache(): void {
 }
 
 function scan(cwd: string, projectTrusted: boolean, gate: PackageGate): CacheEntry {
-  const entry = emptyEntry();
+  const entry = emptyEntry(projectTrusted);
   for (const pkg of listPiPackages(cwd, projectTrusted)) {
     if (!packageAllowed(pkg, gate)) continue;
     // The root is normalized here, not at lookup time: the declared paths below
@@ -534,26 +565,32 @@ function scan(cwd: string, projectTrusted: boolean, gate: PackageGate): CacheEnt
   return entry;
 }
 
-function cacheEntryFor(cwd: string, kind: PackageResourceKind, opts: PackageDiscoveryOptions): CacheEntry {
+/**
+ * `listing` asks for the project's trust again. The lookups per file leave it
+ * out: they are about the entry that the listing before them used.
+ */
+function cacheEntryFor(cwd: string, kind: PackageResourceKind, opts: PackageDiscoveryOptions, listing = false): CacheEntry {
   const gate = opts.gate ?? (kind === "agents" ? agentsGate : workflowsGate);
   // An empty allowlist matches nothing, like `false` — see `sanitizePackageGate`
   // in settings.ts for why an empty array is kept rather than dropped.
   if (gate === undefined || gate === false || (Array.isArray(gate) && gate.length === 0)) return emptyEntry();
-  const projectTrusted = opts.projectTrusted ?? projectTrustedState;
   // `\u0000` written as an escape, not a raw byte: a literal NUL makes this
   // whole file read as binary to grep, ripgrep and git, which silently drops
   // it from search results.
-  const key = `${cwd}\u0000${projectTrusted ? 1 : 0}\u0000${JSON.stringify(gate)}`;
-  let hit = cache.get(key);
-  if (!hit) {
-    hit = scan(cwd, projectTrusted, gate);
-    cache.set(key, hit);
-  }
-  return hit;
+  const key = `${cwd}\u0000${kind}\u0000${JSON.stringify(gate)}`;
+  const hit = cache.get(key);
+  const projectTrusted = opts.projectTrusted ?? (hit && !listing
+    ? hit.projectTrusted
+    // Looked into once per scan: what an entry without the project's packages leaves out was reported.
+    : projectTrust(cwd, () => hit?.projectTrusted !== false && projectAddsPackages(cwd, kind, gate)));
+  if (hit?.projectTrusted === projectTrusted) return hit;
+  const entry = scan(cwd, projectTrusted, gate);
+  cache.set(key, entry);
+  return entry;
 }
 
 function resolved(cwd: string, kind: PackageResourceKind, opts: PackageDiscoveryOptions): ResolvedResourcePaths {
-  return cacheEntryFor(cwd, kind, opts)[kind];
+  return cacheEntryFor(cwd, kind, opts, true)[kind];
 }
 
 /**
@@ -611,7 +648,7 @@ export function isPackageResourceExcluded(
   kind: PackageResourceKind,
   opts: PackageDiscoveryOptions = {},
 ): boolean {
-  const excluded = resolved(cwd, kind, opts).excluded;
+  const excluded = cacheEntryFor(cwd, kind, opts)[kind].excluded;
   return excluded.size > 0 && excluded.has(realOrSelf(path));
 }
 

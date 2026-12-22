@@ -1,8 +1,9 @@
 // The local host replaces upstream's unrestricted manager registry. Keep the
 // cross-activation and forged-capability regression guards at this boundary.
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getSubagentHost } from "../src/host-registry.js";
-import { getAgentConfig, registerAgents } from "../src/agent-types.js";
 import subagentsExtension from "../src/index.js";
 import { ctx, hermeticDir, makePi, type Hermetic } from "./helpers/boot-extension.js";
 
@@ -81,9 +82,9 @@ describe("local host registry lifecycle", () => {
 
   it("rejects frontmatter that would disable mandatory host isolation", async () => {
     const root = await boot();
-    registerAgents(new Map([["unisolated", {
-      ...getAgentConfig("worker")!, name: "unisolated", isolated: false,
-    }]]));
+    // A file, because the host loads the agent files again before it resolves the type.
+    mkdirSync(join(env.dir, ".pi", "agents"), { recursive: true });
+    writeFileSync(join(env.dir, ".pi", "agents", "unisolated.md"), "---\ndescription: Unisolated\nisolated: false\n---\nWork.\n");
     await expect(getSubagentHost()!.spawnAndWait(root.pi, ctx(), {
       ...request(), type: "unisolated",
     })).rejects.toThrow("cannot satisfy the host's mandatory isolation");
