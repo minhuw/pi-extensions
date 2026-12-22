@@ -7,11 +7,12 @@
  * workflow runs its `gate` in a shell, and a stored schedule starts agents by itself.
  * Pi does not ask about any of these files, so a repository that holds nothing else is
  * trusted by default, without a decision by the user. They all need an explicit
- * decision for their own project.
+ * decision for their own project. So do the files Pi does ask about, for child sessions,
+ * when they appear after the session started: Pi asks only then.
  */
 
 import { realpathSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import {
   type ExtensionContext,
   getAgentDir,
@@ -27,6 +28,8 @@ interface ProjectTrust {
   trusted: boolean;
   /** Pi had something to ask about, so `trusted` is a decision and not the default. */
   decided: boolean;
+  /** Tell the user of that session; a child session has no UI of its own. */
+  warn: (message: string) => void;
 }
 
 /**
@@ -51,6 +54,10 @@ export function projectTrustOf(ctx: ExtensionContext): ProjectTrust {
     cwd: ctx.cwd,
     trusted,
     decided: trusted && hasTrustRequiringProjectResources(ctx.cwd),
+    warn: message => {
+      if (ctx.hasUI) ctx.ui.notify(message, "warning");
+      else console.warn(`[pi-subagents] ${message}`);
+    },
   };
   // A bare programmatic ctx has no session manager.
   if (ctx.sessionManager) trustBySession.set(ctx.sessionManager, trust);
@@ -109,13 +116,30 @@ export function trustsProject(ctx: ExtensionContext, project: string, ignored?: 
     warnOnce(
       trust,
       `${ignored}, because ${gap}. To change that, run /trust in that project, choose "Trust", and ${trust.trusted ? apply : "restart pi"}.`,
-      message => {
-        if (ctx.hasUI) ctx.ui.notify(message, "warning");
-        else console.warn(`[pi-subagents] ${message}`);
-      },
+      trust.warn,
     );
   }
   return false;
+}
+
+/**
+ * The `projectTrusted` of a child session that `ctx` spawns with its configuration from
+ * `project`: whether it loads the settings, extensions and MCP servers found there. While
+ * there are none, Pi's answer stands, the default included. Otherwise it takes an explicit
+ * decision, on the session's own project: `project` may be a worktree copy of it.
+ */
+export function trustsChildProject(ctx: ExtensionContext, project: string): boolean {
+  const trust = projectTrustOf(ctx);
+  if (!trust.trusted) return false;
+  // A child sent into another directory reports untrusted, and so do the agents it spawns.
+  if (resolve(ctx.cwd) !== resolve(project) && ctx.isProjectTrusted?.() !== true) return false;
+  if (!hasTrustRequiringProjectResources(project)) return true;
+  return trustsProject(
+    ctx,
+    trust.cwd,
+    "Agents run without the project's settings, extensions, skills and MCP servers, which Pi did not ask about when it started",
+    "start the agent again",
+  );
 }
 
 /**

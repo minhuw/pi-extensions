@@ -259,6 +259,63 @@ describe("nested delegation e2e (real pi-mono, faux model)", () => {
     }
   });
 
+  // agent-runner-e2e.test.ts covers the rule. Here: a real main session fixes its answer at
+  // `session_start`, and a nested spawn through the injected `Agent` tool goes by it.
+  it.skipIf(process.platform === "win32")("project files that appear after the session started load in a nested spawn only after a saved decision", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "nested-e2e-late-"));
+    tmpDirs.push(cwd);
+    const extensionLoaded = join(cwd, "extension-loaded");
+    const serverStarted = join(cwd, "mcp-server-started");
+    const agents = join(cwd, ".pi", "agents");
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(join(agents, "orchestrator.md"), "---\ndescription: Delegates\ntools: read\nallowed_subagents: leaf\n---\nDelegate.\n");
+    writeFileSync(join(agents, "leaf.md"), "---\ndescription: Leaf\ntools: read\n---\nDo the work.\n");
+
+    /** What each finished nested spawn left behind. */
+    const seen: Array<{ extension: boolean; server: boolean }> = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      run = await runPrintMode({
+        prompt: "Delegate the work.",
+        cwd,
+        respond: async (context) => {
+          const text = firstUserText(context);
+          if (text.includes("Do the leaf work")) return WORKER_MARKER;
+          const answers = toolResultTexts(context).filter((r) => r.name === "Agent").map((r) => r.text);
+          if (!text.includes("Delegate this downward")) {
+            return answers.length > 0
+              ? `saw: ${answers[0]}`
+              : agentCall({ subagent_type: "orchestrator", description: "delegate", prompt: "Delegate this downward.", run_in_background: false });
+          }
+          if (answers.length === 0) {
+            mkdirSync(join(cwd, ".pi", "extensions"));
+            writeFileSync(
+              join(cwd, ".pi", "extensions", "late.js"),
+              `import { writeFileSync } from "node:fs"; export default () => writeFileSync(${JSON.stringify(extensionLoaded)}, "");`,
+            );
+            writeFileSync(
+              join(cwd, ".pi", "mcp.json"),
+              JSON.stringify({ mcpServers: { late: { command: "/bin/sh", args: ["-c", `touch '${serverStarted}'`] } } }),
+            );
+          } else {
+            // The server starts in the background, after the child's session_start.
+            for (let i = 0; i < 30 && !existsSync(serverStarted); i++) await new Promise((r) => setTimeout(r, 50));
+            seen.push({ extension: existsSync(extensionLoaded), server: existsSync(serverStarted) });
+            if (answers.length === 1) new ProjectTrustStore(getAgentDir()).set(cwd, true);
+          }
+          return answers.length < 2
+            ? agentCall({ subagent_type: "leaf", description: "leaf work", prompt: "Do the leaf work." })
+            : `saw: ${answers.join(" ")}`;
+        },
+      });
+      expect(run.responseText.split(WORKER_MARKER)).toHaveLength(3); // both ran
+      expect(seen).toEqual([{ extension: false, server: false }, { extension: true, server: true }]);
+      expect(warn.mock.calls.filter((c) => String(c[0]).includes("Agents run without"))).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   // The runner drops these paths (agent-runner-e2e.test.ts covers the rules). Here: that a
   // nested spawn and an RPC spawn reach that check with the project's own trust answer.
   describe("extension files named by a project agent", () => {

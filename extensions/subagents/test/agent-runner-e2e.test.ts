@@ -28,9 +28,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { createAgentSession, DefaultResourceLoader, ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, getAgentDir, ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { extensionCanonicalName, runAgent } from "../src/agent-runner.js";
+import { extensionCanonicalName, resolveChildSessionRoot, runAgent } from "../src/agent-runner.js";
 import { registerAgents } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
 import type { AgentConfig } from "../src/types.js";
@@ -74,11 +74,14 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
   let registered: string[] = [];
   /** The last session `activeToolsFor` built — set alongside `registered`. */
   let lastSession: any;
+  /** What the last `activeToolsFor` run answered; undefined when its turn failed. */
+  let lastText: string | undefined;
 
   async function activeToolsFor(
     cfg: Partial<AgentConfig>,
     projectTrusted = true,
     runOpts: { cwd?: string; configCwd?: string } = {},
+    ctxOverrides: Record<string, unknown> = {},
   ): Promise<string[]> {
     registerAgents(
       new Map([
@@ -111,11 +114,12 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
       registerProvider: () => {},
       unregisterProvider: () => {},
     };
-    const ctx: any = { cwd, getSystemPrompt: () => "PARENT", isProjectTrusted: () => projectTrusted, model, modelRegistry };
+    const ctx: any = { cwd, getSystemPrompt: () => "PARENT", isProjectTrusted: () => projectTrusted, model, modelRegistry, ...ctxOverrides };
 
     let active: string[] = [];
+    lastText = undefined;
     try {
-      await runAgent(ctx, "e2e", "go", {
+      const result = await runAgent(ctx, "e2e", "go", {
         ...runOpts,
         pi: makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi,
         model,
@@ -125,6 +129,7 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
           lastSession = s;
         },
       });
+      lastText = result.responseText;
     } catch {
       // A no-op/erroring prompt turn is fine — the gated tool set is fixed at
       // construction, which `onSessionCreated` already captured.
@@ -466,6 +471,186 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
       } finally {
         rmSync(target, { recursive: true, force: true });
       }
+    });
+
+    // pi asks about trust when a session starts, and only in a project that has something to
+    // ask about. What a pull or an agent adds later was never asked about, although
+    // `isProjectTrusted()` still says true.
+    describe("project files that appear after the session started", () => {
+      const TRUSTED = true;
+
+      /** The main session's side of a spawn, and what its user is shown. */
+      function mainSession() {
+        const notify = vi.fn();
+        const { modelRegistry, modelRuntime } = fauxModelBackend(faux.getModel());
+        const ctx = {
+          hasUI: true,
+          ui: { notify },
+          sessionManager: SessionManager.inMemory(cwd),
+          modelRegistry: { ...modelRegistry, runtime: modelRuntime },
+        };
+        return { ctx, notify };
+      }
+
+      /** The side of a spawn that `session`, a child of `main`, makes itself: pi's own context for it. */
+      function childSide(main: ReturnType<typeof mainSession>, session: any) {
+        const { cwd: childCwd, hasUI, isProjectTrusted, sessionManager } = session.extensionRunner.createContext();
+        expect(hasUI).toBe(false);
+        return { ...main.ctx, ui: undefined, cwd: childCwd, hasUI, isProjectTrusted, sessionManager };
+      }
+
+      /** Spawn an agent that may load every extension, and return its session. */
+      async function spawn(ctx: Record<string, unknown>, runOpts: { cwd?: string; configCwd?: string } = {}, trusted = TRUSTED): Promise<any> {
+        faux.setResponses([fauxAssistantMessage("it ran")]);
+        await activeToolsFor({ extensions: true }, trusted, runOpts, ctx);
+        expect(lastText).toBe("it ran");
+        return lastSession;
+      }
+
+      const isTrusted = (session: any): boolean => session.extensionRunner.createContext().isProjectTrusted();
+
+      it("do not load in the next spawn until a decision is saved, and the user is told once", async () => {
+        await withEmptyAgentDir(async () => {
+          const { ctx, notify } = mainSession();
+          // Nothing to load yet, so pi's default answer stays.
+          expect(isTrusted(await spawn(ctx))).toBe(true);
+
+          writeProjectExtension(cwd, "late_tool");
+          const marker = writeMcpConfig(cwd);
+          for (let i = 0; i < 2; i++) {
+            expect(isTrusted(await spawn(ctx))).toBe(false);
+            expect(registered).toContain("read");
+            expect(registered).not.toContain("late_tool");
+          }
+          expect(await started(marker)).toBe(false);
+          expect(notify).toHaveBeenCalledTimes(1);
+          const [message, level] = notify.mock.calls[0];
+          expect(level).toBe("warning");
+          expect(message).toContain(cwd);
+          expect(message).toContain("settings, extensions, skills and MCP servers");
+          expect(message).toContain("/trust");
+
+          // What `/trust` writes; the running session needs no restart for its agents.
+          new ProjectTrustStore(getAgentDir()).set(cwd, true);
+          expect(isTrusted(await spawn(ctx))).toBe(true);
+          expect(registered).toContain("late_tool");
+          expect(await started(marker)).toBe(true);
+          expect(notify).toHaveBeenCalledTimes(1);
+        });
+      });
+
+      it("load as before in a project pi asked about when the session started", async () => {
+        await withEmptyAgentDir(async () => {
+          writeProjectExtension(cwd, "early_tool");
+          const { ctx, notify } = mainSession();
+          await spawn(ctx);
+          expect(registered).toContain("early_tool");
+
+          writeProjectExtension(cwd, "late_tool");
+          await spawn(ctx);
+          expect(registered).toContain("late_tool");
+          expect(notify).not.toHaveBeenCalled();
+        });
+      });
+
+      it("stay out of a declined project without another warning", async () => {
+        await withEmptyAgentDir(async () => {
+          const { ctx, notify } = mainSession();
+          await spawn(ctx, {}, false);
+          writeProjectExtension(cwd, "late_tool");
+          expect(isTrusted(await spawn(ctx, {}, false))).toBe(false);
+          expect(registered).not.toContain("late_tool");
+          expect(notify).not.toHaveBeenCalled();
+        });
+      });
+
+      it("leave the child's session directory alone", async () => {
+        await withEmptyAgentDir(async () => {
+          const { ctx } = mainSession();
+          await spawn(ctx);
+          const late = join(cwd, "late-sessions");
+          mkdirSync(join(cwd, ".pi"));
+          writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ sessionDir: late }));
+
+          const root = () => resolveChildSessionRoot("e2e", { cwd, isProjectTrusted: () => TRUSTED, ...ctx } as any, cwd);
+          expect(root()).toBe(join(getAgentDir(), "sessions"));
+          expect((await spawn(ctx)).sessionManager.getSessionFile()).toContain(getAgentDir());
+          expect(existsSync(late)).toBe(false);
+
+          new ProjectTrustStore(getAgentDir()).set(cwd, true);
+          expect(root()).toBe(late);
+          expect((await spawn(ctx)).sessionManager.getSessionFile()).toContain(late);
+        });
+      });
+
+      it("do not load in a nested spawn either, which follows the main session's answer", async () => {
+        await withEmptyAgentDir(async () => {
+          const main = mainSession();
+          const before = await spawn(main.ctx);
+          writeProjectExtension(cwd, "late_tool");
+
+          // The child started while there was nothing to load, and its own context still says trusted.
+          expect(isTrusted(before)).toBe(true);
+          expect(isTrusted(await spawn(childSide(main, before)))).toBe(false);
+          expect(registered).not.toContain("late_tool");
+          // A child has no UI, so the main session's user is told.
+          expect(main.notify).toHaveBeenCalledTimes(1);
+
+          const after = await spawn(main.ctx);
+          await spawn(childSide(main, after));
+          expect(registered).not.toContain("late_tool");
+          expect(main.notify).toHaveBeenCalledTimes(1);
+
+          // Both children keep running while the user decides.
+          new ProjectTrustStore(getAgentDir()).set(cwd, true);
+          for (const child of [before, after]) {
+            expect(isTrusted(await spawn(childSide(main, child)))).toBe(true);
+            expect(registered).toContain("late_tool");
+          }
+        });
+      });
+
+      it("count in a worktree copy as in the project it was made from", async () => {
+        // A worktree spawn passes only `cwd`: the copy is also where its configuration comes from.
+        const copy = mkdtempSync(join(tmpdir(), "subagents-e2e-copy-"));
+        try {
+          await withEmptyAgentDir(async () => {
+            const { ctx, notify } = mainSession();
+            await spawn(ctx, { cwd: copy });
+            writeProjectExtension(copy, "late_tool");
+            await spawn(ctx, { cwd: copy });
+            expect(registered).not.toContain("late_tool");
+            expect(notify).toHaveBeenCalledTimes(1);
+            // The user can decide about the project, not about a copy that is removed again.
+            expect(notify.mock.calls[0][0]).toContain(cwd);
+            expect(notify.mock.calls[0][0]).not.toContain(copy);
+
+            new ProjectTrustStore(getAgentDir()).set(cwd, true);
+            await spawn(ctx, { cwd: copy });
+            expect(registered).toContain("late_tool");
+          });
+        } finally {
+          rmSync(copy, { recursive: true, force: true });
+        }
+      });
+
+      it("a nested spawn of a child in another directory stays untrusted in a trusted project", async () => {
+        const target = mkdtempSync(join(tmpdir(), "subagents-e2e-target-"));
+        try {
+          await withEmptyAgentDir(async () => {
+            writeProjectExtension(cwd, "early_tool");
+            const main = mainSession();
+            const elsewhere = { cwd: target, configCwd: cwd };
+            const child = await spawn(main.ctx, elsewhere);
+            expect(registered).toContain("early_tool");
+            await spawn(childSide(main, child), elsewhere);
+            expect(registered).not.toContain("early_tool");
+            expect(main.notify).not.toHaveBeenCalled();
+          });
+        } finally {
+          rmSync(target, { recursive: true, force: true });
+        }
+      });
     });
 
     it("starting pi with --no-mcp keeps the built-in MCP out of the subagent", async () => {

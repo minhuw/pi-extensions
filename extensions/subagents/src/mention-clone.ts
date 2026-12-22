@@ -82,6 +82,7 @@ import {
   SESSION_LINK_CUSTOM_TYPE,
 } from "./child-session-hooks.js";
 import { agentMentionReminder } from "./mention.js";
+import { trustsChildProject } from "./project-trust.js";
 import type { SubagentType } from "./types.js";
 
 export interface MentionCloneOptions {
@@ -109,8 +110,7 @@ export interface MentionCloneResult {
  * leaf. Written directly because `SessionManager` cannot seed a persisted
  * session with existing entries.
  */
-function persistedCloneSession(ctx: ExtensionContext, type: SubagentType): SessionManager {
-  const settingsManager = SettingsManager.create(ctx.cwd, getAgentDir(), { projectTrusted: ctx.isProjectTrusted() });
+function persistedCloneSession(ctx: ExtensionContext, type: SubagentType, settingsManager: SettingsManager): SessionManager {
   const sessionDir = resolveChildSessionDir(getAgentConfig(type)?.sessionDir, ctx.cwd, settingsManager);
   const parentSessionFile = ctx.sessionManager.getSessionFile();
   const fresh = SessionManager.create(ctx.cwd, sessionDir, { parentSession: parentSessionFile });
@@ -183,9 +183,13 @@ export async function runMentionClone(opts: MentionCloneOptions): Promise<Mentio
     // would add on top (AGENTS.md, skills, APPEND_SYSTEM.md) is already in the
     // rendered prompt, so it is suppressed, as agent-runner does.
     const systemPrompt = ctx.getSystemPrompt();
+    // Passed to both: pi's default trusts the project, and the loader installs the
+    // packages its settings name even under `noExtensions`.
+    const settingsManager = SettingsManager.create(ctx.cwd, getAgentDir(), { projectTrusted: trustsChildProject(ctx, ctx.cwd) });
     const loader = new DefaultResourceLoader({
       cwd: ctx.cwd,
       agentDir: getAgentDir(),
+      settingsManager,
       noExtensions: true,
       noSkills: true,
       noPromptTemplates: true,
@@ -206,8 +210,9 @@ export async function runMentionClone(opts: MentionCloneOptions): Promise<Mentio
         // so nothing about the copy is persisted and the real session stays
         // untouched — unless a hook needs every child on disk.
         sessionManager: childSessionHooks.length > 0
-          ? persistedCloneSession(ctx, type)
+          ? persistedCloneSession(ctx, type, settingsManager)
           : SessionManager.inMemory(ctx.cwd, undefined, ctx.sessionManager.getBranch()),
+        settingsManager,
         resourceLoader: loader,
         model: ctx.model as Model<never> | undefined,
         ...(thinkingLevel && { thinkingLevel }),

@@ -247,6 +247,8 @@ beforeEach(() => {
   vi.mocked(createNestedSubagentTools).mockClear();
   loaderExtensionsRef.current = { extensions: [], errors: [], runtime: {} };
   lastSession = undefined;
+  // A session of its own per test: project trust is fixed for each one.
+  ctx.sessionManager = { ...ctx.sessionManager };
 });
 
 describe("agent-runner final output capture", () => {

@@ -39,7 +39,7 @@ import { getSessionThinking, isCouncilAgentName } from "./model-overrides.js";
 import { resolveSpawnModel } from "./spawn-model.js";
 export { resolveDefaultModel, resolvePinnedCouncilModel } from "./spawn-model.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
-import { admitExtensionEntries, inheritProjectTrust, isExtensionPath } from "./project-trust.js";
+import { admitExtensionEntries, inheritProjectTrust, isExtensionPath, trustsChildProject } from "./project-trust.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { applyServiceTier, modelSupportsServiceTier, type ServiceTierInput } from "./service-tier.js";
 import { formatConversationMessages } from "./session-transcript.js";
@@ -829,7 +829,7 @@ function resolveConfiguredSessionDir(sessionDir: string | undefined, cwd: string
  */
 export function resolveChildSessionRoot(type: string, ctx: ExtensionContext, cwd: string): string {
   const agentDir = getAgentDir();
-  const settingsManager = SettingsManager.create(ctx.cwd, agentDir, { projectTrusted: ctx.isProjectTrusted?.() === true });
+  const settingsManager = SettingsManager.create(ctx.cwd, agentDir, { projectTrusted: trustsChildProject(ctx, ctx.cwd) });
   return resolveChildSessionDir(getAgentConfig(type)?.sessionDir, cwd, settingsManager) ?? join(agentDir, "sessions");
 }
 
@@ -1092,11 +1092,12 @@ export async function runAgent(
           return { ...base, extensions, errors };
         };
 
-  // The child inherits the parent's project-trust decision. pi's SettingsManager
+  // The child inherits the session's project-trust decision. pi's SettingsManager
   // defaults to trusted, so without this a subagent in a project the user declined
   // to trust would load its `.pi` extensions and settings, and pi's built-in MCP
-  // would start the stdio servers in its `.pi/mcp.json`.
-  const projectTrusted = ctx.isProjectTrusted();
+  // would start the stdio servers in its `.pi/mcp.json`. Files that appeared since
+  // the session started were never decided on, and stay out as well.
+  const projectTrusted = trustsChildProject(ctx, configCwd);
   const settingsManager = SettingsManager.create(configCwd, agentDir, { projectTrusted });
   // That trust covers the parent's project (`configCwd`), not a directory a spawn
   // was sent into. The session answers `ctx.isProjectTrusted()` for its own cwd,

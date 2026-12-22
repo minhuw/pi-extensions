@@ -2,16 +2,18 @@
  * The @mention conversation clone against real pi sessions on a faux model:
  * with a child-session hook registered it loads the hook and is persisted as a
  * valid child session (the parent's branch verbatim, a parent header, a link
- * entry before its prompt); without hooks it stays in memory.
+ * entry before its prompt); without hooks it stays in memory. Either way it reads
+ * the project's settings only as far as any other child does.
  */
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Context, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { type ExtensionAPI, SessionManager } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, getAgentDir, ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runMentionClone } from "../src/mention-clone.js";
+import { projectTrustOf } from "../src/project-trust.js";
 import { fauxModelBackend } from "../test/helpers/faux-model-backend.js";
 import { registerFauxProvider } from "../test/helpers/pi-ai.js";
 
@@ -22,7 +24,7 @@ const LINK_TYPE = "pi-extensions.session-link";
 
 interface HookSightings {
   factoryRuns: number;
-  started: Array<{ sessionId: string; sessionFile?: string }>;
+  started: Array<{ sessionId: string; sessionFile?: string; projectTrusted: boolean }>;
   modelCalls: number;
   shutdowns: number;
 }
@@ -36,7 +38,11 @@ function registerHook(): HookSightings {
     extensionFactory: (pi: ExtensionAPI) => {
       seen.factoryRuns++;
       pi.on("session_start", (_event, ctx) => {
-        seen.started.push({ sessionId: ctx.sessionManager.getSessionId(), sessionFile: ctx.sessionManager.getSessionFile() });
+        seen.started.push({
+          sessionId: ctx.sessionManager.getSessionId(),
+          sessionFile: ctx.sessionManager.getSessionFile(),
+          projectTrusted: ctx.isProjectTrusted(),
+        });
       });
       // The faux provider exposes no payload, so `context` stands in for each model call.
       pi.on("context", () => { seen.modelCalls++; });
@@ -173,5 +179,62 @@ describe("mention clone and child-session hooks (real pi, faux model)", () => {
 
     expect(result).toEqual({ spawned: true });
     expect(() => readdirSync(sessionsDir)).toThrow();
+  });
+
+  // The clone loads no extensions, but pi installs the packages its settings name, with the
+  // command they name: a marker shows whether the project's settings.json took part.
+  describe.skipIf(process.platform === "win32")("a project's settings.json", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      new ProjectTrustStore(getAgentDir()).set(cwd, null);
+    });
+
+    /** Write the settings; returns the marker their install command touches. */
+    function writeSettings(): string {
+      vi.stubEnv("PI_OFFLINE", "");
+      const marker = join(cwd, "install-command-ran");
+      mkdirSync(join(cwd, ".pi"));
+      writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({
+        packages: ["npm:late-package"],
+        npmCommand: ["/bin/sh", "-c", `touch '${marker}'`],
+        sessionDir: join(cwd, "late-sessions"),
+      }));
+      return marker;
+    }
+
+    async function mention(ctx: any): Promise<void> {
+      scriptSpawn();
+      expect(await runMentionClone({ ctx, type: "recon", message: "go", agentTool: agentTool() })).toEqual({ spawned: true });
+    }
+
+    it.each([[true], [false]])("that appears after the session started counts only after a saved decision (hooks: %s)", async (hooks) => {
+      delete process.env.PI_CODING_AGENT_SESSION_DIR; // it outranks `sessionDir`
+      const hook = hooks ? registerHook() : undefined;
+      const notify = vi.fn();
+      const ctx = { ...parentContext().ctx, hasUI: true, ui: { notify } };
+      projectTrustOf(ctx); // as the entry does on `session_start`
+      const marker = writeSettings();
+
+      await mention(ctx);
+      await mention(ctx);
+      expect(existsSync(marker)).toBe(false);
+      expect(existsSync(join(cwd, "late-sessions"))).toBe(false);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining("/trust"), "warning");
+
+      new ProjectTrustStore(getAgentDir()).set(cwd, true);
+      await mention(ctx);
+      expect(existsSync(marker)).toBe(true);
+      expect(existsSync(join(cwd, "late-sessions"))).toBe(hooks);
+      if (hook) expect(hook.started.map((s) => s.projectTrusted)).toEqual([false, false, true]);
+    });
+
+    it("never counts in a project the user declined", async () => {
+      const marker = writeSettings();
+      const notify = vi.fn();
+      await mention({ ...parentContext().ctx, isProjectTrusted: () => false, hasUI: true, ui: { notify } });
+      expect(existsSync(marker)).toBe(false);
+      expect(notify).not.toHaveBeenCalled();
+    });
   });
 });
