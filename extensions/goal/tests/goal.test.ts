@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { validateToolArguments } from "@earendil-works/pi-ai";
+import { createEventBus } from "@earendil-works/pi-coding-agent";
 import goalExtension from "../index.ts";
 import { CompletionOutbox } from "../../subagents/src/completion-outbox.ts";
 
@@ -9,13 +10,15 @@ function fixture(branch: any[] = [], mode = "rpc") {
  const handlers: Record<string, Function> = {}; const commands: Record<string, any> = {}; const tools: Record<string, any> = {};
  const notifications: string[] = []; const statuses: (string | undefined)[] = []; const sent: any[] = [];
  let pending = false; let idle = true;
+ const events = createEventBus(); let subscriptions = 0;
+ const on = (channel: string, handler: (data: unknown) => void) => { const off = events.on(channel, handler); subscriptions++; return () => { subscriptions--; off(); }; };
  const ctx: any = { mode, sessionManager: { getBranch: () => branch, getSessionId: () => sessionId }, isIdle: () => idle, hasPendingMessages: () => pending, abort: () => { aborted++; }, ui: { notify: (s: string) => notifications.push(s), setStatus: (_: string, s: string | undefined) => statuses.push(s) } };
- const pi: any = { on: (name: string, fn: Function) => { handlers[name] = fn; }, registerCommand: (name: string, value: any) => { commands[name] = value; }, registerTool: (value: any) => { tools[value.name] = value; }, appendEntry: (customType: string, data: any) => branch.push({ type: "custom", customType, data }), sendMessage: (message: any) => sent.push(message) };
+ const pi: any = { on: (name: string, fn: Function) => { handlers[name] = fn; }, registerCommand: (name: string, value: any) => { commands[name] = value; }, registerTool: (value: any) => { tools[value.name] = value; }, appendEntry: (customType: string, data: any) => branch.push({ type: "custom", customType, data }), sendMessage: (message: any) => sent.push(message), events: { ...events, on } };
  goalExtension(pi); handlers.session_start({ reason: "startup" }, ctx);
  const command = (s: string) => commands.goal.handler(s, ctx);
  const start = () => handlers.before_agent_start({ messageType: "custom", message: sent.at(-1) }, ctx);
  const boundary = (overrides: any = {}) => handlers.agent_before_settle({ outcome: "completed", entries: [], continue: false, context: { pendingMessages: [], canContinue: true }, ...overrides }, ctx);
- return { handlers, tools, ctx, command, start, boundary, branch, sent, notifications, statuses, sessionId, aborted: () => aborted, setPending: (v: boolean) => { pending = v; }, setIdle: (v: boolean) => { idle = v; } };
+ return { handlers, tools, ctx, command, start, boundary, branch, sent, events, subscriptions: () => subscriptions, notifications, statuses, sessionId, aborted: () => aborted, setPending: (v: boolean) => { pending = v; }, setIdle: (v: boolean) => { idle = v; } };
 }
 
 describe("goal lifecycle", () => {
@@ -411,6 +414,60 @@ describe("managed process waits", () => {
   await expect(execute(h, { processIds: ["p_1"], herder: { runId: "r", launch: 1 } })).rejects.toThrow(/one wake target/);
   await expect(execute(h, { state: "blocked", processIds: ["p_1"] })).rejects.toThrow(/one wake target/);
  });
+ // Processes emits the exits of a /ps stop or restart on the bus: no turn follows from them.
+ const quiet = (h: ReturnType<typeof fixture>, details: unknown) => h.events.emit("processes:quiet-events", details);
+ const waiting = async (objective = "objective") => {
+  const h = fixture(); await h.command(objective); h.start(); await wait(h, "p_1");
+  return h;
+ };
+ it("wakes itself once on an awaited exit that starts no turn", async () => {
+  const h = await waiting(); h.boundary(); h.handlers.agent_settled({ aborted: false }, h.ctx);
+  for (const details of [undefined, "exit", {}, { events: exit("p_1") }, { events: [null, exit("p_2"), { ...exit("p_1"), type: "ready" }] }]) quiet(h, details);
+  expect(h.sent).toHaveLength(1); expect(h.statuses.at(-1)).toContain("waiting");
+  quiet(h, { events: [exit("p_1")] });
+  expect(h.sent).toHaveLength(2); expect(h.statuses.at(-1)).toContain("active"); h.start();
+  await wait(h, "p_1"); h.handlers.agent_settled({ aborted: false }, h.ctx);
+  quiet(h, { events: [exit("p_1")] });
+  h.handlers.message_start({ message: message(exit("p_1")) }, h.ctx);
+  h.handlers.agent_settled({ aborted: false }, h.ctx);
+  expect(h.sent).toHaveLength(2); expect(h.statuses.at(-1)).toContain("waiting");
+ });
+ it.each(["run", "dialog", "pending"])("holds a quiet exit back for an open %s", async guard => {
+  const h = await waiting();
+  if (guard === "run") h.setIdle(false); else h.handlers.agent_settled({ aborted: false }, h.ctx);
+  if (guard === "dialog") h.handlers.ui_prompt_start({}, h.ctx);
+  if (guard === "pending") h.setPending(true);
+  quiet(h, { events: [exit("p_1")] });
+  expect(h.sent).toHaveLength(1); expect(h.statuses.at(-1)).toContain("waiting");
+  h.setIdle(true); h.setPending(false);
+  if (guard === "dialog") h.handlers.ui_prompt_end({}, h.ctx); else h.handlers.agent_settled({ aborted: false }, h.ctx);
+  expect(h.sent).toHaveLength(2); expect(h.statuses.at(-1)).toContain("active");
+ });
+ it.each(["budget", "selfdrive"])("does not wake on a quiet exit against %s", async guard => {
+  const h = await waiting("--budget 10 objective");
+  if (guard === "budget") h.handlers.message_end({ message: { role: "assistant", content: [], usage: { input: 10 } } }, h.ctx);
+  h.handlers.agent_settled({ aborted: false }, h.ctx);
+  const { modes } = (globalThis as any)[Symbol.for("pi-extensions.session-modes")];
+  if (guard === "selfdrive") modes.set(h.sessionId, new Set(["selfdrive"]));
+  try {
+   quiet(h, { events: [exit("p_1")] });
+   expect(h.sent).toHaveLength(1); expect(h.statuses.at(-1)).toContain(guard === "budget" ? "budget" : "paused");
+  } finally { modes.delete(h.sessionId); }
+ });
+ it("drops a held-back wake on resume but keeps its exit for the next wait", async () => {
+  const h = await waiting(); h.handlers.agent_settled({ aborted: false }, h.ctx);
+  h.setPending(true); quiet(h, { events: [exit("p_1")] }); h.setPending(false);
+  await h.command("resume"); expect(h.sent).toHaveLength(2); h.start();
+  expect((await wait(h, "p_1")).content[0].text).toContain("already arrived");
+  await wait(h, "p_2"); h.handlers.agent_settled({ aborted: false }, h.ctx);
+  quiet(h, { events: [exit("p_2")] }); expect(h.sent).toHaveLength(3);
+ });
+ it("listens for quiet exits once across branch changes and not after shutdown", async () => {
+  const h = await waiting(); h.handlers.session_tree({}, h.ctx); expect(h.subscriptions()).toBe(1);
+  await h.command("resume"); h.start(); await wait(h, "p_1"); h.handlers.agent_settled({ aborted: false }, h.ctx);
+  quiet(h, { events: [exit("p_1")] }); expect(h.sent).toHaveLength(3);
+  h.handlers.session_shutdown({}, h.ctx); expect(h.subscriptions()).toBe(0);
+ });
 });
 
 describe("paused completion retention", () => {
@@ -456,7 +513,7 @@ describe("goal_update tool gating", () => {
   const sessionId = `goal-active-test-${++sequence}`;
   const handlers: Record<string, Function> = {}, commands: Record<string, any> = {}, tools: Record<string, any> = {}, statuses: (string | undefined)[] = [], sent: any[] = [];
   const ctx: any = { mode, sessionManager: { getBranch: () => branch, getSessionId: () => sessionId }, isIdle: () => true, hasPendingMessages: () => false, abort: () => {}, ui: { notify: () => {}, setStatus: (_: string, s: string | undefined) => statuses.push(s) } };
-  goalExtension({ on: (n: string, f: Function) => { handlers[n] = f; }, registerCommand: (n: string, v: any) => { commands[n] = v; }, registerTool: (v: any) => { tools[v.name] = v; }, appendEntry: (customType: string, data: any) => branch.push({ type: "custom", customType, data }), sendMessage: (m: any) => sent.push(m), getActiveTools: () => [...active], setActiveTools: (next: string[]) => { active = [...next]; } } as any);
+  goalExtension({ on: (n: string, f: Function) => { handlers[n] = f; }, registerCommand: (n: string, v: any) => { commands[n] = v; }, registerTool: (v: any) => { tools[v.name] = v; }, appendEntry: (customType: string, data: any) => branch.push({ type: "custom", customType, data }), sendMessage: (m: any) => sent.push(m), events: createEventBus(), getActiveTools: () => [...active], setActiveTools: (next: string[]) => { active = [...next]; } } as any);
   handlers.session_start({ reason: "startup" }, ctx);
   return { handlers, commands, tools, ctx, statuses, sent, active: () => active, resetActive: () => { active = ["bash"]; } };
  }

@@ -8,6 +8,11 @@ import type { ProcessEvent, ProcessInfo } from "./types.ts";
 
 export const MESSAGE_TYPE = "process-event";
 export const COALESCE_MS = 250;
+/**
+ * Emitted on the session's own `pi.events` with the message's details when no event of a batch starts or steers a turn:
+ * Pi shows such a message to session listeners only, never to extensions.
+ */
+export const QUIET_EVENTS = "processes:quiet-events";
 
 export interface EventSummary {
 	type: ProcessEvent["type"];
@@ -80,7 +85,7 @@ export interface Notifier {
 }
 
 /** Routes events for the session `sessionId` running in `ctx`. */
-export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage">, ctx: Pick<ExtensionContext, "hasUI" | "ui">, sessionId: string): Notifier {
+export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "events">, ctx: Pick<ExtensionContext, "hasUI" | "ui">, sessionId: string): Notifier {
 	let pending: Pending[] = [];
 	let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -90,10 +95,14 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage">, ctx: Pick<
 		const batch = pending.filter((item) => !(item.readyKey && reportedReady.delete(item.readyKey)));
 		pending = [];
 		if (batch.length === 0) return;
+		const details: ProcessEventDetails = { events: batch.map((item) => item.summary) };
+		const triggerTurn = batch.some((item) => item.trigger);
 		pi.sendMessage<ProcessEventDetails>(
-			{ customType: MESSAGE_TYPE, content: batch.map((item) => item.summary.text).join("\n\n"), display: true, details: { events: batch.map((item) => item.summary) } },
-			{ deliverAs: "steer", triggerTurn: batch.some((item) => item.trigger) },
+			{ customType: MESSAGE_TYPE, content: batch.map((item) => item.summary.text).join("\n\n"), display: true, details },
+			{ deliverAs: "steer", triggerTurn },
 		);
+		// After the message, so that a turn a listener starts already has it in context.
+		if (!triggerTurn) pi.events.emit(QUIET_EVENTS, details);
 	};
 	const queue = (event: ProcessEvent, text: string, trigger: boolean) => {
 		pending.push({ summary: { type: event.type, process: event.process.name, id: event.process.id, startedAt: event.process.startedAt, text }, trigger, ...(event.type === "ready" ? { readyKey: readyKey(event.process) } : {}) });

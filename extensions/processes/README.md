@@ -46,7 +46,7 @@ Events from a session's own processes arrive in that session as one `process-eve
   ...
 ```
 
-Reported: ready, readiness timeout (the process keeps running), error output matching `errorPattern` (at most one per 30 s per process), exits the agent did not ask for (with up to 20 last lines), and results of `process_wait` calls the session made. Exits caused by the agent's own `process_stop`/`process_restart` are not reported again. A stop or restart from `/ps` is reported without starting a turn. Other sessions' processes, a subagent's for example, only show a UI notification.
+Reported: ready, readiness timeout (the process keeps running), error output matching `errorPattern` (at most one per 30 s per process), exits the agent did not ask for (with up to 20 last lines), and results of `process_wait` calls the session made. Exits caused by the agent's own `process_stop`/`process_restart` are not reported again. A stop or restart from `/ps` is reported without starting a turn; the message's details are then also emitted as `processes:quiet-events` on `pi.events`, where a waiting [Goal](../goal/README.md) picks up the exit and resumes. Other sessions' processes, a subagent's for example, only show a UI notification.
 
 ## Lifecycle
 
@@ -64,7 +64,7 @@ The extension replaces Pi's `bash` tool with the same tool (parameters, output t
 - the user sends a message while it runs (typed or over RPC, after it has run 3 s);
 - it runs 120 s without an explicit `timeout` and does not start with `sleep`.
 
-The result then keeps the output so far, drops `exit_code`, adds `process_id`, `process_name`, and `background_reason`, and says `Command still running; moved to the background as process <name> (<id>) because <reason>.` Its exit later arrives as a `process-event` notification. An explicit `timeout` and an abort still kill the process group. Another extension that also overrides `bash` conflicts with this one.
+The result then keeps the output so far, drops `exit_code`, adds `process_id`, `process_name`, and `background_reason`, and says `Command still running; moved to the background as process <name> (<id>) because <reason>.` Its exit later arrives as a `process-event` notification. An explicit `timeout` and an abort still kill the process group. A `timeout` of 0 means no timeout, as if it were omitted, also in child sessions. Another extension that also overrides `bash` conflicts with this one.
 
 ## Bash guard
 

@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { createEventBus } from "@earendil-works/pi-coding-agent";
 import type * as Runner from "../../subagents/src/agent-runner.js";
 
 vi.mock("../../subagents/src/agent-runner.js", async () => {
@@ -51,7 +52,7 @@ it("wakes once per execution across real grouped and resumed subagent notificati
   const handlers: Record<string, Function> = {}, commands: Record<string, any> = {}, tools: Record<string, any> = {};
   const branch: any[] = [], sent: any[] = [], statuses: string[] = [];
   const goalCtx: any = { mode: "rpc", sessionManager: { getBranch: () => branch, getSessionId: () => "boundary" }, isIdle: () => true, hasPendingMessages: () => false, abort: () => {}, ui: { notify: () => {}, setStatus: (_: string, s: string) => statuses.push(s) } };
-  goal({ on: (n: string, f: Function) => { handlers[n] = f; }, registerCommand: (n: string, c: any) => { commands[n] = c; }, registerTool: (t: any) => { tools[t.name] = t; }, appendEntry: (customType: string, data: any) => branch.push({ type: "custom", customType, data }), sendMessage: (m: any) => sent.push(m) } as any);
+  goal({ on: (n: string, f: Function) => { handlers[n] = f; }, registerCommand: (n: string, c: any) => { commands[n] = c; }, registerTool: (t: any) => { tools[t.name] = t; }, appendEntry: (customType: string, data: any) => branch.push({ type: "custom", customType, data }), sendMessage: (m: any) => sent.push(m), events: createEventBus() } as any);
   handlers.session_start({ reason: "startup" }, goalCtx);
   await commands.goal.handler("objective", goalCtx);
   const start = () => handlers.before_agent_start({ messageType: "custom", message: sent.at(-1) }, goalCtx);

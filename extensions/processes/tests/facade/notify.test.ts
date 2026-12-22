@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { COALESCE_MS, createNotifier, describeEvent, MESSAGE_TYPE, readyKey } from "../../src/notify.ts";
+import { COALESCE_MS, createNotifier, describeEvent, MESSAGE_TYPE, QUIET_EVENTS, readyKey } from "../../src/notify.ts";
 import { sharedState, withUserStop } from "../../src/state.ts";
 import type { ProcessEvent } from "../../src/types.ts";
 import { createCtx, createPi, info, resetShared } from "./fakes.ts";
@@ -140,6 +140,26 @@ describe("createNotifier", () => {
 		vi.advanceTimersByTime(COALESCE_MS);
 		expect(pi.sent).toHaveLength(1);
 		expect(pi.sent[0]!.options.triggerTurn).toBe(true);
+	});
+
+	it("emits the details of a batch on the bus only when nothing in it triggers a turn", () => {
+		const { pi, notifier } = setup();
+		const stop = () => notifier.handle({ type: "exit", requested: true, tail: [], process: info({ status: "stopped" }) });
+		const seen: { data: unknown; sent: number }[] = [];
+		pi.bus.on(QUIET_EVENTS, (data) => seen.push({ data, sent: pi.sent.length }));
+		sharedState().userStops.set("p_1", 1);
+		stop();
+		notifier.handle(crash);
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(pi.sent[0]!.options.triggerTurn).toBe(true);
+		expect(seen).toEqual([]);
+
+		stop();
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(pi.sent[1]!.options.triggerTurn).toBe(false);
+		// The message is out before a listener can start a turn on it.
+		expect(seen).toEqual([{ data: { events: [expect.objectContaining({ type: "exit", id: "p_1", startedAt: 1_000 })] }, sent: 2 }]);
+		expect(seen[0]!.data).toBe(pi.sent[1]!.message.details);
 	});
 
 	it("delivers only the waits this session registered, once", () => {

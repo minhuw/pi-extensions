@@ -5,6 +5,8 @@ import { Type } from "typebox";
 const SNAPSHOT = "goal-state";
 const MESSAGE = "goal-instruction";
 const MODES = Symbol.for("pi-extensions.session-modes");
+// Processes emits the details of "process-event" messages that start no turn here; Pi passes those to no extension.
+const QUIET_PROCESS_EVENTS = "processes:quiet-events";
 const GOAL_MENTION = /(?:^|\s)\/goal(?=\s|$)|\bgoal_update\b|extensions\/goal\b/i;
 type State = "active" | "paused" | "blocked" | "waiting" | "budget" | "completed" | "stopped";
 type WaitKeys = ReadonlySet<string>;
@@ -85,7 +87,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
  let waiting: WaitKeys | undefined;
  const seen = new Map<string, string>();
  const consumed = new Set<string>();
- let sessionId: string | undefined, sessionCtx: ExtensionContext | undefined;
+ let sessionId: string | undefined, sessionCtx: ExtensionContext | undefined, unsubscribeProcesses: (() => void) | undefined;
  const eligible = (ctx: ExtensionContext) => ctx.mode === "tui" || ctx.mode === "rpc";
  const selfdrive = () => sessionId !== undefined && registry().modes.get(sessionId)?.has("selfdrive") === true;
  function activateTool() {
@@ -112,9 +114,15 @@ export default function goalExtension(pi: ExtensionAPI): void {
    abortOwned(sessionCtx);
   }
  };
- function detach() { registry().listeners.delete(modeListener); sessionCtx = undefined; sessionId = undefined; }
+ const processListener = (details: unknown) => {
+  const match = observe("process-event", details);
+  if (!match || !sessionCtx) return;
+  if (!sessionCtx.isIdle() || sessionCtx.hasPendingMessages() || uiDepth) wake = match;
+  else if (activateWake(sessionCtx, match)) dispatch();
+ };
+ function detach() { registry().listeners.delete(modeListener); unsubscribeProcesses?.(); unsubscribeProcesses = undefined; sessionCtx = undefined; sessionId = undefined; }
  function restore(ctx: ExtensionContext) {
-  detach(); sessionCtx = ctx; sessionId = ctx.sessionManager.getSessionId(); registry().listeners.add(modeListener);
+  detach(); sessionCtx = ctx; sessionId = ctx.sessionManager.getSessionId(); registry().listeners.add(modeListener); unsubscribeProcesses = pi.events.on(QUIET_PROCESS_EVENTS, processListener);
   goal = undefined; broken = false; owned = false; completedInRun = false; wake = undefined; preparing = false; inactiveSent = false; uiDepth = 0;
   lastAnswer = ""; currentAnswer = ""; repeated = 0; didWork = false; lastFailure = ""; failures = 0; lastInspections = undefined; inspections = ""; calls.clear(); waiting = undefined; seen.clear(); consumed.clear();
   try {
@@ -165,7 +173,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
     if (selfdrive()) throw new Error("Turn off Selfdrive before resuming Goal.");
     if (goal.budget !== null && goal.usage >= goal.budget) throw new Error("Budget exhausted; increase it with /goal budget <tokens> before resuming.");
     if (!ctx.isIdle() || ctx.hasPendingMessages() || uiDepth || preparing || owned) throw new Error("Wait until the agent, queued messages, and dialogs are idle before resuming.");
-    goal.state = "active"; goal.reason = "resumed by user"; waiting = undefined; lastAnswer = ""; repeated = 0; didWork = false; lastFailure = ""; failures = 0; lastInspections = undefined; inspections = ""; save(ctx); activateTool(); dispatch(); return;
+    goal.state = "active"; goal.reason = "resumed by user"; waiting = undefined; wake = undefined; lastAnswer = ""; repeated = 0; didWork = false; lastFailure = ""; failures = 0; lastInspections = undefined; inspections = ""; save(ctx); activateTool(); dispatch(); return;
    }
    if (/^budget(?:\s|$)/.test(text)) {
     if (!goal || ["completed", "stopped"].includes(goal.state)) throw new Error("No live goal. " + HELP);
