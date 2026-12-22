@@ -216,7 +216,7 @@ After a crash, a quit, or in a new session, run `/herder resume`. A session hold
 - the heartbeat is older than 2 minutes;
 - the holder ran on the same host and its process is gone.
 
-Until then, the run reports who holds it.
+Until then, the run reports who holds it. If a session on another host died at the very moment it changed the lock, the takeover fails and names the leftover `lock.*.claim` file. Delete that file once you know the session is gone.
 
 To continue an interrupted launch, the model relaunches it with `herder_workflow { mode: "run", scriptPath: ".../scripts/<n>.js", args, resume: <n> }`; the resume prompt gives the exact call. On a relaunch:
 
