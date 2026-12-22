@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerNativeCompaction, type MagpieCompactionConfig } from "./native-compaction/lifecycle.ts";
-import { magpieModelName } from "./model-identity.ts";
+import { isOpenAiModelName, magpieModelName } from "./model-identity.ts";
 
 export const COMPACTION_CONFIG_FILE = "magpie-native-compaction.json";
 
@@ -63,7 +63,7 @@ export function loadMagpieCompactionConfig(
 		const name = magpieModelName(model.id);
 		if (name === undefined) continue;
 		const matches = configuredNames === undefined
-			? /^(?:(?:gpt|chatgpt)-.+|o\d+(?:[-.].+)?)$/.test(name)
+			? isOpenAiModelName(name)
 			: configuredNames.has(name);
 		if (matches) models.add(model.id);
 	}

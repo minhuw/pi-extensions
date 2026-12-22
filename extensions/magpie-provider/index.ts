@@ -12,7 +12,7 @@ import { registerMagpieCompaction } from "./compaction.ts";
 import { registerMagpieFast } from "./fast.ts";
 import { parseMagpieGatewayOrigin } from "./gateway-url.ts";
 import { addMagpieModelAliases, assertMagpieAliasRoute, magpieRequestContext, resolveMagpieAlias, type MagpieModel } from "./model-aliases.ts";
-import { magpieModelName } from "./model-identity.ts";
+import { isOpenAiModelName, magpieModelName } from "./model-identity.ts";
 import { assertNativeCatalog } from "./models-config.ts";
 import { selectMagpiePickerModels } from "./model-picker.ts";
 import { hasConfiguredModelScope } from "./picker-scope.ts";
@@ -54,6 +54,17 @@ function limit(value: unknown, fallback: number): number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
+const ENDPOINT_APIS = {
+	"/v1/chat/completions": "openai-completions", "/v1/responses": "openai-responses", "/v1/messages": "anthropic-messages",
+} as const satisfies Record<string, MagpieApi>;
+
+/** The vendor's own API when the gateway relays it untranslated, else Chat, Responses, then Messages. */
+function nativeApi(endpoints: string[], vendor?: keyof typeof ENDPOINT_APIS): MagpieApi {
+	const order = [...(vendor ? [vendor] : []), "/v1/chat/completions", "/v1/responses", "/v1/messages"] as const;
+	const endpoint = order.find(path => endpoints.includes(path));
+	return endpoint ? ENDPOINT_APIS[endpoint] : "openai-completions";
+}
+
 export function parseModels(value: unknown, origin: string, resolvePricing = createMagpiePricingResolver()): MagpieModel[] {
 	if (!object(value) || !Array.isArray(value.data)) throw new Error("Magpie returned an invalid model catalog.");
 	const models: Model<MagpieApi>[] = [];
@@ -67,14 +78,14 @@ export function parseModels(value: unknown, origin: string, resolvePricing = cre
 		const serviceTiers = Array.isArray(entry.service_tiers) ? entry.service_tiers.flatMap(tier =>
 			typeof tier === "string" ? [tier] : object(tier) && typeof tier.id === "string" ? [tier.id] : [],
 		) : [];
-		const api = endpoints.includes("/v1/responses") ? "openai-responses" :
-			endpoints.includes("/v1/messages") ? "anthropic-messages" : "openai-completions";
 		const efforts = Array.isArray(entry.supported_reasoning_levels)
 			? entry.supported_reasoning_levels.flatMap(v => object(v) && typeof v.effort === "string" ? [v.effort] : []) : [];
 		if (!efforts.length) efforts.push(...strings(entry.reasoning_levels));
 		// Match Magpie's gateway/anthropic.go Claude version recognition, not all Messages models.
 		const version = entry.id.toLowerCase().match(/(?:^|[^a-z0-9])(?:claude-)?(?:opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:[-.](\d{1,2}))?(?:[^0-9]|$)|claude-(\d+)(?:[-.](\d))?-(?:opus|sonnet|haiku)/);
 		const claude = /(?:^|[/.:-])claude-/i.test(entry.id) || version !== null;
+		const api = nativeApi(endpoints, claude ? "/v1/messages" :
+			isOpenAiModelName(magpieModelName(entry.id) ?? "") ? "/v1/responses" : undefined);
 		const major = Number(version?.[3] ?? version?.[1]);
 		const minor = Number(version?.[4] ?? version?.[2] ?? 0);
 		const adaptive = api === "anthropic-messages" && version !== null && (major > 4 || major === 4 && minor >= 6);
@@ -101,6 +112,8 @@ export function parseModels(value: unknown, origin: string, resolvePricing = cre
 				...(adaptive ? { forceAdaptiveThinking: true } : {}),
 			} } : {}),
 			input: strings(modalities.input).includes("image") ? ["text", "image"] : ["text"],
+			// promptCache stays unset, so Pi never warms these: subscription routes (Claude Code, ChatGPT) ignore the
+			// one-token cap and replay the whole turn, and /v1/models does not say which routes those are.
 			contextWindow, maxTokens: Math.min(contextWindow, limit(entry.max_output_tokens, 4096)),
 			cost,
 		} as Model<MagpieApi>);

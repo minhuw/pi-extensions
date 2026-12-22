@@ -67,6 +67,21 @@ describe("metadata", () => {
 		expect(models[0].compat).toEqual({ sendSessionAffinityHeaders: true });
 		expect(models[1].compat).toBeUndefined();
 	});
+	const every = ["/v1/chat/completions", "/v1/responses", "/v1/messages"];
+	it.each([
+		["relay/claude/claude-opus-5-6", every, "anthropic-messages"],
+		["relay/claude-opus-5-6", ["/v1/chat/completions", "/v1/responses"], "openai-completions"],
+		["codex/gpt-6-astra", every, "openai-responses"],
+		["openai/o3-mini", every, "openai-responses"],
+		["volcengine/glm-5.4", every, "openai-completions"],
+		["minimax-cn/MiniMax-M4", ["/v1/chat/completions", "/v1/messages"], "openai-completions"],
+		["grok/grok-4.7@500k", ["/v1/responses"], "openai-responses"],
+		["relay/claude-opus-5-6", undefined, "openai-completions"],
+	] as const)("asks %s, relayed on %j, on %s", (id, native_endpoints, api) => {
+		const [model] = parseModels({ data: [{ id, native_endpoints }] }, config.origin);
+		expect(model).toMatchObject({ id, api, baseUrl: api === "anthropic-messages" ? config.origin : `${config.origin}/v1` });
+		expect(model.promptCache).toBeUndefined();
+	});
 	it("validates entries, deduplicates, excludes non-chat outputs and uses conservative limits", () => {
 		const [model, older] = parseModels({ data: [null, {}, { id: " " }, { id: 4 },
 			{ id: "image", modalities: { output: ["image"] } }, { id: "audio", modalities: { output: ["audio"] } },
