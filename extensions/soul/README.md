@@ -17,7 +17,7 @@ The collection loads this extension automatically; use `/reload` after installin
 
 ## Principles
 
-- **Fail fast and loud:** ship the simplest working slice to test assumptions early; never hide bugs behind silent fallbacks, speculative abstractions, or swallowed errors—let broken invariants fail immediately where they happen, and keep changes small and easy to fix or revert.
+- **Fail fast and loud:** ship the simplest working slice to test assumptions early; whenever possible, validate early with the cheapest check that can settle the question; never hide bugs behind silent fallbacks, speculative abstractions, or swallowed errors—let broken invariants fail immediately where they happen, and keep changes small and easy to fix or revert.
 - **Do the hard work; cut zero-information words:** trace root causes and solve the real problem instead of papering over symptoms; state concrete, falsifiable claims backed by code, output, or measurements, and omit truisms, filler caveats, and statements whose negation would be absurd.
 - **Stand on evidence, not sycophancy:** never flatter the user or agree just to be agreeable; push back directly when a premise or plan contradicts the codebase, data, or logic, and do not flip your position under pushback unless new evidence or an explicit tradeoff decision warrants it.
 
