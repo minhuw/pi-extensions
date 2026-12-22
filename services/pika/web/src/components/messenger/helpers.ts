@@ -1,7 +1,8 @@
 import { ApiError } from "../../lib/api";
 import { deviceLabel } from "../../lib/devices";
 import { bareModelOf } from "../../lib/model";
-import { plainLine, reasonMessage, sessionLabel, shortId } from "../../lib/relay";
+import { openMention } from "../../lib/mentions";
+import { plainLine, reasonMessage, relayName, relayTitle, sessionLabel } from "../../lib/relay";
 import type {
 	OnlineSession,
 	RelayEvent,
@@ -44,7 +45,7 @@ export const FIELD =
 	"mt-1 block w-full rounded-[5px] border border-line-strong bg-page px-2.5 py-1.5 text-[13px] text-ink outline-none placeholder:text-subtle focus:border-accent";
 
 export function senderName(sender: RelaySender): string {
-	return sender.kind === "web" ? "You" : sessionLabel(sender);
+	return sender.kind === "web" ? "You" : relayName(sender);
 }
 
 export function senderWhere(sender: RelaySender): string {
@@ -57,12 +58,11 @@ export function memberDevice(target: { device?: string; deviceName?: string }): 
 }
 
 export function names(targets: readonly RelayTarget[]): string {
-	return targets.map((target) => sessionLabel(target)).join(", ");
+	return targets.map((target) => relayName(target)).join(", ");
 }
 
 export function mentionTokenOf(member: RelayRoomMember): string {
-	if (member.name && /^[A-Za-z0-9._-]+$/.test(member.name)) return member.name;
-	return member.sessionId;
+	return member.handle || member.sessionId;
 }
 
 export function threadSelectionKey(selection: ThreadSelection | null): string {
@@ -89,8 +89,9 @@ export function buildThreads({
 			kind: "dm",
 			key: `dm:${s.id}`,
 			sessionId: s.id,
-			label: sessionLabel(s),
-			named: Boolean(s.name || s.title),
+			label: relayName(s),
+			title: relayTitle(s),
+			named: Boolean(s.handle || s.name || s.title),
 			device: deviceLabel(s),
 			project: s.project || "—",
 			model: bareModelOf(s.model),
@@ -113,8 +114,9 @@ export function buildThreads({
 					kind: "dm",
 					key: `dm:${id}`,
 					sessionId: id,
-					label: sessionLabel({ ...meta, sessionId: id }),
-					named: Boolean(meta.name || meta.title),
+					label: relayName({ ...meta, sessionId: id }),
+					title: relayTitle(meta),
+					named: Boolean(meta.handle || meta.name || meta.title),
 					device: meta.device ? deviceLabel({ device: meta.device, deviceName: meta.deviceName }) : "",
 					project: meta.project || "—",
 					state: "offline",
@@ -131,12 +133,16 @@ export function buildThreads({
 		}
 	}
 	if (requestedDmId && !dmMap.has(requestedDmId)) {
+		// Only relay knows handles, so an offline session's comes from a room it is in.
+		const handle = rooms.flatMap((r) => r.members).find((m) => m.sessionId === requestedDmId)?.handle;
+		const session = { sessionId: requestedDmId, title: dmSession?.title, handle };
 		dmMap.set(requestedDmId, {
 			kind: "dm",
 			key: `dm:${requestedDmId}`,
 			sessionId: requestedDmId,
-			label: dmSession ? sessionLabel(dmSession) : shortId(requestedDmId),
-			named: Boolean(dmSession?.title),
+			label: relayName(session),
+			title: relayTitle(session),
+			named: Boolean(handle || dmSession?.title),
 			device: dmSession ? deviceLabel(dmSession) : "",
 			project: dmSession?.project || "—",
 			model: dmSession?.models[0] ? bareModelOf(dmSession.models[0]) : undefined,
@@ -160,7 +166,7 @@ export function buildThreads({
 }
 
 export function filterThreads(threads: readonly ThreadItem[], search: string): ThreadItem[] {
-	const q = search.trim().toLowerCase().replace(/^#/, "");
+	const q = search.trim().toLowerCase().replace(/^[#@]/, "");
 	if (!q) return [...threads];
 	return threads.filter((item) => {
 		if (item.kind === "room") {
@@ -170,6 +176,7 @@ export function filterThreads(threads: readonly ThreadItem[], search: string): T
 				|| item.room.members.some(
 					(m) =>
 						m.sessionId.toLowerCase().includes(q)
+						|| (m.handle?.toLowerCase().includes(q) ?? false)
 						|| sessionLabel(m).toLowerCase().includes(q)
 						|| (m.project?.toLowerCase().includes(q) ?? false),
 				)
@@ -177,6 +184,7 @@ export function filterThreads(threads: readonly ThreadItem[], search: string): T
 		}
 		return (
 			item.label.toLowerCase().includes(q)
+			|| (item.title?.toLowerCase().includes(q) ?? false)
 			|| item.sessionId.toLowerCase().includes(q)
 			|| item.project.toLowerCase().includes(q)
 			|| item.device.toLowerCase().includes(q)
@@ -237,13 +245,9 @@ export function detectActiveMention(
 	cursorPos: number,
 	dismissedMentionAt: number | null,
 ): { query: string; atIndex: number } | null {
-	const before = text.slice(0, cursorPos);
-	const match = /(?:^|[\s([{"',:;])@([A-Za-z0-9._-]*)$/.exec(before);
-	if (!match) return null;
-	const query = match[1]!;
-	const atIndex = before.length - query.length - 1;
-	if (dismissedMentionAt === atIndex) return null;
-	return { query, atIndex };
+	const mention = openMention(text.slice(0, cursorPos));
+	if (!mention || mention.index === dismissedMentionAt) return null;
+	return { query: mention.query, atIndex: mention.index };
 }
 
 export function buildMentionCandidates(room: RelayRoom, query: string): MentionCandidate[] {
@@ -258,10 +262,14 @@ export function buildMentionCandidates(room: RelayRoom, query: string): MentionC
 		})),
 	];
 	if (!q) return all;
-	return all.filter(
-		(item) =>
-			item.token.toLowerCase().includes(q)
-			|| item.label.toLowerCase().includes(q)
-			|| item.detail.toLowerCase().includes(q),
-	);
+	// Tokens that start with the query come first, so Enter after `@ro` picks Rosa and not the "room" in @all's detail.
+	const rank = (item: MentionCandidate) => (item.token.toLowerCase().startsWith(q) ? 0 : 1);
+	return all
+		.filter(
+			(item) =>
+				item.token.toLowerCase().includes(q)
+				|| item.label.toLowerCase().includes(q)
+				|| item.detail.toLowerCase().includes(q),
+		)
+		.sort((a, b) => rank(a) - rank(b));
 }

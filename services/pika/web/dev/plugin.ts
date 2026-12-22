@@ -56,6 +56,10 @@ async function readBody(req: IncomingMessage): Promise<string> {
 	return body;
 }
 
+/** Titles that pi made of a session's first prompt, too long for every line that shows them. */
+const LONG_CHINESE_TITLE = "把聊天室里每个会话的名字改成简短好记的英文名，并检查断线重连、服务器重启和升级旧数据库以后名字都不会改变";
+const LONG_ENGLISH_TITLE = "Investigate why the relay reconnect test times out on the homelab runner whenever the laptop sleeps and wakes in the middle of a delivery";
+
 /**
  * Dev-only Vite middleware:
  * - Always exposes `/__agentation` so `<Agentation />` persists visual feedback straight to `../.impeccable/agentation.{md,json}`.
@@ -384,8 +388,48 @@ export function devPreview(mode: string): Plugin {
 						onlineMs: 5_400_000,
 						stateMs: 600_000,
 					}),
+					fx.onlineSession("019a0f3c-7d21-7c44-9b1e-5f0a2c6d8e11", {
+						device: "macbook-air",
+						deviceName: "macbook-air",
+						name: undefined,
+						title: LONG_CHINESE_TITLE,
+						project: "pika",
+						model: "claude-opus-4-1",
+						state: "busy",
+						onlineMs: 2_700_000,
+						stateMs: 20_000,
+					}),
+					fx.onlineSession("019a0f3c-91b7-7e02-8a35-b4c1d7e0f922", {
+						device: "homelab",
+						deviceName: "homelab",
+						name: undefined,
+						title: LONG_ENGLISH_TITLE,
+						project: "pi-extensions",
+						model: "gpt-5",
+						state: "idle",
+						onlineMs: 900_000,
+						stateMs: 240_000,
+					}),
 				],
+				// `s-deck-pty` was never in a room, so it has no handle.
+				handles: {
+					"s-main": "Milo",
+					"s-rust-fts": "Nora",
+					"019a0f3c-7d21-7c44-9b1e-5f0a2c6d8e11": "Hugo",
+					"019a0f3c-91b7-7e02-8a35-b4c1d7e0f922": "Noah",
+				},
 				relayEvents: [
+					fx.relayEvent("ev-4", 30_000, {
+						from: { kind: "session", sessionId: "019a0f3c-7d21-7c44-9b1e-5f0a2c6d8e11", device: "macbook-air", deviceName: "macbook-air", title: LONG_CHINESE_TITLE, project: "pika" },
+						to: { sessionId: "019a0f3c-91b7-7e02-8a35-b4c1d7e0f922", device: "homelab", deviceName: "homelab", title: LONG_ENGLISH_TITLE, project: "pi-extensions" },
+						text: "名字的分配已经写进 SQLite 了，重启之后不会变。你那边的断线重连测试跑完了吗？",
+					}),
+					fx.relayEvent("ev-3", 40_000, {
+						from: { kind: "web" },
+						to: { sessionId: "019a0f3c-7d21-7c44-9b1e-5f0a2c6d8e11", device: "macbook-air", deviceName: "macbook-air", title: LONG_CHINESE_TITLE, project: "pika" },
+						hops: 0,
+						text: "先把迁移脚本给我看一下，再合并。",
+					}),
 					fx.relayEvent("ev-1", 120_000, { text: "Finished migrating FilterChip and Switch onto @base-ui/react — ready for full suite check." }),
 					fx.relayEvent("ev-2", 45_000, { text: "All 76 test files green; building web/dist now." }),
 				],
@@ -395,15 +439,56 @@ export function devPreview(mode: string): Plugin {
 							name: "ui-polish",
 							createdAt: ago(90),
 							updatedAt: ago(3),
-							messageCount: 2,
+							messageCount: 4,
+							representative: "s-main",
 							members: [
-								{ sessionId: "s-main", device: "mac-studio", deviceName: "mac-studio", name: "ui-redesign", project: "pi-extensions", online: true, role: "representative" },
-								{ sessionId: "s-rust-fts", device: "homelab", deviceName: "homelab", name: "fts-indexer", project: "pika", online: true },
+								{ sessionId: "s-main", device: "mac-studio", deviceName: "mac-studio", name: "ui-redesign", project: "pi-extensions", state: "busy", online: true, joinedAt: ago(90) },
+								{ sessionId: "s-rust-fts", device: "homelab", deviceName: "homelab", name: "fts-indexer", project: "pika", state: "idle", online: true, joinedAt: ago(88) },
+								{ sessionId: "019a0f3c-7d21-7c44-9b1e-5f0a2c6d8e11", device: "macbook-air", deviceName: "macbook-air", title: LONG_CHINESE_TITLE, project: "pika", state: "busy", online: true, joinedAt: ago(40) },
+								{ sessionId: "019a0f3c-91b7-7e02-8a35-b4c1d7e0f922", device: "homelab", deviceName: "homelab", title: LONG_ENGLISH_TITLE, project: "pi-extensions", state: "idle", online: true, joinedAt: ago(14) },
 							],
 						},
 						messages: [
 							{ id: "rm-1", room: "ui-polish", at: ago(25), from: { kind: "session", sessionId: "s-main", device: "mac-studio", deviceName: "mac-studio", name: "ui-redesign", project: "pi-extensions" }, text: "Switched root palette to #fcfcfd / #f1f3f5 cool-slate and #5a46c8 accent." },
 							{ id: "rm-2", room: "ui-polish", at: ago(8), from: { kind: "session", sessionId: "s-rust-fts", device: "homelab", deviceName: "homelab", name: "fts-indexer", project: "pika" }, text: "Looks super clean beside Deck! Search highlights in soft amber read much better too." },
+							{
+								id: "rm-3",
+								room: "ui-polish",
+								at: ago(6),
+								from: { kind: "session", sessionId: "019a0f3c-7d21-7c44-9b1e-5f0a2c6d8e11", device: "macbook-air", deviceName: "macbook-air", title: LONG_CHINESE_TITLE, project: "pika" },
+								text: "请@Milo 看一下 **@Noah** 的重连测试，`relay.rs` 里的名字现在是永久的。",
+								mentions: ["s-main", "019a0f3c-91b7-7e02-8a35-b4c1d7e0f922"],
+								notified: [
+									{ sessionId: "s-main", device: "mac-studio", deviceName: "mac-studio", name: "ui-redesign", project: "pi-extensions" },
+									{ sessionId: "019a0f3c-91b7-7e02-8a35-b4c1d7e0f922", device: "homelab", deviceName: "homelab", title: LONG_ENGLISH_TITLE, project: "pi-extensions" },
+								],
+							},
+							{
+								id: "rm-4",
+								room: "ui-polish",
+								at: ago(3),
+								from: { kind: "session", sessionId: "019a0f3c-91b7-7e02-8a35-b4c1d7e0f922", device: "homelab", deviceName: "homelab", title: LONG_ENGLISH_TITLE, project: "pi-extensions" },
+								replyTo: "rm-3",
+								text: "@Hugo, the reconnect test passes: 40 of 40 runs. Rebasing now, then it is ready for review.",
+								mentions: ["019a0f3c-7d21-7c44-9b1e-5f0a2c6d8e11"],
+								notified: [{ sessionId: "019a0f3c-7d21-7c44-9b1e-5f0a2c6d8e11", device: "macbook-air", deviceName: "macbook-air", title: LONG_CHINESE_TITLE, project: "pika" }],
+							},
+						],
+					},
+				],
+				swarmBoards: [
+					{
+						sessionId: "019a0f3c-7d21-7c44-9b1e-5f0a2c6d8e11",
+						device: "macbook-air",
+						deviceName: "macbook-air",
+						title: LONG_CHINESE_TITLE,
+						project: "pika",
+						updatedAt: ago(4),
+						receivedAt: ago(4),
+						cards: [
+							{ id: "c1", title: "Persist handles in SQLite", status: "done", agent: "worker", createdBy: "coordinator", updatedBy: "coordinator", createdAt: ago(38), updatedAt: ago(20) },
+							{ id: "c2", title: "核对断线重连以后名字不会改变", status: "doing", agent: "worker", note: "第 3 轮测试正在运行", createdBy: "coordinator", updatedBy: "worker", createdAt: ago(20), updatedAt: ago(4) },
+							{ id: "c3", title: "Document the mention rules", status: "todo", createdBy: "coordinator", updatedBy: "coordinator", createdAt: ago(20), updatedAt: ago(20) },
 						],
 					},
 				],

@@ -1,6 +1,7 @@
 // An in-memory implementation of the read API for tests, served through a mocked fetch.
 import { withBase } from "../../src/lib/base";
 import { normalizePairingCode } from "../../src/lib/devices";
+import { findMentions } from "../../src/lib/mentions";
 import { bareModel, bareModelOf } from "../../src/lib/model";
 import type {
 	AuthMode,
@@ -373,6 +374,7 @@ export function createFakeServer({
 	relayEvents = [],
 	relayRooms = [],
 	swarmBoards = [],
+	handles = {},
 	trace = true,
 	traces,
 	tree = true,
@@ -418,6 +420,8 @@ export function createFakeServer({
 	relayRooms?: { room: RelayRoom; messages: RelayRoomMessage[] }[];
 	/** Swarm boards of coordinator sessions; a room lists those of its members. */
 	swarmBoards?: SwarmBoard[];
+	/** Chatroom handles by session id; servers older than handles have none. */
+	handles?: Record<string, string>;
 	/** Serves `sessions/:id/trace`; older servers answer 404. */
 	trace?: boolean;
 	/** Traces served as given instead of derived, by session id: malformed or partial ones. */
@@ -684,15 +688,24 @@ export function createFakeServer({
 
 		if (parts[0] === "relay") {
 			if (!state.relay) return json(404, { error: "relay_disabled" });
+			// Handles are not stored in rows: the server adds them by session id to every object it writes.
+			const relayJson = (body: unknown) =>
+				json(
+					200,
+					JSON.parse(JSON.stringify(body), (_key, value) => {
+						const handle = value && typeof value === "object" ? handles[value.sessionId ?? value.id] : undefined;
+						return handle ? { ...value, handle } : value;
+					}),
+				);
 			if (parts[1] === "sessions" && method === "GET") {
 				// By device name, then id, then the newest connection first.
 				const newest = [...state.online].sort((a, b) => Date.parse(b.connectedAt) - Date.parse(a.connectedAt));
 				const items = byName(newest, (s) => s.deviceName ?? s.device, (s) => s.device);
-				return json(200, { items });
+				return relayJson({ items });
 			}
 			if (parts[1] === "events" && method === "GET") {
 				const limit = Math.min(Number(params.get("limit") ?? 100), RELAY_EVENTS_MAX);
-				return json(200, { items: state.relayEvents.slice(0, limit) });
+				return relayJson({ items: state.relayEvents.slice(0, limit) });
 			}
 			const buildMember = (sid: string, joinedAt: string): RelayRoomMember => {
 				const on = state.online.find((s) => s.id === sid);
@@ -711,7 +724,7 @@ export function createFakeServer({
 				};
 			};
 			if (parts[1] === "rooms" && parts.length === 2 && method === "GET") {
-				return json(200, { items: state.relayRooms.map((r) => r.room) });
+				return relayJson({ items: state.relayRooms.map((r) => r.room) });
 			}
 			if (parts[1] === "rooms" && parts.length === 2 && method === "POST") {
 				const req = (body ?? {}) as { name?: string; topic?: string | null; members?: string[] };
@@ -747,13 +760,13 @@ export function createFakeServer({
 					}
 					entry.room.updatedAt = now;
 				}
-				return json(200, entry);
+				return relayJson(entry);
 			}
 			if (parts[1] === "rooms" && parts.length === 3 && method === "GET") {
 				const clean = parts[2].replace(/^#/, "");
 				const entry = state.relayRooms.find((r) => r.room.name === clean);
 				if (!entry) return json(404, { error: "not_found" });
-				return json(200, entry);
+				return relayJson(entry);
 			}
 			if (parts[1] === "rooms" && parts.length === 4 && parts[3] === "boards" && method === "GET") {
 				const entry = state.relayRooms.find((r) => r.room.name === parts[2].replace(/^#/, ""));
@@ -762,7 +775,7 @@ export function createFakeServer({
 					const board = state.swarmBoards.find((b) => b.sessionId === m.sessionId);
 					return board ? [{ ...board, online: m.online }] : [];
 				});
-				return json(200, { room: entry.room.name, items });
+				return relayJson({ room: entry.room.name, items });
 			}
 			if (parts[1] === "rooms" && parts.length === 3 && method === "DELETE") {
 				const clean = parts[2].replace(/^#/, "");
@@ -805,7 +818,7 @@ export function createFakeServer({
 					}
 					entry.room.updatedAt = now;
 				}
-				return json(200, entry);
+				return relayJson(entry);
 			}
 			if (parts[1] === "messages" && method === "POST") {
 				if (state.relayHold) await state.relayHold;
@@ -844,25 +857,38 @@ export function createFakeServer({
 					const tokens: string[] = [];
 					for (const token of [
 						...(request.mentions ?? []).map((m) => m.replace(/^@/, "")),
-						...[...text.matchAll(/(?:^|[\s([{"',:;])@([A-Za-z0-9._-]+)/g)].map((m) => m[1]!),
+						...findMentions(text).map((mention) => mention.token),
 					]) {
 						if (!tokens.some((t) => t.toLowerCase() === token.toLowerCase())) tokens.push(token);
 					}
 					// Mentions resolve only among the room's members; `all`, `everyone`, and `*` mean every member.
 					const everyone = (tok: string) => ["all", "everyone", "*"].includes(tok.toLowerCase());
 					const mentionAll = tokens.some(everyone);
-					const matches = (m: RelayRoomMember, tok: string) =>
-						[m.sessionId, m.name, m.title, m.project].some((field) => field?.toLowerCase() === tok.toLowerCase());
-					const notifiedMembers = entry.room.members.filter((m) => mentionAll || tokens.some((tok) => matches(m, tok)));
-					const unmatched = tokens.filter((tok) => !everyone(tok) && !entry.room.members.some((m) => matches(m, tok)));
-					const notified: RelayTarget[] = notifiedMembers.map((m) => ({
+					const target = (m: RelayRoomMember): RelayTarget => ({
 						sessionId: m.sessionId,
 						device: m.device,
 						deviceName: m.deviceName,
 						name: m.name,
 						title: m.title,
 						project: m.project,
-					}));
+					});
+					// The first rule that names a member wins: handle, session id, the newest member of a project, id prefix.
+					const resolve = (tok: string): RelayRoomMember[] => {
+						const t = tok.toLowerCase();
+						const members = entry.room.members;
+						const exact = members.find((m) => handles[m.sessionId]?.toLowerCase() === t) ?? members.find((m) => m.sessionId.toLowerCase() === t);
+						if (exact) return [exact];
+						const inProject = members.filter((m) => m.project?.toLowerCase() === t);
+						if (inProject.length > 0) return [inProject.reduce((a, b) => (Date.parse(b.joinedAt) >= Date.parse(a.joinedAt) ? b : a))];
+						return t.length >= 8 ? members.filter((m) => m.sessionId.toLowerCase().startsWith(t)) : [];
+					};
+					const named = tokens.filter((tok) => !everyone(tok)).map((token) => ({ token, members: resolve(token) }));
+					const unmatched = named.filter((item) => item.members.length !== 1).map((item) => item.token);
+					const ambiguous = named
+						.filter((item) => item.members.length > 1)
+						.map((item) => ({ token: item.token, members: item.members.map(target) }));
+					const woken = new Set(named.flatMap((item) => (item.members.length === 1 ? item.members : [])));
+					const notified = entry.room.members.filter((m) => mentionAll || woken.has(m)).map(target);
 					const roomMsg: RelayRoomMessage = {
 						id,
 						seq: entry.messages.length + 1,
@@ -894,7 +920,15 @@ export function createFakeServer({
 						hops: 0,
 						text,
 					});
-					return json(200, { id, status: "delivered", room: cleanRoom, notified, to: roomTarget, ...(unmatched.length > 0 ? { unmatched } : {}) });
+					return relayJson({
+						id,
+						status: "delivered",
+						room: cleanRoom,
+						notified,
+						to: roomTarget,
+						...(unmatched.length > 0 ? { unmatched } : {}),
+						...(ambiguous.length > 0 ? { ambiguous } : {}),
+					});
 				}
 				const to = request.to ?? "";
 				const text = request.text ?? "";
@@ -935,7 +969,7 @@ export function createFakeServer({
 					text,
 				});
 				if (reason) return json(relayRejectionStatus(reason), { error: reason });
-				return json(200, { id, status, to: target });
+				return relayJson({ id, status, to: target });
 			}
 			return json(405, { error: "method not allowed" });
 		}
