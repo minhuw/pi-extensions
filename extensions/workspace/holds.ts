@@ -1,3 +1,4 @@
+import { processStartSync } from "../process-start.ts";
 import type { WorkspaceEntry, WorkspaceSafetyReport } from "./registry.ts";
 import { sameDirectory } from "./sandbox-grants.ts";
 
@@ -5,7 +6,11 @@ import { sameDirectory } from "./sandbox-grants.ts";
 export interface WorkspaceHold {
 	id: string;
 	hostPid: number;
+	/** When each process started, if known. Tells it apart from a later one with the same pid. */
+	hostStart?: string;
 	groupPid?: number;
+	groupStart?: string;
+	/** The launcher could not confirm that the group exited, and will not look again. */
 	uncertain?: true;
 }
 
@@ -13,10 +18,16 @@ export function validPid(value: unknown): value is number {
 	return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 0x7fffffff;
 }
 
+export function validStart(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0;
+}
+
 export function validHolds(value: unknown): value is WorkspaceHold[] {
 	return Array.isArray(value) && value.every((hold) =>
 		hold && typeof hold.id === "string" && hold.id.length > 0 && validPid(hold.hostPid) &&
 		(hold.groupPid === undefined || (validPid(hold.groupPid) && hold.groupPid !== 1)) &&
+		(hold.hostStart === undefined || validStart(hold.hostStart)) &&
+		(hold.groupStart === undefined || validStart(hold.groupStart)) &&
 		(hold.uncertain === undefined || hold.uncertain === true)
 	) && new Set(value.map((hold) => hold.id)).size === value.length;
 }
@@ -30,13 +41,27 @@ function probe(pid: number): "live" | "gone" | "unknown" {
 	}
 }
 
+/** Whether `pid` now belongs to a later process than the recorded one. An unknown start proves nothing. */
+export function pidReused(pid: number, recorded: string | undefined): boolean {
+	if (!recorded) return false;
+	const start = processStartSync(pid);
+	return start !== undefined && start !== recorded;
+}
+
 // A dead shell is insufficient. A negative pid probes the entire process group, including
-// descendants. Only the owning launcher may drop a hold while the host is still alive.
-function holdState(hold: WorkspaceHold): "live" | "stale" | "unknown" {
-	if (!hold.groupPid) return "unknown";
-	const group = probe(-hold.groupPid);
-	if (group === "gone" && probe(hold.hostPid) === "gone") return "stale";
-	return group === "live" && !hold.uncertain ? "live" : "unknown";
+// descendants. While the host is alive, only the owning launcher may drop a hold it has not finished.
+function holdState({ hostPid, hostStart, groupPid, groupStart, uncertain }: WorkspaceHold): "live" | "stale" | "unknown" {
+	const hostGone = () => probe(hostPid) === "gone" || pidReused(hostPid, hostStart);
+	// The launcher's watchdog kills such a group within about a second of the host's death. Only a host
+	// killed between spawning the group and attaching the watchdog can leave it running unnoticed.
+	if (!groupPid) return hostGone() ? "stale" : "unknown";
+	let group = probe(-groupPid);
+	// This process keeps a hold it has yet to finish in any case, so skip the lookup for its own launches.
+	const unfinished = !uncertain && hostPid === process.pid && !hostGone();
+	// The kernel does not reuse a pid while it is a process group id, so a later process there means the group is gone.
+	if (group !== "gone" && !unfinished && pidReused(groupPid, groupStart)) group = "gone";
+	if (group === "gone") return uncertain || hostGone() ? "stale" : "unknown";
+	return group === "live" && !uncertain ? "live" : "unknown";
 }
 
 export function pruneStaleHolds(entry: WorkspaceEntry): boolean {

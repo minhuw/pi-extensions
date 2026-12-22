@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { processStartSync } from "../process-start.ts";
 import type { GroupHold } from "../sandbox-contract.ts";
 import { assertNoMovedHold, holdRetention, validPid } from "./holds.ts";
 import { containsPath, readProjectPolicy } from "./policy.ts";
@@ -11,11 +12,12 @@ import {
 	directoryIdentity,
 	heldWorkspaceNames,
 	isHeldBy,
-	isPidAlive,
+	isOwnerAlive,
 	outsideRegistryLock,
 	readRegistryState,
 	registerProjectInIndex,
 	registryFilePath,
+	setOwnerPid,
 	validateWorkspaceName,
 	withRegistryLock,
 	WORKSPACE_LIMITS,
@@ -53,7 +55,7 @@ export type WorkspaceRoots = { roots: string[]; identities: WorkspaceIdentity[] 
 
 function authorized(entry: WorkspaceEntry, access: WorkspaceAccess): entry is WorkspaceEntry & WorkspaceIdentity {
 	return !!entry.sessionId && !!entry.owner && !!entry.directoryId && !entry.closedAt && !entry.releasedAt &&
-		entry.pid === process.pid && access.activeSessionIds.has(entry.sessionId) &&
+		entry.pid === process.pid && isOwnerAlive(entry) && access.activeSessionIds.has(entry.sessionId) &&
 		access.sessions.some(({ id, owner }) => id === entry.sessionId && owner === entry.owner);
 }
 
@@ -86,7 +88,7 @@ export async function reopenOwnedWorkspaces(cwd: string, access: WorkspaceAccess
 		let open = 0;
 		for (const entry of state.entries) {
 			if (entry.sessionId !== session.id || entry.releasedAt) continue;
-			if (!entry.closedAt && (!entry.pid || entry.pid === process.pid || isPidAlive(entry.pid))) {
+			if (!entry.closedAt && (!entry.pid || isOwnerAlive(entry))) {
 				if (!entry.pinned) open++;
 				continue;
 			}
@@ -102,7 +104,7 @@ export async function reopenOwnedWorkspaces(cwd: string, access: WorkspaceAccess
 				if (open >= WORKSPACE_LIMITS.maxHeldPerSession) continue;
 				open++;
 			}
-			entry.pid = process.pid;
+			setOwnerPid(entry, process.pid);
 			delete entry.closedAt;
 			changed = true;
 		}
@@ -168,7 +170,7 @@ function inspectTarget(
 			if (holdRetention(entry)) throw new Error(`Workspace "${name}" is held by a process group.`);
 			if (entry.pinned && entry.owner) throw new Error(`Workspace "${name}" is pinned and cannot be claimed.`);
 			if (!entry.closedAt && !entry.releasedAt && (
-				(entry.pid && entry.pid !== process.pid && isPidAlive(entry.pid)) ||
+				(entry.pid !== process.pid && isOwnerAlive(entry)) ||
 				(entry.sessionId && access.activeSessionIds.has(entry.sessionId) &&
 					(entry.sessionId !== session.id || (entry.owner && entry.owner !== session.owner)))
 			)) throw new Error(`Workspace "${name}" belongs to another active session.`);
@@ -228,7 +230,7 @@ async function register(cwd: string, input: CreateOrTouchWorkspaceInput, access:
 				entry.path = dir;
 				entry.sessionId = session.id;
 				entry.owner = session.owner;
-				entry.pid = process.pid;
+				setOwnerPid(entry, process.pid);
 				delete entry.closedAt;
 				delete entry.releasedAt;
 				delete entry.holds; // Only confirmed stale holds can reach a claim.
@@ -356,7 +358,7 @@ function holdFailure(errors: unknown[]) {
 	return errors.length === 1 ? errors[0] : new AggregateError(errors, `Workspace hold failures: ${errors.map(String).join(", ")}`);
 }
 
-type HoldEvent = number | Parameters<GroupHold["finish"]>[0];
+type HoldEvent = { groupPid: number; groupStart?: string } | Parameters<GroupHold["finish"]>[0];
 
 /** Return whether this registry still needs notifications. A missing hold is terminal. */
 async function updateHold(store: Store, id: string, event: HoldEvent): Promise<boolean> {
@@ -371,11 +373,13 @@ async function updateHold(store: Store, id: string, event: HoldEvent): Promise<b
 			const hold = entry.holds?.find((item) => item.id === id && item.hostPid === process.pid);
 			if (!hold) continue;
 			changed = true;
-			if (typeof event === "number") {
-				if (!validPid(event) || event === 1 || (hold.groupPid && hold.groupPid !== event)) {
+			if (typeof event === "object") {
+				const { groupPid, groupStart } = event;
+				if (!validPid(groupPid) || groupPid === 1 || (hold.groupPid && hold.groupPid !== groupPid)) {
 					throw new Error("Invalid workspace process group.");
 				}
-				hold.groupPid = event;
+				hold.groupPid = groupPid;
+				hold.groupStart ??= groupStart;
 			} else if (event === "unknown" || (event === "not-started" && hold.groupPid)) {
 				hold.uncertain = true;
 			} else {
@@ -409,7 +413,11 @@ function groupHold(pending: Set<Store>, id: string): GroupHold {
 		queue = outsideRegistryLock(() => queue.then(run, run));
 		return queue;
 	}
-	return { started: update, finish: update };
+	return {
+		// Read the start before the leader can exit while the update waits for its turn or the lock.
+		started: (groupPid) => update({ groupPid, groupStart: processStartSync(groupPid) }),
+		finish: update,
+	};
 }
 
 export async function commitWorkspaceLaunch<T>(
@@ -421,6 +429,7 @@ export async function commitWorkspaceLaunch<T>(
 	// Box the return value so a promise returned by the callback cannot extend the lock lifetime.
 	const { result } = await withLaunchRegistries(scopes, access, (locked) => {
 		const id = randomUUID();
+		const hostStart = processStartSync(process.pid);
 		const staged = new Map<Store, RegistryState>();
 		const pending = new Set<Store>();
 		try {
@@ -431,7 +440,7 @@ export async function commitWorkspaceLaunch<T>(
 				// A subdirectory can survive replacement of an outer workspace during an inner lock wait.
 				if (allowed.some((entry) => !currentDirectory(store, entry))) throw new Error("Workspace changed before launch.");
 				const entries = state.entries.map((entry) => allowed.includes(entry)
-					? { ...entry, holds: [...(entry.holds ?? []), { id, hostPid: process.pid }] } : entry);
+					? { ...entry, holds: [...(entry.holds ?? []), { id, hostPid: process.pid, hostStart }] } : entry);
 				writeRegistryStateUnlocked(cwd, { ...state, entries });
 				const target = { cwd, storeId: registry.storeId };
 				staged.set(target, state);

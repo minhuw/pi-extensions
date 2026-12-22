@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -71,11 +73,18 @@ describe("workspace holds for a protected child launch", () => {
 		expect((await readRegistry(parent.root))[1].holds).toBeUndefined();
 		expect(await release()).toMatchObject({ removed: false });
 		await expect(resolver.authorize(bash(caller))).rejects.toThrow(/workspace/i);
-		await hold.started(process.pid);
-		await hold.finish("unknown");
-		expect(await holds(parent)).toMatchObject([{ groupPid: process.pid, uncertain: true }]);
-		expect((await runWorkspaceGc({ cwd: parent.root, activeSessionIds })).removed).toEqual([]);
-		await hold.finish("gone");
+		const service = spawn("/bin/sleep", ["20"], { stdio: "ignore", detached: true });
+		const exit = once(service, "exit");
+		try {
+			await once(service, "spawn");
+			await hold.started(service.pid!);
+			await hold.finish("unknown");
+			expect(await holds(parent)).toMatchObject([{ groupPid: service.pid, uncertain: true }]);
+			expect((await runWorkspaceGc({ cwd: parent.root, activeSessionIds })).removed).toEqual([]);
+		} finally {
+			service.kill("SIGKILL");
+			await exit;
+		}
 		expect((await runWorkspaceGc({ cwd: parent.root, activeSessionIds })).removed.map(({ entry }) => entry.name)).toEqual(["owned"]);
 		await hold.finish("gone");
 		await expect(resolver.authorize(bash(caller))).rejects.toThrow();

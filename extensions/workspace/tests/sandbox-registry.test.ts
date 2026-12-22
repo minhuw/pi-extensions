@@ -330,15 +330,14 @@ describe("resuming protected leases", () => {
 			await reopen();
 			expect(await readRegistry(cwd)).toEqual(before);
 			await expect(register("busy")).rejects.toThrow(/held/);
+			await hold.finish("unknown");
+			await reopen();
+			expect((await register()).roots).toEqual([]);
+			expect((await readRegistry(cwd))[0].holds).toMatchObject([{ uncertain: true }]);
 		} finally {
 			service.kill();
 			await exit;
 		}
-		await hold.finish("unknown");
-		await reopen();
-		expect((await register()).roots).toEqual([]);
-		expect((await readRegistry(cwd))[0].holds).toMatchObject([{ uncertain: true }]);
-		await hold.finish("gone");
 		await reopen();
 		expect((await register()).roots).toEqual([workspace("busy")]);
 	});
@@ -427,13 +426,12 @@ describe("workspace process group holds", () => {
 			await expect(touchAuthorizedWorkspace(cwd, { name: "a", source: "tool" }, access(stranger), true)).rejects.toThrow(/held/);
 			await expect(touchWorkspace(cwd, { name: "a", sessionId: stranger.id })).rejects.toThrow(/held/);
 			expect((await runWorkspaceGc({ cwd, activeSessionIds, checkPid: false })).removed).toEqual([]);
+			await one.finish("unknown");
+			expect((await runWorkspaceGc({ cwd, activeSessionIds })).kept[0]).toMatchObject({ status: "REVIEW", removalBlocked: true });
 		} finally {
 			for (const service of services) if (!service.killed) service.kill("SIGKILL");
 			await Promise.all(exits);
 		}
-		await one.finish("unknown");
-		expect((await runWorkspaceGc({ cwd, activeSessionIds })).kept[0]).toMatchObject({ status: "REVIEW", removalBlocked: true });
-		await one.finish("gone");
 		expect((await runWorkspaceGc({ cwd, activeSessionIds })).removed.map((item) => item.entry.name)).toEqual(["a"]);
 	});
 
@@ -502,6 +500,7 @@ describe("workspace process group holds", () => {
 			{ directoryId: "invalid" }, { owner: "" }, { holds: {} },
 			{ holds: [{ id: "launch", hostPid: process.pid, groupPid: -1 }] },
 			{ holds: [{ id: "launch", hostPid: 0 }] },
+			{ holds: [{ id: "launch", hostPid: process.pid, hostStart: 1 }] }, { pidStart: { pid: process.pid } },
 		]) {
 			const raw = JSON.stringify({ workspaces: [{ ...entry, ...malformed }] });
 			fs.writeFileSync(registryFilePath(cwd), raw);

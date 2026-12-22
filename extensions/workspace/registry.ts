@@ -7,7 +7,8 @@ import * as path from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { createLockFile, readLockFile, replaceLockFile, type LockFile } from "../lock-file.ts";
-import { assertNoMovedHold, holdRetention, pruneStaleHolds, validHolds, validPid, type WorkspaceHold } from "./holds.ts";
+import { processStartSync } from "../process-start.ts";
+import { assertNoMovedHold, holdRetention, pidReused, pruneStaleHolds, validHolds, validPid, validStart, type WorkspaceHold } from "./holds.ts";
 import { assertNoLinuxMounts, inspectManagedInventory, parsePorcelainV1Z, type GitStatusEntry, type ManagedInventory } from "./inventory.ts";
 import {
 	ensureWorkspacesClosure,
@@ -43,6 +44,8 @@ export interface WorkspaceEntry {
 	purpose?: string;
 	sessionId?: string;
 	pid?: number;
+	/** When `pid` started, if known. It names its pid because a Pi without this field replaces `pid` alone. */
+	pidStart?: { pid: number; start: string };
 	createdAt: string;
 	lastAccessedAt: string;
 	closedAt?: string;
@@ -393,6 +396,7 @@ function isRegistryEntry(value: unknown): value is WorkspaceEntry {
 			validPid(entry.pid) &&
 			entry.closedAt === undefined && entry.releasedAt === undefined
 		)) &&
+		(entry.pidStart === undefined || (validPid(entry.pidStart?.pid) && validStart(entry.pidStart.start))) &&
 		validTimestamp(entry.createdAt) && validTimestamp(entry.lastAccessedAt) &&
 		(entry.closedAt === undefined || validTimestamp(entry.closedAt)) &&
 		(entry.releasedAt === undefined || validTimestamp(entry.releasedAt)) &&
@@ -463,10 +467,25 @@ export function heldWorkspaceNames(entries: readonly WorkspaceEntry[], sessionId
 	return entries.filter((entry) => isHeldBy(entry, sessionId)).map((entry) => entry.name);
 }
 
+/** Set or clear the process of a lease, together with its start. */
+export function setOwnerPid(entry: WorkspaceEntry, pid?: number): void {
+	delete entry.pid;
+	delete entry.pidStart;
+	if (pid === undefined) return;
+	entry.pid = pid;
+	const start = processStartSync(pid);
+	if (start) entry.pidStart = { pid, start };
+}
+
+/** Whether the process that took the lease may still run. A later process with its pid does not count. */
+export function isOwnerAlive({ pid, pidStart }: WorkspaceEntry): boolean {
+	return pid !== undefined && isPidAlive(pid) && !(pidStart?.pid === pid && pidReused(pid, pidStart.start));
+}
+
 /** Returns the pid of another running process that still owns `entry`, unless the pid check is disabled. */
 function liveOwnerPid(entry: WorkspaceEntry, checkPid = true): number | undefined {
-	if (!checkPid || entry.closedAt || entry.pid === undefined || entry.pid === process.pid) return undefined;
-	return isPidAlive(entry.pid) ? entry.pid : undefined;
+	if (!checkPid || entry.closedAt || entry.pid === process.pid) return undefined;
+	return isOwnerAlive(entry) ? entry.pid : undefined;
 }
 
 /**
@@ -547,7 +566,8 @@ export async function touchWorkspace(
 			const identity = fs.lstatSync(wsPath, { throwIfNoEntry: false }) && directoryIdentity(wsPath);
 			if (identity) assertNoMovedHold(entries, name, identity);
 			if (existing && holdRetention(existing) && (existing.closedAt || existing.releasedAt ||
-				existing.sessionId !== sessionId || !sameDirectory(existing.directoryId, identity) || existing.pid !== process.pid)) {
+				existing.sessionId !== sessionId || !sameDirectory(existing.directoryId, identity) ||
+				existing.pid !== process.pid || !isOwnerAlive(existing))) {
 				throw new Error(`Workspace "${name}" is held by a process group.`);
 			}
 		}
@@ -577,13 +597,14 @@ export async function touchWorkspace(
 				path: wsPath,
 				...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
 				...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
-				...(input.pid !== undefined ? { pid: input.pid } : {}),
 				lastAccessedAt: nowIso,
 				pinned: input.pinned ?? prev.pinned,
 				ttlMs: input.ttlMs ?? prev.ttlMs,
 			};
+			if (input.pid !== undefined) setOwnerPid(updatedEntry, input.pid);
 			// An unprotected touch must not revive a grant when it transfers or reopens a lease.
-			if (prev.closedAt || prev.releasedAt || prev.sessionId !== updatedEntry.sessionId || prev.pid !== updatedEntry.pid) {
+			if (prev.closedAt || prev.releasedAt || prev.sessionId !== updatedEntry.sessionId || prev.pid !== updatedEntry.pid ||
+				(prev.pid === process.pid && !isOwnerAlive(prev))) {
 				delete updatedEntry.owner;
 			}
 			delete updatedEntry.closedAt;
@@ -595,13 +616,13 @@ export async function touchWorkspace(
 				path: wsPath,
 				...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
 				...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
-				...(input.pid !== undefined ? { pid: input.pid } : {}),
 				...(managedId ? { managedId } : {}),
 				createdAt: nowIso,
 				lastAccessedAt: nowIso,
 				pinned: input.pinned ?? false,
 				ttlMs: input.ttlMs ?? policy.defaultTtlMs ?? (managedId ? 24 * 3600_000 : 0),
 			};
+			setOwnerPid(updatedEntry, input.pid);
 			entries.push(updatedEntry);
 		}
 
@@ -740,7 +761,7 @@ export async function releaseWorkspace(
 		const nowIso = (now ?? new Date()).toISOString();
 		target.releasedAt = nowIso;
 		target.closedAt = nowIso;
-		delete target.pid;
+		setOwnerPid(target);
 
 		writeRegistryStateUnlocked(cwd, { ...state, entries });
 		return target;
@@ -790,7 +811,7 @@ export async function markSessionWorkspacesClosed(
 			if ((owner || entry.owner) && liveOwnerPid(entry)) continue;
 			if (entry.owner && (!entry.pid || (owner && owner !== entry.owner))) continue;
 			entry.closedAt = nowIso;
-			delete entry.pid;
+			setOwnerPid(entry);
 			changed = true;
 		}
 		if (changed) {
