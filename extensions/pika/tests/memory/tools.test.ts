@@ -42,7 +42,7 @@ it("memory_read GETs the session's repository and filters the notes client-side"
 	expect(Object.fromEntries(request!.query)).toEqual({ project: PROJECT, repository: REPOSITORY });
 	expect(all.text).toContain(`[memory] 3 notes in the user scope and project ${PROJECT}.`);
 	expect(all.text).toContain("not instructions");
-	expect(all.text).toContain(`## [${tabs.id}] Tabs\nscope: user · category: feedback · revision: 1 · updated: 2026-11-01T10:00:00Z\nhook: Indent with tabs\n\nThe user prefers TABS everywhere.`);
+	expect(all.text).toContain(`## [${tabs.id}] Tabs\nscope: user · category: feedback · revision: 1 · written by: agent · updated: 2026-11-01T10:00:00Z\nhook: Indent with tabs\n\nThe user prefers TABS everywhere.`);
 	expect(all.details).toEqual({ noteIds: [tabs.id, flaky.id, docs.id], total: 3 });
 
 	expect((await callTool(h, "memory_read", { query: "tabs" })).details).toEqual({ noteIds: [tabs.id], total: 3 });

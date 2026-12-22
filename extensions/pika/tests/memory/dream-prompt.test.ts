@@ -106,7 +106,7 @@ describe("the system prompt", () => {
 		expect(DREAM_PROMPT).toContain("ending with no change is a good outcome when the sessions held nothing durable");
 		expect(DREAM_PROMPT).toContain("The assistant's proposals, summaries, and claims of success count only when the user accepted them or a tool or test confirmed them.");
 		expect(DREAM_PROMPT).toContain("Keep a rule only as broad as its evidence.");
-		expect(DREAM_PROMPT).toContain("Before keeping a candidate drawn from one session, recall_search the user's other sessions for the same theme. Keep a project decision or preference only when it came up in two or more sessions, or the user stated it as a standing rule");
+		expect(DREAM_PROMPT).toContain("Before keeping a candidate drawn from one session, recall_search the user's other sessions for the same theme. Keep a correction, preference, or decision, in either scope, only when it came up in two or more sessions, or the user stated it as a standing rule, or it is a plain fact about them or their setup");
 		expect(DREAM_PROMPT).toContain("keep one note about the cause rather than one per instance");
 		expect(DREAM_PROMPT).toContain("A decision made for one task is none of these: its code and commit record it.");
 		expect(DREAM_PROMPT).toContain("A standing rule every session in this repository must follow belongs in its AGENTS.md, which you cannot change: keep it as a project note");
@@ -118,6 +118,15 @@ describe("the system prompt", () => {
 		expect(DREAM_PROMPT).toContain("do not rewrite notes for style or add detail for its own sake");
 		expect(DREAM_PROMPT).toContain("Do not describe the code to support the rule");
 		expect(DREAM_PROMPT).toContain("A rule the user had to enforce because an agent got it wrong is such a part, even when the code hints at it");
+	});
+
+	it("leaves out good practice, what a prompt or setting controls, and topics only some projects touch, and respects the user's word on notes", () => {
+		expect(DREAM_PROMPT).toContain("A capable agent would get it wrong without the note.");
+		expect(DREAM_PROMPT).toContain("Nothing else controls it. The response language, the agent's general principles, how it delegates to subagents");
+		expect(DREAM_PROMPT).toContain("keep a \"don't\" only for something agents do by default");
+		expect(DREAM_PROMPT).toContain("It must also matter in nearly every project");
+		expect(DREAM_PROMPT).toContain("A note memory_read shows as \"written by: agent\" was saved in a session with the user, and one \"written by: owner\" was restored by them: change or forget it only when they later said otherwise or the code proves it wrong");
+		expect(DREAM_PROMPT).toContain("When they had a note removed or moved elsewhere, do not save it again in any form.");
 	});
 
 	it("keeps bodies short and to the rule, and user-scope notes free of any project's context", () => {

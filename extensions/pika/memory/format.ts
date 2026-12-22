@@ -5,7 +5,9 @@ export type SearchMode = "lexical" | "substring";
 
 export interface Scope { key: string; kind: ScopeKind; label: string }
 export interface Note {
-	id: string; scope: Scope; category: Category; tier?: Tier; title: string; hook: string; body: string; provenance?: string;
+	id: string; scope: Scope; category: Category; tier?: Tier; title: string; hook: string; body: string;
+	/** Who wrote the current revision: "agent" (a session's `memory_save`), "dream", or "owner" (a revert in the web UI). */
+	provenance?: string;
 	revision: number; createdAt: string; updatedAt: string; deletedAt: string | null; deviceId: string | null; sessionId: string | null;
 	/** When a session last read the note in full; null until one did, absent from older servers. */
 	lastUsedAt?: string | null;
@@ -70,9 +72,10 @@ const oneLine = (text: string) => text.replace(/[\r\n]+/g, " ");
 /** One note in full. */
 export function formatNote(note: Note): string {
 	const tier = note.tier === "archival" ? " · tier: archival" : "";
+	const writer = note.provenance ? ` · written by: ${note.provenance}` : "";
 	const lines = [
 		`## [${note.id}] ${oneLine(note.title)}`,
-		`scope: ${scopeName(note.scope)}${tier} · category: ${note.category} · revision: ${note.revision} · updated: ${note.updatedAt}`,
+		`scope: ${scopeName(note.scope)}${tier} · category: ${note.category} · revision: ${note.revision}${writer} · updated: ${note.updatedAt}`,
 		`hook: ${oneLine(note.hook)}`,
 	];
 	if (note.body) lines.push("", note.body);
