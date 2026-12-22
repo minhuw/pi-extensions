@@ -1416,7 +1416,7 @@ export function createFffExtension(
 					signal,
 				);
 
-				const effectiveLimit = Math.max(1, params.limit ?? DEFAULT_GREP_LIMIT);
+				const effectiveLimit = Math.max(1, params.limit || DEFAULT_GREP_LIMIT);
 				// pageSize caps TOTAL matches across all files (soft cap: the current file
 				// is always finished first). maxMatchesPerFile stays decoupled at the engine
 				// default so same-file overflow remains reachable via cursor (#825).
@@ -1631,7 +1631,7 @@ export function createFffExtension(
 						signal,
 					);
 					root = routed.root;
-					effectiveLimit = Math.max(1, params.limit ?? DEFAULT_FIND_LIMIT);
+					effectiveLimit = Math.max(1, params.limit || DEFAULT_FIND_LIMIT);
 					query = routed.query;
 					pattern = params.pattern;
 					pageIndex = 0;
@@ -1742,7 +1742,7 @@ export function createFffExtension(
 					const root = await ensureWorkspaceRoot(toolCwd, signal);
 					const effectiveLimit = Math.max(
 						1,
-						params.limit ?? DEFAULT_GREP_LIMIT,
+						params.limit || DEFAULT_GREP_LIMIT,
 					);
 					const pageSize = Math.min(effectiveLimit, GREP_PAGE_SIZE_MAX);
 					const context = clampContext(params.context);

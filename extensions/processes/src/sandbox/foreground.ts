@@ -15,7 +15,9 @@ const GRACE_MS = 1000;
 function foregroundOperations(gate: LaunchGate, shellPath?: string): BashOperations {
 	return {
 		async exec(command, cwd, options) {
-			const { onData, signal, timeout, env } = options;
+			const { onData, signal, env } = options;
+			// 0 means no timeout, as in ../bash.ts.
+			const timeout = options.timeout === 0 ? undefined : options.timeout;
 			if (timeout !== undefined) {
 				if (!Number.isFinite(timeout) || timeout <= 0) throw new Error("Invalid timeout: expected a positive number of seconds.");
 				assertTimerLimit(timeout, "timeout");
@@ -24,7 +26,7 @@ function foregroundOperations(gate: LaunchGate, shellPath?: string): BashOperati
 			const operation = { kind: "bash" as const, command, cwd: realpathSync.native(cwd) };
 			const prepared = await gate.prepare(operation, { file: shell.shell, args: [...shell.args, command], env: env ?? process.env });
 			if (prepared.key === OFF_KEY) {
-				return await prepared.commit(() => createLocalBashOperations({ shellPath }).exec(command, cwd, options));
+				return await prepared.commit(() => createLocalBashOperations({ shellPath }).exec(command, cwd, { ...options, timeout }));
 			}
 			const checkAbort = () => {
 				if (signal?.aborted) throw new Error("aborted");

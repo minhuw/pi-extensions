@@ -27,6 +27,7 @@ export function info(overrides: Partial<ProcessInfo> = {}): ProcessInfo {
 export class FakeManager implements ProcessManager {
 	readonly listeners = new Set<(event: ProcessEvent) => void>();
 	readonly starts: StartOptions[] = [];
+	readonly reads: { idOrName: string; query?: LogQuery }[] = [];
 	readonly waits: { idOrName: string; options: WaitOptions }[] = [];
 	readonly cancelled: string[] = [];
 	processes: ProcessInfo[] = [];
@@ -51,7 +52,8 @@ export class FakeManager implements ProcessManager {
 		if (!found) throw new Error(`Unknown process "${idOrName}".`);
 		return found;
 	}
-	async logs(_idOrName: string, _query?: LogQuery) {
+	async logs(idOrName: string, query?: LogQuery) {
+		this.reads.push({ idOrName, query });
 		return { lines: ["one", "two"], nextCursor: 8, truncated: false, more: true };
 	}
 	async stop(idOrName: string) {
@@ -102,7 +104,7 @@ type Handler = (event: any, ctx: any) => unknown;
 
 export interface FakePi {
 	api: ExtensionAPI;
-	tools: Map<string, { execute: (...args: any[]) => Promise<any> }>;
+	tools: Map<string, { name: string; description: string; parameters: any; prepareArguments?: (args: unknown) => any; execute: (...args: any[]) => Promise<any> }>;
 	commands: Map<string, { handler: (args: string, ctx: any) => Promise<void> }>;
 	handlers: Map<string, Handler[]>;
 	sent: { message: any; options: any }[];

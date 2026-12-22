@@ -4,7 +4,7 @@ import { realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { type Static, type TSchema, Type } from "typebox";
 import { exitDescription, processTable } from "./format.ts";
 import { readyKey } from "./notify.ts";
 import { sharedState } from "./state.ts";
@@ -47,6 +47,26 @@ export const WaitParameters = Type.Object({
 	pattern: Type.Optional(Type.String({ description: 'Regex for "match", tested against new output only.' })),
 	timeoutSeconds: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "Default 600." })),
 });
+
+/**
+ * A copy of a call's raw arguments without the optional fields that are blank, or 0 where `zeros` names the field.
+ * It runs as prepareArguments: validation would reject such a field, or turn a blank number into 0.
+ */
+function omitBlank<T extends TSchema & { required?: readonly string[] }>(schema: T, args: unknown, zeros: readonly string[] = []): Static<T> {
+	if (typeof args !== "object" || args === null || Array.isArray(args)) return args as Static<T>;
+	const omitted = ([key, value]: [string, unknown]) =>
+		!schema.required?.includes(key) && ((typeof value === "string" && !value.trim()) || (value === 0 && zeros.includes(key)));
+	return Object.fromEntries(Object.entries(args).filter((field) => !omitted(field))) as Static<T>;
+}
+
+/** `ready` is cleaned like the top level and goes entirely when nothing is left in it. */
+function prepareStart(args: unknown): Static<typeof StartParameters> {
+	const start = omitBlank(StartParameters, args);
+	if (!start?.ready || typeof start.ready !== "object") return start;
+	const { ready: raw, ...rest } = start;
+	const ready = omitBlank(StartParameters.properties.ready, raw, ["port", "timeoutSeconds"]);
+	return Object.keys(ready).length > 0 ? { ...rest, ready } : rest;
+}
 
 /** The real directory `raw` names relative to `cwd`; throws unless it exists inside `cwd` or the system temp dir. */
 export function resolveProcessCwd(cwd: string, raw: string | undefined): string {
@@ -97,9 +117,12 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, g
 			"After process_start or process_wait, do not sleep or poll process_logs; continue other work or end your turn until notified.",
 		],
 		parameters: StartParameters,
+		prepareArguments: prepareStart,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const kind = params.kind ?? "service";
-			if (kind === "task" && params.ready) throw new Error('ready applies only to kind "service".');
+			const { pattern, port, url } = params.ready ?? {};
+			// A timeout alone asks for no readiness check, so a task ignores it.
+			if (kind === "task" && (pattern ?? port ?? url) !== undefined) throw new Error('ready applies only to kind "service".');
 			const options: StartOptions = {
 				command: params.command,
 				cwd: resolveProcessCwd(ctx.cwd, params.cwd),
@@ -131,6 +154,7 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, g
 		label: "Process Logs",
 		description: "Read a managed process's output: the tail, or with cursor only output newer than an earlier read. Optional regex filter.",
 		parameters: LogsParameters,
+		prepareArguments: (args) => omitBlank(LogsParameters, args, ["tail"]),
 		async execute(_toolCallId, params) {
 			const read = await manager().logs(params.name, {
 				...(params.cursor !== undefined ? { cursor: params.cursor } : {}),
@@ -177,6 +201,7 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, g
 		description:
 			'Ask to be notified once a managed process is ready, has exited, or prints a line matching pattern ("match"). Returns immediately; the notification arrives as a message.',
 		parameters: WaitParameters,
+		prepareArguments: (args) => omitBlank(WaitParameters, args, ["timeoutSeconds"]),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (params.until === "match" && !params.pattern) throw new Error('until "match" requires pattern.');
 			if (params.until !== "match" && params.pattern) throw new Error('pattern applies only to until "match".');

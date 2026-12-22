@@ -151,8 +151,15 @@ describe("unmanaged child Bash", () => {
 		expect(groupAlive(started.mock.calls[0]![0])).toBe(false);
 	});
 
+	it.each([true, false])("runs a command with timeout 0 to its end, sandbox on: %s", async (on) => {
+		const { authority, run, calls } = await runtime(foregroundFactory);
+		authority.required = () => on;
+		const result = await run("bash", { command: "sleep 0.2; echo finished", timeout: 0 });
+		expect(result.structuredContent).toMatchObject({ exit_code: 0, output: expect.stringContaining("finished") });
+		expect(calls).toHaveLength(on ? 1 : 0);
+	});
+
 	it.each([
-		[0, "expected a positive number of seconds"],
 		[-1, "expected a positive number of seconds"],
 		[3_600_000, "timeout is in seconds and must be at most 2147483.647, got 3600000."],
 	])("rejects a timeout of %s before asking for authorization", async (timeout, message) => {

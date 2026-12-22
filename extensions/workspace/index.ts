@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import { resolve } from "node:path";
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { releaseAndCollectWorkspace, runScheduledSweep, runWorkspaceGc, summarizeGc, type GcResult } from "./gc.ts";
 import { handleRecoverCommand } from "./recover-command.ts";
@@ -161,6 +161,14 @@ export const WorkspaceToolParameters = Type.Object({
 	purpose: Type.Optional(Type.String({ maxLength: 500 })),
 	ttlHours: Type.Optional(Type.Number({ minimum: 0 })),
 });
+
+/** A copy of a call's raw arguments without blank optional fields. Validation would reject a blank name and turn a blank ttlHours into 0. */
+function prepareWorkspaceArguments(args: unknown): Static<typeof WorkspaceToolParameters> {
+	if (typeof args !== "object" || args === null || Array.isArray(args)) return args as Static<typeof WorkspaceToolParameters>;
+	const required: readonly string[] = WorkspaceToolParameters.required;
+	const given = Object.entries(args).filter(([key, value]) => required.includes(key) || typeof value !== "string" || value.trim());
+	return Object.fromEntries(given) as Static<typeof WorkspaceToolParameters>;
+}
 
 export type WorkspaceTelemetry =
 	| { event: "create"; name: string; source: "tool" | "guard"; held: number; projectTotal: number }
@@ -705,6 +713,7 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 			"Create, list, pin, unpin, or release isolated project workspaces under <cwd>/.pi/workspaces/<name>. Use this for side git clones, worktrees, or scratch directories that belong to this project.",
 		promptSnippet: "Manage isolated side workspaces under .pi/workspaces/<name> (create, list, pin, unpin, release).",
 		parameters: WorkspaceToolParameters,
+		prepareArguments: prepareWorkspaceArguments,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const sandbox = current(ctx);
 			const sessionId = sandbox.id;
