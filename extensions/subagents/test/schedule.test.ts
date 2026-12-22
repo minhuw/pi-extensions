@@ -152,8 +152,9 @@ describe("SubagentScheduler — lifecycle", () => {
     scheduler = new SubagentScheduler();
     manager = makeMockManager();
     pi = makeMockPi();
-    ctx = makeMockCtx();
-    trustProject(ctx.cwd);
+    // Its own directory: trust covers what lies below, and on Linux every temporary project is below /tmp.
+    ctx = { ...makeMockCtx(), cwd: tmp };
+    trustProject(tmp);
     scheduler.start(pi, ctx, manager, store);
   });
 
