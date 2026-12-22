@@ -115,11 +115,12 @@ export class Store {
 		this.ackedLog = join(dir, "acked.log");
 	}
 
-	async init(): Promise<void> {
+	/** Creates and tidies the directories; checks `stopped` before each change and makes no more once it is true. */
+	async init(stopped: () => boolean = () => false): Promise<void> {
 		const spool = join(this.dir, "spool");
-		for (const dir of [this.done, this.requests, this.blobs, this.parked]) await mkdir(dir, { recursive: true, mode: DIR_MODE });
-		for (const dir of [this.dir, this.streams, this.done, spool, this.requests, this.blobs, this.parked]) await tighten(dir, DIR_MODE);
-		await tighten(this.ackedLog, FILE_MODE);
+		for (const dir of [this.done, this.requests, this.blobs, this.parked]) if (!stopped()) await mkdir(dir, { recursive: true, mode: DIR_MODE });
+		for (const dir of [this.dir, this.streams, this.done, spool, this.requests, this.blobs, this.parked]) if (!stopped()) await tighten(dir, DIR_MODE);
+		if (!stopped()) await tighten(this.ackedLog, FILE_MODE);
 		// Temp files left by a crash before their rename hold nothing that is not also elsewhere.
 		// Skip this.done: archived streams are written 0600 under a 0700 directory and grow without bound.
 		const cutoff = Date.now() - 60_000;
@@ -131,14 +132,10 @@ export class Store {
 			for (const entry of entries) {
 				if (!entry.isFile()) continue;
 				const file = join(dir, entry.name);
-				if (entry.name.endsWith(".tmp")) {
-					const info = await stat(file).catch(() => undefined);
-					if (info && info.mtimeMs < cutoff) {
-						await rm(file, { force: true }).catch(() => undefined);
-						continue;
-					}
-				}
-				await tighten(file, FILE_MODE);
+				const info = entry.name.endsWith(".tmp") ? await stat(file).catch(() => undefined) : undefined;
+				if (stopped()) return;
+				if (info && info.mtimeMs < cutoff) await rm(file, { force: true }).catch(() => undefined);
+				else await tighten(file, FILE_MODE);
 			}
 		}
 	}
@@ -256,15 +253,15 @@ export class Store {
 		await writeFileAtomic(join(this.parked, name), content, { mode: FILE_MODE, sync: false });
 	}
 
-	/** The acknowledged hashes, oldest first, and the server URL that acknowledged them. */
-	async loadAcked(): Promise<{ url?: string; hashes: string[] }> {
+	/** The acknowledged hashes, oldest first, and the server URL that acknowledged them; shortens an overlong log unless `stopped`. */
+	async loadAcked(stopped: () => boolean): Promise<{ url?: string; hashes: string[] }> {
 		let text = "";
 		try { text = await readFile(this.ackedLog, "utf8"); } catch (error) { if (!missing(error)) throw error; }
 		const lines = text.split("\n");
 		const url = lines[0]?.startsWith(ACKED_URL) ? lines[0].slice(ACKED_URL.length) : undefined;
 		const hashes = lines.filter((line) => HASH.test(line));
 		const kept = [...new Set(hashes.slice(-MAX_ACKED))];
-		if (url !== undefined && hashes.length > 2 * MAX_ACKED) await this.rewriteAcked(url, kept);
+		if (url !== undefined && hashes.length > 2 * MAX_ACKED && !stopped()) await this.rewriteAcked(url, kept);
 		return { url, hashes: kept };
 	}
 

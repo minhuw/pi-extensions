@@ -318,15 +318,17 @@ export class Uploader {
 	 * them from this uploader in turn.
 	 */
 	private async load(previous?: Uploader): Promise<void> {
+		const unqueued = this.spool;
 		if (previous) {
 			await previous.stop();
 			// It may itself still be taking over open streams; `ready` never rejects.
 			await previous.ready;
 		}
 		this.self = this.options.owner ?? await currentProcess();
-		await this.store.init();
+		// `stop()` waits for queued work however long it takes, so the directories are still made for it.
+		await this.store.init(() => this.closed && this.spool === unqueued);
 		// Acknowledgements hold only for the server that gave them.
-		const acked = await this.store.loadAcked();
+		const acked = await this.store.loadAcked(() => this.closed);
 		this.ackedUrl = acked.url;
 		if (acked.url === this.options.url) for (const hash of acked.hashes) this.acked.add(hash);
 		else if (!this.closed) await this.store.rewriteAcked(this.options.url, []);
@@ -620,7 +622,10 @@ export class Uploader {
 		} finally { clearTimeout(timer); }
 	}
 
-	/** Stops network activity; queued disk work still completes, so nothing accepted is lost. */
+	/**
+	 * Stops network activity; queued disk work still completes, so nothing accepted is lost. Loading
+	 * writes nothing more once this resolves.
+	 */
 	async stop(): Promise<void> {
 		if (!this.closed) {
 			this.closed = true;
@@ -629,9 +634,9 @@ export class Uploader {
 			if (this.retryTimer) clearTimeout(this.retryTimer);
 			this.inflight?.destroy(new Error("pika uploader stopped"));
 		}
-		// A flush stuck on local I/O must not hold up pi's shutdown; it stops at its next check.
+		// Loading or a flush stuck on local I/O must not hold up pi's shutdown; it stops at its next check.
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		await Promise.race([this.flushing, new Promise<void>((resolve) => { timer = setTimeout(resolve, STOP_WAIT_MS); })]);
+		await Promise.race([Promise.all([this.ready, this.flushing]), new Promise<void>((resolve) => { timer = setTimeout(resolve, STOP_WAIT_MS); })]);
 		clearTimeout(timer);
 		await this.spool;
 	}

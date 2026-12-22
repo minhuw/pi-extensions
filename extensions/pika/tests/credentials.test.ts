@@ -1,9 +1,12 @@
+import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { credentialsRegistry } from "../credentials.ts";
 import pikaExtension from "../index.ts";
+import { Store } from "../store.ts";
+import { currentUploader } from "../uploader.ts";
 import { MockIngest, TOKEN } from "./support/ingest-server.ts";
-import { startSession, Workspace } from "./support/runtime.ts";
+import { startSession, waitFor, Workspace } from "./support/runtime.ts";
 import { ScriptedUI } from "./support/ui.ts";
 
 const CREDENTIALS = Symbol.for("pi-extensions.pika.credentials");
@@ -90,6 +93,42 @@ it("follows /pika login to another server and /pika logout", async () => {
 		expect(changes).toEqual([ingest.url, other.url, undefined]);
 		expect(registry.current).toBeUndefined();
 	} finally { await other.stop(); }
+});
+
+it("leaves the spool alone after /pika logout, even when the login's uploader was still starting", async () => {
+	await workspace.enable(ingest.url);
+	const ui = new ScriptedUI();
+	ui.inputs = [ingest.url, TOKEN];
+	ui.choices = [PASTE];
+	const h = await startSession({ workspace, extensions: [pikaExtension], ui: ui.context() });
+	let open!: () => void;
+	const opened = new Promise<void>((resolve) => { open = resolve; });
+	try {
+		// The first uploader opens the session's stream, so nothing is queued on the login's uploader.
+		const cursors = () => readdir(join(workspace.pikaDir, "streams")).catch(() => []);
+		await waitFor(async () => (await cursors()).some((name) => name.endsWith(".json")), 5_000, "the stream's cursor");
+		const first = currentUploader();
+		const init = Store.prototype.init;
+		const held = vi.spyOn(Store.prototype, "init").mockImplementation(async function (this: Store, ...args) {
+			await opened;
+			await init.apply(this, args);
+		});
+		await h.session.prompt("/pika login");
+		const second = currentUploader()!;
+		expect(second).not.toBe(first);
+		await waitFor(() => held.mock.calls.length === 1, 5_000, "the login's uploader to start");
+
+		await h.session.prompt("/pika logout");
+		await rm(join(workspace.pikaDir, "spool"), { recursive: true });
+		open();
+		await second.ready;
+		expect(await readdir(workspace.pikaDir)).not.toContain("spool");
+		expect(h.errors).toEqual([]);
+	} finally {
+		open();
+		await h.shutdown();
+		vi.restoreAllMocks();
+	}
 });
 
 it("lets the registry be created by either side first", async () => {
