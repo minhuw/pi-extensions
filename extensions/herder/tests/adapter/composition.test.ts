@@ -166,6 +166,20 @@ describe("real runtime through the adapter", () => {
 		].join("\n"));
 	});
 
+	it.each([true, false])("reports a stopped launch in the reply, with the warnings of its finished steps (step warns: %s)", async (warns) => {
+		const { h, runner } = await approvedRun();
+		runner.add({ match: "inspect", text: "fine", ...(warns ? { files: { "oops.txt": "x\n" } } : {}) }, { match: "wait", hang: true });
+		await h.tool("herder_workflow", { mode: "run", script: 'await agent("inspect", { id: "inspect", role: "explorer" });\nawait agent("wait", { id: "wait", role: "explorer" });' });
+		await until(() => runner.callsMatching("wait").length === 1, "the second step");
+		const stopped = await h.tool("herder_workflow", { mode: "stop" });
+		expect(stopped.details).toMatchObject({ launch: 1, status: "stopped" });
+		expect(stopped.content[0].text).toBe([
+			"Launch 1 stopped: 0 reused, 0 changed, 2 new. stopped by the main model",
+			...(warns ? ["Warning (step inspect-0): The read-only step changed files; the changes were discarded."] : []),
+		].join("\n"));
+		expect(h.sent.filter((message) => message.customType === FOLLOW_UP_TYPE)).toHaveLength(0);
+	});
+
 	it("abort journals the run abandoned and removes its refs", async () => {
 		const { fixture, h, runId, run } = await approvedRun();
 		await h.tool("herder_step", { prompt: "create done.txt" });

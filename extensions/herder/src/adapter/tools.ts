@@ -10,6 +10,7 @@ import { readLock } from "../run/lock.ts";
 import { AGENT_OPTION_KEYS, DELIVERY_MODES, type AgentOptions, type DeliveryMode } from "../types.ts";
 import { validateScript } from "../workflow/validate.ts";
 import { recordToolNames } from "./activation.ts";
+import { warningLines } from "./background.ts";
 import { startRun, statusReport } from "./commands.ts";
 import { confirmLong, reviewGoal } from "./confirm.ts";
 import { describeChecks, describeDelivery, describeIntegration, describeStep, describeVerification } from "./format.ts";
@@ -232,7 +233,8 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): string[] {
 				const outcome = await launch.stop("stopped by the main model", herder.stopWaitMs, "if-settled");
 				if (!outcome) return reply(`Launch ${launch.launch} is stopping; a follow-up message will report its outcome.`, { launch: launch.launch, status: "stopping" });
 				herder.settle(s, held);
-				return reply(`Launch ${outcome.launch} ${outcome.status}: ${outcome.reused} reused, ${outcome.changed} changed, ${outcome.new} new.${outcome.error ? ` ${outcome.error}` : ""}`, outcome);
+				const summary = `Launch ${outcome.launch} ${outcome.status}: ${outcome.reused} reused, ${outcome.changed} changed, ${outcome.new} new.${outcome.error ? ` ${outcome.error}` : ""}`;
+				return reply([summary, ...warningLines(outcome)].join("\n"), outcome);
 			}
 			const state = requireApproved(held);
 			const source = scriptSource(ctx, params);

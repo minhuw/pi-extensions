@@ -11,6 +11,10 @@ function serialize(value: unknown): string {
 	}
 }
 
+/** One line per step warning of a settled launch. */
+export const warningLines = (outcome: LaunchOutcome): string[] =>
+	(outcome.warnings ?? []).map(({ key, warning }) => `Warning (step ${key}): ${warning}`);
+
 /** The single message the main session receives when a background launch settles. */
 export function followUpText(outcome: LaunchOutcome, run: { runId: string; dir: string }): string {
 	const lines = [
@@ -18,7 +22,7 @@ export function followUpText(outcome: LaunchOutcome, run: { runId: string; dir: 
 		`Steps: ${outcome.reused} reused, ${outcome.changed} changed, ${outcome.new} new.`,
 	];
 	if (outcome.error) lines.push(`Error: ${outcome.error}`);
-	for (const { key, warning } of outcome.warnings ?? []) lines.push(`Warning (step ${key}): ${warning}`);
+	lines.push(...warningLines(outcome));
 	if (outcome.value !== undefined) {
 		const text = serialize(outcome.value);
 		const where = outcome.resultRef ? ` (full value: ${join(run.dir, outcome.resultRef)})` : "";
