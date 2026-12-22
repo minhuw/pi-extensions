@@ -6,7 +6,7 @@ import { SANDBOX_ENTRY, SANDBOX_EVENT, type SandboxAuthority, type SandboxExecut
 import { containsPath, readProjectPolicy, resolveLiteralPath } from "./policy.ts";
 import { WorkspaceQuotaError, type WorkspaceTouchResult } from "./registry.ts";
 import { sandboxBackend, sandboxDefault, switchOrigin, type SandboxSwitch } from "./sandbox-config.ts";
-import { canonicalDirectoryIdentity, isCurrentGrant } from "./sandbox-grants.ts";
+import { canonicalDirectoryIdentity, isCurrentGrant, sameDirectory } from "./sandbox-grants.ts";
 import { createSandboxPolicy, type SandboxGrant } from "./sandbox-policy.ts";
 
 export const SESSION_LINK_TYPE = "pi-extensions.session-link";
@@ -111,8 +111,9 @@ export class SandboxSession {
 		}
 		this.child = fromChildHook || isChildSession(ctx);
 		if (this.child) this.parent = this.findParent();
+		// Leave out the birthtime. A copy into the project can move it, and a reload must keep the session's leases.
 		this.owner = createHash("sha256").update(JSON.stringify([
-			identity, this.header, this.root, this.projectIdentity, this.parent?.owner,
+			identity, this.header, this.root, this.projectIdentity.split(":", 2), this.parent?.owner,
 		])).digest("hex");
 		this.authority = {
 			owner: this.owner,
@@ -202,7 +203,7 @@ export class SandboxSession {
 	private assertIdentity(): void {
 		if (this.manager.getSessionId() !== this.id || this.manager.getHeader()?.id !== this.id ||
 			headerKey(this.manager.getHeader()) !== this.header || sessionPath(this.manager.getSessionFile(), this.root) !== this.file ||
-			fs.realpathSync.native(this.ctx.cwd) !== this.root || canonicalDirectoryIdentity(this.root) !== this.projectIdentity) {
+			fs.realpathSync.native(this.ctx.cwd) !== this.root || !sameDirectory(this.projectIdentity, canonicalDirectoryIdentity(this.root))) {
 			throw new Error("Sandbox session or project identity changed.");
 		}
 		if (!this.file) return;
@@ -254,7 +255,8 @@ export class SandboxSession {
 	}
 
 	private projectSessions(): SandboxSession[] {
-		return [...this.state.active].filter((other) => other.root === this.root && other.projectIdentity === this.projectIdentity);
+		const current = canonicalDirectoryIdentity(this.root);
+		return [...this.state.active].filter((other) => other.root === this.root && sameDirectory(other.projectIdentity, current));
 	}
 
 	revoke(path: string): void {

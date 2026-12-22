@@ -7,11 +7,12 @@ import type { GroupHold } from "../../sandbox-contract.ts";
 import { releaseAndCollectWorkspace, runWorkspaceGc } from "../gc.ts";
 import * as policy from "../policy.ts";
 import {
-	markSessionWorkspacesClosed, outsideRegistryLock, readRegistry, registryFilePath, registryLockFilePath,
+	directoryIdentity, markSessionWorkspacesClosed, outsideRegistryLock, readRegistry, registryFilePath, registryLockFilePath,
 	releaseWorkspace, withRegistryLock, writeRegistry,
 } from "../registry.ts";
 import { createSandboxPolicy, type SandboxGrant } from "../sandbox-policy.ts";
 import { touchAuthorizedWorkspace } from "../sandbox-registry.ts";
+import { backdate } from "./support/backdate.ts";
 
 const session = (root: string, id: string) => ({ root, id, owner: `owner-${id}`, grants: new Map<string, SandboxGrant>() });
 type Session = ReturnType<typeof session>;
@@ -81,6 +82,18 @@ describe("workspace holds for a protected child launch", () => {
 		await hold.finish("gone");
 		await expect(resolver.authorize(bash(caller))).rejects.toThrow();
 		expect(fs.existsSync(child.root)).toBe(false);
+	});
+
+	it("keeps an enclosing workspace whose birthtime moved back, unless another name recorded later holds it", async () => {
+		backdate(child.root);
+		const resolver = guard(child, parent);
+		await (await resolver.authorize(bash(child))).commit((group) => group!.finish("not-started"));
+		const [owned] = await readRegistry(parent.root);
+		await writeRegistry(parent.root, [owned!, {
+			...owned!, name: "later", path: path.join(path.dirname(child.root), "later"),
+			directoryId: directoryIdentity(child.root), holds: [{ id: "launch", hostPid: process.pid }],
+		}]);
+		await expect(resolver.authorize(bash(child))).rejects.toThrow(/another name/);
 	});
 
 	it("holds nested ancestors once apiece and the full local set, without granting enclosing roots", async () => {

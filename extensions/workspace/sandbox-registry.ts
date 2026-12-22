@@ -25,6 +25,7 @@ import {
 	type WorkspaceEntry,
 	type WorkspaceTouchResult,
 } from "./registry.ts";
+import { sameDirectory } from "./sandbox-grants.ts";
 
 export type WorkspaceAccess = {
 	/** The caller followed by its verified active ancestors. */
@@ -66,7 +67,7 @@ function identity(dir: string): string {
 function currentDirectory(root: string, entry: WorkspaceEntry): boolean {
 	if (entry.path !== path.join(root, entry.name) || entry.name.toLowerCase() === "policy.json") return false;
 	try {
-		return validateWorkspaceName(entry.name) === entry.name && identity(entry.path) === entry.directoryId;
+		return validateWorkspaceName(entry.name) === entry.name && sameDirectory(entry.directoryId, identity(entry.path));
 	} catch {
 		// Missing, replaced or unverifiable directories confer no access, even for the original owner.
 		return false;
@@ -91,8 +92,10 @@ export async function reopenOwnedWorkspaces(cwd: string, access: WorkspaceAccess
 				continue;
 			}
 			if (entry.owner !== session.owner || !entry.directoryId || holdRetention(entry)) continue;
-			if (state.entries.some((other) => other !== entry && other.directoryId === entry.directoryId)) continue;
-			if (currentDirectory(root, entry)) candidates.push(entry);
+			if (!currentDirectory(root, entry)) continue;
+			const directoryId = identity(entry.path);
+			if (state.entries.some((other) => other !== entry && sameDirectory(other.directoryId, directoryId))) continue;
+			candidates.push(entry);
 		}
 		let changed = false;
 		for (const entry of candidates) {
@@ -113,7 +116,7 @@ function verifiedEntries(root: string, entries: WorkspaceEntry[], access: Worksp
 	// Explicit targets are checked strictly in inspectTargets. Omit stale unrelated grants from
 	// the baseline. A previously prepared permit still fails if its snapshot loses any root.
 	const allowed = entries.filter((entry) => authorized(entry, access)).filter((entry) => currentDirectory(root, entry));
-	for (const entry of allowed) assertNoMovedHold(entries, entry.name, entry.directoryId);
+	for (const entry of allowed) assertNoMovedHold(entries, entry.name, identity(entry.path));
 	return allowed;
 }
 
@@ -159,7 +162,7 @@ function inspectTargets(
 		const directoryId = identity(dir);
 		assertNoMovedHold(entries, name, directoryId);
 		if (entry && authorized(entry, access)) {
-			if (entry.path !== dir || entry.directoryId !== directoryId) throw new Error(`Workspace directory changed: ${name}`);
+			if (entry.path !== dir || !sameDirectory(entry.directoryId, directoryId)) throw new Error(`Workspace directory changed: ${name}`);
 			return { name, path: dir, directoryId, entry, action: "touch" };
 		}
 		if (entry) {
@@ -306,7 +309,7 @@ function enclosingEntry(cwd: string, name: string, entries: WorkspaceEntry[], ac
 	if (!entry || !authorized(entry, { ...access, sessions }) || !currentDirectory(checkWorkspaceRoot(cwd), entry)) {
 		throw new Error(`Enclosing workspace "${name}" is missing, changed or no longer authorized.`);
 	}
-	assertNoMovedHold(entries, name, entry.directoryId);
+	assertNoMovedHold(entries, name, identity(entry.path));
 	return entry;
 }
 
@@ -346,7 +349,8 @@ type LockedRegistry = Store & { state: RegistryState; allowed: WorkspaceEntry[] 
 
 function assertStore({ cwd, storeId }: Store) {
 	const store = path.join(cwd, ".pi", "workspaces");
-	if (identity(store) !== storeId) throw new Error(`Workspace store changed at "${cwd}".`);
+	// A hold keeps this identity for as long as its process group runs.
+	if (!sameDirectory(storeId, identity(store))) throw new Error(`Workspace store changed at "${cwd}".`);
 	return store;
 }
 

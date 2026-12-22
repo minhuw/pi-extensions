@@ -16,6 +16,7 @@ import {
 	writeJsonAtomicSync,
 } from "./policy.ts";
 import { hashReviewedFile } from "./recovery.ts";
+import { sameDirectory } from "./sandbox-grants.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -649,7 +650,7 @@ export async function touchWorkspace(
 			const identity = fs.lstatSync(wsPath, { throwIfNoEntry: false }) && directoryIdentity(wsPath);
 			if (identity) assertNoMovedHold(entries, name, identity);
 			if (existing && holdRetention(existing) && (existing.closedAt || existing.releasedAt ||
-				existing.sessionId !== sessionId || existing.directoryId !== identity || existing.pid !== process.pid)) {
+				existing.sessionId !== sessionId || !sameDirectory(existing.directoryId, identity) || existing.pid !== process.pid)) {
 				throw new Error(`Workspace "${name}" is held by a process group.`);
 			}
 		}
@@ -1052,8 +1053,8 @@ export async function inspectWorkspaceSafety(
 	const report: WorkspaceSafetyReport = { entry, status: "REVIEW", reasons: [], isWorktree: false, sizeBytes: 0 };
 	try {
 		const managed = entry.managedId !== undefined;
-		if (entry.directoryId && directoryIdentity(entry.path) !== entry.directoryId) throw new Error("workspace directory changed");
-		if (managed && directoryIdentity(entry.path) !== entry.managedId) throw new Error("workspace directory changed");
+		if (entry.directoryId && !sameDirectory(entry.directoryId, directoryIdentity(entry.path))) throw new Error("workspace directory changed");
+		if (managed && !sameDirectory(entry.managedId, directoryIdentity(entry.path))) throw new Error("workspace directory changed");
 		const snapshot = createHash("sha256");
 		const { sizeBytes, empty, outsideGit, gitRoots } = await scanWorkspace(entry.path, snapshot);
 		report.sizeBytes = sizeBytes;
@@ -1116,7 +1117,7 @@ export async function inspectWorkspaceSafety(
 			if (inventory.artifacts.length) report.reasons.push("discard ignored build artifacts");
 			if (!managedGit && !inventory.files.length) report.reasons.push("no files to preserve");
 		}
-		if (managed && directoryIdentity(entry.path) !== entry.managedId) throw new Error("workspace directory changed");
+		if (managed && !sameDirectory(entry.managedId, directoryIdentity(entry.path))) throw new Error("workspace directory changed");
 		if (!report.reasons.length) {
 			report.reasons.push(empty ? "empty workspace directory" : "clean git workspace with all commits backed up");
 		}

@@ -183,6 +183,8 @@ Workspace inspection classifies each `<cwd>/.pi/workspaces/<name>` directory int
 
 GC rechecks ownership, pins, retention, directory identity, contents, and Git state before removal. A Git worktree lock, a corrupt registry, an incomplete inspection, or a change during review or copying stops removal. Neither `Remove anyway` nor `--yes` overrides these checks. The registry lock cannot prevent external programs from writing.
 
+Projects, workspaces, and approved directories are recognized by device, inode, and creation time. On macOS, a copy that preserves times (`rsync -a src/ dest/`) can move the creation time of `dest` back. It still counts as the same directory. A directory created later in its place does not.
+
 Only Git removes a linked worktree, via `git worktree remove`. A failure is reported and the registration is kept. GC never falls back to recursive deletion or runs `git worktree prune`.
 
 A symbolic link under `<cwd>/.pi/workspaces/` is not a workspace, whether it points outside the project, elsewhere inside it, or at another workspace. `/workspace list` and `/workspace gc` skip it, a registry entry for it is dropped, and garbage collection removes neither the link nor its target. Garbage collection removes only an entry directly under `<cwd>/.pi/workspaces/` that is not a symbolic link: a `path` in `.registry.json` cannot redirect it anywhere else, and `/workspace gc` fails with an error when a workspace turns into a link while its review prompt is open.

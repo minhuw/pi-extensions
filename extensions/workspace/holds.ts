@@ -1,4 +1,5 @@
 import type { WorkspaceEntry, WorkspaceSafetyReport } from "./registry.ts";
+import { sameDirectory } from "./sandbox-grants.ts";
 
 /** Attached to each root's name and directoryId in a single registry transaction. */
 export interface WorkspaceHold {
@@ -56,9 +57,9 @@ export function holdRetention(entry: WorkspaceEntry): Pick<WorkspaceSafetyReport
 	return undefined;
 }
 
-/** A rename must not let an unrelated registration acquire or collect the held directory. */
-export function assertNoMovedHold(entries: WorkspaceEntry[], name: string, directoryId: string): void {
-	if (entries.some((entry) => entry.name !== name && entry.directoryId === directoryId && holdRetention(entry))) {
+/** A rename must not let an unrelated registration acquire or collect the held directory. Pass its current identity. */
+export function assertNoMovedHold(entries: WorkspaceEntry[], name: string, currentId: string): void {
+	if (entries.some((entry) => entry.name !== name && sameDirectory(entry.directoryId, currentId) && holdRetention(entry))) {
 		throw new Error(`Workspace "${name}" is held by a process group under another name.`);
 	}
 }

@@ -8,7 +8,7 @@ import {
 	resolveLiteralPath, revocationPaths, updateProjectPolicy, workspacesDir,
 } from "./policy.ts";
 import { registryFilePath, validateWorkspaceName, withRegistryLock, type WorkspaceTouchResult } from "./registry.ts";
-import { canonicalDirectoryIdentity, inspectApproval, isCurrentGrant, type SandboxGrant } from "./sandbox-grants.ts";
+import { canonicalDirectoryIdentity, inspectApproval, isCurrentGrant, sameDirectory, type SandboxGrant } from "./sandbox-grants.ts";
 import {
 	authorizeWorkspaceRoots, commitWorkspaceLaunch, enclosingWorkspaces, withLaunchRegistries, type WorkspaceAccess, type WorkspaceRoots,
 } from "./sandbox-registry.ts";
@@ -402,7 +402,7 @@ export function createSandboxPolicy(options: Options) {
 	function sessions() {
 		options.assertCurrent();
 		const chain = options.sessions();
-		if (realpath(ctx.cwd) !== cwd || canonicalDirectoryIdentity(cwd) !== projectIdentity ||
+		if (realpath(ctx.cwd) !== cwd || !sameDirectory(projectIdentity, canonicalDirectoryIdentity(cwd)) ||
 			!owner || chain[0]?.owner !== owner || chain.some((session) => !activeSessionIds.has(session.id))) changed();
 		return chain;
 	}
@@ -417,7 +417,7 @@ export function createSandboxPolicy(options: Options) {
 		function confirmGrant() {
 			assertInput();
 			const current = inspectApproval(observed.path);
-			if (current.kind !== observed.kind || current.identity !== observed.identity || current.path !== observed.path) changed();
+			if (current.kind !== observed.kind || !sameDirectory(observed.identity, current.identity) || current.path !== observed.path) changed();
 			const spec = layout(cwd, [], current.kind === "directory" ? [current] : []);
 			if (spec.protectedPath(current.path)) throw new Error(`Cannot approve protected path "${current.path}".`);
 			if (current.kind !== "missing") return current;
@@ -428,7 +428,7 @@ export function createSandboxPolicy(options: Options) {
 			fs.mkdirSync(current.path);
 			const created = inspectApproval(current.path);
 			if (created.kind !== "directory" || created.path !== current.path ||
-				canonicalDirectoryIdentity(path.dirname(current.path)) !== current.identity) changed();
+				!sameDirectory(current.identity, canonicalDirectoryIdentity(path.dirname(current.path)))) changed();
 			return created;
 		}
 		if (scope === "project") {

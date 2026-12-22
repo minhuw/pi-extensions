@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
@@ -13,6 +13,7 @@ import { readRegistry, registryFilePath } from "../registry.ts";
 import {
 	createWorkspaceSandbox, startWorkspaceSession, type StartWorkspaceSessionOptions, type WorkspaceSandbox, type WorkspaceSessionHarness,
 } from "./support/session-harness.ts";
+import { backdate } from "./support/backdate.ts";
 
 let fixture: WorkspaceSandbox;
 let bus: EventBus;
@@ -348,6 +349,29 @@ describe("root command sandbox lifecycle", () => {
 		expect([...h.errors, ...resumed.errors]).toEqual([]);
 	});
 
+	it("keeps the project and its leases across reload when a copy moves the root birthtime back, but not a replacement", async () => {
+		const h = await start({ sandbox: true });
+		const manager = h.session.sessionManager;
+		serve(manager);
+		const lease = { path: join(workspacesDir(cwd), "side", "result") };
+		expect(await guard(h, "write", lease)).toBeUndefined();
+		const { owner } = authority(h);
+		backdate(cwd);
+		expect(await guard(h)).toBeUndefined();
+		expect(await guard(h, "write", lease)).toBeUndefined();
+		await h.session.reload();
+		expect(authority(h).owner).toBe(owner);
+		expect(await guard(h, "write", lease)).toBeUndefined();
+		const { policy } = await authority(h).authorize({ kind: "bash", command: "true", cwd });
+		expect(policy.writableDirectories).toContain(join(workspacesDir(cwd), "side"));
+		await rename(cwd, `${cwd}-old`);
+		await mkdir(cwd);
+		backdate(cwd, 2019);
+		expect(await guard(h)).toMatchObject({ block: true, reason: expect.stringContaining("project identity changed") });
+		expect(h.prompts).toEqual([]);
+		expect(h.errors).toEqual([]);
+	});
+
 	it("distinguishes a copied id and project override from genuine resume, rejects duplicate bindings and rechecks the file header", async () => {
 		const h = await start({ sandbox: true });
 		await h.session.prompt("persist");
@@ -526,6 +550,18 @@ describe("sandbox parent chain and approvals", () => {
 		expect(await guard(child, "edit", { path: session })).toBeUndefined();
 		expect(child.prompts).toEqual([]);
 		expect([...parent.errors, ...child.errors, ...independent.errors]).toEqual([]);
+	});
+
+	it.each(["before", "after"])("revokes approvals in every session from one started %s the project birthtime moved back", async (from) => {
+		const file = join(outside, "report");
+		await writeFile(file, "seed");
+		const before = await start({ sandbox: true, choices: ["Allow for this session"] });
+		expect(await guard(before, "write", { path: file })).toBeUndefined();
+		backdate(cwd);
+		const after = await start({ sandbox: true, choices: ["Allow for this session"] });
+		expect(await guard(after, "write", { path: file })).toBeUndefined();
+		await (from === "before" ? before : after).session.prompt(`/workspace deny ${file}`);
+		for (const session of [before, after]) expect(await guard(session, "write", { path: file })).toMatchObject({ block: true });
 	});
 
 	it("revokes project and descendant session grants across modes without affecting an unrelated project", async () => {

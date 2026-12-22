@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runWorkspaceGc } from "../gc.ts";
 import { allowProjectPath, denyProjectPath, ensureWorkspacesClosure, policyFilePath, readProjectPolicy } from "../policy.ts";
 import {
 	directoryIdentity,
@@ -14,6 +15,7 @@ import {
 	touchWorkspace,
 	type WorkspaceEntry,
 } from "../registry.ts";
+import { backdate } from "./support/backdate.ts";
 
 // Simulate a mount without needing privileges, and observe whether the first scan descended into it.
 let mount: string | undefined;
@@ -150,6 +152,18 @@ describe("managed registration", () => {
 		expect(await inspectWorkspaceSafety(synced)).toMatchObject({ status: "REVIEW", removalBlocked: true });
 		write(synced.path, "keep");
 		await expectReview(synced, /changed/);
+	});
+
+	it("keeps managed cleanup when a copy moves the birthtime back", async () => {
+		const original = await managed();
+		write(original.path, "result");
+		backdate(original.path);
+		const touched = await managed();
+		expect(touched.managedId).toBe(original.managedId);
+		expect(await inspectWorkspaceSafety(touched)).toMatchObject({ status: "SAFE", inventory: { files: ["result"] } });
+		const gc = await runWorkspaceGc({ cwd, agentDir });
+		expect(gc.removed).toMatchObject([{ entry: { name: original.name }, recoveryId: expect.any(String) }]);
+		expect(fs.existsSync(original.path)).toBe(false);
 	});
 
 	it("rejects malformed persisted identities", async () => {

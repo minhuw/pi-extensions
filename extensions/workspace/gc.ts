@@ -25,6 +25,7 @@ import {
 	type WorkspaceSafetyReport,
 	type WorkspaceSafetyStatus,
 } from "./registry.ts";
+import { sameDirectory } from "./sandbox-grants.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -58,7 +59,7 @@ function checkedWorkspaceIdentity(cwd: string, rootId: string, entry: WorkspaceE
 		throw new Error("workspace root or path changed");
 	}
 	const identity = directoryIdentity(entry.path);
-	if (expected !== undefined && identity !== expected) throw new Error("workspace directory changed");
+	if (expected !== undefined && !sameDirectory(expected, identity)) throw new Error("workspace directory changed");
 	return identity;
 }
 
@@ -127,7 +128,7 @@ async function revalidateAndRemoveWorkspace(
 
 			// Read after the potentially long scan. A new owner may have acquired even a zero-TTL workspace.
 			const entries = await readRegistry(cwd);
-			assertNoMovedHold(entries, report.entry.name, dirId);
+			assertNoMovedHold(entries, report.entry.name, directoryIdentity(report.entry.path));
 			const current = entries.find((item) => item.name === report.entry.name);
 			if (!current) throw new Error("registration disappeared");
 			const retention = workspaceRetention(current, options);

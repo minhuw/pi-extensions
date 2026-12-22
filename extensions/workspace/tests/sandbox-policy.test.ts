@@ -11,6 +11,7 @@ import {
 import { readRegistry, registryLockFilePath, withRegistryLock } from "../registry.ts";
 import { inspectApproval } from "../sandbox-grants.ts";
 import { createSandboxPolicy, effectiveProjectGrants, isCurrentGrant, type SandboxGrant } from "../sandbox-policy.ts";
+import { backdate } from "./support/backdate.ts";
 
 const session = (id: string) => ({ id, owner: `owner-${id}`, grants: new Map<string, SandboxGrant>() });
 let root: string, cwd: string, outside: string;
@@ -130,6 +131,33 @@ describe("typed Workspace approvals", () => {
 		fs.mkdirSync(outside);
 		fs.writeFileSync(file, "new parent");
 		expect(check(file)).toBe(false);
+	});
+
+	it("keeps saved and pending approvals when a copy moves birthtimes back, but not for a replacement", async () => {
+		const guard = resolver([current], true);
+		const cache = path.join(root, "cache");
+		const file = path.join(outside, "report");
+		fs.mkdirSync(cache);
+		fs.writeFileSync(file, "old");
+		await guard.allow(cache, "project");
+		await guard.allow(file, "session");
+		const { grants } = await readProjectPolicy(cwd);
+		for (const dir of [cache, outside]) backdate(dir);
+		expect(evaluatePathAccess({ cwd, targetPath: `${cache}/x`, literal: true, grants }).allowed).toBe(true);
+		const { policy } = await guard.authorize(bash());
+		expect(policy.writableDirectories).toContain(cache);
+		expect(policy.writableFiles).toEqual([file]);
+		const created = path.join(outside, "new");
+		select.mockImplementationOnce(async (_title, choices) => {
+			for (const dir of [cwd, outside]) backdate(dir, 2019);
+			return choices.find((choice) => choice.startsWith("Create"));
+		});
+		await guard.allow(created, "session");
+		expect(await guard.paths()).toEqual([cache, created, file]);
+		fs.renameSync(cache, `${cache}-old`);
+		fs.mkdirSync(cache);
+		backdate(cache, 2018);
+		expect(await guard.paths()).toEqual([created, file]);
 	});
 
 	it("refuses the filesystem root, an unknown missing type and an absent or changed parent", async () => {

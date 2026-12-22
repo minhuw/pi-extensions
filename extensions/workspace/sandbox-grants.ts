@@ -16,6 +16,16 @@ export function canonicalDirectoryIdentity(dir: string): string {
 	return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
 }
 
+/**
+ * Whether a directory's `current` identity still matches the `recorded` one. On macOS, a copy that preserves times
+ * (`rsync -a`) can move the birthtime of its target back. A replacement is created later, even on a reused inode.
+ * The order matters, so never compare two records. Either one may date from before the move.
+ */
+export function sameDirectory(recorded: string | undefined, current: string | undefined): boolean {
+	const [before, now] = [recorded, current].map((id) => /^(.+):(-?\d+)$/.exec(id ?? ""));
+	return !!before && !!now && before[1] === now[1] && BigInt(now[2]) <= BigInt(before[2]);
+}
+
 export function isGrant(value: unknown): value is SandboxGrant {
 	if (!value || typeof value !== "object") return false;
 	const { path: file, kind, identity } = value as Partial<SandboxGrant>;
@@ -27,8 +37,8 @@ export function isGrant(value: unknown): value is SandboxGrant {
 export function isCurrentGrant(value: unknown): value is SandboxGrant {
 	if (!isGrant(value)) return false;
 	try {
-		if (value.kind === "directory") return canonicalDirectoryIdentity(value.path) === value.identity;
-		if (canonicalDirectoryIdentity(path.dirname(value.path)) !== value.identity) return false;
+		if (value.kind === "directory") return sameDirectory(value.identity, canonicalDirectoryIdentity(value.path));
+		if (!sameDirectory(value.identity, canonicalDirectoryIdentity(path.dirname(value.path)))) return false;
 		const stat = fs.lstatSync(value.path, { throwIfNoEntry: false });
 		return stat ? stat.isFile() && stat.nlink === 1 && fs.realpathSync.native(value.path) === value.path : process.platform === "darwin";
 	} catch {

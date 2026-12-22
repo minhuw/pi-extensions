@@ -16,6 +16,7 @@ import {
 	authorizeWorkspaceRoots, commitWorkspaceLaunch, reopenOwnedWorkspaces, touchAuthorizedWorkspace, WorkspaceClaimRequiredError,
 	type WorkspaceAccess, type WorkspaceRoots,
 } from "../sandbox-registry.ts";
+import { backdate } from "./support/backdate.ts";
 
 let cwd: string;
 let store: string;
@@ -264,6 +265,42 @@ describe("resuming protected leases", () => {
 		await expect(register("moved")).rejects.toBeInstanceOf(WorkspaceClaimRequiredError);
 	});
 
+	it("keeps access, old permits, release and GC when a copy moves birthtimes back", async () => {
+		for (const name of ["released", "collected"]) {
+			await touchAuthorizedWorkspace(cwd, { name, source: "tool", ttlMs: 0 }, access(parent));
+		}
+		const prepared = await register();
+		const roots = ["released", "collected"].map(workspace);
+		for (const root of roots) backdate(root);
+		const hold = await launch(prepared);
+		// Without the sandbox, the owner can touch a root that its own command still holds.
+		await hold.started(process.pid);
+		await touchWorkspace(cwd, { name: "released", sessionId: parent.id, pid: process.pid });
+		await hold.finish("gone");
+		expect(await register("released", "collected")).toEqual(prepared);
+		await close();
+		await reopen();
+		expect(await register()).toEqual(prepared);
+		expect(await release("released")).toMatchObject({ removed: true, report: { status: "SAFE" } });
+		await close();
+		activeSessionIds.delete(parent.id);
+		expect((await runWorkspaceGc({ cwd, activeSessionIds })).removed.map(({ entry }) => entry.name)).toEqual(["collected"]);
+		for (const root of roots) expect(fs.existsSync(root)).toBe(false);
+	});
+
+	it("never revives a grant contested by a record from after its birthtime moved back", async () => {
+		await register("first");
+		fs.renameSync(workspace("first"), workspace("second"));
+		backdate(workspace("second"));
+		await claim("second");
+		fs.renameSync(workspace("second"), workspace("first"));
+		await close();
+		const before = await readRegistry(cwd);
+		await reopen();
+		expect(await readRegistry(cwd)).toEqual(before);
+		expect((await register()).roots).toEqual([]);
+	});
+
 	it("reserves quota for already open roots and resumes pins outside the limit", async () => {
 		await register("a", "b", "c");
 		await setWorkspacePin(cwd, "a", true);
@@ -415,6 +452,29 @@ describe("workspace process group holds", () => {
 		expect(confirmReview).not.toHaveBeenCalled();
 		await expect(touchAuthorizedWorkspace(cwd, { name: "moved", source: "tool" }, access(stranger), true)).rejects.toThrow(/held/);
 		await hold.finish("gone");
+	});
+
+	it("follows a held root through a rename and a birthtime moved back, whichever name was recorded first", async () => {
+		const hold = await launch(await register("first"));
+		fs.renameSync(workspace("first"), workspace("second"));
+		backdate(workspace("second"));
+		await expect(touchAuthorizedWorkspace(cwd, { name: "second", source: "tool" }, access(stranger))).rejects.toThrow(/held/);
+		await expect(touchWorkspace(cwd, { name: "second" })).rejects.toThrow(/held/);
+		expect((await runWorkspaceGc({ cwd, checkPid: false })).removed).toEqual([]);
+		await hold.finish("gone");
+		await claim("second");
+		const later = await launch(await register("second"));
+		fs.renameSync(workspace("second"), workspace("first"));
+		await expect(register()).rejects.toThrow(/held/);
+		await later.finish("gone");
+		expect((await register()).roots).toEqual([workspace("first")]);
+	});
+
+	it("finishes a long hold after a copy moves the birthtime of the store back", async () => {
+		const hold = await launch(await register("busy"));
+		backdate(store);
+		await hold.finish("gone");
+		expect((await readRegistry(cwd))[0].holds).toBeUndefined();
 	});
 
 	it("rechecks new holds under lock after an interactive GC confirmation", async () => {
