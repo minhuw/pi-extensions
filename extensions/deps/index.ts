@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { findExecutable } from "../cli-path.ts";
-import { COMMON, type Dependency, missingDependencies, setupInstructions } from "./dependencies.ts";
+import { BWRAP, BWRAP_SETUP, bwrapInstalled, COMMON, type Dependency, missingDependencies, setupInstructions } from "./dependencies.ts";
 
 const ONCE = "One-time setup for this request only; do not repeat on later turns.";
 const RESTRICTED = /\b(?:read[- ]?only|no[- ]installs?|without installing|(?:do not|don['’]t|never) install)\b/i;
@@ -46,7 +46,7 @@ export default function depsExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("deps", {
-		description: "Check CLI versions or ask the agent to install missing tools with /deps install [jj|rg|fd]",
+		description: "Check CLI versions or ask the agent to install missing tools with /deps install [jj|rg|fd|bwrap]",
 		async handler(args, ctx) {
 			if (isChild(ctx)) return ctx.ui.notify("Use /deps in the parent session.", "warning");
 			pi.appendEntry("pi-extensions.command", { command: "deps", kind: "extension", extension: "deps" });
@@ -55,11 +55,17 @@ export default function depsExtension(pi: ExtensionAPI): void {
 				const tools = COMMON.map((name) => ({ name, path: findExecutable(name) }));
 				if (pending.length) pending = tools.filter(({ name, path }) => !path && pending.includes(name)).map(({ name }) => name);
 				const lines = await Promise.all(tools.map(async ({ name, path }) => `${name}: ${path ? await version(pi, path) : "missing"}`));
+				const bwrap = bwrapInstalled();
+				if (bwrap !== undefined) lines.push(`bwrap: ${bwrap ? await version(pi, BWRAP) : `missing. ${BWRAP_SETUP}`}`);
 				return ctx.ui.notify(lines.join("\n"), "info");
 			}
-			if (action !== "install" || extra || (name && !COMMON.some((tool) => tool === name))) {
-				return ctx.ui.notify("Usage: /deps [status | install [jj|rg|fd]]", "warning");
+			if (action !== "install" || extra || (name && name !== "bwrap" && !COMMON.some((tool) => tool === name))) {
+				return ctx.ui.notify("Usage: /deps [status | install [jj|rg|fd|bwrap]]", "warning");
 			}
+			const bwrap = !name || name === "bwrap" ? bwrapInstalled() : undefined;
+			if (name === "bwrap" && bwrap === undefined) return ctx.ui.notify("Only the Linux command sandbox needs bwrap.", "info");
+			if (bwrap === false) ctx.ui.notify(BWRAP_SETUP, "warning");
+			if (name === "bwrap") return bwrap ? ctx.ui.notify(`bwrap already at ${BWRAP}.`, "info") : undefined;
 			// A named request supersedes automatic setup, even when that tool is already present.
 			pending = [];
 			const missing = missingDependencies().filter((tool) => !name || tool === name);

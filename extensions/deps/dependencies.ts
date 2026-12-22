@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { findExecutable } from "../cli-path.ts";
 
 export const COMMON = ["jj", "rg", "fd"] as const;
@@ -8,6 +9,16 @@ const PACKAGES = {
 	rg: { repo: "BurntSushi/ripgrep", crate: "ripgrep" },
 	fd: { repo: "sharkdp/fd", crate: "fd-find" },
 } as const;
+
+/** The Linux command sandbox accepts only this path. */
+export const BWRAP = "/usr/bin/bwrap";
+// The agent cannot install it: that needs root, and the sandbox blocks every command until it exists.
+export const BWRAP_SETUP = 'The Linux command sandbox needs /usr/bin/bwrap. Install the bubblewrap package in your own terminal, for example with "sudo apt install bubblewrap", then run /sandbox status.';
+
+/** Undefined on systems whose sandbox does not use Bubblewrap. */
+export function bwrapInstalled(): boolean | undefined {
+	return process.platform === "linux" ? existsSync(BWRAP) : undefined;
+}
 
 export function missingDependencies(): Dependency[] {
 	return COMMON.filter((name) => !findExecutable(name));

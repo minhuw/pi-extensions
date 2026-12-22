@@ -24,7 +24,7 @@ const extensions = [
 	["molt", "Molt", "Start a fresh session keeping model and thinking level, or hand off work to a clean session."],
 	["language", "Language", "Choose the response language for current and future sessions."],
 	["soul", "Soul", "Inject core development principles into sessions and delegated subagents without breaking prompt cache."],
-	["deps", "Deps", "Check for missing CLI tools (jj, rg, fd) and let the agent install them."],
+	["deps", "Deps", "Check for missing CLI tools (jj, rg, fd) and let the agent install them. On Linux, also check for bwrap."],
 	["vcs", "VCS", "Use Jujutsu by default in jj workspaces and group changes by purpose across turns."],
 	["spokesman", "Spokesman", "Rewrite dense or cryptic final replies with a secondary communicator model."],
 	["session-name", "Session Name", "Name unnamed sessions automatically and refresh titles as context grows."],

@@ -19,6 +19,7 @@ beforeEach(async () => {
 	root = await mkdtemp(join(tmpdir(), "pi-deps-"));
 	vi.stubEnv("PATH", root);
 	vi.stubEnv("PI_CODING_AGENT_DIR", root);
+	vi.spyOn(catalog, "bwrapInstalled").mockReturnValue(undefined);
 });
 afterEach(async () => {
 	for (const session of sessions.splice(0)) session.dispose();
@@ -230,6 +231,33 @@ it("refreshes versions on demand, reports missing tools and errors, and records 
 	expect(requests).toEqual([]);
 	await prompt("work");
 	expect(requests.map(userText)).toEqual([["work"]]);
+});
+
+it("reports bwrap on Linux and gives its install command to the user, never to the agent", async () => {
+	await add(...catalog.COMMON);
+	const { requests, prompt, exec, notify, hidden } = await start();
+	const bwrap = vi.mocked(catalog.bwrapInstalled);
+	await prompt("/deps install bwrap");
+	expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("Only the Linux"), "info");
+
+	bwrap.mockReturnValue(false);
+	await prompt("/deps");
+	expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/\nbwrap: missing\. .*sudo apt install bubblewrap/), "info");
+	expect(exec).toHaveBeenCalledTimes(3);
+	for (const command of ["/deps install", "/deps install bwrap"]) {
+		notify.mockClear();
+		await prompt(command);
+		expect(notify).toHaveBeenCalledWith(catalog.BWRAP_SETUP, "warning");
+	}
+	await prompt("work");
+	expect(requests.map(userText)).toEqual([["work"]]);
+	expect(hidden()).toEqual([]);
+
+	bwrap.mockReturnValue(true);
+	exec.mockResolvedValue({ ...success, stdout: "bubblewrap 0.6.1\n" });
+	await prompt("/deps");
+	expect(exec).toHaveBeenLastCalledWith("/usr/bin/bwrap", ["--version"], expect.any(Object));
+	expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/\nbwrap: bubblewrap 0\.6\.1$/), "info");
 });
 
 it("refreshes status without widening pending setup or rearming it after use", async () => {
