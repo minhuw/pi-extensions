@@ -16,7 +16,7 @@ import {
 } from "./support/harness.ts";
 
 const correction = (language: string) => `Your last answer was not in ${language}. Write it again in ${language}, in full; keep code, identifiers, commands, and paths unchanged.`;
-const switchMessage = (active: string) => `Respond in ${active}, whatever language the user writes in. This overrides the default language. Keep code, identifiers, commands, and file paths unchanged.`;
+const switchMessage = (active: string) => `Respond in ${active}, whatever language the user writes in. This overrides the default language. The language applies to what you write to the user; write messages to other agents, commit messages, and code comments in English unless the user or the project says otherwise. Keep code, identifiers, commands, and file paths unchanged.`;
 
 const ENGLISH = "I updated the parser so that it handles empty input and input made only of whitespace, added three tests that cover the empty string, newlines, and tabs, and ran the whole suite again on every supported platform.";
 const CHINESE = "我已经更新了解析器，现在它能够正确处理空输入和只包含空白字符的输入。为此我新增了三个测试用例，分别覆盖空字符串、换行符和制表符的情况。随后我在本地重新运行了完整的测试套件，所有测试都顺利通过。下面是修改后的核心函数，供你审阅。如果你希望保留旧的行为，我们也可以通过一个配置选项来切换。";
