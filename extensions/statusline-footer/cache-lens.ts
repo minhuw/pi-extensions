@@ -921,8 +921,10 @@ export class CacheLensTracker {
 			const historyDivergence = this.prevItemHashes !== null && currFp !== null
 				? findHistoryDivergence(this.prevItemHashes, currFp.itemHashes)
 				: null;
+			// The provider looks the prefix up when the request arrives, not when the response ends.
+			const sentAtMs = capture?.capturedAtMs ?? nowMs;
 			const elapsedSec = this.lastCacheTouchAtMs !== null
-				? Math.max(0, (nowMs - this.lastCacheTouchAtMs) / 1000)
+				? Math.max(0, (sentAtMs - this.lastCacheTouchAtMs) / 1000)
 				: null;
 			const ttlExpired = Boolean(
 				elapsedSec !== null &&

@@ -479,6 +479,30 @@ describe("CacheLensTracker root-cause classification", () => {
 		expect(rec?.detail).toBe("elapsed 412s > 290s");
 	});
 
+	it("measures cache expiry when the request is sent, not when its response ends", () => {
+		const missAfter = (sentAtMs: number, endedAtMs: number) => {
+			const tracker = new CacheLensTracker();
+			const p1 = basePayload();
+			tracker.recordRequest(p1, { api: "anthropic-messages", nowMs: 500 });
+			tracker.recordMessageEnd(assistantMsg({ input: 100, cacheRead: 0, cacheWrite: 5000 }), 1_000);
+
+			const p2 = structuredClone(p1);
+			p2.messages.push({ role: "assistant", content: "ok" }, { role: "user", content: "next" });
+			tracker.recordRequest(p2, { api: "anthropic-messages", nowMs: sentAtMs });
+			return tracker.recordMessageEnd(assistantMsg({ input: 200, cacheRead: 0, cacheWrite: 5200 }), endedAtMs);
+		};
+
+		// Sent 2s after the previous reply, answered 6 minutes later.
+		const slow = missAfter(3_000, 363_000);
+		expect(slow?.cause).toBe("provider_miss_or_routing");
+		expect(slow?.tag).toBe("!route");
+
+		// Sent after the 290s lifetime: expired, and the response time is not counted.
+		const late = missAfter(413_000, 473_000);
+		expect(late?.cause).toBe("ttl_expired_likely");
+		expect(late?.detail).toBe("elapsed 412s > 290s");
+	});
+
 	it("classifies ttl_expired_likely after OpenAI Responses cold start without reported cacheWrite", () => {
 		const tracker = new CacheLensTracker();
 		const p1 = {
