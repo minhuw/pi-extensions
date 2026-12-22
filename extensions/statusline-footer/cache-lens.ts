@@ -121,6 +121,7 @@ export interface AssistantMessageLike {
 		output?: number;
 		cacheRead?: number;
 		cacheWrite?: number;
+		cacheWrite1h?: number;
 	};
 }
 
@@ -134,6 +135,7 @@ const MAX_RECORDS = 50;
 const MAX_ANOMALIES = 25;
 const SUMMARY_RECENT_LIMIT = 8;
 const DEFAULT_RETENTION_TTL_SEC = 290;
+const LONG_RETENTION_TTL_SEC = 3600;
 
 const CAUSE_TAGS: Record<CacheCause, string | null> = {
 	cold_start: "(cold)",
@@ -1018,6 +1020,7 @@ export class CacheLensTracker {
 			this.hasBaseline = true;
 			this.prevHitPct = hitPct;
 		}
+		const modelChanged = this.prevModelKey !== null && effectiveModel !== null && this.prevModelKey !== effectiveModel;
 		if (effectiveModel !== null) {
 			this.prevModelKey = effectiveModel;
 		}
@@ -1039,7 +1042,13 @@ export class CacheLensTracker {
 		);
 		if (cacheRead > 0 || cacheWrite > 0 || implicitCacheWrite) {
 			this.lastCacheTouchAtMs = nowMs;
-			if (currFp !== null) {
+			const cacheWrite1h = Number(message.usage?.cacheWrite1h) || 0;
+			if (cacheWrite > 0 && cacheWrite1h >= cacheWrite) {
+				// A gateway can write with 1h retention whatever the request asked for.
+				this.lastCacheTouchTtlSec = LONG_RETENTION_TTL_SEC;
+			} else if (currFp?.api === "anthropic-messages" && cacheWrite === 0 && !modelChanged && this.lastCacheTouchTtlSec !== null) {
+				// A read renews the entry for the lifetime it was written with, so keep that one.
+			} else if (currFp !== null) {
 				this.lastCacheTouchTtlSec = currFp.retentionTtlSec ?? DEFAULT_RETENTION_TTL_SEC;
 			} else {
 				this.lastCacheTouchTtlSec = this.lastCacheTouchTtlSec ?? DEFAULT_RETENTION_TTL_SEC;

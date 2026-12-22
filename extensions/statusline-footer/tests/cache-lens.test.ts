@@ -12,7 +12,7 @@ import {
 } from "../cache-lens.ts";
 
 function assistantMsg(
-	usage: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number },
+	usage: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number },
 	overrides: Partial<AssistantMessageLike> = {},
 ): AssistantMessageLike {
 	return {
@@ -1122,6 +1122,32 @@ describe("CacheLensTracker cacheWarmth", () => {
 			active: false,
 			remainingMs: 0,
 		});
+	});
+
+	it("counts down the retention the response reports over the one the request asked for", () => {
+		const tracker = new CacheLensTracker();
+		const system = [{ type: "text", text: "System prompt", cache_control: { type: "ephemeral" } }];
+		const messages: unknown[] = [];
+		const call = (nowMs: number, usage: Parameters<typeof assistantMsg>[0], model = "claude-sonnet-4") => {
+			messages.push({ role: "user", content: `turn at ${nowMs}` });
+			tracker.recordRequest({ model, system, messages: [...messages] }, { api: "anthropic-messages", nowMs });
+			const record = tracker.recordMessageEnd(assistantMsg(usage, { model }), nowMs);
+			return { cause: record?.cause, remainingMs: tracker.cacheWarmth(nowMs)?.remainingMs };
+		};
+
+		// The request asks for the default 5m; the gateway wrote 1h.
+		expect(call(1_000, { input: 2, cacheWrite: 5000, cacheWrite1h: 5000 }).remainingMs).toBe(3_600_000);
+		// A read renews the entry for the lifetime it was written with.
+		expect(call(2_000, { input: 2, cacheRead: 5000, cacheWrite1h: 0 }).remainingMs).toBe(3_600_000);
+		// A miss after ten minutes is no longer blamed on a 5m expiry.
+		expect(call(602_000, { input: 2, cacheWrite: 5000, cacheWrite1h: 5000 }).cause).toBe("provider_miss_or_routing");
+		expect(call(4_203_000, { input: 2, cacheWrite: 5000, cacheWrite1h: 5000 }).cause).toBe("ttl_expired_likely");
+		// A write that is partly or wholly 5m expires with its shorter part.
+		expect(call(4_204_000, { input: 2, cacheRead: 4000, cacheWrite: 1000, cacheWrite1h: 400 }).remainingMs).toBe(290_000);
+		expect(call(4_205_000, { input: 2, cacheRead: 5000, cacheWrite1h: 0 }).remainingMs).toBe(290_000);
+		// Another model's cache says nothing about this one's lifetime.
+		call(4_206_000, { input: 2, cacheWrite: 5000, cacheWrite1h: 5000 });
+		expect(call(4_207_000, { input: 2, cacheRead: 5000, cacheWrite1h: 0 }, "claude-opus-5-5").remainingMs).toBe(290_000);
 	});
 
 	it("resets custom retention TTL back to default when switching to a standard-TTL request, and preserves TTL when wire is absent", () => {
