@@ -45,6 +45,15 @@ export class ReadApi {
 		return { status: response.status, body: await response.json() as T };
 	}
 
+	/** Sends a PATCH or DELETE; returns the status. */
+	async change(method: "PATCH" | "DELETE", path: string, body?: unknown): Promise<number> {
+		const response = await fetch(`${this.base}/api/v1/${path}`, {
+			method, headers: { cookie: this.cookie, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+		});
+		await response.arrayBuffer();
+		return response.status;
+	}
+
 	async text(path: string): Promise<string | undefined> {
 		const response = await this.raw(path);
 		if (response.status === 404) return undefined;

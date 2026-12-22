@@ -3,7 +3,7 @@
 // nine-message chain preserves informational hop counts without a chain limit; `/relay off` takes B offline, and a
 // message to it expires after the short test
 // TTL with a notice that starts a turn in A; renaming A's device shows in relay's lists and on the dashboard; messages
-// from the browser route and from the dashboard in Chrome reach B;
+// from the browser route and from the dashboard in Chrome reach B; the two share a chatroom's memory (room-memory.ts);
 // B's uploaded transcript holds what it received; revoking B's device on the Devices page closes its connection with
 // 4401. Run by driver.ts between the viewer and the authentication checks.
 import { readFileSync } from "node:fs";
@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { MockProvider, type ScriptedReply } from "../../../extensions/pika/tests/support/provider-server.ts";
 import { allEntries, type ReadApi } from "./api.ts";
 import type { Ui } from "./browser.ts";
+import { checkRoomMemory, isPrompt, roomMemoryReply, saveUserNote } from "./room-memory.ts";
 import { agentDirFor, RpcPi, textOf, type SessionEntry } from "./rpc.ts";
 import { check, checkEqual, log, waitFor } from "./util.ts";
 
@@ -90,7 +91,7 @@ function parseRelay(content: string): { id: string; from: string; text: string }
 export function relayResponder(body: Record<string, unknown>): ScriptedReply {
 	const messages = (body.messages ?? []) as { role?: string; content?: unknown }[];
 	let last = -1;
-	for (let i = messages.length - 1; i >= 0; i--) if (messages[i]!.role === "user") { last = i; break; }
+	for (let i = messages.length - 1; i >= 0; i--) if (isPrompt(messages[i]!)) { last = i; break; }
 	const prompt = last >= 0 ? textOf(messages[last]!.content) : "";
 	const step = messages.slice(last + 1).filter((message) => message.role === "assistant").length;
 	const script = (replies: ScriptedReply[]) => replies[Math.min(step, replies.length - 1)]!;
@@ -108,7 +109,7 @@ export function relayResponder(body: Record<string, unknown>): ScriptedReply {
 	const hop = relay && /^chain hop (\d+)$/.exec(relay.text);
 	if (relay && hop && Number(hop[1]) >= CHAIN_HOPS) return "I finished the chain.";
 	if (relay && hop) return script([send({ to: relay.from, replyTo: relay.id, text: chainText(Number(hop[1]) + 1) }), "I passed the chain on."]);
-	return "This prompt has no script.";
+	return roomMemoryReply(prompt, messages, step) ?? "This prompt has no script.";
 }
 
 const custom = (entries: SessionEntry[], type: string) => entries.filter((entry) => entry.type === "custom" && entry.customType === type);
@@ -129,8 +130,7 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 	const provider = await new MockProvider().start();
 	provider.respond = (body) => relayResponder(body);
 	const ttl = t.ttlSeconds;
-	const startMachine = async (label: "a" | "b") => {
-		const machine = t.machines[label];
+	const startMachine = async (label: string, machine: Machine) => {
 		const home = join(t.root, label);
 		const agentDir = join(home, "agent");
 		agentDirFor(agentDir, { provider: PROVIDER, model: MODEL, baseUrl: provider.baseUrl, pikaUrl: t.url, token: machine.token });
@@ -145,9 +145,10 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 	const started: RpcPi[] = [];
 	const theme = browser.theme;
 	try {
-		const a = await startMachine("a");
-		const b = await startMachine("b");
 		const { a: ma, b: mb } = t.machines;
+		await saveUserNote(t);
+		const a = await startMachine("a", ma);
+		const b = await startMachine("b", mb);
 		const A: Sender = { sessionId: a.sessionId, name: ma.name, deviceId: ma.deviceId, device: ma.device, project: ma.project };
 		const B: Sender = { sessionId: b.sessionId, name: mb.name, deviceId: mb.deviceId, device: mb.device, project: mb.project };
 		log(`relay: A ${A.sessionId} on ${A.device} (${A.deviceId}), B ${B.sessionId} on ${B.device} (${B.deviceId})`);
@@ -338,7 +339,10 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 		}
 		browser.noProblems("on the relay pages");
 
-		// 10. B's transcript in pika holds every receipt and relay message.
+		// 10. The sessions share the memory of a chatroom, which a third session on A's device is not in.
+		await checkRoomMemory(t, provider, a, b, () => startMachine("c", { ...ma, name: "outsider", project: "gamma" }));
+
+		// 11. B's transcript in pika holds every receipt and relay message.
 		const bFile = (await b.command<{ sessionFile?: string }>({ type: "get_state" })).sessionFile;
 		check(bFile, "B has no session file");
 		const local = readFileSync(bFile, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as SessionEntry);
@@ -355,7 +359,7 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 		checkEqual(ids(raws, "relay-message"), expected, "the relay-message entries in B's uploaded transcript");
 		log(`relay: B's uploaded transcript holds ${expected.length} relay-received entries and their relay messages`);
 
-		// 11. Revoking B's device on the Devices page closes its relay connection with 4401.
+		// 12. Revoking B's device on the Devices page closes its relay connection with 4401.
 		await browser.go("/devices");
 		await browser.click(`[data-device="${B.deviceId}"] button[aria-label^="Revoke"]`);
 		await browser.click("[role=dialog] button::-p-text(Revoke)");
