@@ -53,7 +53,7 @@ import {
 	type CacheLensReloadSnapshot,
 } from "./cache-lens.ts";
 import { openCacheOverlay } from "./cache-overlay.ts";
-import { PROCESS_STATUS_KEY, watchProcesses } from "./processes.ts";
+import { PROCESS_STATUS_KEY, type ReadyService, watchProcesses } from "./processes.ts";
 import {
 	compactionThreshold,
 	loadFooterMode,
@@ -876,6 +876,8 @@ interface SessionState {
 	activeToolCallId?: string;
 	lastContextTokens?: number;
 	lastContextDelta?: number;
+	/** Kept apart from the process status, whose words decide its severity. */
+	readyServices: ReadyService[];
 	requestRender?: () => void;
 }
 
@@ -1147,6 +1149,7 @@ function freshSessionState(previous?: ReloadSnapshot): SessionState {
 		serviceTier: previous?.serviceTier,
 		livePhase: "idle",
 		phaseStartedAt: 0,
+		readyServices: [],
 	};
 }
 
@@ -2209,6 +2212,11 @@ function railRow(theme: Theme, branch: string, left: Group[], right: Group[], wi
 	return alignRow(rail + join(left), join(right), width);
 }
 
+/** `groups` with the ready services right after the process status they detail. */
+function withServices(groups: Group[], services: Group[]): Group[] {
+	return groups.flatMap(group => group.statusKey === PROCESS_STATUS_KEY ? [group, ...services] : [group]);
+}
+
 function renderDetailRows(
 	ctx: ExtensionContext,
 	theme: Theme,
@@ -2265,6 +2273,11 @@ function renderDetailRows(
 			rank: rank * rankStep + (key === "herder" ? (fittingPeer ? -activityEntries.length : 3) : key === "goal" && rank === 1 ? 2 : -index),
 		};
 	});
+	// Negative ranks: a service's name and URL drop before any other group, the last service first.
+	const serviceGroups = state.readyServices.map(({ name, url }, index): Group => ({
+		text: `${theme.fg("muted", name)} ${theme.fg("dim", url)}`,
+		rank: -1 - index,
+	}));
 	const relay = cluster([
 		additionalRooms(statuses),
 		s.relayIn > 0 && `${s.relayIn} in`,
@@ -2276,7 +2289,7 @@ function renderDetailRows(
 		...(relay ? [{ text: item(set.relay, "dim", relay), rank: rankStep + 1 }] : []),
 	];
 	const activityRows = leftStatuses.length || collaboration.length
-		? [railRow(theme, "├", leftStatuses, collaboration, width)] : [];
+		? [railRow(theme, "├", withServices(leftStatuses, serviceGroups), collaboration, width)] : [];
 
 	refreshGitStat(ctx.cwd, state);
 	const branch = footerData.getGitBranch();
@@ -2403,9 +2416,13 @@ function renderDetailRows(
 		&& routineActivity
 		&& compactActivityCount
 		&& pathRoomFor(foldedLeft, foldedRightOther) >= 20;
+	// Services join the folded row only while the whole path still fits beside them.
+	const fullPathWidth = visibleWidth(formatWorkspacePath(ctx.cwd));
+	const foldedServices = serviceGroups.filter((_, index) =>
+		pathRoomFor(withServices(foldedLeft, serviceGroups.slice(0, index + 1)), foldedRightOther) >= fullPathWidth);
 
 	const deskActivityRows = foldRoutineIntoWorkspace ? [] : activityRows;
-	const wsLeft = foldRoutineIntoWorkspace ? foldedLeft : gitGroup;
+	const wsLeft = foldRoutineIntoWorkspace ? withServices(foldedLeft, foldedServices) : gitGroup;
 	const wsRightBeforeCwd = foldRoutineIntoWorkspace ? [...foldedCollab, ...editedGroup] : editedGroup;
 	const wsRightOther = [...wsRightBeforeCwd, ...sessionIdGroup];
 	const wsRight: Group[] = [
@@ -2531,7 +2548,10 @@ export default function (pi: ExtensionAPI) {
 		const state = freshSessionState(snapshot);
 		sessionStates.set(sessionId, state);
 		stopWatchingProcesses?.();
-		stopWatchingProcesses = watchProcesses(pi.events, (status) => ctx.ui.setStatus(PROCESS_STATUS_KEY, status));
+		stopWatchingProcesses = watchProcesses(pi.events, (status, services) => {
+			state.readyServices = services;
+			ctx.ui.setStatus(PROCESS_STATUS_KEY, status);
+		});
 		stopWatchingSwarm?.();
 		stopWatchingSwarm = watchSwarmBoard(sessionId, () => state.requestRender?.());
 		if (mode !== "off") install(ctx, state);

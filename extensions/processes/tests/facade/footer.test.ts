@@ -16,6 +16,11 @@ describe("footerProcess", () => {
 	])("maps %s (exit %s) to %s", (status, exitCode, mapped, success) => {
 		expect(footerProcess(info({ status, exitCode }))).toMatchObject({ status: mapped, success, name: "dev" });
 	});
+
+	it("keeps the name, URLs and ready time the footer shows a ready service by", () => {
+		const shown = { name: "web", urls: ["http://localhost:5173/"], readyAt: 2_000 };
+		expect(footerProcess(info({ status: "ready", ...shown }))).toMatchObject({ status: "running", ...shown });
+	});
 });
 
 describe("serveFooter", () => {

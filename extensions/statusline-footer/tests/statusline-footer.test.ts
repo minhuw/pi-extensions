@@ -3,7 +3,7 @@ import type {
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { createEventBus } from "@earendil-works/pi-coding-agent";
-import { PROCESS_STATUS_KEY, summarizeProcesses } from "../processes.ts";
+import { PROCESS_STATUS_KEY, readyServices, summarizeProcesses } from "../processes.ts";
 import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -3134,6 +3134,179 @@ describe("statusline footer pi-processes compatibility", () => {
 			await root.emit("session_shutdown", { reason: "quit" });
 			core.dispose();
 		}
+	});
+
+	describe("ready services", () => {
+		const service = (overrides: Record<string, unknown> = {}) =>
+			({ status: "running", name: "web", readyAt: 1_000, urls: ["http://localhost:5173/", "http://127.0.0.1:5173/"], ...overrides });
+		const WEB = "web http://localhost:5173/";
+		const API = "api http://localhost:8080/docs";
+		const api = (overrides: Record<string, unknown> = {}) => service({ name: "api", urls: ["http://localhost:8080/docs"], ...overrides });
+		const WIDTHS = Array.from({ length: 240 - 72 + 1 }, (_, index) => 72 + index);
+		const groups = (lines: string[]) => lines.map(line => line.split(/\s*│\s*|\s{2,}/).filter(Boolean));
+
+		/** Runs `test` with a renderer that draws the footer for the processes at every width. */
+		async function withFooter(options: HarnessOptions, test: (
+			render: (processes: unknown, widths?: number[]) => string[][],
+			harness: ReturnType<typeof createHarness>,
+		) => unknown) {
+			vi.stubEnv("STATUSLINE_NERD_FONTS", "0");
+			vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+			const harness = createHarness("services", "tui", { extensionStatuses: [], ...options });
+			const core = manager(harness.events);
+			statuslineFooter(harness.pi);
+			await harness.emit("session_start", { reason: "startup" });
+			try {
+				await test((processes, widths = WIDTHS) => {
+					core.update(processes);
+					return widths.map(width => harness.getFooter()!.render(width));
+				}, harness);
+			} finally {
+				harness.disposeFooter();
+				await harness.emit("session_shutdown", { reason: "quit" });
+				core.dispose();
+				vi.unstubAllEnvs();
+			}
+		}
+
+		/** Checks each width and returns the details it shows: they are extra groups, or the render does not change. */
+		function compare(plain: string[][], detailed: string[][], details: string[]): string[][] {
+			return WIDTHS.map((width, index) => {
+				const shown = details.filter(detail => groups(detailed[index]!).flat().includes(detail));
+				if (shown.length === 0) expect(detailed[index], `${width}`).toEqual(plain[index]);
+				else {
+					// Equal groups include the path, so it is no shorter; equal rows mean the detail opened none.
+					expect(groups(detailed[index]!).map(row => row.filter(group => !details.includes(group))), `${width}`)
+						.toEqual(groups(plain[index]!));
+				}
+				for (const line of detailed[index]!) expect(visibleWidth(line), `${width}`).toBeLessThanOrEqual(width);
+				// A later service never outlasts an earlier one.
+				expect(shown, `${width}`).toEqual(details.slice(0, shown.length));
+				return shown;
+			});
+		}
+
+		it("lists only ready services with a URL, in reply order, under clean names", () => {
+			expect(readyServices([
+				service(), api({ status: "running" }),
+				service({ readyAt: undefined }), // starting, or a process of @aliou/pi-processes
+				service({ urls: [] }), service({ urls: undefined }), service({ urls: [""] }), service({ urls: [42] }),
+				service({ status: "terminating" }), service({ status: "terminate_timeout" }),
+				service({ status: "exited", success: false }), service({ status: "exited", success: true }), service({ status: "killed" }),
+				service({ name: undefined }), null, "web", { status: "running" },
+			])).toEqual([
+				{ name: "web", url: "http://localhost:5173/" },
+				{ name: "api", url: "http://localhost:8080/docs" },
+			]);
+			expect(readyServices([
+				service({ name: " \x1b[2J\x1b[38:2::255:0:0mdev\x1b[0m\n\tser\x07ver\x00 \x9d \x1b]8;;http://evil.test\x07two\x1b]8;;\x07\u0085 " }),
+			])).toEqual([{ name: "dev server two", url: "http://localhost:5173/" }]);
+			for (const value of [undefined, null, {}, [], "running"]) expect(readyServices(value)).toEqual([]);
+		});
+
+		it("shows a service once it is ready although the counts stay the same, until it stops", async () => {
+			await withFooter({}, (render, harness) => {
+				const setStatus = vi.mocked(harness.ctx.ui.setStatus);
+				const row = (process: unknown) => render([process], [200])[0]!.at(-1)!;
+				expect(row(service({ readyAt: undefined }))).toMatch(/bg 1 running(?!.*http)/);
+				const publications = setStatus.mock.calls.length;
+				expect(row(service())).toContain(`bg 1 running  │  ${WEB}`);
+				expect(setStatus).toHaveBeenCalledTimes(publications + 1);
+				expect(setStatus).toHaveBeenLastCalledWith(PROCESS_STATUS_KEY, "bg 1 running");
+				row(service());
+				expect(setStatus).toHaveBeenCalledTimes(publications + 1);
+				// A restart deletes readyAt before the service is ready again.
+				expect(row(service({ readyAt: undefined, urls: [] }))).not.toContain("http");
+				expect(row(service())).toContain(WEB);
+				for (const status of ["terminating", "exited", "killed"]) {
+					expect(render([service({ status })], [200])[0]!.join("\n"), status).not.toContain("http");
+				}
+			});
+		});
+
+		it("adds the detail to the folded desk row only beside the full path", async () => {
+			const cwd = `/tmp/${"folder/".repeat(17)}project`;
+			await withFooter({ cwd }, (render) => {
+				const plain = render([service({ urls: [] })]);
+				const shown = compare(plain, render([service()]), [WEB]);
+				const states = new Set(WIDTHS.flatMap((width, index) => {
+					if (width < FOOTER_TIERS.deskMin) return [];
+					expect(plain[index], `${width}`).toHaveLength(3);
+					return [`${plain[index]!.at(-1)!.includes(cwd) ? "full" : "short"} path, ${shown[index]!.length} shown`];
+				}));
+				// Widening the desk restores the path first, then adds the service.
+				expect([...states]).toEqual(["short path, 0 shown", "full path, 0 shown", "full path, 1 shown"]);
+			});
+		});
+
+		it("drops the details before any other group of a crowded activity row", async () => {
+			await withFooter({
+				keyedExtensionStatuses: {
+					herder: "herder: T2 verifying · 3/5 tasks",
+					goal: "goal: finish the migration of every remaining package",
+					subagents: "subagents: 2 running",
+					representative: "rep #dev",
+					"relay-rooms": "#ops",
+				},
+			}, (render) => {
+				const plain = render([service({ urls: [] }), api({ urls: [] })]);
+				const one = compare(plain, render([service(), api({ urls: [] })]), [WEB]);
+				expect(one[0]).toEqual([]);
+				expect(one.at(-1)).toEqual([WEB]);
+				const two = compare(plain, render([service(), api()]), [WEB, API]);
+				expect(new Set(two.map(shown => shown.length))).toEqual(new Set([0, 1, 2]));
+				// The second service takes no room from the first.
+				expect(two.map(shown => shown.includes(WEB))).toEqual(one.map(shown => shown.includes(WEB)));
+			});
+		});
+
+		it("shows two services in the folded desk row as far as they fit, without counting them as routine items", async () => {
+			await withFooter({ cwd: `/tmp/${"folder/".repeat(11)}project`, keyedExtensionStatuses: { subagents: "subagents: 2 running" } }, (render) => {
+				const plain = render([service({ urls: [] }), api({ urls: [] })]);
+				const shown = compare(plain, render([service(), api()]), [WEB, API])
+					.filter((_, index) => WIDTHS[index]! >= FOOTER_TIERS.deskMin);
+				expect(new Set(shown.map(details => details.length))).toEqual(new Set([0, 1, 2]));
+				const [wide] = render([service(), api()], [240]);
+				expect(wide).toHaveLength(3);
+				expect(wide!.at(-1)).toContain(`bg 2 running  │  ${WEB}  │  ${API}  │  subagents: 2 running`);
+			});
+		});
+
+		it("keeps problem counts, the phone row and compact mode as they are without the URL", async () => {
+			const codes: Record<string, number> = { muted: 90, dim: 37, warning: 33 };
+			const theme = {
+				fg: (token: string, text: string) => `\x1b[${codes[token] ?? 36}m${text}\x1b[39m`,
+				bold: (text: string) => `\x1b[1m${text}\x1b[22m`,
+			};
+			await withFooter({ theme }, async (render, harness) => {
+				const failed = { status: "exited", success: false };
+				// The status text decides the severity; a service's name never does.
+				const stuck = service({ name: "stuck" });
+				const detail = "\x1b[90mstuck\x1b[39m \x1b[37mhttp://localhost:5173/\x1b[39m";
+				const separator = "  \x1b[36m│\x1b[39m  ";
+				const PHONE = [24, 40, 60, FOOTER_TIERS.phoneMax];
+
+				const [calm] = render([stuck], [200]);
+				expect(calm).toHaveLength(3);
+				expect(calm!.at(-1)).toContain(`${separator}${detail}`);
+
+				const [plainRow, detailedRow] = [render([{ ...stuck, urls: [] }, failed], [200])[0]!, render([stuck, failed], [200])[0]!];
+				expect(plainRow[1]).toContain("\x1b[33m\x1b[1m1 failed\x1b[22m\x1b[39m");
+				expect(detailedRow).toEqual(plainRow.with(1, `${plainRow[1]!.trimEnd()}${separator}${detail}`));
+				// A process that failed after it was ready is only a count.
+				expect(render([{ ...stuck, ...failed }])).toEqual(render([failed]));
+
+				for (const others of [[], [failed]]) {
+					const phone = render([{ ...stuck, urls: [] }, ...others], PHONE);
+					expect(render([stuck, ...others], PHONE)).toEqual(phone);
+				}
+				await harness.runCommand("footer", "compact");
+				for (const others of [[], [failed]]) {
+					const compact = render([{ ...stuck, urls: [] }, ...others], [...PHONE, ...WIDTHS]);
+					expect(render([stuck, ...others], [...PHONE, ...WIDTHS])).toEqual(compact);
+				}
+			});
+		});
 	});
 });
 
