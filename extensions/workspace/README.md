@@ -41,7 +41,7 @@ Manual shell commands (including Pi's `!`) and programs launched directly by ext
 - `/tmp` and, on macOS, the verified user temp directory. These are **shared**. Commands can change any of your files there, including those of other projects. Changing `TMPDIR` adds no permission.
 - [Approved external paths](#external-path-confirmation). Changing directories grants no write access. For an external build cache, approve just that directory (for example, `/workspace allow ~/.cache/pika-target`) or put it inside the project.
 
-A write anywhere else fails while the command runs, after its earlier steps took effect.
+A write anywhere else fails while the command runs, after its earlier steps took effect. If a failed `bash` command printed `Operation not permitted` (macOS) or `Read-only file system` (Linux), its result ends with a hint that the sandbox may be the cause. Other errors print the same text.
 
 **Starting below a Git root.** Protected commands can write in the starting directory, but the rest of the checkout and its Git metadata stay read-only, even under `/tmp`. Commands such as `git commit` can fail on `index.lock`.
 

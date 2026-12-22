@@ -470,6 +470,29 @@ describe("sandbox parent chain and approvals", () => {
 		expect(h.errors).toEqual([]);
 	});
 
+	it("hints at a denied write only when a command fails with the sandbox on", async () => {
+		const denial = process.platform === "darwin" ? "Operation not permitted" : "Read-only file system";
+		const h = await start({ sandbox: true });
+		serve(h.session.sessionManager);
+		const run = async (command: string) => {
+			h.faux.setResponses([fauxAssistantMessage([fauxToolCall("bash", { command })]), fauxAssistantMessage("done")]);
+			await h.session.prompt("run");
+			return h.toolResults().at(-1)!;
+		};
+		const failed = await run(`echo 'touch: /x: ${denial}' >&2; exit 3`);
+		expect(failed).toMatchObject({ isError: true, text: expect.stringMatching(/code 3\n\nThe command sandbox may have blocked .*\/workspace allow <path>.*workspace tool\.$/) });
+		expect((await run(`echo '${denial}'`)).text).not.toContain("sandbox");
+		expect((await run("echo other; exit 1")).text).not.toContain("sandbox");
+		const structuredContent = { exit_code: 1 };
+		expect(await h.session.extensionRunner.emitToolResult({
+			type: "tool_result", toolName: "bash", toolCallId: "denied", input: {}, details: undefined, isError: true, structuredContent,
+			content: [{ type: "text", text: denial }],
+		})).toMatchObject({ structuredContent, content: [{ text: expect.stringContaining("/workspace allow") }] });
+		await h.session.prompt("/sandbox off");
+		expect((await run(`echo '${denial}'; exit 1`)).text).not.toContain("sandbox");
+		expect(h.errors).toEqual([]);
+	});
+
 	it("preserves direct Allow once, never claims an existing root on touch, and checks explicit ownership", async () => {
 		const h = await start({ sandbox: true, choices: ["Allow once", "Deny"] });
 		const file = join(outside, "missing", "file");

@@ -144,6 +144,10 @@ function findManagedStateFile(targetPaths: string[], cwd: string): string | unde
 	return undefined;
 }
 
+/** How a denied write reads in command output. Other failures print the same text. */
+const WRITE_DENIAL = process.platform === "darwin" ? /operation not permitted/i : /read-only file system/i;
+const WRITE_DENIAL_HINT = "The command sandbox may have blocked a write outside the allowed paths. Ask the user to run /workspace allow <path>, or create side workspaces with the workspace tool.";
+
 export function buildWorkspaceSystemPromptSection(cwd: string): string {
 	return `Workspace rules: Keep file writes inside the current project (${cwd}). When you need a side checkout, clone, worktree, or isolated experiment, first create ${cwd}/.pi/workspaces/<name> (which is git-ignored) with the workspace tool, then use it in commands. git clone and git worktree add accept the empty directory. Commands do not register workspaces, and the command sandbox stops them from creating one. Remove one with the tool's release action, not with rm or git worktree remove. Ephemeral temporary files may use /tmp. Do not create or modify directories in ~/projects or other paths outside ${cwd} unless explicitly approved by the user.`;
 }
@@ -466,6 +470,15 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 			if (error instanceof WorkspaceQuotaError) recordQuotaRefusal(error);
 			return { block: true, reason: error instanceof Error ? error.message : String(error) };
 		}
+	});
+
+	pi.on("tool_result", (event, ctx) => {
+		if (event.toolName !== "bash" || !event.isError) return;
+		const output = event.content.find((part) => part.type === "text" && WRITE_DENIAL.test(part.text));
+		if (output?.type !== "text" || !current(ctx).required()) return;
+		const hinted = { ...output, text: `${output.text}\n\n${WRITE_DENIAL_HINT}` };
+		// Pi drops structured content that is not returned along with the content.
+		return { content: event.content.map((part) => part === output ? hinted : part), structuredContent: event.structuredContent };
 	});
 
 	async function guardTool(event: ToolCallEvent, ctx: ExtensionContext) {
