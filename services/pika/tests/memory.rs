@@ -337,47 +337,48 @@ async fn invalid_saves_are_bad_requests() {
     app.saved(&app.a, user_note("Empty", "an empty body")).await;
 }
 
-/// AC-3: each scope (the user scope and each project scope) has an independent 200-line and 8 KiB budget for its own
-/// rendered index part; a save that would grow a scope past its limit is 422 `memory_full` and stores nothing, while
-/// forgetting is always allowed.
+/// AC-3: each scope has an independent 200-line budget for its own rendered index part, beside its byte budget; a save
+/// that would grow a scope past its limit is 422 `memory_full` and stores nothing, while forgetting is always allowed.
+/// Only project scopes reach it: 200 lines of at least 25 bytes are over the 4 KiB of a user or room scope.
 #[tokio::test]
 async fn saves_past_the_line_budget_are_memory_full() {
     let app = App::new(AuthMode::None);
-    // `# User memory`, `## feedback`, and 197 notes: 199 lines.
-    for n in 0..197 {
-        app.saved(&app.a, user_note(&format!("n{n}"), "h")).await;
-    }
-    let lines = app.memory(&app.a, "").await["indexLines"].clone();
-    assert_eq!(lines, 199);
-    // The project scope has its own independent 200-line budget, so a full/near-full user scope does not block it.
-    let project_note = |n: usize| {
-        json!({ "expectedRevision": 0, "scope": "project", "project": "scratch", "category": "project",
+    let note = |project: &str, n: usize| {
+        json!({ "expectedRevision": 0, "scope": "project", "project": project, "category": "project",
                 "title": format!("s{n}"), "hook": "h" })
     };
-    let scratch = json!({ "key": "local:scratch@a", "kind": "project", "label": "scratch" });
-    app.saved(&app.a, project_note(0)).await;
-    // User scope reaches 200 lines (fits), then 201 lines fails with project: null.
-    let last = app.saved(&app.a, user_note("n197", "h")).await;
-    let r = app.save(&app.a, user_note("n198", "h")).await;
+    let scope = |project: &str| json!({ "key": format!("local:{project}@a"), "kind": "project", "label": project });
+    // `# Project memory: attic`, `## project`, and 197 notes: 199 lines.
+    for n in 0..197 {
+        app.saved(&app.a, note("attic", n)).await;
+    }
+    let lines = app.memory(&app.a, "project=attic").await["indexLines"].clone();
+    assert_eq!(lines, 199);
+    // Another project has its own independent 200-line budget, so a full/near-full one does not block it.
+    app.saved(&app.a, note("scratch", 0)).await;
+    // `attic` reaches 200 lines (fits), then 201 lines fails.
+    let last = app.saved(&app.a, note("attic", 197)).await;
+    let r = app.save(&app.a, note("attic", 198)).await;
     assert_eq!(
         (r.status, &r.json()["error"], &r.json()["indexLines"], &r.json()["project"]),
-        (StatusCode::UNPROCESSABLE_ENTITY, &json!("memory_full"), &json!(201), &Value::Null)
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("memory_full"), &json!(201), &scope("attic"))
     );
     assert!(r.json()["indexBytes"].as_u64().unwrap() < 8192);
-    // Fill the project scope to 200 lines (`# Project memory: scratch`, `## project`, and 198 notes) while user is at 200.
+    // Fill `scratch` to 200 lines (`# Project memory: scratch`, `## project`, and 198 notes) while `attic` is at 200.
     for n in 1..198 {
-        app.saved(&app.a, project_note(n)).await;
+        app.saved(&app.a, note("scratch", n)).await;
     }
-    assert_eq!(app.memory(&app.a, "project=scratch").await["indexLines"], 400);
-    // One more project note overflows project `scratch`'s own 200-line budget and reports project `scratch`'s own size.
-    let r = app.save(&app.a, project_note(198)).await;
+    assert_eq!(app.memory(&app.a, "project=scratch").await["indexLines"], 200);
+    // One more note overflows `scratch`'s own 200-line budget and reports `scratch`'s own size.
+    let r = app.save(&app.a, note("scratch", 198)).await;
     assert_eq!(
         (r.status, r.json()),
         (StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": "memory_full", "budget": "per_scope", "indexBytes": r.json()["indexBytes"],
-                                                    "indexLines": 201, "limitBytes": 8192, "limitLines": 200, "project": scratch }))
+                                                    "indexLines": 201, "limitBytes": 8192, "limitLines": 200, "scope": scope("scratch"),
+                                                    "project": scope("scratch") }))
     );
     assert!(r.json()["indexBytes"].as_u64().unwrap() < 8192);
-    let r = app.forget(&app.a, &id(&last), json!({ "expectedRevision": 1 })).await;
+    let r = app.forget(&app.a, &id(&last), json!({ "expectedRevision": 1, "project": "attic" })).await;
     assert_eq!((r.status, &r.json()["indexLines"]), (StatusCode::OK, &json!(199)));
     assert_eq!(app.count("SELECT COUNT(*) FROM memory_notes WHERE deleted_at IS NULL"), 395);
     assert_eq!(app.count("SELECT COUNT(*) FROM memory_scopes"), 2);
@@ -394,12 +395,13 @@ async fn saves_past_the_byte_budget_are_memory_full() {
         if r.status != StatusCode::OK {
             break r;
         }
-        assert!(r.json()["indexBytes"].as_u64().unwrap() <= 8192);
+        assert!(r.json()["indexBytes"].as_u64().unwrap() <= 4096);
         saved.push(r.json()["note"].clone());
     };
     let body = full.json();
     assert_eq!((full.status, &body["error"], &body["limitBytes"], &body["limitLines"], &body["project"]),
-               (StatusCode::UNPROCESSABLE_ENTITY, &json!("memory_full"), &json!(8192), &json!(200), &Value::Null));
+               (StatusCode::UNPROCESSABLE_ENTITY, &json!("memory_full"), &json!(4096), &json!(200), &Value::Null));
+    assert_eq!(body["scope"], json!({ "key": "user", "kind": "user", "label": "user" }));
     let read = app.memory(&app.a, "").await;
     assert_eq!(body["indexBytes"].as_u64().unwrap(), read["indexBytes"].as_u64().unwrap() + 293, "one line of 293 bytes");
     assert_eq!(body["indexLines"].as_u64().unwrap(), read["indexLines"].as_u64().unwrap() + 1);
@@ -588,8 +590,9 @@ async fn memory_routes_need_a_reading_device_or_the_owner() {
     let app = App::new(AuthMode::Password);
     let note = app.saved(&app.a, user_note("Tabs", "indent with tabs")).await;
     let forget = format!("/api/agent/v1/memory/notes/{}/forget", id(&note));
-    let agent: [(Method, &str, Option<Value>); 4] = [
+    let agent: [(Method, &str, Option<Value>); 5] = [
         (Method::GET, "/api/agent/v1/memory?project=widgets", None),
+        (Method::GET, "/api/agent/v1/memory/rooms?sessionId=s-1", None),
         (Method::POST, "/api/agent/v1/memory/notes", Some(user_note("Spaces", "indent with spaces"))),
         (Method::POST, forget.as_str(), Some(json!({ "expectedRevision": 1 }))),
         (Method::POST, "/api/agent/v1/memory/used", Some(json!({ "ids": [id(&note)] }))),
@@ -767,8 +770,9 @@ async fn agent_memory_routes_need_a_token_without_owner_auth() {
     let app = App::new(AuthMode::None);
     let note = app.saved(&app.a, user_note("Tabs", "indent with tabs")).await;
     let forget = format!("/api/agent/v1/memory/notes/{}/forget", id(&note));
-    let agent: [(Method, &str, Option<Value>); 4] = [
+    let agent: [(Method, &str, Option<Value>); 5] = [
         (Method::GET, "/api/agent/v1/memory", None),
+        (Method::GET, "/api/agent/v1/memory/rooms?sessionId=s-1", None),
         (Method::POST, "/api/agent/v1/memory/notes", Some(user_note("Spaces", "indent with spaces"))),
         (Method::POST, forget.as_str(), Some(json!({ "expectedRevision": 1 }))),
         (Method::POST, "/api/agent/v1/memory/used", Some(json!({ "ids": [id(&note)] }))),
@@ -882,13 +886,13 @@ async fn forgetting_ignores_the_budget() {
         json!({ "expectedRevision": 0, "scope": "project", "project": "scratch", "category": "project",
                 "title": format!("p{n:03}"), "hook": hook })
     };
-    // 110 project notes (112 lines, ~7.4 KiB) and 110 user notes (112 lines, ~7.4 KiB) each fit within their own budget.
+    // 110 project notes (112 lines, ~7.4 KiB) and 60 user notes (62 lines, ~4 KiB) each fit within their own budget.
     let mut projects = Vec::new();
     for n in 0..110 {
         projects.push(app.saved(&app.a, project(n)).await);
     }
     let mut users = Vec::new();
-    for n in 0..110 {
+    for n in 0..60 {
         users.push(app.saved(&app.a, user_note(&format!("u{n:03}"), &hook)).await);
     }
     // Ids are short, URL-safe, and unique.
@@ -896,8 +900,8 @@ async fn forgetting_ignores_the_budget() {
     assert!(ids.iter().all(|id| !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')));
     ids.sort();
     ids.dedup();
-    assert_eq!(ids.len(), 220);
-    // Copying every note puts both the user scope and the project scope past both 200 lines and 8192 bytes.
+    assert_eq!(ids.len(), 170);
+    // Copying every note puts the user scope past 4096 bytes and the project scope past both 200 lines and 8192 bytes.
     app.env
         .store
         .write(|tx| {
@@ -910,12 +914,12 @@ async fn forgetting_ignores_the_budget() {
         })
         .unwrap();
     let read = app.memory(&app.a, "project=scratch").await;
-    assert_eq!(read["indexLines"], 444);
+    assert_eq!(read["indexLines"], 344);
 
     let r = app.forget(&app.a, &id(&users[0]), json!({ "expectedRevision": 1, "project": "scratch" })).await;
-    assert_eq!((r.status, &r.json()["indexLines"]), (StatusCode::OK, &json!(443)), "{}", r.text());
+    assert_eq!((r.status, &r.json()["indexLines"]), (StatusCode::OK, &json!(343)), "{}", r.text());
     let r = app.forget(&app.a, &id(&projects[0]), json!({ "expectedRevision": 1, "project": "scratch" })).await;
-    assert_eq!((r.status, &r.json()["indexLines"]), (StatusCode::OK, &json!(442)), "{}", r.text());
+    assert_eq!((r.status, &r.json()["indexLines"]), (StatusCode::OK, &json!(342)), "{}", r.text());
     // A save that grows the over-budget user scope is refused with project: null, with or without a project named.
     let mut update = user_note("u001", &format!("{hook}x"));
     update["id"] = users[1]["id"].clone();
@@ -926,9 +930,9 @@ async fn forgetting_ignores_the_budget() {
         assert_eq!((r.status, &r.json()["error"], &r.json()["project"]),
                    (StatusCode::UNPROCESSABLE_ENTITY, &json!("memory_full"), &Value::Null), "{}", r.text());
     }
-    let r = app.save(&app.a, user_note("u110", &hook)).await;
+    let r = app.save(&app.a, user_note("u060", &hook)).await;
     assert_eq!((r.status, &r.json()["indexLines"], &r.json()["project"]),
-               (StatusCode::UNPROCESSABLE_ENTITY, &json!(222), &Value::Null));
+               (StatusCode::UNPROCESSABLE_ENTITY, &json!(122), &Value::Null));
     // A save that grows the over-budget project scope is refused with project: scratch.
     let mut project_update = project(1);
     project_update["id"] = projects[1]["id"].clone();
@@ -941,7 +945,7 @@ async fn forgetting_ignores_the_budget() {
     update["project"] = json!("scratch");
     update["hook"] = json!("k".repeat(40));
     let r = app.save(&app.a, update.clone()).await;
-    assert_eq!((r.status, &r.json()["indexLines"]), (StatusCode::OK, &json!(442)), "{}", r.text());
+    assert_eq!((r.status, &r.json()["indexLines"]), (StatusCode::OK, &json!(342)), "{}", r.text());
     let bytes = r.json()["indexBytes"].as_u64().unwrap();
     update["title"] = json!("u00");
     update["expectedRevision"] = json!(2);
@@ -953,8 +957,8 @@ async fn forgetting_ignores_the_budget() {
     assert_eq!((r.status, &r.json()["indexBytes"]), (StatusCode::OK, &json!(bytes - 2)), "{}", r.text());
 }
 
-/// Independent per-scope budgets: the user scope and each project scope each have their own 8192-byte / 200-line
-/// budget. A full project A never blocks user-scope saves (from project B, project A, or no project), a full user
+/// Independent per-scope budgets: the user scope has its own 4096-byte / 200-line budget, and each project scope its own
+/// 8192-byte / 200-line one. A full project A never blocks user-scope saves (from project B, project A, or no project), a full user
 /// scope never blocks project-scope saves, and an empty user scope does not exempt a project scope from its own limit.
 #[tokio::test]
 async fn scopes_have_independent_budgets() {
@@ -979,11 +983,11 @@ async fn scopes_have_independent_budgets() {
     assert_eq!(
         (full_widgets.status, full_widgets.json()),
         (StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": "memory_full", "budget": "per_scope", "indexBytes": bytes + 293, "indexLines": lines + 1,
-                                                    "limitBytes": 8192, "limitLines": 200, "project": widgets_scope }))
+                                                    "limitBytes": 8192, "limitLines": 200, "scope": widgets_scope, "project": widgets_scope }))
     );
 
     // Even with project A at ~8192 bytes, saving new user-scope notes from project B (gadgets), project A (widgets),
-    // and from no project all succeed as long as the user scope itself stays within 8192 bytes / 200 lines.
+    // and from no project all succeed as long as the user scope itself stays within 4096 bytes / 200 lines.
     let mut from_b = user_note(&long(900), &"h".repeat(150));
     from_b["project"] = json!("gadgets");
     assert_eq!(app.save(&app.b, from_b).await.status, StatusCode::OK);
@@ -994,7 +998,7 @@ async fn scopes_have_independent_budgets() {
     assert_eq!(app.save(&app.a, user_note(&long(902), &"h".repeat(150))).await.status, StatusCode::OK);
     assert_eq!(app.count("SELECT COUNT(*) FROM memory_notes WHERE scope_key = 'user'"), 3);
 
-    // Fill the user scope up to 8192 bytes; the overflow reports project: null and the user scope's own size.
+    // Fill the user scope up to 4096 bytes; the overflow reports project: null and the user scope's own size.
     let mut user_n = 3usize;
     let full_user = loop {
         let r = app.save(&app.a, user_note(&long(user_n), &"h".repeat(150))).await;
@@ -1005,11 +1009,12 @@ async fn scopes_have_independent_budgets() {
     };
     let user_only = app.memory(&app.a, "").await;
     let (u_bytes, u_lines) = (user_only["indexBytes"].as_u64().unwrap(), user_only["indexLines"].as_u64().unwrap());
-    assert!(8192 - u_bytes < 293, "{u_bytes}");
+    assert!(4096 - u_bytes < 293, "{u_bytes}");
     assert_eq!(
         (full_user.status, full_user.json()),
         (StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": "memory_full", "budget": "per_scope", "indexBytes": u_bytes + 293, "indexLines": u_lines + 1,
-                                                    "limitBytes": 8192, "limitLines": 200, "project": Value::Null }))
+                                                    "limitBytes": 4096, "limitLines": 200, "project": Value::Null,
+                                                    "scope": { "key": "user", "kind": "user", "label": "user" } }))
     );
 
     // A full user scope does NOT block saving into project B (gadgets), which has its own independent 8192-byte budget.
@@ -1029,7 +1034,7 @@ async fn scopes_have_independent_budgets() {
     assert_eq!(full_gadgets.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(full_gadgets.json()["error"], json!("memory_full"));
     assert_eq!(full_gadgets.json()["project"], gadgets_scope);
-    // Reported size is gadgets's own rendered part (just over 8192), not user + gadgets (~16 KiB).
+    // Reported size is gadgets's own rendered part (just over 8192), not user + gadgets (~12 KiB).
     let g_bytes = full_gadgets.json()["indexBytes"].as_u64().unwrap();
     assert!(g_bytes > 8192 && g_bytes <= 8192 + 320, "expected gadgets's own bytes, got {g_bytes}");
 }
@@ -1038,10 +1043,13 @@ async fn scopes_have_independent_budgets() {
 #[tokio::test]
 async fn concurrent_creates_respect_the_budget() {
     let app = App::new(AuthMode::None);
+    let note = |title: String| {
+        json!({ "expectedRevision": 0, "scope": "project", "project": "scratch", "category": "project", "title": title, "hook": "h" })
+    };
     for n in 0..197 {
-        app.saved(&app.a, user_note(&format!("n{n}"), "h")).await;
+        app.saved(&app.a, note(format!("n{n}"))).await;
     }
-    let posts = (0..8).map(|n| ("/api/agent/v1/memory/notes".to_owned(), user_note(&format!("c{n}"), "h"))).collect();
+    let posts = (0..8).map(|n| ("/api/agent/v1/memory/notes".to_owned(), note(format!("c{n}")))).collect();
     let replies = concurrent_posts(&app, posts).await;
     let ok = replies.iter().filter(|(status, _)| *status == StatusCode::OK).count();
     assert_eq!(ok, 1, "{replies:?}");
@@ -1423,7 +1431,7 @@ fn an_older_database_gains_last_used_times() {
         let request = serde_json::from_value(json!({ "expectedRevision": 0, "scope": "user", "category": "user",
                                                      "title": "Role", "hook": "a developer" }))
         .unwrap();
-        store.write(|tx| pika::memory::save(tx, DEVICE, request)).unwrap();
+        store.write(|tx| pika::memory::save(tx, &relay(), DEVICE, request)).unwrap();
     }
     let conn = rusqlite::Connection::open(data.join("pika.db")).unwrap();
     rewind(&conn, 16);
@@ -1432,6 +1440,6 @@ fn an_older_database_gains_last_used_times() {
     assert_eq!(one(&store, "PRAGMA user_version")["user_version"], json!(SCHEMA_VERSION));
     assert_eq!(store.setting("needs_reindex").unwrap(), None);
     assert_eq!(one(&store, "SELECT last_used_at FROM memory_notes")["last_used_at"], Value::Null);
-    let view = store.read(|conn| pika::memory::view(conn, DEVICE, None, None, pika::memory::ViewMode::Full)).unwrap();
+    let view = store.read(|conn| pika::memory::view(conn, &relay(), DEVICE, None, None, None, pika::memory::ViewMode::Full)).unwrap();
     assert_eq!(serde_json::to_value(&view.notes[0]).unwrap()["lastUsedAt"], Value::Null);
 }

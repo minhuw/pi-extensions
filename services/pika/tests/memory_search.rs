@@ -11,7 +11,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use common::*;
 use pika::config::{AuthMode, ServerConfig};
 use pika::http::{AppState, router};
-use pika::memory::{LIMIT_BYTES, LIMIT_LINES, MAX_ARCHIVAL_NOTES_PER_SCOPE, SEARCH_DEFAULT_LIMIT};
+use pika::memory::{LIMIT_LINES, MAX_ARCHIVAL_NOTES_PER_SCOPE, PROJECT_LIMIT_BYTES, SEARCH_DEFAULT_LIMIT, USER_LIMIT_BYTES};
 use pika::store::Store;
 use serde_json::{Value, json};
 
@@ -225,7 +225,7 @@ async fn tiers_control_index_budget_owner_summary_and_dream_revert() {
     assert_eq!(view["notes"].as_array().unwrap().len(), 2);
     assert_eq!(view["tiers"], json!(true));
     assert_eq!(view["archivalCount"], json!(1));
-    assert_eq!(view["archivalCounts"], json!({ "user": 1, "project": 0 }));
+    assert_eq!(view["archivalCounts"], json!({ "user": 1, "project": 0, "room": 0 }));
     let idx = view["index"].as_str().unwrap();
     assert!(idx.contains("Pinned Rule"), "{idx}");
     assert!(!idx.contains("Deep Reference"), "archival note must not appear in index: {idx}");
@@ -239,7 +239,7 @@ async fn tiers_control_index_budget_owner_summary_and_dream_revert() {
         .await;
     assert_eq!(updated_archival["tier"], json!("archival"));
 
-    // Fill the project scope's pinned budget close to LIMIT_BYTES (8192) so one more pinned note overflows.
+    // Fill the project scope's pinned budget close to PROJECT_LIMIT_BYTES (8192) so one more pinned note overflows.
     let mut last_pinned_id = String::new();
     let mut last_pinned_rev = 0;
     let big_title = "T".repeat(100);
@@ -313,7 +313,7 @@ async fn tiers_control_index_budget_owner_summary_and_dream_revert() {
     assert_eq!(user_scope["noteCount"], json!(2));
     assert_eq!(user_scope["pinnedCount"], json!(1));
     assert_eq!(user_scope["archivalCount"], json!(1));
-    assert_eq!(user_scope["limitBytes"], json!(LIMIT_BYTES));
+    assert_eq!(user_scope["limitBytes"], json!(USER_LIMIT_BYTES));
     assert_eq!(user_scope["limitLines"], json!(LIMIT_LINES));
     assert!(user_scope["indexBytes"].as_u64().unwrap() > 0);
     assert_eq!(user_scope["indexLines"], json!(3)); // `# User memory`, `## feedback`, `- Pinned Rule ...`
@@ -321,9 +321,9 @@ async fn tiers_control_index_budget_owner_summary_and_dream_revert() {
     let proj_scope = scopes.iter().find(|s| s["key"] == KEY).unwrap();
     assert_eq!(proj_scope["archivalCount"], json!(1));
     assert_eq!(proj_scope["noteCount"].as_i64().unwrap(), proj_scope["pinnedCount"].as_i64().unwrap() + 1);
-    assert!(proj_scope["indexBytes"].as_u64().unwrap() <= LIMIT_BYTES as u64);
+    assert!(proj_scope["indexBytes"].as_u64().unwrap() <= PROJECT_LIMIT_BYTES as u64);
     assert!(proj_scope["indexLines"].as_u64().unwrap() <= LIMIT_LINES as u64);
-    assert_eq!(proj_scope["limitBytes"], json!(LIMIT_BYTES));
+    assert_eq!(proj_scope["limitBytes"], json!(PROJECT_LIMIT_BYTES));
     assert_eq!(proj_scope["limitLines"], json!(LIMIT_LINES));
 
     // Dream save can demote/promote tier, and owner batch revert restores the previous tier.
@@ -529,7 +529,7 @@ async fn archival_cap_enforced_per_scope_and_atomically_in_dreams() {
 }
 
 /// `GET /api/agent/v1/memory?view=index` returns `notes: []`, rendered pinned `index`, `tiers: true`, `archivalCount`,
-/// and `archivalCounts: { user, project }`; invalid `view` returns 400.
+/// and `archivalCounts: { user, project, room }`; invalid `view` returns 400.
 #[tokio::test]
 async fn memory_view_index_mode_and_capability_fields() {
     let app = App::new();
@@ -564,7 +564,7 @@ async fn memory_view_index_mode_and_capability_fields() {
     assert_eq!(full["notes"].as_array().unwrap().len(), 5);
     assert_eq!(full["tiers"], json!(true));
     assert_eq!(full["archivalCount"], json!(3));
-    assert_eq!(full["archivalCounts"], json!({ "user": 1, "project": 2 }));
+    assert_eq!(full["archivalCounts"], json!({ "user": 1, "project": 2, "room": 0 }));
 
     let explicit_full = app.memory(&format!("{q}&view=full")).await;
     assert_eq!(explicit_full["notes"].as_array().unwrap().len(), 5);
@@ -577,7 +577,7 @@ async fn memory_view_index_mode_and_capability_fields() {
     assert_eq!(index_only["indexLines"], full["indexLines"]);
     assert_eq!(index_only["tiers"], json!(true));
     assert_eq!(index_only["archivalCount"], json!(3));
-    assert_eq!(index_only["archivalCounts"], json!({ "user": 1, "project": 2 }));
+    assert_eq!(index_only["archivalCounts"], json!({ "user": 1, "project": 2, "room": 0 }));
     assert_eq!(index_only["scopes"], full["scopes"]);
 
     // Invalid `view` returns 400.
@@ -596,8 +596,8 @@ async fn written_reports_per_scope_sizes_when_combined_exceeds_8192() {
     let title_pad = "T".repeat(100);
     let hook_pad = "H".repeat(130);
 
-    // Put ~5 KiB in user scope and ~5 KiB in project scope (combined ~10 KiB > 8192 B).
-    for i in 0..20 {
+    // Put ~3 KiB in user scope and ~6 KiB in project scope (combined ~9 KiB > 8192 B).
+    for i in 0..12 {
         let r = app
             .save(json!({
                 "expectedRevision": 0, "scope": "user",
@@ -608,7 +608,7 @@ async fn written_reports_per_scope_sizes_when_combined_exceeds_8192() {
     }
     let mut last_proj_id = String::new();
     let mut last_written = Value::Null;
-    for i in 0..20 {
+    for i in 0..24 {
         let r = app
             .save(json!({
                 "expectedRevision": 0, "scope": "project", "project": "widgets", "repository": REPO,
@@ -623,9 +623,9 @@ async fn written_reports_per_scope_sizes_when_combined_exceeds_8192() {
     let combined_bytes = last_written["indexBytes"].as_u64().unwrap();
     let scope_bytes = last_written["scopeIndexBytes"].as_u64().unwrap();
     let scope_lines = last_written["scopeIndexLines"].as_u64().unwrap();
-    assert!(combined_bytes > LIMIT_BYTES as u64, "combined should exceed 8192 B, got {combined_bytes}");
-    assert!(scope_bytes < combined_bytes && scope_bytes <= LIMIT_BYTES as u64, "scope={scope_bytes}, combined={combined_bytes}");
-    assert_eq!(scope_lines, 22); // `# Project memory: widgets`, `## project`, 20 notes
+    assert!(combined_bytes > PROJECT_LIMIT_BYTES as u64, "combined should exceed 8192 B, got {combined_bytes}");
+    assert!(scope_bytes < combined_bytes && scope_bytes <= PROJECT_LIMIT_BYTES as u64, "scope={scope_bytes}, combined={combined_bytes}");
+    assert_eq!(scope_lines, 26); // `# Project memory: widgets`, `## project`, 24 notes
 
     // Verify `scopeIndexBytes` matches owner `GET /api/v1/memory` for the project scope exactly.
     let scopes = app.owner(Method::GET, "memory", None).await.json()["scopes"].as_array().unwrap().clone();
@@ -642,11 +642,11 @@ async fn written_reports_per_scope_sizes_when_combined_exceeds_8192() {
         .await;
     assert_eq!(forgot.status, StatusCode::OK, "{}", forgot.text());
     let forgot_body = forgot.json();
-    assert!(forgot_body["indexBytes"].as_u64().unwrap() > LIMIT_BYTES as u64);
+    assert!(forgot_body["indexBytes"].as_u64().unwrap() > PROJECT_LIMIT_BYTES as u64);
     assert!(forgot_body["scopeIndexBytes"].as_u64().unwrap() < scope_bytes);
-    assert_eq!(forgot_body["scopeIndexLines"], json!(21));
+    assert_eq!(forgot_body["scopeIndexLines"], json!(25));
 
-    // Push user scope over 8192 bytes and confirm 422 includes `"budget": "per_scope"`.
+    // Push user scope over 4096 bytes and confirm 422 includes `"budget": "per_scope"`.
     let full_reply = loop {
         let idx = app.count("SELECT COUNT(*) FROM memory_notes WHERE scope_key = 'user'");
         let r = app
@@ -663,7 +663,7 @@ async fn written_reports_per_scope_sizes_when_combined_exceeds_8192() {
     let full_json = full_reply.json();
     assert_eq!(full_json["error"], json!("memory_full"));
     assert_eq!(full_json["budget"], json!("per_scope"));
-    assert_eq!(full_json["project"], Value::Null);
+    assert_eq!((&full_json["project"], &full_json["limitBytes"]), (&Value::Null, &json!(USER_LIMIT_BYTES)));
 }
 
 /// `GET /api/agent/v1/memory/search`: English & CJK FTS5 AND/OR lexical search, substring fallback, default limit 20,

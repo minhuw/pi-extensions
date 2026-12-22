@@ -468,3 +468,90 @@ async fn public_image_preserves_post_omission_indices() {
         assert_eq!(body, expected);
     }
 }
+
+const ROOM_ID: &str = "0d5e7c11-2b3a-4c5d-8e6f-7a8b9c0d1e2f";
+/// Text that appears only in room memory: a string `content`, a text block's, `details`, and one sent as displayed.
+const ROOM_MARKS: [&str; 4] = ["quokkaroomstring", "quokkaroomblock", "quokkaroomdetails", "quokkaroomshown"];
+
+/// A session in project `widgets` whose rooms' memory comes before its first prompt (seq 1), between its turns (seq 4),
+/// and, as the extension never sends it, displayed (seq 5). Another extension's hidden message (seq 6) is not memory.
+fn room_session() -> Vec<String> {
+    let custom = |id: &str, custom_type: &str, at: &str, display: bool, content: Value, details: Value| {
+        json!({ "type": "custom_message", "id": id, "parentId": null, "timestamp": at, "customType": custom_type,
+                "display": display, "content": content, "details": details }).to_string()
+    };
+    let rooms = |id, at, display, content| custom(id, "pika-room-memory", at, display, content, json!({ "full": { "ops": { ROOM_MARKS[2]: 1 } } }));
+    vec![
+        json!({ "type": "session", "version": 3, "id": ROOM_ID, "timestamp": "2026-10-20T09:00:00.000Z", "cwd": "/home/me/code/widgets" })
+            .to_string(),
+        rooms("r1", "2026-10-20T09:00:01.000Z", false, json!(format!("# Room memory: ops\n- Owners — {} [0123456789ab]\n", ROOM_MARKS[0]))),
+        message("u1", "r1", "2026-10-20T09:00:02.000Z", json!({ "role": "user", "content": "Fix the wombat parser", "timestamp": 1792486802000_i64 })),
+        message("a1", "u1", "2026-10-20T09:00:03.000Z", json!({ "role": "assistant", "api": "openai-responses", "provider": "openai",
+            "model": "gpt-5", "stopReason": "stop", "timestamp": 1792486803000_i64, "content": [{ "type": "text", "text": "Fixed the wombat parser." }] })),
+        rooms("r2", "2026-10-20T09:00:04.000Z", false, json!([{ "type": "text", "text": ROOM_MARKS[1] }, img(MEM_IMG_A_B64)])),
+        rooms("r3", "2026-10-20T09:00:05.000Z", true, json!(ROOM_MARKS[3])),
+        custom("n1", "subagent-notice", "2026-10-20T09:00:06.000Z", false, json!("The wombat agent is done."), json!({ "id": 1 })),
+    ]
+}
+
+/// Room memory reaches a session as a hidden `pika-room-memory` message, which is the owner's alone: the public and
+/// agent namespaces omit its content, in blocks or not, and its details, no turn, trace, or title shows it, and search
+/// never indexes it, before and after a reindex. Other extensions' messages stay.
+#[tokio::test]
+async fn room_memory_messages_are_the_owners_alone_and_never_indexed() {
+    let app = App::new();
+    upload(&app.env.store, &format!("session:{ROOM_ID}"), "session", &room_session(), 2);
+    app.publish().await;
+    let entries = format!("sessions/{ROOM_ID}/entries");
+    let derived = dump_derived(&app.env.store);
+    for reindexed in [false, true] {
+        if reindexed {
+            pika::reindex::reindex(&app.env.store).unwrap();
+            assert_eq!(dump_derived(&app.env.store), derived);
+        }
+        let owner = app.read_in("v1", &entries).await;
+        assert!(ROOM_MARKS.iter().all(|mark| owner.contains(mark)), "{owner}");
+        for (seq, line) in room_session().iter().enumerate() {
+            assert_eq!(&app.read_in("v1", &format!("{entries}/{seq}/raw")).await, line);
+        }
+        for namespace in ["public/v1", "agent/v1"] {
+            let items = app.json_in(namespace, &entries).await;
+            for seq in [1, 4, 5] {
+                let raw = &items["items"][seq]["raw"];
+                assert_eq!(
+                    (&raw["customType"], &raw["content"], &raw["details"]),
+                    (&json!("pika-room-memory"), &json!("[memory omitted]"), &json!({ "omitted": "memory" })),
+                    "{namespace} {seq}"
+                );
+            }
+            let notice = &items["items"][6]["raw"];
+            assert_eq!((&notice["content"], &notice["details"]), (&json!("The wombat agent is done."), &json!({ "id": 1 })), "{namespace}");
+        }
+        for (seq, line) in room_session().iter().enumerate() {
+            let raw: Value = serde_json::from_str(&app.read_in("public/v1", &format!("{entries}/{seq}/raw")).await).unwrap();
+            if [1, 4, 5].contains(&seq) {
+                assert_eq!((&raw["content"], &raw["details"]), (&json!("[memory omitted]"), &json!({ "omitted": "memory" })), "{seq}");
+            } else {
+                assert_eq!(raw, serde_json::from_str::<Value>(line).unwrap(), "{seq}");
+            }
+        }
+        // Its images go with its content.
+        assert_eq!(app.get_bytes(&format!("/api/public/v1/{entries}/4/image/0")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(app.get_bytes(&format!("/api/v1/{entries}/4/image/0")).await, (StatusCode::OK, MEM_IMG_A_BYTES.to_vec()));
+
+        for namespace in ["v1", "public/v1", "agent/v1"] {
+            for path in ["", "/turns", "/trace", "/tree"] {
+                let text = app.read_in(namespace, &format!("sessions/{ROOM_ID}{path}")).await;
+                assert!(ROOM_MARKS.iter().all(|mark| !text.contains(mark)), "{namespace}{path}: {text}");
+            }
+            let turns = app.json_in(namespace, &format!("sessions/{ROOM_ID}/turns")).await;
+            let prompts: Vec<&Value> = turns["items"].as_array().unwrap().iter().map(|t| &t["userText"]).collect();
+            assert_eq!(prompts, ["Fix the wombat parser"], "{namespace}");
+            assert_eq!(app.json_in(namespace, &format!("sessions/{ROOM_ID}")).await["title"], "Fix the wombat parser", "{namespace}");
+            for mark in ROOM_MARKS {
+                assert_eq!(app.hits_in(namespace, mark).await, Vec::<Value>::new(), "{namespace} {mark}");
+            }
+            assert!(!app.hits_in(namespace, "wombat").await.is_empty(), "{namespace}");
+        }
+    }
+}

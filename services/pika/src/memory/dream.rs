@@ -569,7 +569,8 @@ pub fn commit(tx: &Transaction, device: &str, id: &str, request: Commit, now: i6
     }
     let batch_id = new_id(tx, "memory_dream_batches")?;
     let project = stored(tx, lease.scope.clone())?;
-    let budget = Budget::measure(tx, Some(project.clone()))?;
+    let scopes = request_scopes(tx, Some(project.clone()))?;
+    let budget = Budget::measure(tx, scopes.clone())?;
     let mut changes = Vec::new();
     for (i, change) in request.changes.into_iter().enumerate() {
         let at = |e: MemoryError| DreamError::in_change(Some(i), e);
@@ -614,7 +615,7 @@ pub fn commit(tx: &Transaction, device: &str, id: &str, request: Commit, now: i6
                 check_sources(tx, &forget.sources, 0).map_err(at)?;
                 author.sources = forget.sources;
                 forgotten(&forget.id)?;
-                remove(tx, &forget.id, forget.expected_revision, Some(&project), &author).map_err(at)?
+                remove(tx, &forget.id, forget.expected_revision, &scopes, &author).map_err(at)?
             }
         };
         let action = if note.deleted_at.is_some() { "forget" } else { "save" };
@@ -627,7 +628,7 @@ pub fn commit(tx: &Transaction, device: &str, id: &str, request: Commit, now: i6
         });
     }
     budget.check(tx)?;
-    let index = Index::new(&pinned_groups(tx, request_scopes(tx, Some(project.clone()))?)?);
+    let index = Index::new(&pinned_groups(tx, scopes)?);
     // A session deleted since the grant took its checkpoints along; it gets none back.
     let mut recorded = tx.prepare_cached("SELECT 1 FROM sessions WHERE id = ?1")?;
     let mut kept = Vec::new();

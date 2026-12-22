@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::oneshot;
 
 use crate::store::Store;
@@ -29,13 +29,16 @@ pub struct Recorded {
 
 /// The recorded session `id`, if pika has its transcript.
 pub fn recorded(store: &Store, id: &str) -> Result<Option<Recorded>> {
-    Ok(store.read(|conn| {
-        conn.prepare_cached("SELECT device, name, title, project FROM sessions WHERE id = ?1")?
-            .query_row([id], |r| {
-                Ok(Recorded { device: r.get(0)?, name: r.get(1)?, title: r.get(2)?, project: r.get(3)? })
-            })
-            .optional()
-    })?)
+    Ok(store.read(|conn| recorded_in(conn, id))?)
+}
+
+/// `recorded` on a connection the caller holds, as inside a write transaction.
+pub fn recorded_in(conn: &Connection, id: &str) -> rusqlite::Result<Option<Recorded>> {
+    conn.prepare_cached("SELECT device, name, title, project FROM sessions WHERE id = ?1")?
+        .query_row([id], |r| {
+            Ok(Recorded { device: r.get(0)?, name: r.get(1)?, title: r.get(2)?, project: r.get(3)? })
+        })
+        .optional()
 }
 
 /// The recorded sessions among `ids`, fetched in a single SQLite read.

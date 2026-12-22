@@ -7,6 +7,9 @@
 //! same causal order to a dedicated writer thread. Each connection's writer task drains its outbox, so a peer that
 //! stops reading holds up neither the relay nor its own connection's reader; a queue that grows past its maximum
 //! closes the connection with 1008.
+//!
+//! Room memory (`crate::memory`) takes the mutex inside a store write transaction, so nothing that holds the mutex may
+//! wait for the store.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -26,7 +29,7 @@ use crate::util::{base64url_encode, cut_bytes, cut_chars, format_iso_ms, now_ms,
 
 mod persist;
 use persist::{MailboxRow, PersistCmd, PersistOp, RoomRow};
-pub use persist::{Recorded, recorded, recorded_batch, recorded_ids};
+pub use persist::{Recorded, recorded, recorded_batch, recorded_ids, recorded_in};
 
 /// WebSocket close codes.
 pub mod close {
@@ -83,6 +86,11 @@ fn valid_room_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_ROOM_CHARS
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The normalized room name that `raw` gives, or `None` when it is not a valid one.
+pub fn room_name(raw: &str) -> Option<&str> {
+    Some(normalize_room_name(raw)).filter(|name| valid_room_name(name))
 }
 
 /// Extracts `@mention` tokens from message text: `@` at the start or after whitespace/punctuation, followed by 1-128
@@ -506,12 +514,12 @@ pub enum Reason {
     TooLarge,
     RateLimited,
     UnknownSession,
-    /// A room post to a room that does not exist.
+    /// A room post to, or a note for, a room that does not exist.
     UnknownRoom,
-    /// A room post from a session that is not a member of the room.
+    /// A room post or note from a session that is not a member of the room.
     NotMember,
     MailboxFull,
-    /// A device acted for a session that another device owns; room actions only.
+    /// A device acted for a session that another device owns; room actions and room memory only.
     NotOwner,
     /// Adding members would exceed `MAX_ROOM_MEMBERS`.
     RoomFull,
@@ -1165,6 +1173,31 @@ impl Inner {
         recorded_device
             .or_else(|| self.online.get(session).map(|o| o.device.as_str()))
             .or_else(|| self.remembered_owner(session))
+    }
+
+    /// The owner of `session` where it acts in the room `room`: as `owner`, but for a session pika has not recorded the
+    /// device its membership names comes first.
+    fn member_owner<'a>(&'a self, room: &str, session: &str, recorded_device: Option<&'a str>) -> Option<&'a str> {
+        let member = self.rooms.get(room).and_then(|r| r.members.get(session)).and_then(|m| m.device.as_deref());
+        self.owner(session, recorded_device.or(member))
+    }
+
+    /// Whether `session` is a member of the room `room` and `device` owns it there; else `UnknownRoom`, `NotMember`, or
+    /// `NotOwner`.
+    fn check_member(
+        &self,
+        room: &str,
+        session: &str,
+        recorded_device: Option<&str>,
+        device: &str,
+    ) -> Result<(), Reason> {
+        if !self.rooms.get(room).ok_or(Reason::UnknownRoom)?.members.contains_key(session) {
+            return Err(Reason::NotMember);
+        }
+        if self.member_owner(room, session, recorded_device) != Some(device) {
+            return Err(Reason::NotOwner);
+        }
+        Ok(())
     }
 
     /// The current connection of an online session.
@@ -2105,14 +2138,8 @@ impl Relay {
             return Err(Reason::Invalid);
         }
         let mut inner = self.lock();
-        let member_device = inner
-            .rooms
-            .get(name)
-            .and_then(|r| r.members.get(session_id))
-            .and_then(|m| m.device.clone());
         if let Some(device) = device {
-            let known_device = recorded.as_ref().map(|r| r.device.as_str()).or(member_device.as_deref());
-            match inner.owner(session_id, known_device) {
+            match inner.member_owner(name, session_id, recorded.as_ref().map(|r| r.device.as_str())) {
                 None => return Err(Reason::UnknownSession),
                 Some(owner) if owner != device => return Err(Reason::NotOwner),
                 Some(_) => {}
@@ -2199,19 +2226,46 @@ impl Relay {
         Ok(inner.rooms[name].detail_json(&inner.online, &inner.names, MAX_ROOM_MESSAGES, 0))
     }
 
-    /// Deletes a chatroom; returns whether it existed. A room that had a representative tells its online members
-    /// that nobody represents it now.
-    pub fn delete_room(&self, raw_name: &str) -> bool {
+    /// Whether `session` is a member of the room `name` and `device` owns it there (see `Inner::check_member`), given the
+    /// device pika's sessions table records for it.
+    pub fn check_member(
+        &self,
+        name: &str,
+        session: &str,
+        recorded_device: Option<&str>,
+        device: &str,
+    ) -> Result<(), Reason> {
+        self.lock().check_member(name, session, recorded_device, device)
+    }
+
+    /// The rooms that `session` is a member of and where `device` owns it, by name, given the device pika's sessions
+    /// table records for it. `NotOwner` when it is a member of rooms but `device` owns it in none of them.
+    pub fn member_rooms(&self, session: &str, recorded_device: Option<&str>, device: &str) -> Result<Vec<String>, Reason> {
+        let inner = self.lock();
+        let mut rooms = Vec::new();
+        let mut refused = false;
+        for name in inner.rooms.keys() {
+            match inner.check_member(name, session, recorded_device, device) {
+                Ok(()) => rooms.push(name.clone()),
+                Err(reason) => refused |= reason == Reason::NotOwner,
+            }
+        }
+        if rooms.is_empty() && refused { Err(Reason::NotOwner) } else { Ok(rooms) }
+    }
+
+    /// Deletes a chatroom; returns its name, or `None` when there was none. A room that had a representative tells its
+    /// online members that nobody represents it now. Its memory is the caller's to delete (`crate::memory::delete_room`).
+    pub fn delete_room(&self, raw_name: &str) -> Option<String> {
         let name = normalize_room_name(raw_name);
         let mut inner = self.lock();
-        let Some(room) = inner.rooms.remove(name) else { return false };
+        let room = inner.rooms.remove(name)?;
         inner.persist(PersistOp::DeleteRoom { name: name.to_owned() });
         if let Some(representative) = room.representative {
             let mut sessions: BTreeSet<String> = room.members.into_keys().collect();
             sessions.insert(representative);
             inner.announce_representative(name, None, sessions);
         }
-        true
+        Some(room.name)
     }
 
     /// Answers `queued` to a send whose target has not acknowledged yet.

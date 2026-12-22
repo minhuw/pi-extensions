@@ -141,6 +141,11 @@ pub fn env() -> Env {
     Env { dir, store }
 }
 
+/// A relay without rooms, for calling `pika::memory` directly.
+pub fn relay() -> pika::relay::Relay {
+    pika::relay::Relay::new(pika::config::RelayConfig::default())
+}
+
 /// Creates device `id`, named `name`, with a token, and returns the token. Devices from before 0.4 have ids like
 /// these after the upgrade; `pika token create` gives new devices a UUID.
 pub fn device_named(store: &Store, id: &str, name: &str) -> String {

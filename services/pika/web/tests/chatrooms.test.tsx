@@ -515,7 +515,8 @@ describe("chatrooms page", () => {
 			return node;
 		});
 		fireEvent.click(ask);
-		expect(screen.getByRole("dialog", { name: "Delete #ops?" })).toBeTruthy();
+		const dialog = screen.getByRole("dialog", { name: "Delete #ops?" });
+		expect(dialog.textContent).toContain("Deletes #ops, its room message history, and its memory. Sessions in the room are not stopped.");
 		expect(server.mutations).toEqual([]);
 		fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 		expect(screen.queryByRole("dialog")).toBeNull();

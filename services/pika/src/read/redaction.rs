@@ -144,7 +144,8 @@ pub fn run(detail: &mut RunDetail) {
 }
 
 /// What stands for omitted memory: a memory tool call's arguments (also a nested one's), a memory tool result's
-/// `details`, a `pika-memory` entry's `data`, and a system message's `memory` section.
+/// `details`, a `pika-memory` entry's `data`, a `pika-room-memory` entry's `details`, and a system message's `memory`
+/// section.
 fn omitted() -> Value {
     json!({ "omitted": "memory" })
 }
@@ -155,7 +156,8 @@ pub const OMITTED_RESULT: &str = "[memory tool result omitted]";
 /// The system-prompt section the pika extension pins the memory index in (`extensions/pika/memory/index.ts`).
 const MEMORY_SECTION: &str = "memory";
 
-/// What stands for the memory section's text where a system message's `content` repeats it.
+/// What stands for the memory section's text where a system message's `content` repeats it, and for a
+/// `pika-room-memory` entry's `content`.
 pub const OMITTED_SECTION: &str = "[memory omitted]";
 
 /// A copy of `call` with only `keep` of its fields, and the omitted marker as its `arguments`: rebuilt rather than
@@ -199,7 +201,7 @@ fn omit_section(message: &mut Map<String, Value>) {
 }
 
 /// Omits agent memory from an entry's parsed line, for the public and agent namespaces: a `pika-memory` custom
-/// entry's `data`; the `memory` section of system messages, also a compaction's (`omit_section`); the arguments of
+/// entry's `data`; a `pika-room-memory` custom message's `content` and `details`; the `memory` section of system messages, also a compaction's (`omit_section`); the arguments of
 /// memory tool calls and the content and details of their results; and the same of a tool result whose tool called
 /// a memory tool (`crate::derive::nested_memory`), as a codemode script does, with the arguments of those nested
 /// calls, and of its call, which is one of `memory_calls`: the ids of the calls the line makes that are memory through
@@ -207,10 +209,15 @@ fn omit_section(message: &mut Map<String, Value>) {
 /// links and an assistant message keeps its other blocks.
 pub fn omit_memory(line: &mut Value, memory_calls: &HashSet<String>) {
     let Some(entry) = line.as_object_mut() else { return };
-    let custom = entry.get("customType").and_then(Value::as_str) == Some(memory::CUSTOM_TYPE);
+    let custom_type = entry.get("customType").and_then(Value::as_str);
+    let (index, rooms) = (custom_type == Some(memory::CUSTOM_TYPE), custom_type == Some(memory::ROOM_CUSTOM_TYPE));
     match entry.get("type").and_then(Value::as_str) {
-        Some("custom") if custom => {
+        Some("custom") if index => {
             entry.insert("data".into(), omitted());
+        }
+        Some("custom_message") if rooms => {
+            entry.insert("content".into(), OMITTED_SECTION.into());
+            entry.insert("details".into(), omitted());
         }
         Some("compaction") => {
             if let Some(system) = entry.get_mut("systemMessage").and_then(Value::as_object_mut) {

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::auth::DeviceAuth;
 use super::{AppState, blocking, error, internal_error};
 use crate::memory::dream::{self, DreamError};
-use crate::memory::{self, LIMIT_BYTES, LIMIT_LINES, MemoryError, Overfull};
+use crate::memory::{self, LIMIT_LINES, MemoryError, Overfull};
 use crate::util::{format_iso_ms, now_ms};
 
 /// Behind `read::require_read_access` in the agent namespace.
@@ -25,6 +25,7 @@ pub(super) fn agent_routes() -> Router<AppState> {
     Router::new()
         .route("/memory", get(view))
         .route("/memory/search", get(search))
+        .route("/memory/rooms", get(rooms))
         .route("/memory/notes", post(save))
         .route("/memory/notes/{id}/forget", post(forget))
         .route("/memory/used", post(used))
@@ -48,15 +49,18 @@ fn bad_request(message: impl std::fmt::Display) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": "bad_request", "message": message.to_string() }))).into_response()
 }
 
-/// 422 `memory_full`: reports the overflowing scope's own rendered index size (`project: null` for the user scope,
-/// `project: Scope` for a project scope) against the independent per-scope limits.
+/// 422 `memory_full`: reports the overflowing `scope`'s own rendered index size against its own limits. `project` names
+/// it for clients from before `scope`: `null` for the user scope, the scope for a project, and absent for a room.
 fn memory_full(full: Overfull) -> Response {
-    (
-        StatusCode::UNPROCESSABLE_ENTITY,
-        Json(json!({ "error": "memory_full", "budget": "per_scope", "indexBytes": full.bytes, "indexLines": full.lines,
-                     "limitBytes": LIMIT_BYTES, "limitLines": LIMIT_LINES, "project": full.project })),
-    )
-        .into_response()
+    let scope = full.scope;
+    let mut body = json!({ "error": "memory_full", "budget": "per_scope", "indexBytes": full.bytes, "indexLines": full.lines,
+                           "limitBytes": scope.limit_bytes(), "limitLines": LIMIT_LINES, "scope": scope });
+    match scope.kind.as_str() {
+        memory::USER => body["project"] = Value::Null,
+        memory::ROOM => {}
+        _ => body["project"] = json!(scope),
+    }
+    (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
 }
 
 fn conflict(body: Value) -> Response {
@@ -104,8 +108,9 @@ fn parse<T: DeserializeOwned>(body: Result<Json<Value>, JsonRejection>) -> Resul
     serde_json::from_value(value).map_err(|e| Box::new(bad_request(format!("invalid body: {e}"))))
 }
 
-/// `GET memory?project=&repository=&view=full|index` → the user scope and the project scope the parameters name, their
-/// live notes (omitted when `view=index`), their rendered pinned index, and archival counts.
+/// `GET memory?project=&repository=&sessionId=&view=full|index` → the user scope, the project scope the parameters name,
+/// and the session's rooms, their live notes (omitted when `view=index`), the rendered pinned index of all but the
+/// rooms, and archival counts.
 async fn view(
     State(state): State<AppState>,
     DeviceAuth { device, .. }: DeviceAuth,
@@ -116,17 +121,35 @@ async fn view(
         Some("index") => memory::ViewMode::Index,
         Some(_) => return bad_request("view must be full or index"),
     };
-    let store = state.store.clone();
+    let (store, relay) = (state.store.clone(), state.relay.clone());
     respond(
         blocking(move || {
             let (project, repository) = (params.get("project").map(String::as_str), params.get("repository").map(String::as_str));
-            Ok(store.read(|conn| memory::view(conn, &device, project, repository, mode)))
+            let session = params.get("sessionId").map(String::as_str);
+            Ok(store.read(|conn| memory::view(conn, &relay, &device, project, repository, session, mode)))
         })
         .await,
     )
 }
 
-/// `GET memory/search?q=&project=&repository=&scope=&category=&tier=&limit=` → lexical + substring search over live notes.
+/// `GET memory/rooms?sessionId=` → `{ rooms }`, each room of the session with its index part and pinned notes.
+async fn rooms(
+    State(state): State<AppState>,
+    DeviceAuth { device, .. }: DeviceAuth,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Response {
+    let (store, relay) = (state.store.clone(), state.relay.clone());
+    respond(
+        blocking(move || {
+            let session = params.get("sessionId").map(String::as_str);
+            Ok(store.read(|conn| memory::rooms(conn, &relay, &device, session)).map(|rooms| json!({ "rooms": rooms })))
+        })
+        .await,
+    )
+}
+
+/// `GET memory/search?q=&project=&repository=&sessionId=&scope=&category=&tier=&limit=` → lexical + substring search over
+/// live notes.
 async fn search(
     State(state): State<AppState>,
     DeviceAuth { device, .. }: DeviceAuth,
@@ -139,7 +162,7 @@ async fn search(
             Err(_) => return bad_request("limit must be 1 to 100"),
         },
     };
-    let store = state.store.clone();
+    let (store, relay) = (state.store.clone(), state.relay.clone());
     respond(
         blocking(move || {
             let q = params.get("q").map_or("", String::as_str);
@@ -147,12 +170,13 @@ async fn search(
                 q,
                 project: params.get("project").map(String::as_str),
                 repository: params.get("repository").map(String::as_str),
+                session_id: params.get("sessionId").map(String::as_str),
                 scope: params.get("scope").map(String::as_str),
                 category: params.get("category").map(String::as_str),
                 tier: params.get("tier").map(String::as_str),
                 limit,
             };
-            Ok(store.read(|conn| memory::search(conn, &device, query)))
+            Ok(store.read(|conn| memory::search(conn, &relay, &device, query)))
         })
         .await,
     )
@@ -168,8 +192,8 @@ async fn save(
         Ok(request) => request,
         Err(response) => return *response,
     };
-    let store = state.store.clone();
-    respond(blocking(move || Ok(store.write(|tx| memory::save(tx, &device, request)))).await)
+    let (store, relay) = (state.store.clone(), state.relay.clone());
+    respond(blocking(move || Ok(store.write(|tx| memory::save(tx, &relay, &device, request)))).await)
 }
 
 /// `POST memory/notes/:id/forget` forgets a note.
@@ -183,8 +207,8 @@ async fn forget(
         Ok(request) => request,
         Err(response) => return *response,
     };
-    let store = state.store.clone();
-    respond(blocking(move || Ok(store.write(|tx| memory::forget(tx, &device, &id, request)))).await)
+    let (store, relay) = (state.store.clone(), state.relay.clone());
+    respond(blocking(move || Ok(store.write(|tx| memory::forget(tx, &relay, &device, &id, request)))).await)
 }
 
 /// `POST memory/used` records that the named notes were used, without a revision.
@@ -197,8 +221,8 @@ async fn used(
         Ok(request) => request,
         Err(response) => return *response,
     };
-    let store = state.store.clone();
-    respond(blocking(move || Ok(store.write(|tx| memory::used(tx, &device, request)))).await)
+    let (store, relay) = (state.store.clone(), state.relay.clone());
+    respond(blocking(move || Ok(store.write(|tx| memory::used(tx, &relay, &device, request)))).await)
 }
 
 /// `POST memory/dream/lease` grants a dream lease on the project scope the body names.

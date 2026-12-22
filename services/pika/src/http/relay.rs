@@ -23,6 +23,7 @@ use tokio::time::{Duration, Instant};
 use super::auth::DeviceAuth;
 use super::{AppState, blocking, error, internal_error, json_body};
 use crate::board::{self, Refusal, Saved};
+use crate::memory;
 use crate::relay::{
     self, Closing, Connection, Draft, Frames, Origin, Outcome, Reason, Reply, RoomAction, SessionInfo, StateUpdate,
     close,
@@ -330,12 +331,23 @@ async fn room_member(
     apply_room_member(&state, &name, obj, None, None).await
 }
 
-/// `DELETE relay/rooms/{name}` for the browser.
+/// `DELETE relay/rooms/{name}` for the browser: deletes the room and its memory. The relay drops the room inside the
+/// write transaction that deletes its notes, so a save, which checks membership in its own, either commits before and is
+/// deleted or is refused, and one into a later room of the same name waits for the deletion.
 async fn delete_room(State(state): State<AppState>, Path(name): Path<String>) -> Response {
-    if state.relay.delete_room(&name) {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        error(StatusCode::NOT_FOUND, "not_found")
+    let (store, relay) = (state.store.clone(), state.relay.clone());
+    let deleted = blocking(move || {
+        store.write(|tx| {
+            let Some(name) = relay.delete_room(&name) else { return Ok(false) };
+            memory::delete_room(tx, &name)?;
+            Ok::<_, anyhow::Error>(true)
+        })
+    })
+    .await;
+    match deleted {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, "not_found"),
+        Err(e) => internal_error(format!("{e:#}")),
     }
 }
 

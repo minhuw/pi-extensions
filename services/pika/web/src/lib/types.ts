@@ -307,10 +307,10 @@ export interface RunDetail {
 	steps: RunStep[];
 }
 
-/** A memory scope: the single user scope, or a project's. */
+/** A memory scope: the single user scope, a project's, or a chatroom's. */
 export interface MemoryScope {
 	key: string;
-	kind: "user" | "project";
+	kind: "user" | "project" | "room";
 	label: string;
 }
 

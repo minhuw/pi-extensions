@@ -7,6 +7,7 @@ import { createFakeServer, type FakeMemory } from "./support/server";
 
 const USER: MemoryScope = { key: "user", kind: "user", label: "user" };
 const PIKA: MemoryScope = { key: "repo:https://github.com/acme/pika", kind: "project", label: "pika" };
+const OPS: MemoryScope = { key: "room:ops", kind: "room", label: "ops" };
 const EMPTY: MemoryScope = { key: "local:scratch@00000000-0000-4000-8000-000000000001", kind: "project", label: "scratch" };
 
 function at(minutes: number): string {
@@ -253,9 +254,9 @@ describe("Memory page", () => {
 					updatedAt: at(30),
 					pinnedCount: 12,
 					archivalCount: 5,
-					indexBytes: 4120,
+					indexBytes: 2120,
 					indexLines: 95,
-					limitBytes: 8192,
+					limitBytes: 4096,
 					limitLines: 200,
 				},
 				{
@@ -265,7 +266,7 @@ describe("Memory page", () => {
 					pinnedCount: 3,
 					archivalCount: 0,
 					indexBytes: 6800,
-					indexLines: 140,
+					indexLines: 170,
 				},
 				{
 					...OVER,
@@ -300,18 +301,19 @@ describe("Memory page", () => {
 		expect(within(rows[0]).getByText("12 pinned · 5 archival")).toBeTruthy();
 		const userRowBudget = rows[0].querySelector<HTMLElement>("[data-scope-budget]")!;
 		expect(userRowBudget.getAttribute("data-budget-state")).toBe("ok");
-		expect(within(userRowBudget).getByText("4,120 / 8,192 B")).toBeTruthy();
+		expect(within(userRowBudget).getByText("2,120 / 4,096 B")).toBeTruthy();
 
 		const userRegion = await screen.findByRole("region", { name: "user" });
 		const userHeaderBudget = userRegion.querySelector<HTMLElement>("[data-scope-budget-header]")!;
 		expect(userHeaderBudget.getAttribute("data-budget-state")).toBe("ok");
-		expect(within(userHeaderBudget).getByText("4,120 / 8,192 B · 95 / 200 lines")).toBeTruthy();
+		expect(within(userHeaderBudget).getByText("2,120 / 4,096 B · 95 / 200 lines")).toBeTruthy();
 
-		// Scope with default limits and >=80% usage -> warn state; 0 archival stays "3 notes".
+		// Bytes without the server's limit are left out, as it differs by kind; >=80% of the lines -> warn state; 0 archival
+		// stays "3 notes".
 		expect(within(rows[1]).getByText("3 notes")).toBeTruthy();
 		const pikaRowBudget = rows[1].querySelector<HTMLElement>("[data-scope-budget]")!;
 		expect(pikaRowBudget.getAttribute("data-budget-state")).toBe("warn");
-		expect(within(pikaRowBudget).getByText("6,800 / 8,192 B")).toBeTruthy();
+		expect(within(pikaRowBudget).getByText("170 / 200 lines")).toBeTruthy();
 
 		// Scope over 100% -> over state.
 		const overRowBudget = rows[2].querySelector<HTMLElement>("[data-scope-budget]")!;
@@ -326,13 +328,40 @@ describe("Memory page", () => {
 		const pikaRegion = await screen.findByRole("region", { name: "pika" });
 		const pikaHeaderBudget = pikaRegion.querySelector<HTMLElement>("[data-scope-budget-header]")!;
 		expect(pikaHeaderBudget.getAttribute("data-budget-state")).toBe("warn");
-		expect(within(pikaHeaderBudget).getByText("6,800 / 8,192 B · 140 / 200 lines")).toBeTruthy();
+		expect(pikaHeaderBudget.textContent).toBe("170 / 200 lines");
 		expect(pikaRegion.querySelector("[data-tier-filter]")).toBeNull();
 
 		fireEvent.click(rows[3]);
 		const emptyRegion = await screen.findByRole("region", { name: "scratch" });
 		expect(emptyRegion.querySelector("[data-scope-budget-header]")).toBeNull();
 		expect(emptyRegion.querySelector("[data-tier-filter]")).toBeNull();
+	});
+
+	it("shows a room as #name with its own limits and no dreams", async () => {
+		const server = createFakeServer({
+			memory: {
+				scopes: [
+					summary(PIKA, 0, at(60)),
+					{ ...summary(OPS, 1, at(30)), pinnedCount: 1, archivalCount: 0, indexBytes: 3500, indexLines: 40, limitBytes: 4096, limitLines: 200 },
+				],
+				notes: [note("r1", OPS, { title: "Who owns what" })],
+				revisions: {},
+			},
+		});
+		renderApp("/memory", server.fetch);
+		await screen.findByRole("region", { name: "Dreams" });
+		const row = document.querySelector<HTMLElement>(`[data-memory-scope="${OPS.key}"]`)!;
+		expect(within(row).getByText("#ops")).toBeTruthy();
+		expect(within(row).getByText("room")).toBeTruthy();
+		const budget = row.querySelector<HTMLElement>("[data-scope-budget]")!;
+		expect(budget.getAttribute("data-budget-state")).toBe("warn");
+		expect(within(budget).getByText("3,500 / 4,096 B")).toBeTruthy();
+
+		fireEvent.click(row);
+		const region = await screen.findByRole("region", { name: "#ops" });
+		expect(await within(region).findByRole("heading", { name: "Who owns what" })).toBeTruthy();
+		expect(screen.queryByRole("region", { name: "Dreams" })).toBeNull();
+		expect(server.calls.some((call) => call.includes("/memory/batches") && call.includes("room"))).toBe(false);
 	});
 
 	it("badges archival notes and revisions, and filters notes by tier", async () => {

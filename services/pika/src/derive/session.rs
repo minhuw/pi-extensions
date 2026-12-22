@@ -699,7 +699,9 @@ impl Deriver<'_> {
                 }
                 // A displayed extension message that starts a run, such as the prompt of `/herder <goal>`, is the
                 // prompt of its turn. One delivered during a run, such as a steered subagent notice, stays inside it.
+                // Rooms' memory never is one, as turns show their prompts in every namespace.
                 if ty == "custom_message"
+                    && custom_type != Some(crate::memory::ROOM_CUSTOM_TYPE)
                     && v.get("display").and_then(Value::as_bool) == Some(true)
                     && !self.run_in_progress()?
                 {

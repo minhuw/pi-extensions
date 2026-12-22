@@ -262,6 +262,12 @@ Nodes let you use terminals, files, and pi pane status on your machines from the
 
 Nodes are stored in schema version 21 and Deck's projects in version 22, which the server adds when it first opens the database, without a reindex; older binaries cannot open the database afterwards.
 
+### Upgrading from 0.19
+
+- **Chatroom memory:** the sessions in a relay chatroom now share memory notes, with a 4 KiB / 200-line pinned index per room, listed on the Memory page. Deleting a room deletes its notes. Update the server before the Pi extension: an older server refuses notes for a room.
+- **The `user` scope's pinned index limit drops from 8 KiB to 4 KiB;** projects keep 8 KiB. A `user` index already over 4 KiB keeps its notes, but saves that would grow it fail until it is shorter.
+- The database schema does not change.
+
 ### Upgrading from 0.18
 
 - **Memory budgets, archival tier, and full-text search:** the `user` scope and each `project` scope now enforce their own independent 8 KiB / 200-line pinned index limits, so one full project no longer blocks saving user-wide notes. Notes gain a `tier` (`pinned` or `archival`, up to 500 archival notes per scope); archival notes stay out of `<memory>` and its budget while remaining searchable through `GET /api/agent/v1/memory/search` (FTS5 with `pika_cjk` and substring fallback). `GET /api/agent/v1/memory?view=index` fetches only the pinned index and archival counts at session start, and the Memory page shows per-scope budget bars and tier filters. Update the Pi extension alongside the server for tier support and full-text `memory_read({ query })`.

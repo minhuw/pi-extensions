@@ -1,8 +1,9 @@
-//! Agent memory (spec "Memory"): short notes that pi agents save for the user and for a project, shared by every
-//! device, with a revision on each note for compare-and-swap writes and a history row per save and forget. A forgotten
-//! note keeps its row and history. Scope keys are computed here from what the request names and the device that sends
-//! it, never taken from the client. The tables are not derived: `pika reindex` leaves them alone. Dreams, which
-//! consolidate a project's notes from its sessions under a lease, are in `dream`.
+//! Agent memory (spec "Memory"): short notes that pi agents save for the user, for a project, and for a chatroom,
+//! shared by every device, with a revision on each note for compare-and-swap writes and a history row per save and
+//! forget. A forgotten note keeps its row and history. Scope keys are computed here from what the request names and the
+//! device that sends it, never taken from the client; a request reaches the rooms that its session is a member of. The
+//! tables are not derived: `pika reindex` leaves them alone. Dreams, which consolidate a project's notes from its
+//! sessions under a lease, are in `dream`.
 
 pub mod dream;
 
@@ -12,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::redact::scrub_text;
+use crate::relay::{self, Reason, Relay};
 use crate::util::{format_iso_ms, now_ms, random_bytes, valid_project, valid_repository};
 
 /// The note categories, in index order.
@@ -23,11 +25,13 @@ pub const PINNED: &str = "pinned";
 pub const ARCHIVAL: &str = "archival";
 pub const SEARCH_DEFAULT_LIMIT: usize = 20;
 pub const SEARCH_MAX_LIMIT: usize = 100;
-/// Maximum number of live `archival` notes allowed in a single scope (user scope or each project scope).
+/// Maximum number of live `archival` notes allowed in a single scope (the user scope, or each project or room scope).
 pub const MAX_ARCHIVAL_NOTES_PER_SCOPE: usize = 500;
-/// The most bytes and lines a save may grow a scope's own rendered index part to (the user scope and each project
-/// scope each have an independent budget).
-pub const LIMIT_BYTES: usize = 8192;
+/// The most bytes a save may grow a scope's own rendered index part to, by the scope's kind, and the most lines for any
+/// kind (every scope has an independent budget; see `Scope::limit_bytes`).
+pub const USER_LIMIT_BYTES: usize = 4096;
+pub const PROJECT_LIMIT_BYTES: usize = 8192;
+pub const ROOM_LIMIT_BYTES: usize = 4096;
 pub const LIMIT_LINES: usize = 200;
 const MAX_TITLE: usize = 120;
 const MAX_HOOK: usize = 150;
@@ -38,6 +42,8 @@ const MAX_SESSION_ID: usize = 256;
 const MAX_USED: usize = 50;
 /// The key, and label, of the one user scope.
 pub const USER: &str = "user";
+/// The kind of a chatroom's scope.
+pub const ROOM: &str = "room";
 /// The provenance of what agents write through the memory routes.
 const AGENT: &str = "agent";
 /// The pi tools that read and write notes, a dream's included. Their arguments and results are memory: only the owner
@@ -45,6 +51,8 @@ const AGENT: &str = "agent";
 pub const TOOL_NAMES: [&str; 6] = ["memory_read", "memory_save", "memory_forget", "dream_save", "dream_forget", "dream_commit"];
 /// The `customType` of the `custom` session entry that holds a session's pinned memory index.
 pub const CUSTOM_TYPE: &str = "pika-memory";
+/// The `customType` of the hidden `custom_message` session entry that gives a session its rooms' memory.
+pub const ROOM_CUSTOM_TYPE: &str = "pika-room-memory";
 
 /// Whether `name` is one of the memory tools, exactly.
 pub fn is_tool(name: &str) -> bool {
@@ -62,13 +70,13 @@ pub enum MemoryError {
     Internal(anyhow::Error),
 }
 
-/// A scope's rendered index part a write would grow past its independent budget: that scope's size after the write,
-/// and the project scope that overflowed, `None` for the user scope.
+/// A scope whose rendered index part a write would grow past its independent budget, and that part's size after the
+/// write.
 #[derive(Debug)]
 pub struct Overfull {
     pub bytes: usize,
     pub lines: usize,
-    pub project: Option<Scope>,
+    pub scope: Scope,
 }
 
 impl From<rusqlite::Error> for MemoryError {
@@ -95,7 +103,7 @@ fn iso_opt<S: Serializer>(ms: &Option<i64>, s: S) -> Result<S::Ok, S::Error> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Scope {
     pub key: String,
-    /// `user` or `project`.
+    /// `user`, `project`, or `room`.
     pub kind: String,
     pub label: String,
 }
@@ -103,6 +111,20 @@ pub struct Scope {
 impl Scope {
     pub fn user() -> Scope {
         Scope { key: USER.into(), kind: "user".into(), label: USER.into() }
+    }
+
+    /// The scope of the chatroom `name`, as `relay::room_name` normalizes it.
+    pub fn room(name: &str) -> Scope {
+        Scope { key: format!("room:{name}"), kind: ROOM.into(), label: name.to_owned() }
+    }
+
+    /// The most bytes a save may grow the scope's own rendered index part to.
+    pub fn limit_bytes(&self) -> usize {
+        match self.kind.as_str() {
+            USER => USER_LIMIT_BYTES,
+            ROOM => ROOM_LIMIT_BYTES,
+            _ => PROJECT_LIMIT_BYTES,
+        }
     }
 }
 
@@ -179,7 +201,7 @@ pub struct ScopeSummary {
     pub index_bytes: usize,
     /// Rendered pinned index lines for this scope.
     pub index_lines: usize,
-    /// Per-scope byte limit (`LIMIT_BYTES`).
+    /// The scope's own byte limit (`Scope::limit_bytes`).
     pub limit_bytes: usize,
     /// Per-scope line limit (`LIMIT_LINES`).
     pub limit_lines: usize,
@@ -212,15 +234,16 @@ pub enum ViewMode {
     Index,
 }
 
-/// Live archival note counts across the scopes of a `GET memory` response.
+/// Live archival note counts across the scopes of a `GET memory` response, by kind; `room` is every room's together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct ArchivalCounts {
     pub user: usize,
     pub project: usize,
+    pub room: usize,
 }
 
-/// `GET memory`: the request's scopes, their live notes in index order (empty when `view=index`), their rendered
-/// pinned index, capability marker, and archival note counts.
+/// `GET memory`: the request's scopes, their live notes in index order (empty when `view=index`), the rendered pinned
+/// index of the user and project scopes (`GET memory/rooms` has the rooms'), capability marker, and archival note counts.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
@@ -231,6 +254,30 @@ pub struct View {
     pub tiers: bool,
     pub archival_count: usize,
     pub archival_counts: ArchivalCounts,
+}
+
+/// A live pinned note as `GET memory/rooms` lists it: what its index line shows, and its revision.
+#[derive(Debug, Serialize)]
+pub struct PinnedNote {
+    pub id: String,
+    pub revision: i64,
+    pub category: String,
+    pub title: String,
+    pub hook: String,
+}
+
+/// A chatroom of `GET memory/rooms`: its scope, its index part alone with its own limits, its live archival note
+/// count, and its live pinned notes in index order.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomView {
+    pub scope: Scope,
+    #[serde(flatten)]
+    pub index: Index,
+    pub limit_bytes: usize,
+    pub limit_lines: usize,
+    pub archival_count: usize,
+    pub notes: Vec<PinnedNote>,
 }
 
 /// `GET memory/search`: matched live notes across the request's scopes, the search mode used, and total live notes.
@@ -249,14 +296,15 @@ pub struct SearchQuery<'a> {
     pub q: &'a str,
     pub project: Option<&'a str>,
     pub repository: Option<&'a str>,
+    pub session_id: Option<&'a str>,
     pub scope: Option<&'a str>,
     pub category: Option<&'a str>,
     pub tier: Option<&'a str>,
     pub limit: Option<usize>,
 }
 
-/// What a save or forget wrote, the combined index of the request's scopes after it, and the written note's own scope
-/// index size.
+/// What a save or forget wrote, the combined index of the request's user and project scopes after it, or for a room's
+/// note that room's index part alone, and the written note's own scope index size.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Written {
@@ -275,6 +323,8 @@ pub struct Save {
     pub scope: String,
     pub project: Option<String>,
     pub repository: Option<String>,
+    /// The room of a `room` note; without it, the one room the session is in.
+    pub room: Option<String>,
     pub session_id: Option<String>,
     pub category: String,
     #[serde(default)]
@@ -320,7 +370,7 @@ fn one_line(s: &str) -> String {
     s.replace(['\r', '\n'], " ")
 }
 
-/// Renders the index of the scopes' live notes: the user scope first, then project scopes in the given order; within
+/// Renders the index of the scopes' live notes: the user scope first, then the others in the given order; within
 /// a scope by category (`CATEGORIES` order), then creation time, then id. Empty categories and scopes are left out, and
 /// no notes render as the empty string. Identical notes give byte-identical text.
 pub fn render_index(groups: &[(Scope, Vec<Note>)]) -> String {
@@ -340,10 +390,10 @@ pub fn render_index(groups: &[(Scope, Vec<Note>)]) -> String {
                 &b.id,
             ))
         });
-        if scope.kind == "user" {
-            out.push_str("# User memory\n");
-        } else {
-            out.push_str(&format!("# Project memory: {}\n", one_line(&scope.label)));
+        match scope.kind.as_str() {
+            USER => out.push_str("# User memory\n"),
+            ROOM => out.push_str(&format!("# Room memory: {}\n", one_line(&scope.label))),
+            _ => out.push_str(&format!("# Project memory: {}\n", one_line(&scope.label))),
         }
         let mut category = None;
         for note in notes {
@@ -416,6 +466,63 @@ fn stored(conn: &Connection, scope: Scope) -> rusqlite::Result<Scope> {
 /// The user scope and the request's project scope, if any, as stored.
 fn request_scopes(conn: &Connection, project: Option<Scope>) -> rusqlite::Result<Vec<Scope>> {
     std::iter::once(Scope::user()).chain(project).map(|scope| stored(conn, scope)).collect()
+}
+
+/// The device pika's sessions table records for `session`, which the relay's owner rule takes first.
+fn recorded_device(conn: &Connection, session: &str) -> rusqlite::Result<Option<String>> {
+    Ok(relay::recorded_in(conn, session)?.map(|recorded| recorded.device))
+}
+
+/// The scopes of the chatrooms a request reaches, by name, as stored: those that `session` is a member of, when `device`
+/// owns it by the relay's rule (`Relay::member_rooms`). None without a session, nor for another device's.
+fn room_scopes(conn: &Connection, relay: &Relay, device: &str, session: Option<&str>) -> rusqlite::Result<Vec<Scope>> {
+    let Some(session) = session else { return Ok(Vec::new()) };
+    let recorded = recorded_device(conn, session)?;
+    let rooms = relay.member_rooms(session, recorded.as_deref(), device).unwrap_or_default();
+    rooms.iter().map(|name| stored(conn, Scope::room(name))).collect()
+}
+
+/// Every scope a request reaches, as stored: `request_scopes`, then `room_scopes`.
+fn reached_scopes(
+    conn: &Connection,
+    relay: &Relay,
+    device: &str,
+    project: Option<Scope>,
+    session: Option<&str>,
+) -> rusqlite::Result<Vec<Scope>> {
+    let mut scopes = request_scopes(conn, project)?;
+    scopes.extend(room_scopes(conn, relay, device, session)?);
+    Ok(scopes)
+}
+
+/// The scope a `room` save writes to: the room `room` names, else the one room that `session` is in. The session must be
+/// a member of the room and `device` its owner; a `BadRequest` says which is not so. The caller holds the write
+/// transaction that commits the note, which the deletion of a room takes too (`delete_room`).
+fn room_target(
+    conn: &Connection,
+    relay: &Relay,
+    device: &str,
+    session: Option<&str>,
+    room: Option<&str>,
+) -> Result<Scope, MemoryError> {
+    let session = session.ok_or_else(|| bad("scope room needs sessionId"))?;
+    let recorded = recorded_device(conn, session)?;
+    let not_owner = || bad(format!("session {session} belongs to another device"));
+    let Some(room) = room else {
+        let rooms = relay.member_rooms(session, recorded.as_deref(), device).map_err(|_| not_owner())?;
+        return match rooms.as_slice() {
+            [] => Err(bad(format!("session {session} is not a member of any room"))),
+            [name] => Ok(Scope::room(name)),
+            _ => Err(bad(format!("session {session} is in several rooms; name one of them in room: {}", rooms.join(", ")))),
+        };
+    };
+    let name = relay::room_name(room).ok_or_else(|| bad("room must be 1 to 64 characters of [A-Za-z0-9._-]"))?;
+    relay.check_member(name, session, recorded.as_deref(), device).map_err(|reason| match reason {
+        Reason::UnknownRoom => bad(format!("there is no room {name}")),
+        Reason::NotMember => bad(format!("session {session} is not a member of room {name}")),
+        _ => not_owner(),
+    })?;
+    Ok(Scope::room(name))
 }
 
 const NOTE_SELECT: &str = "SELECT n.id, n.category, n.title, n.hook, n.body, n.provenance, n.revision, n.created_at,
@@ -498,49 +605,65 @@ fn pinned_groups(conn: &Connection, scopes: Vec<Scope>) -> rusqlite::Result<Vec<
         .collect()
 }
 
-/// `GET memory`: the user scope and the project scope the parameters name.
+/// `GET memory`: the user scope, the project scope the parameters name, and the rooms of the session they name.
 pub fn view(
     conn: &Connection,
+    relay: &Relay,
     device: &str,
     project: Option<&str>,
     repository: Option<&str>,
+    session: Option<&str>,
     mode: ViewMode,
 ) -> Result<View, MemoryError> {
     let project = project_scope(project, repository, device)?;
+    let session = session_id(session)?;
     let tx = conn.unchecked_transaction()?;
-    let scopes = request_scopes(&tx, project)?;
-    let (notes, index, archival_counts) = match mode {
+    let mut scopes = request_scopes(&tx, project)?;
+    let rooms = room_scopes(&tx, relay, device, session.as_deref())?;
+    let (notes, index) = match mode {
         ViewMode::Full => {
-            let groups = groups(&tx, scopes.clone())?;
-            let index = Index::new(&groups);
-            let mut counts = ArchivalCounts::default();
-            for (scope, scope_notes) in &groups {
-                let count = scope_notes.iter().filter(|n| n.tier == ARCHIVAL).count();
-                if scope.kind == USER {
-                    counts.user = count;
-                } else {
-                    counts.project = count;
-                }
-            }
-            (groups.into_iter().flat_map(|(_, notes)| notes).collect(), index, counts)
+            let mut found = groups(&tx, scopes.clone())?;
+            let index = Index::new(&found);
+            found.extend(groups(&tx, rooms.clone())?);
+            (found.into_iter().flat_map(|(_, notes)| notes).collect(), index)
         }
-        ViewMode::Index => {
-            let groups = pinned_groups(&tx, scopes.clone())?;
-            let index = Index::new(&groups);
-            let mut counts = ArchivalCounts::default();
-            for scope in &scopes {
-                let count = archival_count(&tx, &scope.key)?;
-                if scope.kind == USER {
-                    counts.user = count;
-                } else {
-                    counts.project = count;
-                }
-            }
-            (Vec::new(), index, counts)
-        }
+        ViewMode::Index => (Vec::new(), Index::new(&pinned_groups(&tx, scopes.clone())?)),
     };
-    let archival_count = archival_counts.user + archival_counts.project;
+    scopes.extend(rooms);
+    let mut archival_counts = ArchivalCounts::default();
+    for scope in &scopes {
+        let count = archival_count(&tx, &scope.key)?;
+        match scope.kind.as_str() {
+            USER => archival_counts.user = count,
+            ROOM => archival_counts.room += count,
+            _ => archival_counts.project = count,
+        }
+    }
+    let archival_count = archival_counts.user + archival_counts.project + archival_counts.room;
     Ok(View { scopes, notes, index, tiers: true, archival_count, archival_counts })
+}
+
+/// `GET memory/rooms`: every room of the session, by name, also one without notes.
+pub fn rooms(conn: &Connection, relay: &Relay, device: &str, session: Option<&str>) -> Result<Vec<RoomView>, MemoryError> {
+    let session = session_id(session)?.ok_or_else(|| bad("sessionId is required"))?;
+    let tx = conn.unchecked_transaction()?;
+    let mut rooms = Vec::new();
+    for group in pinned_groups(&tx, room_scopes(&tx, relay, device, Some(&session))?)? {
+        let index = Index::new(std::slice::from_ref(&group));
+        let (scope, notes) = group;
+        rooms.push(RoomView {
+            index,
+            limit_bytes: scope.limit_bytes(),
+            limit_lines: LIMIT_LINES,
+            archival_count: archival_count(&tx, &scope.key)?,
+            notes: notes
+                .into_iter()
+                .map(|n| PinnedNote { id: n.id, revision: n.revision, category: n.category, title: n.title, hook: n.hook })
+                .collect(),
+            scope,
+        });
+    }
+    Ok(rooms)
 }
 
 /// Scrubbed of credentials, then trimmed when `trim`.
@@ -748,11 +871,11 @@ fn put(tx: &Transaction, target: Scope, id: Option<&str>, expected: i64, fields:
     Ok(note)
 }
 
-/// Forgets the live note `id` of the user scope or `project` at revision `expected`.
-fn remove(tx: &Transaction, id: &str, expected: i64, project: Option<&Scope>, author: &Author) -> Result<Note, MemoryError> {
+/// Forgets the live note `id` of one of `scopes` at revision `expected`.
+fn remove(tx: &Transaction, id: &str, expected: i64, scopes: &[Scope], author: &Author) -> Result<Note, MemoryError> {
     let current = note(tx, id)?
         .filter(|n| n.deleted_at.is_none())
-        .filter(|n| n.scope.key == USER || project.is_some_and(|p| p.key == n.scope.key))
+        .filter(|n| scopes.iter().any(|s| s.key == n.scope.key))
         .ok_or(MemoryError::NotFound)?;
     if current.revision != expected {
         return Err(MemoryError::Conflict(Box::new(current)));
@@ -779,9 +902,9 @@ struct Size {
 }
 
 impl Size {
-    /// Whether a write made it larger than `before` in bytes or in lines, past the limit of that measure.
-    fn overgrown(self, before: Size) -> bool {
-        (self.bytes > LIMIT_BYTES && self.bytes > before.bytes) || (self.lines > LIMIT_LINES && self.lines > before.lines)
+    /// Whether a write made it larger than `before` in bytes or in lines, past `limit_bytes` or `LIMIT_LINES`.
+    fn overgrown(self, before: Size, limit_bytes: usize) -> bool {
+        (self.bytes > limit_bytes && self.bytes > before.bytes) || (self.lines > LIMIT_LINES && self.lines > before.lines)
     }
 }
 
@@ -791,53 +914,46 @@ fn part(conn: &Connection, scope: &Scope) -> rusqlite::Result<Size> {
     Ok(Size { bytes: text.len(), lines: text.lines().count() })
 }
 
-/// The scope index parts and archival note counts a write may change, measured before it: the user scope's and that of
-/// the project scope the write names (the request's, or a dream lease's), if any. The user scope and each project
-/// scope each have an independent pinned budget (`LIMIT_BYTES` and `LIMIT_LINES`) and archival cap
-/// (`MAX_ARCHIVAL_NOTES_PER_SCOPE`): saving a user note never fails because of any project scope, and saving a project
-/// note never fails because of the user scope. A scope already past a limit (e.g., after a revert) may shrink or stay
-/// as it is, so a write that grows nothing over budget always fits.
-struct Budget {
-    project: Option<Scope>,
-    user: Size,
-    own: Size,
-    user_archival: usize,
-    own_archival: usize,
+/// A scope with its index part and archival note count before a write.
+struct Measured {
+    scope: Scope,
+    size: Size,
+    archival: usize,
 }
 
+/// The scopes a write may change, measured before it: the one a save writes to, or a dream commit's user scope and lease
+/// scope. Every scope has an independent pinned budget (`Scope::limit_bytes` and `LIMIT_LINES`) and archival cap
+/// (`MAX_ARCHIVAL_NOTES_PER_SCOPE`): saving a note never fails because of another scope than its own. A scope already
+/// past a limit (e.g., after a revert) may shrink or stay as it is, so a write that grows nothing over budget always
+/// fits.
+struct Budget(Vec<Measured>);
+
 impl Budget {
-    /// Measures before the write; `project` as stored.
-    fn measure(conn: &Connection, project: Option<Scope>) -> rusqlite::Result<Budget> {
-        let user = part(conn, &Scope::user())?;
-        let own = project.as_ref().map(|p| part(conn, p)).transpose()?.unwrap_or_default();
-        let user_archival = archival_count(conn, USER)?;
-        let own_archival = project.as_ref().map(|p| archival_count(conn, &p.key)).transpose()?.unwrap_or(0);
-        Ok(Budget { project, user, own, user_archival, own_archival })
+    /// Measures before the write; `scopes` as stored.
+    fn measure(conn: &Connection, scopes: Vec<Scope>) -> rusqlite::Result<Budget> {
+        scopes
+            .into_iter()
+            .map(|scope| {
+                let (size, archival) = (part(conn, &scope)?, archival_count(conn, &scope.key)?);
+                Ok(Measured { scope, size, archival })
+            })
+            .collect::<rusqlite::Result<_>>()
+            .map(Budget)
     }
 
     /// Checks each scope's rendered pinned part and archival cap independently after the write; `Full` with the first
-    /// scope it grew past its pinned budget (the user scope first, then the named project scope), or `BadRequest` when
-    /// a scope grows past `MAX_ARCHIVAL_NOTES_PER_SCOPE`.
+    /// scope it grew past its pinned budget, in the order they were measured, or `BadRequest` when a scope grows past
+    /// `MAX_ARCHIVAL_NOTES_PER_SCOPE`.
     fn check(&self, conn: &Connection) -> Result<(), MemoryError> {
-        let user = part(conn, &Scope::user())?;
-        if user.overgrown(self.user) {
-            return Err(MemoryError::Full(Overfull { bytes: user.bytes, lines: user.lines, project: None }));
-        }
-        if let Some(project) = &self.project {
-            let own = part(conn, project)?;
-            if own.overgrown(self.own) {
-                return Err(MemoryError::Full(Overfull { bytes: own.bytes, lines: own.lines, project: Some(project.clone()) }));
+        for Measured { scope, size: before, .. } in &self.0 {
+            let size = part(conn, scope)?;
+            if size.overgrown(*before, scope.limit_bytes()) {
+                return Err(MemoryError::Full(Overfull { bytes: size.bytes, lines: size.lines, scope: scope.clone() }));
             }
         }
-        let user_archival = archival_count(conn, USER)?;
-        if user_archival > MAX_ARCHIVAL_NOTES_PER_SCOPE && user_archival > self.user_archival {
-            return Err(bad(format!(
-                "archival limit reached ({MAX_ARCHIVAL_NOTES_PER_SCOPE} notes per scope); forget obsolete archival notes first"
-            )));
-        }
-        if let Some(project) = &self.project {
-            let own_archival = archival_count(conn, &project.key)?;
-            if own_archival > MAX_ARCHIVAL_NOTES_PER_SCOPE && own_archival > self.own_archival {
+        for Measured { scope, archival: before, .. } in &self.0 {
+            let archival = archival_count(conn, &scope.key)?;
+            if archival > MAX_ARCHIVAL_NOTES_PER_SCOPE && archival > *before {
                 return Err(bad(format!(
                     "archival limit reached ({MAX_ARCHIVAL_NOTES_PER_SCOPE} notes per scope); forget obsolete archival notes first"
                 )));
@@ -848,7 +964,8 @@ impl Budget {
 }
 
 fn written(tx: &Transaction, note: Note, project: Option<Scope>) -> rusqlite::Result<Written> {
-    let groups = pinned_groups(tx, request_scopes(tx, project)?)?;
+    let scopes = if note.scope.kind == ROOM { vec![note.scope.clone()] } else { request_scopes(tx, project)? };
+    let groups = pinned_groups(tx, scopes)?;
     let index = Index::new(&groups);
     let scope_size = groups
         .iter()
@@ -863,8 +980,9 @@ fn written(tx: &Transaction, note: Note, project: Option<Scope>) -> rusqlite::Re
 
 /// `POST memory/notes`: creates a note (no `id`, `expectedRevision` 0) or updates a live one of the scope the request
 /// resolves to, at `expectedRevision`. Writes before checking the budget (see `Budget`), so the caller must commit
-/// only on `Ok`, as `Store::write` does: the check, the comparison, and the write are one transaction.
-pub fn save(tx: &Transaction, device: &str, request: Save) -> Result<Written, MemoryError> {
+/// only on `Ok`, as `Store::write` does: the check, the comparison, and the write are one transaction, and so is the
+/// membership check of a `room` note (see `room_target`).
+pub fn save(tx: &Transaction, relay: &Relay, device: &str, request: Save) -> Result<Written, MemoryError> {
     check_revision(request.expected_revision)?;
     let fields = fields(&request.category, request.tier.as_deref(), &request.title, &request.hook, &request.body)?;
     let reason = reason(request.reason.as_deref())?;
@@ -872,48 +990,56 @@ pub fn save(tx: &Transaction, device: &str, request: Save) -> Result<Written, Me
     let project = project_scope(request.project.as_deref(), request.repository.as_deref(), device)?
         .map(|p| stored(tx, p))
         .transpose()?;
+    let room = request.room.as_deref().filter(|r| !r.is_empty());
+    if room.is_some() && request.scope != ROOM {
+        return Err(bad("only scope room takes room"));
+    }
     let target = match request.scope.as_str() {
         "user" => Scope::user(),
         "project" => project.clone().ok_or_else(|| bad("scope project needs project or repository"))?,
-        _ => return Err(bad("scope must be user or project")),
+        "room" => room_target(tx, relay, device, session_id.as_deref(), room)?,
+        _ => return Err(bad("scope must be user, project, or room")),
     };
     let target = stored(tx, target)?;
-    let budget = Budget::measure(tx, project.clone())?;
+    let budget = Budget::measure(tx, vec![target.clone()])?;
     let author = Author { device, session_id, provenance: AGENT, sources: Vec::new(), batch_id: None, reason, now: now_ms() };
     let note = put(tx, target, request.id.as_deref(), request.expected_revision, fields, &author)?;
     budget.check(tx)?;
     Ok(written(tx, note, project)?)
 }
 
-/// `POST memory/notes/:id/forget`: soft-deletes a live note of the user scope or the request's project scope, at
-/// `expectedRevision`. Never fails the budget.
-pub fn forget(tx: &Transaction, device: &str, id: &str, request: Forget) -> Result<Written, MemoryError> {
+/// `POST memory/notes/:id/forget`: soft-deletes a live note of the user scope, the request's project scope, or a room of
+/// its session, at `expectedRevision`. Never fails the budget.
+pub fn forget(tx: &Transaction, relay: &Relay, device: &str, id: &str, request: Forget) -> Result<Written, MemoryError> {
     check_revision(request.expected_revision)?;
     let reason = reason(request.reason.as_deref())?;
     let session_id = session_id(request.session_id.as_deref())?;
     let project = project_scope(request.project.as_deref(), request.repository.as_deref(), device)?;
+    let scopes = reached_scopes(tx, relay, device, project.clone(), session_id.as_deref())?;
     let author = Author { device, session_id, provenance: AGENT, sources: Vec::new(), batch_id: None, reason, now: now_ms() };
-    let note = remove(tx, id, request.expected_revision, project.as_ref(), &author)?;
+    let note = remove(tx, id, request.expected_revision, &scopes, &author)?;
     Ok(written(tx, note, project)?)
 }
 
-/// `POST memory/used`: sets `last_used_at` to now on each named live note of the user scope or the request's project
-/// scope, without a revision or history row; other ids are ignored. Counts each note once.
-pub fn used(tx: &Transaction, device: &str, request: Used) -> Result<Marked, MemoryError> {
+/// `POST memory/used`: sets `last_used_at` to now on each named live note of the user scope, the request's project
+/// scope, or a room of its session, without a revision or history row; other ids are ignored. Counts each note once.
+pub fn used(tx: &Transaction, relay: &Relay, device: &str, request: Used) -> Result<Marked, MemoryError> {
     if request.ids.len() > MAX_USED {
         return Err(bad(format!("ids must hold at most {MAX_USED} note ids")));
     }
-    session_id(request.session_id.as_deref())?;
+    let session_id = session_id(request.session_id.as_deref())?;
     let project = project_scope(request.project.as_deref(), request.repository.as_deref(), device)?;
-    let project = project.as_ref().map(|p| p.key.as_str());
+    let scopes = reached_scopes(tx, relay, device, project, session_id.as_deref())?;
+    let keys: Vec<&str> = scopes.iter().map(|s| s.key.as_str()).collect();
+    let keys = serde_json::to_string(&keys).expect("scope keys serialize");
     let now = now_ms();
     let mut mark = tx.prepare_cached(
         "UPDATE memory_notes SET last_used_at = ?2
-         WHERE id = ?1 AND deleted_at IS NULL AND (scope_key = ?3 OR scope_key IS ?4)",
+         WHERE id = ?1 AND deleted_at IS NULL AND scope_key IN (SELECT value FROM json_each(?3))",
     )?;
     let mut used = 0;
     for id in request.ids.iter().collect::<BTreeSet<_>>() {
-        used += mark.execute(params![id, now, USER, project])?;
+        used += mark.execute(params![id, now, keys])?;
     }
     Ok(Marked { used })
 }
@@ -972,15 +1098,15 @@ fn fts_match_candidates(
 
 /// `GET memory/search`: FTS5 (`pika_cjk`) lexical search (AND, falling back to OR) with case-insensitive substring
 /// fallback over live notes.
-pub fn search(conn: &Connection, device: &str, query: SearchQuery<'_>) -> Result<SearchView, MemoryError> {
+pub fn search(conn: &Connection, relay: &Relay, device: &str, query: SearchQuery<'_>) -> Result<SearchView, MemoryError> {
     let q = query.q.trim();
     if q.is_empty() {
         return Err(bad("q is required"));
     }
     let scope_filter = match query.scope.filter(|s| !s.is_empty()) {
         None => None,
-        Some(s @ ("user" | "project")) => Some(s),
-        Some(_) => return Err(bad("scope must be user or project")),
+        Some(s @ ("user" | "project" | "room")) => Some(s),
+        Some(_) => return Err(bad("scope must be user, project, or room")),
     };
     let category_filter = match query.category.filter(|c| !c.is_empty()) {
         None => None,
@@ -993,9 +1119,10 @@ pub fn search(conn: &Connection, device: &str, query: SearchQuery<'_>) -> Result
         return Err(bad(format!("limit must be 1 to {SEARCH_MAX_LIMIT}")));
     }
     let project = project_scope(query.project, query.repository, device)?;
+    let session = session_id(query.session_id)?;
 
     let tx = conn.unchecked_transaction()?;
-    let scopes = request_scopes(&tx, project)?;
+    let scopes = reached_scopes(&tx, relay, device, project, session.as_deref())?;
     let groups = groups(&tx, scopes.clone())?;
     let all_notes: Vec<Note> = groups.into_iter().flat_map(|(_, notes)| notes).collect();
     let total = all_notes.len();
@@ -1048,13 +1175,13 @@ pub fn search(conn: &Connection, device: &str, query: SearchQuery<'_>) -> Result
 }
 
 /// Every stored scope with its live note count, tier breakdown, and pinned index budget usage: the user scope first,
-/// then by label and key.
+/// then the projects and then the rooms, each by label and key.
 pub fn scopes(conn: &Connection) -> rusqlite::Result<Vec<ScopeSummary>> {
     let tx = conn.unchecked_transaction()?;
     let rows: Vec<(Scope, Option<i64>)> = tx
         .prepare_cached(
             "SELECT s.key, s.kind, s.label, s.updated_at
-             FROM memory_scopes s ORDER BY s.kind != 'user', s.label, s.key",
+             FROM memory_scopes s ORDER BY s.kind != 'user', s.kind = 'room', s.label, s.key",
         )?
         .query_map([], |r| {
             Ok((Scope { key: r.get(0)?, kind: r.get(1)?, label: r.get(2)? }, r.get(3)?))
@@ -1070,13 +1197,13 @@ pub fn scopes(conn: &Connection) -> rusqlite::Result<Vec<ScopeSummary>> {
         let index_bytes = rendered.len();
         let index_lines = rendered.lines().count();
         out.push(ScopeSummary {
+            limit_bytes: scope.limit_bytes(),
             scope,
             note_count,
             pinned_count,
             archival_count,
             index_bytes,
             index_lines,
-            limit_bytes: LIMIT_BYTES,
             limit_lines: LIMIT_LINES,
             updated_at,
         });
@@ -1130,6 +1257,13 @@ pub fn project_scope_keys(conn: &Connection, name: &str) -> rusqlite::Result<Vec
     conn.prepare_cached("SELECT key FROM memory_scopes WHERE kind = 'project' AND label = ?1 ORDER BY key")?
         .query_map([name], |r| r.get(0))?
         .collect()
+}
+
+/// Deletes the memory of the chatroom `name`, once the relay has removed the room and in the same write transaction, so
+/// that a later room of that name starts empty: a save into the room either committed before and goes with it, or finds
+/// no such membership (see `room_target`).
+pub fn delete_room(tx: &Transaction, name: &str) -> rusqlite::Result<()> {
+    delete_scopes(tx, [&Scope::room(name).key])
 }
 
 /// Deletes the scopes with their notes, the notes' revisions, and their dream leases, batches, and checkpoints. Their
@@ -1206,6 +1340,19 @@ mod tests {
         assert_eq!(render_index(&reversed), expected);
         let index = Index::new(&groups);
         assert_eq!((index.index_bytes, index.index_lines), (expected.len(), 11));
+    }
+
+    #[test]
+    fn scopes_render_and_are_limited_by_kind() {
+        let project = Scope { key: "local:ops@d1".into(), kind: "project".into(), label: "ops".into() };
+        for (scope, title, limit) in [
+            (Scope::user(), "# User memory", 4096),
+            (project, "# Project memory: ops", 8192),
+            (Scope::room("ops"), "# Room memory: ops", 4096),
+        ] {
+            let text = render_index(&[(scope.clone(), vec![note("a", &scope, "user", 1, "T")])]);
+            assert_eq!((text.lines().next().unwrap(), scope.limit_bytes()), (title, limit));
+        }
     }
 
     #[test]

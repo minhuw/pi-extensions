@@ -170,6 +170,10 @@ export function useMessengerData({
 			onCloseDeleteDialog();
 		}
 		queryClient.removeQueries({ queryKey: relayRoomKey(roomName) });
+		// The room's memory went with it.
+		for (const key of ["memory-notes", "memory-scopes"]) {
+			void queryClient.invalidateQueries({ queryKey: [key] });
+		}
 		await queryClient.invalidateQueries({ queryKey: RELAY_ROOMS_KEY });
 		if (resolvedKeyRef.current === targetKey) {
 			onClearSelection();

@@ -626,8 +626,8 @@ async fn failed_commits_write_nothing() {
     let body = r.json();
     assert_eq!((r.status, &body["error"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("memory_full")), "{body}");
     assert!(body["indexBytes"].as_u64().unwrap() > 8192);
-    assert_eq!((&body["limitBytes"], &body["limitLines"], &body["project"]["label"]),
-               (&json!(8192), &json!(200), &json!("widgets")));
+    assert_eq!((&body["limitBytes"], &body["limitLines"], &body["project"]["label"], &body["scope"]),
+               (&json!(8192), &json!(200), &json!("widgets"), &body["project"]));
     assert_eq!(app.dump(), before);
 
     // The lease survives the failures.
@@ -710,7 +710,7 @@ fn an_older_database_gains_the_dream_tables() {
         let request = serde_json::from_value(json!({ "expectedRevision": 0, "scope": "user", "category": "user",
                                                      "title": "Role", "hook": "a developer" }))
         .unwrap();
-        store.write(|tx| pika::memory::save(tx, DEVICE, request)).unwrap();
+        store.write(|tx| pika::memory::save(tx, &relay(), DEVICE, request)).unwrap();
     }
     let conn = rusqlite::Connection::open(data.join("pika.db")).unwrap();
     rewind(&conn, 14);
@@ -907,28 +907,28 @@ async fn commits_at_the_limits_are_accepted() {
     assert_eq!(note["sources"], json!(twenty));
 }
 
-/// AC-4: the 200-line budget applies independently to the user scope and the lease's project scope; over either,
-/// nothing is written.
+/// AC-4: the budgets apply independently to the user scope, which passes its 4096 bytes before 200 lines, and to the
+/// 200 lines of the lease's project scope; over either, nothing is written.
 #[tokio::test]
 async fn commits_past_the_line_budget_write_nothing() {
     let app = App::new();
-    for n in 0..160 {
+    for n in 0..120 {
         app.saved(json!({ "expectedRevision": 0, "scope": "user", "category": "user", "title": format!("u{n:03}"), "hook": "h" })).await;
     }
     repo_session(&app.env.store, "s1", BASE, 1);
     let granted = app.granted("manual").await;
-    // 45 project notes fit their own 200-line budget even when the user scope already has 162 lines.
+    // 45 project notes fit their own 200-line budget even when the user scope already has 122 lines.
     let project_changes: Vec<Value> = (0..45).map(|n| save("project", &format!("p{n:02}"), json!([source("s1", 1)]))).collect();
     app.committed(&granted, json!({ "sessions": [], "changes": project_changes })).await;
 
-    // Pushing the user scope itself past 200 lines (160 + 40 = 200 notes => 202 lines) fails with project: null.
+    // Pushing the user scope itself past 4096 bytes (120 notes of 28 bytes and 40 longer ones) fails with project: null.
     let before = app.dump();
     let user_overflow: Vec<Value> = (0..40).map(|n| save("user", &format!("u_extra_{n:02}"), json!([source("s1", 1)]))).collect();
     let r = app.commit(&app.a, &granted, json!({ "sessions": ["s1"], "changes": user_overflow })).await;
     let body = r.json();
     assert_eq!((r.status, &body["error"], &body["project"]),
                (StatusCode::UNPROCESSABLE_ENTITY, &json!("memory_full"), &Value::Null), "{body}");
-    assert!(body["indexLines"].as_u64().unwrap() > 200 && body["indexBytes"].as_u64().unwrap() <= 8192, "{body}");
+    assert!(body["indexBytes"].as_u64().unwrap() > 4096 && body["indexLines"].as_u64().unwrap() <= 200, "{body}");
     assert_eq!(app.dump(), before);
 
     // Fill the project scope to 160 notes (162 lines), then push it past 200 lines in a commit -> fails with project: widgets.
@@ -1391,7 +1391,7 @@ async fn dream_commits_enforce_independent_scope_budgets() {
     change["hook"] = json!("h".repeat(150));
     app.committed(&granted, json!({ "sessions": [], "changes": [change.clone()] })).await;
 
-    // Fill the user scope up to 8192 bytes, then verify a dream commit overflowing user fails with project: null.
+    // Fill the user scope up to 4096 bytes, then verify a dream commit overflowing user fails with project: null.
     let mut n = 2usize;
     loop {
         let r = app
@@ -1409,7 +1409,8 @@ async fn dream_commits_enforce_independent_scope_budgets() {
     let body = r.json();
     assert_eq!((r.status, &body["error"], &body["project"]),
                (StatusCode::UNPROCESSABLE_ENTITY, &json!("memory_full"), &Value::Null), "{body}");
-    assert!(body["indexBytes"].as_u64().unwrap() > 8192, "{body}");
+    assert!(body["indexBytes"].as_u64().unwrap() > 4096, "{body}");
+    assert_eq!((&body["limitBytes"], &body["scope"]["key"]), (&json!(4096), &json!("user")));
     assert_eq!(app.dump(), before);
 
     // Even with the user scope full, the widgets dream can still commit into the widgets project scope.

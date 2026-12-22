@@ -1,6 +1,6 @@
 //! Deleting sessions, Herder runs, and projects (spec "Deleting and hiding"). A deleted session takes its recorded
-//! descendants with it; a deleted project takes its sessions, their descendants, its Herder runs, and the memory scopes
-//! labeled with its name (`crate::memory`). Everything they
+//! descendants with it; a deleted project takes its sessions, their descendants, its Herder runs, and the project memory
+//! scopes labeled with its name (`crate::memory`). Everything they
 //! own goes in one transaction: stream and lines, captured requests, derived rows, search documents, session links,
 //! hidden flags, memory checkpoints, and the blob rows nothing else references. A tombstone per deleted stream key (`deleted_streams`)
 //! makes ingest discard what a running client keeps uploading, and a session recorded later whose parent or Herder

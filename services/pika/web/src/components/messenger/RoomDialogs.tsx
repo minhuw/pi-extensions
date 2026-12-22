@@ -253,8 +253,8 @@ export function DeleteRoomDialog({
 			onCancel={onCancel}
 		>
 			<p className="mt-2 text-[14px] text-muted">
-				Deletes <span className="mono text-ink">#{room.name}</span> and its room message history. Sessions in the room are not
-				stopped.
+				Deletes <span className="mono text-ink">#{room.name}</span>, its room message history, and its memory. Sessions in the room
+				are not stopped.
 			</p>
 			{error && (
 				<p role="alert" data-imessage-delete-error="" className="mt-3 text-[12.5px] text-red">
