@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createEventBus, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, type Model } from "@earendil-works/pi-ai";
 import { piInput } from "../../tests/helpers/replay.ts";
 import { registerNativeCompaction, type MagpieCompactionConfig } from "../lifecycle.ts";
@@ -28,6 +28,8 @@ function registration(overrides: Partial<MagpieCompactionConfig> = {}, brokenCon
 		registerCommand: (name: string, command: any) => { commands[name] = command; },
 		appendEntry: () => {},
 		getAllTools: () => [],
+		getSettings: () => ({}),
+		events: createEventBus(),
 	} as unknown as ExtensionAPI;
 	registerNativeCompaction(pi, () => {
 		if (brokenConfig) throw new Error("bad config");

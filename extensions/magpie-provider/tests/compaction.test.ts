@@ -6,7 +6,8 @@ import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../catalog-pricing.ts", async importOriginal => ({ ...await importOriginal<object>(), loadModelsDevPricing: async () => undefined }));
-import { SessionManager, type AgentSession, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createEventBus, SessionManager, type AgentSession, type ExtensionAPI, type ExtensionContext, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import spokesman, { HIDDEN_ORIGINAL_MARKER } from "../../spokesman/index.ts";
 import { COMPACTION_CONFIG_FILE, loadMagpieCompactionConfig, registerMagpieCompaction } from "../compaction.ts";
 import magpie, { parseModels } from "../index.ts";
 import { piInput } from "./helpers/replay.ts";
@@ -175,6 +176,8 @@ function harness(selectedModel = model, catalog = [selectedModel]) {
 		registerCommand: (name: string, command: any) => { commands.set(name, command); },
 		appendEntry: () => {},
 		getAllTools: () => [],
+		getSettings: () => ({}),
+		events: createEventBus(),
 	} as unknown as ExtensionAPI);
 	const session = SessionManager.inMemory();
 	const firstId = session.appendMessage({ role: "user", content: "remember this", timestamp: 0 });
@@ -329,12 +332,21 @@ it("uses ordinary compaction for a non-eligible model and cancels on bad configu
 	expect(fetch).not.toHaveBeenCalled();
 });
 
+const COMMUNICATOR = "codex/gpt-communicator";
 type ResponsesBody = { input: Record<string, any>[]; [key: string]: unknown };
 
-/** Real Pi sessions on one session log, with a gateway that answers from `outputs` and seals every compaction. */
+/**
+ * Real Pi sessions on one session log, with a gateway that answers from `outputs` and seals every compaction. An output
+ * with an `error` fails the request; the communicator model answers every request with a numbered clear reply.
+ */
 function piGateway(outputs: Record<string, unknown>[]) {
 	const origin = "http://127.0.0.1:3425";
-	const catalog = { data: [{ id: "codex/gpt-fixture", native_endpoints: ["/v1/responses"], reasoning_levels: ["low", "high"], context_window: 200000 }] };
+	const catalog = { data: [
+		{ id: "codex/gpt-fixture", native_endpoints: ["/v1/responses"], reasoning_levels: ["low", "high"], context_window: 200000,
+			modalities: { input: ["text", "image"] } },
+		{ id: COMMUNICATOR, native_endpoints: ["/v1/responses"] },
+	] };
+	let rewrites = 0;
 	const requests: ResponsesBody[] = [];
 	const compactions: ResponsesBody[] = [];
 	vi.stubEnv("PI_OFFLINE", undefined);
@@ -349,9 +361,11 @@ function piGateway(outputs: Record<string, unknown>[]) {
 			compactions.push(body);
 			return Response.json({ output: [{ type: "compaction", encrypted_content: `sealed-${compactions.length}` }] });
 		}
-		requests.push(body);
-		const item = outputs.shift();
+		const rewrite = body.model === COMMUNICATOR;
+		if (!rewrite) requests.push(body);
+		const item: Record<string, unknown> | undefined = rewrite ? answer(`msg_clear_${++rewrites}`, `Clear reply ${rewrites}.`) : outputs.shift();
 		if (!item) throw new Error("Unexpected model request");
+		if (item.error) return Response.json({ error: item.error }, { status: 400 });
 		const events = [
 			{ type: "response.output_item.added", output_index: 0, item },
 			{ type: "response.output_item.done", output_index: 0, item },
@@ -361,11 +375,14 @@ function piGateway(outputs: Record<string, unknown>[]) {
 			{ headers: { "content-type": "text/event-stream" } });
 	}));
 	const sessionManager = SessionManager.inMemory(project);
-	const open = async (extension: (pi: ExtensionAPI) => void = () => {}) => (await createMagpieTestSession({
+	const open = async (extension: ExtensionFactory = () => {}, options: { factories?: ExtensionFactory[]; autoCompact?: boolean; blockImages?: boolean } = {}) => (await createMagpieTestSession({
 		cwd: project, agentDir, modelsStorePath: join(agentDir, "models-cache.json"), sessionManager,
 		model: parseModels(catalog, origin)[0], thinkingLevel: "high", noTools: "builtin",
-		settings: { defaultTools: [], compaction: { enabled: false, keepRecentTokens: 1 }, retry: { enabled: false } },
-		extensionFactories: [magpie, extension],
+		settings: { defaultTools: [], compaction: { enabled: options.autoCompact === true, keepRecentTokens: 1 }, retry: { enabled: false },
+			images: { blockImages: options.blockImages === true } },
+		extensionFactories: options.factories ?? [magpie, extension],
+		// Spokesman rewrites only in sessions with a user interface.
+		bindExtensions: { mode: options.factories ? "rpc" : "print", onError: error => { throw new Error(error.error); } },
 	})).session;
 	return { requests, compactions, sessionManager, open };
 }
@@ -453,6 +470,141 @@ it("sends nothing when another extension removes the checkpoint from a real Pi s
 		session.dispose();
 	}
 }, 15_000);
+
+describe.each([["Magpie", [magpie, spokesman]], ["Spokesman", [spokesman, magpie]]] as const)("with %s loaded first", (_first, order) => {
+	const factories = [...order];
+	const sealed = (index: number) => ({ type: "compaction", encrypted_content: `sealed-${index}` });
+	const trigger = { type: "compaction_trigger" };
+	const clear = (index: number) => expect.objectContaining({
+		role: "assistant", content: [{ type: "output_text", text: `Clear reply ${index}.`, annotations: [] }],
+	});
+	const storedReplies = (manager: SessionManager) => manager.getEntries().flatMap(entry =>
+		entry.type === "message" && entry.message.role === "assistant" ? entry.message.content.flatMap(part => part.type === "text" ? [part.text] : []) : []);
+	beforeEach(() => writeFileSync(join(agentDir, "spokesman.json"), JSON.stringify({ default: `magpie/${COMMUNICATOR}`, mode: "always" })));
+
+	it("compacts the replies as Spokesman shows them, again after reopening and after /tree", async () => {
+		const { requests, compactions, sessionManager, open } = piGateway(["One", "Two", "Three", "Four", "Five"].map((text, index) => answer(`msg_${index}`, `Dense ${text}.`)));
+		const sessions: AgentSession[] = [];
+		try {
+			let session = await open(undefined, { factories });
+			sessions.push(session);
+			await session.prompt("First question.");
+			await session.prompt("Second question.");
+			await session.compact();
+			expect(storedReplies(sessionManager)).toEqual([1, 2].map(index => `${HIDDEN_ORIGINAL_MARKER}Clear reply ${index}.`));
+			expect(compactions[0]?.input).toEqual([userItem("First question."), clear(1), userItem("Second question."), clear(2), trigger]);
+
+			session.dispose();
+			session = await open(undefined, { factories });
+			sessions.push(session);
+			const replacement = [userItem("First question."), userItem("Second question."), sealed(1)];
+			await session.prompt("Third question.");
+			await session.compact();
+			expect(compactions[1]?.input).toEqual([...replacement, userItem("Third question."), clear(3), trigger]);
+
+			const third = sessionManager.getEntries().find(entry =>
+				entry.type === "message" && entry.message.role === "user" && JSON.stringify(entry.message.content).includes("Third question."))!;
+			await session.navigateTree(third.id);
+			await session.prompt("Other question.");
+			await session.prompt("Last question.");
+			expect(requests[4]?.input.slice(1)).toEqual([...replacement, userItem("Other question."), clear(4), userItem("Last question.")]);
+			await session.compact();
+			expect(compactions[2]?.input).toEqual([
+				...replacement, userItem("Other question."), clear(4), userItem("Last question."), clear(5), trigger,
+			]);
+			expect(JSON.stringify(compactions)).not.toContain("spokesman:rewritten");
+			for (const compaction of compactions) expect(compaction).not.toHaveProperty("tools");
+		} finally {
+			for (const session of sessions) session.dispose();
+		}
+	}, 15_000);
+
+	it("sends every message once and in order when Pi compacts and retries after an overflow", async () => {
+		const { requests, compactions, open } = piGateway([
+			answer("msg_1", "Dense one."), { error: { message: "Your input exceeds the context window of this model.", code: "context_length_exceeded" } },
+			answer("msg_2", "Dense two."), answer("msg_3", "Dense three."),
+		]);
+		const session = await open(undefined, { factories, autoCompact: true });
+		try {
+			await session.prompt("First question.");
+			await session.prompt("Second question.");
+			expect(compactions).toHaveLength(1);
+			expect(compactions[0]?.input).toEqual([userItem("First question."), clear(1), userItem("Second question."), trigger]);
+			const replacement = [userItem("First question."), userItem("Second question."), sealed(1)];
+			expect(requests).toHaveLength(3);
+			expect(requests[2]?.input.slice(1)).toEqual(replacement);
+			await session.prompt("Third question.");
+			await session.compact();
+			expect(compactions[1]?.input).toEqual([...replacement, clear(2), userItem("Third question."), clear(3), trigger]);
+		} finally {
+			session.dispose();
+		}
+	}, 15_000);
+});
+
+describe("images in a real Pi session", () => {
+	const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+	const image = { type: "image" as const, data, mimeType: "image/png" };
+	const sentImage = { type: "input_image", detail: "auto", image_url: `data:image/png;base64,${data}` };
+	const blocked = { type: "input_text", text: "Image reading is disabled." };
+	const question = (...parts: object[]) => ({ role: "user", content: [{ type: "input_text", text: "What is this?" }, ...parts] });
+	const gateway = () => piGateway([
+		{ type: "function_call", id: "fc_1", call_id: "call_1", name: "screenshot", arguments: "{}", status: "completed" },
+		answer("msg_1", "A dot."), answer("msg_2", "Second answer."), answer("msg_3", "Third answer."), answer("msg_4", "Fourth answer."),
+	]);
+	const screenshot = (pi: ExtensionAPI) => pi.registerTool({ name: "screenshot", label: "Screenshot", description: "Take a screenshot.",
+		parameters: { type: "object", properties: {} } as any,
+		execute: async () => ({ content: [{ type: "text", text: "captured" }, image], details: undefined }) });
+
+	it("are left out of the compaction request while Pi blocks them", async () => {
+		const { requests, compactions, open } = gateway();
+		const session = await open(screenshot, { blockImages: true });
+		try {
+			await session.prompt("What is this?", { images: [image, image] });
+			await session.compact();
+			const sent = requests[1]!.input.slice(1);
+			expect(sent).toEqual([question(blocked), expect.objectContaining({ type: "function_call" }),
+				{ type: "function_call_output", call_id: "call_1", output: "captured\nImage reading is disabled." }]);
+			expect(compactions[0]?.input).toEqual([...sent, expect.objectContaining({ role: "assistant" }), { type: "compaction_trigger" }]);
+			expect(JSON.stringify(compactions)).not.toContain(data);
+		} finally {
+			session.dispose();
+		}
+	}, 15_000);
+
+	it("are left out of the replayed history only while Pi blocks them", async () => {
+		const { requests, compactions, sessionManager, open } = gateway();
+		const session = await open(screenshot);
+		try {
+			await session.prompt("What is this?", { images: [image, image] });
+			await session.compact();
+			expect(compactions[0]?.input[0]).toEqual(question(sentImage, sentImage));
+			expect(compactions[0]?.input[2]).toMatchObject({ output: [{ type: "input_text", text: "captured" }, sentImage] });
+			const checkpoint = () => sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+			const stored = structuredClone(checkpoint());
+			const opaque = { type: "compaction", encrypted_content: "sealed-1" };
+			expect(stored?.details).toMatchObject({ replacementHistory: [question(sentImage, sentImage), opaque] });
+
+			session.settingsManager.setBlockImages(true);
+			await session.prompt("Second question.");
+			await session.prompt("Third question.");
+			expect(requests[2]?.input.slice(1)).toEqual([question(blocked), opaque, userItem("Second question.")]);
+			expect(requests[3]?.input.slice(0, requests[2]!.input.length)).toEqual(requests[2]?.input);
+			expect(checkpoint()).toEqual(stored);
+
+			session.settingsManager.setBlockImages(false);
+			await session.prompt("Fourth question.");
+			expect(requests[4]?.input.slice(1, 3)).toEqual([question(sentImage, sentImage), opaque]);
+
+			session.settingsManager.setBlockImages(true);
+			await session.compact();
+			expect(compactions[1]?.input.slice(0, 3)).toEqual([question(blocked), opaque, userItem("Second question.")]);
+			expect(JSON.stringify(compactions[1])).not.toContain(data);
+		} finally {
+			session.dispose();
+		}
+	}, 15_000);
+});
 
 it("loads and registers compaction from the Magpie directory alone", () => {
 	const extensions = join(root, "extensions");

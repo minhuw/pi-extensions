@@ -17,6 +17,8 @@ export const NATIVE_COMPACTION_VERSION = 2;
 const OPAQUE_COMPACTION_TYPES = new Set(["compaction", "compaction_summary"]);
 const REMOTE_COMPACTION_V2_RETAINED_TOKEN_BUDGET = 64_000;
 const REMOTE_COMPACTION_V2_MAX_AGENT_MESSAGE_TOKENS = 10_000;
+/** What Pi sends in place of an image while `images.blockImages` is on. */
+const BLOCKED_IMAGE_TEXT = "Image reading is disabled.";
 const MAX_REMOTE_RETRIES = 2;
 export const MAX_RETRY_DELAY_MS = 30_000;
 export const DEFAULT_REMOTE_COMPACTION_TIMEOUT_MS = 120_000;
@@ -283,6 +285,24 @@ function requireReplayable(
 	return lookup.checkpoint;
 }
 
+/** Leave images out of a message or Responses item as Pi does: one text in place of adjacent images. */
+function withoutImages<T extends object>(message: T): T {
+	const { content } = message as { content?: unknown };
+	const isImage = (part: unknown) => isJsonObject(part) && (part.type === "image" || part.type === "input_image");
+	if (!Array.isArray(content) || !content.some(isImage)) return message;
+	const parts = content.map((part) =>
+		isImage(part) ? { type: part.type === "image" ? "text" : "input_text", text: BLOCKED_IMAGE_TEXT } : part,
+	);
+	const isBlocked = (part: unknown) => isJsonObject(part) && part.text === BLOCKED_IMAGE_TEXT;
+	return { ...message, content: parts.filter((part, index) => !isBlocked(part) || !isBlocked(parts[index - 1])) };
+}
+
+/** The stored history as it is sent; the checkpoint keeps its images for when they are no longer blocked. */
+function replayedHistory(checkpoint: NativeCheckpoint, blockImages: boolean): ResponseItem[] {
+	const items = checkpoint.details.replacementHistory.map(normalizeResponseInputItem);
+	return blockImages ? items.map(withoutImages) : items;
+}
+
 function placeholderText(checkpoint: NativeCheckpoint): string {
 	return `Native Responses compaction checkpoint ${checkpoint.entryId}.`;
 }
@@ -328,6 +348,7 @@ export function replayCheckpoint(
 	input: unknown,
 	lookup: Exclude<CheckpointLookup, { status: "none" }>,
 	model: Model<any>,
+	blockImages: boolean,
 ): ResponseItem[] {
 	const checkpoint = requireReplayable(lookup, model);
 	const items: ResponseItem[] = Array.isArray(input) ? input : [];
@@ -339,7 +360,7 @@ export function replayCheckpoint(
 	if (index < 0) throw new Error("The request does not show where the native compaction checkpoint belongs.");
 	return [
 		...items.slice(0, index).filter((item) => item.role === "developer" || item.role === "system"),
-		...checkpoint.details.replacementHistory.map(normalizeResponseInputItem),
+		...replayedHistory(checkpoint, blockImages),
 		...items.slice(index + 1),
 	];
 }
@@ -515,12 +536,17 @@ function messagesToResponseItems(model: Model<any>, messages: Message[], tools: 
 	return items;
 }
 
-/** Canonical input for a compaction request, which carries neither the system prompt nor other extensions' transforms. */
+/**
+ * Canonical input for a compaction request, which carries no system prompt. `applyContext` makes other extensions'
+ * context changes to the messages built from `entries`.
+ */
 export function effectiveInputForBranch(params: {
 	branch: SessionEntry[];
 	model: Model<any>;
 	tools: ToolInfo[];
 	excludeLastAssistantError?: boolean;
+	applyContext?: (messages: AgentMessage[], entries: SessionEntry[]) => AgentMessage[];
+	blockImages?: boolean;
 }): ResponseItem[] {
 	let branch = params.branch;
 	if (params.excludeLastAssistantError) {
@@ -535,20 +561,20 @@ export function effectiveInputForBranch(params: {
 		}
 	}
 
-	const lookup = findNativeCheckpoint(branch);
-	if (lookup.status !== "none") {
-		const checkpoint = requireReplayable(lookup, params.model);
-		const tail = branch.slice(checkpoint.entryIndex + 1);
-		// Project only the tail: Pi stops at its missing checkpoint parent and applies context edits.
-		const { messages } = buildSessionContext(tail);
-		return [
-			...checkpoint.details.replacementHistory.map(normalizeResponseInputItem),
-			...messagesToResponseItems(params.model, convertToLlm(messages), params.tools),
-		];
-	}
+	const itemsFor = (entries: SessionEntry[]): ResponseItem[] => {
+		const { messages } = buildSessionContext(entries);
+		const llmMessages = convertToLlm(params.applyContext ? params.applyContext(messages, entries) : messages);
+		return messagesToResponseItems(params.model, params.blockImages ? llmMessages.map(withoutImages) : llmMessages, params.tools);
+	};
 
-	const context = buildSessionContext(branch);
-	return messagesToResponseItems(params.model, convertToLlm(context.messages), params.tools);
+	const lookup = findNativeCheckpoint(branch);
+	if (lookup.status === "none") return itemsFor(branch);
+	const checkpoint = requireReplayable(lookup, params.model);
+	return [
+		...replayedHistory(checkpoint, params.blockImages === true),
+		// Project only the tail: Pi stops at its missing checkpoint parent and applies context edits.
+		...itemsFor(branch.slice(checkpoint.entryIndex + 1)),
+	];
 }
 
 export function resolveCompactUrl(baseUrl: string | undefined): string {

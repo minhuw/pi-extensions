@@ -51,6 +51,11 @@ POST http://127.0.0.1:3425/v1/responses
 {"model":"<exact advertised model ID>","stream":true,"instructions":"","input":[...,{"type":"compaction_trigger"}]}
 ```
 
+`input` holds the conversation as an ordinary request would send it, without the system prompt and tool declarations:
+
+- **Blocked images:** while Pi's `images.blockImages` is on, each image is replaced with Pi's own text, `Image reading is disabled.`
+- **Changes by other extensions:** Pi has no way to run other extensions' `context` handlers for a compaction. The integration instead emits `pi-extensions.compaction-context.v1` on `pi.events` with `{ messages, entries }`, and a listener answers synchronously by replacing `messages`. Spokesman does this, so the model compacts the rewritten replies without Spokesman's internal marker, including the last reply before `/compact`. The changes of an extension that has only a `context` or `context_with_system` handler are missing from the compaction request.
+
 The request accepts SSE (`text/event-stream`) and JSON. For SSE, only the terminal `response.completed` response is validated and stored; partial output items, failed/incomplete/error events, and streams ending without completion cannot create a checkpoint. JSON responses remain supported.
 
 Streaming is required for Magpie to relay native compaction to stream-only Codex accounts. The old non-streaming request could instead fail with the misleading “Codex doesn't serve … on the Responses API” error even when native compaction was enabled.
@@ -62,6 +67,8 @@ The returned opaque item is stored in the Pi session. Later turns are sent in th
 3. Everything after the checkpoint, as Pi built it.
 
 Pi builds the whole input; the integration replaces only the part that stands for the history before the checkpoint. The `context` hook puts one placeholder message after those messages, and the `before_provider_request` hook replaces the conversation up to where Pi rendered the placeholder with the replacement history. Changes that other extensions make in `context`, Pi's image blocking, and any tool declarations or thinking-level updates that Pi puts into `input` are therefore kept. Sessions compacted by earlier versions, which sent no system prompt after a checkpoint, get it back on their next request.
+
+Retained user messages can contain images. While `images.blockImages` is on, they are replaced in the request but not in the checkpoint, so turning the setting off sends them again. A checkpoint made while images are blocked holds only the replacement text.
 
 A request is blocked rather than sent with partial history when the placeholder is missing, for example because another extension's `context` handler removed it. The compaction request itself carries no system prompt, so none is stored in a checkpoint.
 

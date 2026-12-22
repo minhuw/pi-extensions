@@ -25,6 +25,11 @@ const MAGPIE_PROVIDER_ID = "magpie";
 const MAGPIE_RESPONSES_API = "openai-responses";
 const MAGPIE_COMPACTION_COMMAND = "magpie-native-compaction";
 const MAGPIE_COMPACTION_LABEL = "Magpie";
+/**
+ * Asks other extensions on `pi.events` for the changes their `context` handlers make: Pi runs those handlers only for its
+ * own requests. A listener answers synchronously by replacing `messages`, which were built from the session's `entries`.
+ */
+const COMPACTION_CONTEXT_EVENT = "pi-extensions.compaction-context.v1";
 
 export interface MagpieCompactionConfig {
 	enabled: boolean;
@@ -94,6 +99,9 @@ export function registerNativeCompaction(
 			model?.provider === MAGPIE_PROVIDER_ID;
 	};
 
+	// Read for every request, as Pi does, so that a changed setting applies at once.
+	const imagesBlocked = (): boolean => pi.getSettings().images?.blockImages === true;
+
 	const createNativeCheckpoint = async (params: {
 		ctx: ExtensionContext;
 		model: Model<any>;
@@ -141,7 +149,7 @@ export function registerNativeCompaction(
 			if (!inScope(ctx, checkpoint)) return undefined;
 			if (!model) throw new Error("No active model is selected.");
 			if (!isPayloadObject(event.payload)) throw new Error("The provider request payload is not an object.");
-			return withReplayInput(event.payload, replayCheckpoint(event.payload.input, checkpoint, model));
+			return withReplayInput(event.payload, replayCheckpoint(event.payload.input, checkpoint, model, imagesBlocked()));
 		} catch (error) {
 			ctx.abort();
 			notify(ctx, `${MAGPIE_COMPACTION_LABEL} native-compaction request blocked: ${errorMessage(error)}`, "error");
@@ -181,6 +189,12 @@ export function registerNativeCompaction(
 				model,
 				tools: pi.getAllTools(),
 				excludeLastAssistantError: event.reason === "overflow" && event.willRetry,
+				applyContext: (messages, entries) => {
+					const request = { messages, entries };
+					pi.events.emit(COMPACTION_CONTEXT_EVENT, request);
+					return request.messages;
+				},
+				blockImages: imagesBlocked(),
 			});
 			const native = await createNativeCheckpoint({
 				ctx,

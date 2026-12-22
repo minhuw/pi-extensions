@@ -12,6 +12,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import {
 	getAgentDir,
+	type ContextEvent,
 	type CustomEntry,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -46,6 +47,8 @@ export {
 	type SpokesmanRewriteData,
 } from "./ui.ts";
 
+/** Sent by Magpie's native compaction; the contract is in extensions/magpie-provider/native-compaction/lifecycle.ts. */
+const COMPACTION_CONTEXT_EVENT = "pi-extensions.compaction-context.v1";
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
 const RESERVED_SUBCOMMANDS = new Set([
 	"off",
@@ -1070,9 +1073,11 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 		};
 	});
 
-	pi.on("context", async (event, ctx) => {
-		syncRewriteRecordsFromBranch(ctx);
-		const branch = ctx.sessionManager.getBranch();
+	/** The messages with every rewritten reply as the transcript shows it and no marker, or undefined if none changes. */
+	function withRewrites(
+		contextMessages: ContextEvent["messages"],
+		branch: SessionEntry[],
+	): ContextEvent["messages"] | undefined {
 		// Map assistant message entries on the branch in the order Pi sends them: after the latest
 		// compaction (if any), the entries kept from its firstKeptEntryId, then the entries after it.
 		let contextEntries = branch;
@@ -1094,7 +1099,7 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 		let changed = false;
 		let nextEntryIdx = 0;
 
-		const messages = event.messages.map((message) => {
+		const messages = contextMessages.map((message) => {
 			if (message.role !== "assistant") return message;
 			const assistantMsg = message;
 			// Pi sends copies and may leave an entry out, so pair a message with the next entry that
@@ -1154,7 +1159,18 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 			} as Message;
 		});
 
-		return changed ? { messages } : undefined;
+		return changed ? messages : undefined;
+	}
+
+	pi.on("context", async (event, ctx) => {
+		syncRewriteRecordsFromBranch(ctx);
+		const messages = withRewrites(event.messages, ctx.sessionManager.getBranch());
+		return messages ? { messages } : undefined;
+	});
+
+	pi.events.on(COMPACTION_CONTEXT_EVENT, (data) => {
+		const request = data as { messages: ContextEvent["messages"]; entries: SessionEntry[] };
+		request.messages = withRewrites(request.messages, request.entries) ?? request.messages;
 	});
 
 	async function rewriteLatestResponse(

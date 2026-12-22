@@ -51,7 +51,7 @@ When a response is rewritten:
 1. **Folded Original Response**: The main model's original prose is collapsed into an expandable `▸ Original response (<model>)... (click to expand)` region (styled like a thinking block). Clicking the header or toggling global expand (`Ctrl+O`) reveals the original markdown. Any native thinking blocks on the assistant message remain intact above it.
 2. **Spokesman Separator**: A themed rule `─── 󰗋 Spokesman · <model> ────────────────` marks the transition to the rewritten reply.
 3. **Rewritten Markdown**: The spokesman's clear response is rendered below the separator.
-4. **Clean Subsequent Context**: On later turns, the `context` hook supplies the clean rewritten text to the provider (without internal markers) so follow-up references by the user match what was displayed in the transcript.
+4. **Clean Subsequent Context**: On later turns, the `context` hook supplies the clean rewritten text to the provider (without internal markers) so follow-up references by the user match what was displayed in the transcript. [Magpie's native compaction](../magpie-provider/NATIVE-COMPACTION.md#protocol-and-checkpoint-compatibility) asks for the same text through `pi.events`.
 
 ## Configuration & Branch State
 
