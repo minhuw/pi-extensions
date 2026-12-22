@@ -81,6 +81,7 @@ describe("tool veto reachability against real pi-mono", () => {
           {
             name: "veto",
             description: "veto guard",
+            source: "global",
             builtinToolNames: ["read"],
             // Select alpha only — beta loads (its handlers run) but is muted.
             extensions: [ALPHA, BETA],

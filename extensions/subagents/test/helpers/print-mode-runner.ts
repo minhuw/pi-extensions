@@ -129,6 +129,8 @@ export interface RunPrintModeOptions {
   sessionManager?: SessionManager;
   /** Called once after the real parent session is created and extensions are bound. */
   onParentSession?: (session: AgentSession, manager: ManagerHandle | undefined) => void;
+  /** What the parent's `ctx.isProjectTrusted()` answers. Default true, as pi does where it has nothing to ask about. */
+  projectTrusted?: boolean;
   /** Explicit live requests are rejected; retained so the rejection is testable. */
   live?: { provider: string; model: string } | false;
 }
@@ -321,7 +323,10 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
     resourceLoader: loader,
     sessionManager: options.sessionManager ?? SessionManager.inMemory(cwd),
     // In-memory, deterministic, no disk.
-    settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+    settingsManager: SettingsManager.inMemory(
+      { compaction: { enabled: false }, retry: { enabled: false } },
+      { projectTrusted: options.projectTrusted ?? true },
+    ),
   } as Parameters<typeof createAgentSession>[0]);
   session.setSessionName("print-mode-host");
 

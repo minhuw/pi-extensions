@@ -39,6 +39,7 @@ import { getSessionThinking, isCouncilAgentName } from "./model-overrides.js";
 import { resolveSpawnModel } from "./spawn-model.js";
 export { resolveDefaultModel, resolvePinnedCouncilModel } from "./spawn-model.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
+import { admitExtensionEntries, inheritProjectTrust, isExtensionPath } from "./project-agent-trust.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { applyServiceTier, modelSupportsServiceTier, type ServiceTierInput } from "./service-tier.js";
 import { formatConversationMessages } from "./session-transcript.js";
@@ -176,8 +177,7 @@ export function parseExtensionsSpec(
       wildcard = true;
       continue;
     }
-    const isPathEntry = entry.includes("/") || entry.includes("\\") || entry.startsWith("~");
-    if (!isPathEntry) {
+    if (!isExtensionPath(entry)) {
       names.add(entry.toLowerCase());
       continue;
     }
@@ -1030,8 +1030,10 @@ export async function runAgent(
   const workspaceHook = hookExtensionPaths.has("<inline:workspace>");
   const bashHook = hookExtensionPaths.has("<inline:processes-sandbox>");
 
+  // Every spawn, nested or not, and every reopened session passes here. Paths are
+  // dropped before parsing, so that none leaves its canonical name in `keepNames`.
   const extensionsSpec = Array.isArray(extensions)
-    ? parseExtensionsSpec(extensions, configCwd)
+    ? parseExtensionsSpec(admitExtensionEntries(extensions, config, ctx), configCwd)
     : undefined;
   const keepNames = extensionsSpec?.names ?? new Set<string>();
   // `exclude_extensions:` is a denylist applied AFTER the include set — exclude wins.
@@ -1420,6 +1422,7 @@ export async function runAgent(
           parentSession: parent.parentSessionFile,
         })
       : SessionManager.inMemory(effectiveCwd);
+  inheritProjectTrust(ctx, sessionManager);
 
   // A continuation keeps the conversation's model when it is still available.
   let sessionModel = model;

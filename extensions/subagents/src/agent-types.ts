@@ -370,7 +370,7 @@ export function getToolNamesForType(type: string): string[] {
 }
 
 /** Get config for a type (case-insensitive, returns a SubagentTypeConfig-compatible object). Falls back to worker. */
-export function getConfig(type: string): {
+export function getConfig(type: string): Pick<AgentConfig, "name" | "isDefault" | "source" | "sourcePath"> & {
   displayName: string;
   color?: string;
   description: string;
@@ -385,6 +385,10 @@ export function getConfig(type: string): {
   if (!config || config.enabled === false) config = agents.get("worker");
   if (config && config.enabled !== false) {
     return {
+      name: config.name,
+      isDefault: config.isDefault,
+      source: config.source,
+      sourcePath: config.sourcePath,
       displayName: config.displayName ?? config.name,
       color: config.color,
       description: config.description,
@@ -398,6 +402,7 @@ export function getConfig(type: string): {
 
   // Display defaults when the registry has no enabled worker.
   return {
+    name: "worker",
     displayName: "Worker",
     description: "Implementation agent for bounded coding tasks",
     builtinToolNames: BUILTIN_TOOL_NAMES,

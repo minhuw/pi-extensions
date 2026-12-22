@@ -63,6 +63,7 @@ import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { awaitAgentStartup, startupWaiterFor, waitForAgent } from "./wait-for-agent.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
 import { getPackageAgentsGate, getPackageWorkflowsGate, invalidatePackageCache, seedProjectTrust, setPackageAgentsGate, setPackageWorkflowsGate, setProjectTrusted } from "./package-resources.js";
+import { projectTrustOf } from "./project-agent-trust.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveSpawnModel } from "./spawn-model.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
@@ -1242,6 +1243,8 @@ export default function (pi: ExtensionAPI) {
     // earliest honest answer. The activation-time load defaulted to untrusted,
     // so a trusted project's `packages[]` only becomes visible now.
     setProjectTrusted(ctx.isProjectTrusted?.() === true);
+    // Fixed now, for the extension files that project agents name (project-agent-trust.ts).
+    projectTrustOf(ctx);
     // Unconditional, and not folded into the call above: `/reload` and a new or
     // resumed session all land here, and any of them may follow a `pi install`
     // that added a package the cached root list predates.

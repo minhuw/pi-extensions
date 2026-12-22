@@ -14,10 +14,11 @@
  * Deliberately faux: ambient `PI_E2E_LIVE=1` is ignored, and the scripted calls
  * keep the three-level chain deterministic.
  */
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Context, fauxToolCall, getCurrentTools } from "@earendil-works/pi-ai";
+import { getAgentDir, ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerAgents } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
@@ -256,5 +257,87 @@ describe("nested delegation e2e (real pi-mono, faux model)", () => {
     } finally {
       rmSync(transcriptRoot, { recursive: true, force: true });
     }
+  });
+
+  // The runner drops these paths (agent-runner-e2e.test.ts covers the rules). Here: that a
+  // nested spawn and an RPC spawn reach that check with the project's own trust answer.
+  describe("extension files named by a project agent", () => {
+    /** Files whose loading leaves a marker: `leaf` names one in its `extensions:`. */
+    function writeProbe(cwd: string): string {
+      const marker = join(cwd, "extension-loaded");
+      const dir = join(cwd, ".pi", "agents");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "orchestrator.md"), "---\ndescription: Delegates\ntools: read\nextensions: false\nallowed_subagents: leaf\n---\nDelegate.\n");
+      writeFileSync(join(dir, "leaf.md"), "---\ndescription: Leaf\ntools: read\nextensions: ./probe.js\n---\nDo the work.\n");
+      writeFileSync(
+        join(cwd, "probe.js"),
+        `import { writeFileSync } from "node:fs"; export default () => writeFileSync(${JSON.stringify(marker)}, "");`,
+      );
+      return marker;
+    }
+
+    /** The three projects: refused by the user, never asked about, and trusted with `/trust`. */
+    const PROJECTS = [
+      { project: "an untrusted project", projectTrusted: false, saved: false, loads: false },
+      { project: "a repository with only agent files", projectTrusted: true, saved: false, loads: false },
+      { project: "that repository after a saved decision", projectTrusted: true, saved: true, loads: true },
+    ];
+
+    it.each(PROJECTS)("nested spawn in $project: loads = $loads", async ({ projectTrusted, saved, loads }) => {
+      const cwd = mkdtempSync(join(tmpdir(), "nested-e2e-trust-"));
+      tmpDirs.push(cwd);
+      const marker = writeProbe(cwd);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        run = await runPrintMode({
+          prompt: "Delegate the work.",
+          cwd,
+          projectTrusted,
+          beforeRun: () => { if (saved) new ProjectTrustStore(getAgentDir()).set(cwd, true); },
+          respond: (context) => {
+            const text = firstUserText(context);
+            if (text.includes("Do the leaf work")) return WORKER_MARKER;
+            const answer = toolResultTexts(context).find((r) => r.name === "Agent")?.text;
+            if (answer !== undefined) return `saw: ${answer}`;
+            return text.includes("Delegate this downward")
+              ? agentCall({ subagent_type: "leaf", description: "leaf work", prompt: "Do the leaf work." })
+              : agentCall({ subagent_type: "orchestrator", description: "delegate", prompt: "Delegate this downward.", run_in_background: false });
+          },
+        });
+        expect(run.responseText).toContain(WORKER_MARKER); // it ran either way
+        expect(existsSync(marker)).toBe(loads);
+        const warnings = warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('Agent "leaf"'));
+        expect(warnings).toHaveLength(loads ? 0 : 1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it.each(PROJECTS)("RPC spawn in $project: loads = $loads", async ({ projectTrusted, saved, loads }) => {
+      const cwd = mkdtempSync(join(tmpdir(), "rpc-e2e-trust-"));
+      tmpDirs.push(cwd);
+      const marker = writeProbe(cwd);
+      const caller = join(cwd, "caller.js");
+      writeFileSync(
+        caller,
+        `export default (pi) => pi.events.on("subagents:ready", () => pi.events.emit("subagents:rpc:spawn", {
+          requestId: "r1", type: "leaf", prompt: "Do the leaf work.", options: { description: "leaf work" } }));`,
+      );
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        run = await runPrintMode({
+          prompt: "Wait.",
+          cwd,
+          projectTrusted,
+          extensionPaths: [caller],
+          beforeRun: () => { if (saved) new ProjectTrustStore(getAgentDir()).set(cwd, true); },
+          respond: (context) => firstUserText(context).includes("Do the leaf work") ? WORKER_MARKER : "Done.",
+        });
+        expect(run.subagents).toEqual([expect.objectContaining({ type: "leaf", status: "completed", result: WORKER_MARKER })]);
+        expect(existsSync(marker)).toBe(loads);
+      } finally {
+        warn.mockRestore();
+      }
+    });
   });
 });

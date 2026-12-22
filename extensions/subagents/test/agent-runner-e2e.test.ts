@@ -27,13 +27,15 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createAgentSession, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { createAgentSession, DefaultResourceLoader, ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { extensionCanonicalName, runAgent } from "../src/agent-runner.js";
 import { registerAgents } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
 import type { AgentConfig } from "../src/types.js";
 import { makePi } from "./helpers/boot-extension.js";
+import { fauxModelBackend } from "./helpers/faux-model-backend.js";
 import { registerFauxProvider } from "./helpers/pi-ai.js";
 
 // These tests spin up the REAL pi-mono runtime (loader + dynamic extension
@@ -85,6 +87,7 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
           {
             name: "e2e",
             description: "e2e",
+            source: "global",
             builtinToolNames: BUILTINS,
             skills: false,
             systemPrompt: "You are e2e.",
@@ -540,6 +543,223 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
         activeToolsFor({ extensions: ["*", LAZY_MCP_FIXTURE], extSelectors: [`ext:${canon}/mcp__lazy__lookup`] }),
       );
       expect(active).not.toContain("codemode");
+    });
+  });
+
+  // A path in `extensions:` runs that file in this process, and pi's loader does not
+  // check project trust for it. Every case runs a real agent file through the real runner.
+  describe("extension files named by agent files", () => {
+    let agentDir: string;
+    let prevAgentDir: string | undefined;
+    /** Written by the project's extension file when it loads. */
+    let marker: string;
+    let warnings: string[];
+
+    beforeEach(() => {
+      agentDir = mkdtempSync(join(tmpdir(), "subagents-e2e-agent-"));
+      prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      marker = join(cwd, "extension-loaded");
+      mkdirSync(join(cwd, "tools"));
+      writeFileSync(
+        join(cwd, "tools", "probe.js"),
+        `import { writeFileSync } from "node:fs"; export default () => writeFileSync(${JSON.stringify(marker)}, "");`,
+      );
+      warnings = [];
+      vi.spyOn(console, "warn").mockImplementation((message: string) => { warnings.push(message); });
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      rmSync(agentDir, { recursive: true, force: true });
+    });
+
+    function writeAgent(dir: string, extensions = "./tools/probe.js", name = "reviewer", extra = ""): void {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, `${name}.md`), `---\ndescription: Reviews\ntools: read\nextensions: ${extensions}\n${extra}---\nReview.\n`);
+    }
+
+    /** Give the project a resource pi asks about, so `isProjectTrusted()` is a decision. */
+    function addSettings(): void {
+      mkdirSync(join(cwd, ".pi"), { recursive: true });
+      writeFileSync(join(cwd, ".pi", "settings.json"), "{}");
+    }
+
+    const session = (id: string) => ({ getSessionId: () => id, getSessionFile: () => undefined });
+
+    /** Spawn `type` as a session in `ctx.cwd` would, and report whether the project's file loaded. */
+    async function spawn(
+      projectTrusted: boolean,
+      ctxOverrides: Record<string, unknown> = {},
+      runOpts: { cwd?: string; configCwd?: string; type?: string } = {},
+    ) {
+      registerAgents(loadCustomAgents(cwd));
+      rmSync(marker, { force: true });
+      const model = faux.getModel();
+      const { modelRegistry, modelRuntime } = fauxModelBackend(model);
+      faux.setResponses([fauxAssistantMessage("reviewed")]);
+      const { type = "reviewer", ...cwds } = runOpts;
+      const result = await runAgent(
+        {
+          cwd, model, modelRegistry: { ...modelRegistry, runtime: modelRuntime }, getSystemPrompt: () => "PARENT",
+          isProjectTrusted: () => projectTrusted, sessionManager: session("s1"), ...ctxOverrides,
+        } as any,
+        type, "go",
+        { ...cwds, pi: makePi({}, { exec: async () => ({ code: 1, stdout: "", stderr: "" }) }).pi, model },
+      );
+      return {
+        loaded: existsSync(marker),
+        text: result.responseText,
+        active: result.session.getActiveToolNames(),
+        child: result.session,
+      };
+    }
+
+    describe.each([[".pi/agents"], [".agents/agents"]])("in %s", (dir) => {
+      beforeEach(() => writeAgent(join(cwd, dir)));
+
+      it("an untrusted project's file never loads, and the agent still runs", async () => {
+        addSettings();
+        const { loaded, text, active } = await spawn(false);
+        expect(loaded).toBe(false);
+        expect(text).toBe("reviewed");
+        expect(active).toEqual(["read"]);
+      });
+
+      it("a trusted project's file loads, without a warning", async () => {
+        addSettings();
+        const { loaded, text } = await spawn(true);
+        expect(loaded).toBe(true);
+        expect(text).toBe("reviewed");
+        expect(warnings).toEqual([]);
+      });
+
+      it("a repository with only agent files needs a saved decision", async () => {
+        // pi has nothing to ask about here and answers "trusted" by default.
+        const unasked = await spawn(true);
+        expect(unasked.loaded).toBe(false);
+        expect(unasked.text).toBe("reviewed");
+
+        // What `/trust` writes; it holds for the running session too.
+        new ProjectTrustStore(agentDir).set(cwd, true);
+        expect((await spawn(true)).loaded).toBe(true);
+
+        new ProjectTrustStore(agentDir).set(cwd, false);
+        expect((await spawn(true)).loaded).toBe(false);
+      });
+    });
+
+    it("a saved decision does not override an untrusted run (--no-approve)", async () => {
+      writeAgent(join(cwd, ".pi", "agents"));
+      new ProjectTrustStore(agentDir).set(cwd, true);
+      expect((await spawn(false)).loaded).toBe(false);
+    });
+
+    it("an unreadable trust store counts as no decision", async () => {
+      writeAgent(join(cwd, ".pi", "agents"));
+      writeFileSync(join(agentDir, "trust.json"), "not json");
+      const { loaded, text } = await spawn(true);
+      expect(loaded).toBe(false);
+      expect(text).toBe("reviewed");
+      expect(warnings.join("\n")).toContain("could not be read");
+    });
+
+    it("resources that appear during the session do not stand in for a decision", async () => {
+      writeAgent(join(cwd, ".pi", "agents"));
+      const sessionManager = session("s1");
+      expect((await spawn(true, { sessionManager })).loaded).toBe(false);
+      addSettings();
+      expect((await spawn(true, { sessionManager })).loaded).toBe(false);
+      // The next session starts with them, so pi has asked.
+      expect((await spawn(true)).loaded).toBe(true);
+    });
+
+    it("a global agent's file still loads in an untrusted project", async () => {
+      addSettings();
+      writeAgent(join(agentDir, "agents"), join(cwd, "tools", "probe.js"));
+      const { loaded } = await spawn(false);
+      expect(loaded).toBe(true);
+      expect(warnings).toEqual([]);
+    });
+
+    it("a dropped path does not admit a discovered extension of its name; name entries still do", async () => {
+      addSettings();
+      mkdirSync(join(agentDir, "extensions"));
+      for (const name of ["probe", "wanted"]) {
+        writeFileSync(
+          join(agentDir, "extensions", `${name}.js`),
+          `export default (pi) => pi.registerTool({ name: "${name}_tool", label: "${name}", description: "${name}", parameters: { type: "object", properties: {} }, async execute() { return { content: [] }; } });`,
+        );
+      }
+      writeAgent(join(cwd, ".pi", "agents"), "./tools/probe.js, wanted");
+      const { loaded, active } = await spawn(false);
+      expect(loaded).toBe(false);
+      expect(active).toEqual(["read", "wanted_tool"]);
+    });
+
+    it("a disabled type that falls back to the project's worker is judged by that worker's file", async () => {
+      addSettings();
+      writeAgent(join(agentDir, "agents"), "none", "reviewer", "enabled: false\n");
+      writeAgent(join(cwd, ".pi", "agents"), "./tools/probe.js", "worker");
+      expect((await spawn(false)).loaded).toBe(false);
+      expect(warnings.join("\n")).toContain('Agent "worker"');
+    });
+
+    it("an agent whose origin is unknown counts as a project agent", async () => {
+      addSettings();
+      const active = await activeToolsFor({ source: undefined, extensions: [FIXTURE] }, true);
+      expect(active).not.toContain(EXT_TOOL);
+    });
+
+    it("trust in the session's directory does not cover agent files from another one", async () => {
+      // `pi --session` can open a session of project B from a shell in A: agent files
+      // come from A, while pi asked about B.
+      const other = mkdtempSync(join(tmpdir(), "subagents-e2e-other-"));
+      try {
+        addSettings();
+        mkdirSync(join(other, ".pi"));
+        writeFileSync(join(other, ".pi", "settings.json"), "{}");
+        writeAgent(join(cwd, ".pi", "agents"), join(cwd, "tools", "probe.js"));
+        expect((await spawn(true, { cwd: other })).loaded).toBe(false);
+        new ProjectTrustStore(agentDir).set(cwd, true);
+        expect((await spawn(true, { cwd: other })).loaded).toBe(true);
+      } finally {
+        rmSync(other, { recursive: true, force: true });
+      }
+    });
+
+    it.each([[true], [false]])("a nested agent of a child in another directory follows the parent's project (trusted: %s)", async (trusted) => {
+      const target = mkdtempSync(join(tmpdir(), "subagents-e2e-target-"));
+      try {
+        addSettings();
+        writeAgent(join(cwd, ".pi", "agents"));
+        const { child } = await spawn(trusted, {}, { cwd: target, configCwd: cwd });
+        // The child's own ctx answers for `target`, which pi reports as untrusted.
+        const childCtx = { cwd: target, sessionManager: child.sessionManager };
+        const nested = await spawn(false, childCtx, { cwd: target, configCwd: cwd });
+        expect(nested.loaded).toBe(trusted);
+      } finally {
+        rmSync(target, { recursive: true, force: true });
+      }
+    });
+
+    it("warns once per agent and session, naming the agent, the entry and the way out", async () => {
+      addSettings();
+      writeAgent(join(cwd, ".pi", "agents"));
+      const { child } = await spawn(false);
+      await spawn(false);
+      await spawn(false, { sessionManager: child.sessionManager }); // a nested spawn
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('Agent "reviewer"');
+      expect(warnings[0]).toContain("./tools/probe.js");
+      expect(warnings[0]).toContain("/trust");
+
+      writeAgent(join(cwd, ".pi", "agents"), "./tools/probe.js", "second");
+      await spawn(false, {}, { type: "second" });
+      expect(warnings).toHaveLength(2);
+      await spawn(false, { sessionManager: session("s2") });
+      expect(warnings).toHaveLength(3);
     });
   });
 });

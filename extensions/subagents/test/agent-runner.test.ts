@@ -863,6 +863,8 @@ function makeAgentConfig(overrides: Record<string, unknown> = {}) {
 
 function makeConfig(overrides: Record<string, unknown> = {}) {
   return {
+    name: "test-agent",
+    source: "global" as const,
     displayName: "test-agent",
     description: "Test",
     builtinToolNames: BUILTINS_7,
