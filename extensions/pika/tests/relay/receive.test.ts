@@ -133,6 +133,7 @@ it("renders a relay message as one line with its sender and size, and its text o
 	// Zero-width and bidi characters leave the sender line, not the text.
 	expect(render(MESSAGE_TYPE, { content: "", details: { ...details, from: { ...details.from, name: "Bu\u202eil\u200bder", device: "desk\u2066top" }, text: "zero\u200bwidth" } }, true))
 		.toEqual(["✉ relay ← Builder on desktop · api urgent reply to msg-1 · 10 chars", "  zero\u200bwidth"]);
+	expect(render(MESSAGE_TYPE, { content: "", details: { ...details, from: { ...details.from, handle: "Milo" } } }, false)).toEqual(["✉ relay ← Milo on desktop · api urgent reply to msg-1 · 18 chars"]);
 	// The collapsed line stays one line however many lines the text has.
 	expect(render(MESSAGE_TYPE, { content: "", details: { ...details, text: "line\n".repeat(50) } }, false)).toHaveLength(1);
 	expect(render(NOTICE_TYPE, { content: "[relay] Your message msg-2 to pi session s-1 expired: it was not delivered within 5 minutes and was dropped." }, false))

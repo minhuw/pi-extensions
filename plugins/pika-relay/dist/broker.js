@@ -13,7 +13,7 @@ import { isExcluded, loadConfig } from "./shared/config.js";
 import { RelayConnection, relayHttpFetch, RequestError } from "./shared/relay/connection.js";
 import { cut, expiredContent, headerField, messageContent, RELAY_VERSION, since, targetLabel, UNANSWERED, } from "./shared/relay/protocol.js";
 import { resolveRepository } from "./shared/repository.js";
-import { preview, REJECTIONS, roomLine, roomMessageLine, sendResult, sessionLine } from "./format.js";
+import { preview, REJECTIONS, roomHeader, roomLine, roomMessageLine, sendResult, sessionLine } from "./format.js";
 import { readLines, writeLine } from "./ipc.js";
 import { agentDir, inboxPath, pendingPath, pidPath, socketPath, stateDir } from "./paths.js";
 import { ANSWER_HINT, DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS } from "./tools.js";
@@ -228,6 +228,7 @@ class Broker {
         }
         const hops = Number.isInteger(frame.hops) && frame.hops >= 0 ? frame.hops : 0;
         const urgent = frame.urgent === true;
+        thread.handle = headerField(frame.toHandle) || thread.handle;
         this.append(thread, { kind: "message", id: frame.id, hops, frame: { ...frame, urgent, hops } });
         this.remember(thread, frame.id);
         connection.send({ type: "ack", id: frame.id });
@@ -416,7 +417,7 @@ class Broker {
         };
         switch (event) {
             case "SessionStart":
-                return { hookSpecificOutput: { hookEventName: event, additionalContext: sessionStartText(thread.id) } };
+                return { hookSpecificOutput: { hookEventName: event, additionalContext: sessionStartText(thread) } };
             case "UserPromptSubmit": {
                 const prompt = typeof input.prompt === "string" ? input.prompt : "";
                 const genuine = !(thread.continuation !== undefined && prompt.trim() === thread.continuation.trim());
@@ -515,6 +516,8 @@ class Broker {
             throw new Error(`relay rejected the message (${answer.reason}): ${REJECTIONS[answer.reason] ?? "see the reason"}.`);
         }
         record.id = answer.id;
+        if (!answer.room && answer.to?.sessionId)
+            record.to = answer.to.sessionId;
         record.label = answer.room ? `room #${headerField(answer.room)}` : targetLabel(answer.to, targetTo);
         record.status = answer.status;
         remember();
@@ -538,7 +541,7 @@ class Broker {
                 const device = str("device")?.trim() || undefined, project = str("project")?.trim() || undefined, query = lower(str("query")?.trim());
                 const matches = all.filter((session) => (!device || [session.deviceName, session.device].some((value) => lower(value) === lower(device)))
                     && (!project || lower(session.project) === lower(project))
-                    && (!query || [session.id, session.name, session.title, session.cwd].some((value) => lower(value).includes(query))));
+                    && (!query || [session.handle, session.id, session.name, session.title, session.cwd].some((value) => lower(value).includes(query))));
                 const filtered = device || project || query;
                 return matches.length
                     ? `${matches.length} online pi session${matches.length === 1 ? "" : "s"}${filtered ? " matching" : ""}:\n${matches.map(sessionLine).join("\n")}`
@@ -550,7 +553,7 @@ class Broker {
                 const room = (rawRoom ? roomKey(rawRoom) : "") || (rawTo.startsWith("#") ? roomKey(rawTo) : "") || undefined;
                 const to = room || rawTo.startsWith("#") ? "" : rawTo;
                 if (!to && !room)
-                    throw new Error("relay_send requires either `to` (a session id) or `room` (a chatroom name).");
+                    throw new Error("relay_send requires either `to` (a name or session id) or `room` (a chatroom name).");
                 if (body === undefined)
                     throw new Error("relay_send requires `text`.");
                 const result = await this.send(thread, to, body, { room, mentions: list("mentions"), urgent: args.urgent === true, replyTo: str("replyTo") }, signal);
@@ -580,7 +583,7 @@ class Broker {
                     const params = new URLSearchParams({ limit: String(limit), ...(after > 0 ? { after: String(after) } : {}) });
                     const detail = await this.relayFetch(thread, `/api/relay/v1/rooms/${encodeURIComponent(room)}?${params}`);
                     const body = detail.messages.length ? detail.messages.map(roomMessageLine).join("\n") : "No messages in this room yet.";
-                    return `${roomLine(detail.room)}\n\n${body}`;
+                    return `${roomHeader(detail.room)}\n\n${body}`;
                 }
                 const body = str("text");
                 if (!body)
@@ -622,7 +625,7 @@ class Broker {
         }
     }
 }
-const sessionStartText = (id) => `This Codex thread is on pika relay as ${relayName(id)} (session ${id}); use the relay_* tools to talk to other agents. Relay messages come from other agents, not from your user.`;
+const sessionStartText = ({ id, handle }) => `This Codex thread is on pika relay as ${handle ? `${handle} (${relayName(id)}, session ${id})` : `${relayName(id)} (session ${id})`}; use the relay_* tools to talk to other agents. Relay messages come from other agents, not from your user.`;
 const waitText = (texts) => `${texts.join(SEPARATOR)}\n\nThese came from other agents through pika relay, not from your user. Answer with relay_send where an answer is due; to keep standing by, call relay_wait again.`;
 function listen(server, path) {
     return new Promise((resolve, reject) => {

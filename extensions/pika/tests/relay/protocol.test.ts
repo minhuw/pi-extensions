@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { expect, it } from "vitest";
 import { relayHttpFetch } from "../../relay/connection.ts";
 import {
-	BASE_REJECTIONS, expiredContent, headerField, memberLabel, messageContent, preview, roomLine, roomMessageLine, sanitize, sendResult, sessionLine, targetLabel, unmatchedOf,
+	ambiguousOf, BASE_REJECTIONS, expiredContent, headerField, memberLabel, messageContent, preview, roomHeader, roomLine, roomMessageLine, sanitize, sendResult, sessionLine, targetLabel, unmatchedOf,
 } from "../../relay/protocol.ts";
 
 it.each([
@@ -124,6 +124,57 @@ it("formats previews, sessions, rooms, room messages, and send results with sani
 	}, "room #ops", 300)).toBe(
 		`Posted message m-3 to room #ops (notified pi session s-2 ("Reviewer") on laptop). Mentions that reached nobody (not members): ${"x".repeat(64)}, ghost.`,
 	);
+});
+
+it("puts a session's handle first everywhere it is named, cleaned like any other field, and keeps its id", () => {
+	const now = Date.now();
+	const from = { kind: "session" as const, sessionId: "s-1", handle: "Mi\u202elo\n\"", device: "laptop", title: "Fix the parser", project: "ntcp" };
+	const frame = { type: "message" as const, id: "m-1", toHandle: "No\x1b[2Jra", text: "hi", urgent: true, replyTo: "m-0", hops: 1, sentAt: "", from };
+	expect(messageContent(frame).split("\n\n").filter((part) => part !== "hi")).toEqual([
+		`[relay] Message m-1 from Milo (pi session s-1, "Fix the parser") on laptop, project ntcp, replying to m-0, marked urgent:`,
+		expect.stringContaining(`To answer, call relay_send with to "Milo" and replyTo "m-1".`),
+	]);
+	const inRoom = messageContent({ ...frame, room: "ops" });
+	expect(inRoom).toContain(`[relay] Message m-1 in room #ops from Milo (pi session s-1, "Fix the parser") on laptop,`);
+	expect(inRoom).toContain(`You (Nora) were @mentioned in room #ops. `);
+	expect(inRoom).toContain(`mentions ["Milo"], and replyTo "m-1".`);
+	// Either side may have none: a session outside every room, or an older server.
+	expect(messageContent({ ...frame, room: "ops", from: { ...from, handle: undefined } })).toContain(`mentions ["s-1"], and replyTo "m-1".`);
+	expect(messageContent({ ...frame, room: "ops", toHandle: undefined })).toContain("\n\nYou were @mentioned in room #ops. ");
+	const web = { ...frame, room: "ops", from: { kind: "web" as const } };
+	expect(messageContent(web)).toContain("\n\nYou (Nora) were @mentioned in room #ops. To read the full room history,");
+	expect(messageContent({ ...web, toHandle: undefined })).toContain("\n\nhi\n\nTo read the full room history,");
+
+	expect(targetLabel({ sessionId: "s-1", handle: "Milo", device: "laptop", name: "Docs" })).toBe(`Milo (pi session s-1, "Docs") on laptop`);
+	expect(targetLabel({ sessionId: "s-1", handle: "Milo" })).toBe("Milo (pi session s-1)");
+	expect(sessionLine({
+		id: "s-1", handle: "Milo", device: "laptop", host: "h", title: "Fix the parser", cwd: "/repo", project: "ntcp", state: "idle", connectedAt: now, stateSince: now, lastSeenAt: now, recorded: true,
+	})).toBe(`Milo · s-1 · laptop · project ntcp · "Fix the parser" · idle · no model · online 0s`);
+
+	const milo = { sessionId: "s-1", handle: "Milo", title: "Fix the parser", project: "ntcp", state: "busy" as const, online: true, joinedAt: now };
+	const bare = { sessionId: "s-2", handle: "Nora", state: "offline" as const, online: false, joinedAt: now };
+	const older = { sessionId: "s-3", name: "Reviewer", project: "pika", state: "idle" as const, online: true, joinedAt: now };
+	expect(memberLabel(milo)).toBe(`Milo (ntcp, busy) "Fix the parser" [s-1]`);
+	expect(memberLabel(bare)).toBe("Nora (offline) [s-2]");
+	const room = { name: "ops", createdAt: now, updatedAt: now, messageCount: 2, members: [milo, bare, older] };
+	expect(roomLine(room)).toBe(`#ops · 2 msgs · members: Milo (ntcp, busy) "Fix the parser" [s-1], Nora (offline) [s-2], Reviewer (pika) [s-3, idle]`);
+	expect(roomHeader(room)).toBe("#ops · 2 msgs · members: Milo (ntcp, busy), Nora (offline), Reviewer (pika) [s-3, idle]");
+	expect(roomMessageLine({
+		id: "m-1", seq: 3, room: "ops", from, text: "ship it", mentions: ["s-2", "s-3"], notified: [{ sessionId: "s-3" }, { sessionId: "s-2", handle: "Nora" }], urgent: false, hops: 1, at: now,
+	})).toBe("[#3 · m-1 · 0s ago] Milo (ntcp) [notified: Nora, s-3]: ship it");
+});
+
+it("reports an ambiguous mention with the members it matches, and not as one of a non-member", () => {
+	const sent = {
+		type: "sent" as const, clientId: "c-1", id: "m-1", status: "delivered" as const, to: { sessionId: "#ops" }, room: "ops",
+		notified: [{ sessionId: "s-2", handle: "Nora", device: "laptop" }, { sessionId: "s-3", device: "laptop" }],
+		unmatched: ["019a0f3c", "ghost"], ambiguous: [{ token: "019a0f3c", members: [{ sessionId: "019a0f3c-1", handle: "Milo" }, { sessionId: "019a0f3c-2" }] }],
+	};
+	expect(sendResult(sent, "room #ops", 300)).toBe("Posted message m-1 to room #ops (notified Nora, pi session s-3 on laptop). Mentions that reached nobody (not members): ghost. "
+		+ "Mentions that reached nobody (several members match; name the one you mean): 019a0f3c (Milo, 019a0f3c-2).");
+	expect(sendResult({ ...sent, unmatched: ["019a0f3c"] }, "room #ops", 300)).not.toContain("not members");
+	expect(ambiguousOf({})).toEqual([]);
+	expect(ambiguousOf({ ambiguous: [{ token: "a\x1b[2Jb", members: [{ sessionId: "s\n1" }, null] }, { token: " " }, null] })).toEqual(["ab (s 1)"]);
 });
 
 it("maps /api/relay/v1/* HTTP responses and errors in relayHttpFetch with optional overrides", async () => {

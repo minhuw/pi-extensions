@@ -11,7 +11,7 @@ import { registerRenderers } from "./render.ts";
 import { ROLE_TYPE, roleUpdate } from "./roles.ts";
 import { createRoomManager } from "./rooms.ts";
 import { join, leave, shared, syncHook } from "./shared.ts";
-import { blocked, createRelayState, cwdOf, describe, guard, offlineReason, supportedMode } from "./state.ts";
+import { blocked, createRelayState, cwdOf, describe, guard, offlineReason, ownHandle, supportedMode } from "./state.ts";
 import { createTools } from "./tools.ts";
 
 /** What the rest of pika asks of relay. */
@@ -140,6 +140,8 @@ export default function relayExtension(pi: ExtensionAPI): Relay {
 		const current = credentialsRegistry().current!;
 		const same = state.connection && state.connection.credentials.url === current.url && state.connection.credentials.token === current.token;
 		if (same && !restart) return;
+		// Another server gives sessions other handles.
+		if (state.connection?.credentials.url !== current.url) state.handles.clear();
 		disconnect();
 		state.connection = new RelayConnection({ url: current.url, token: current.token }, {
 			prepare, hello,
@@ -212,10 +214,10 @@ export default function relayExtension(pi: ExtensionAPI): Relay {
 	pi.on("session_tree", () => { state.summarizing = false; });
 
 	pi.on("before_agent_start", (event, context) => {
-		// This session's role in its rooms, while the model cannot see it: once per change, and again after a
-		// compaction drops it or /tree leaves it off the branch.
+		// This session's handle and role in its rooms, while the model cannot see them: once per change, and again after
+		// a compaction drops them or /tree leaves them off the branch.
 		let role: ReturnType<typeof roleUpdate>;
-		try { role = state.sessionId ? roleUpdate(state.rooms, state.sessionId, context.sessionManager.getBranch()) : undefined; } catch { role = undefined; }
+		try { role = state.sessionId ? roleUpdate(state.rooms, state.sessionId, context.sessionManager.getBranch(), ownHandle(state)) : undefined; } catch { role = undefined; }
 		const result = role ? { message: { customType: ROLE_TYPE, content: role.content, display: false, details: role.details } } : undefined;
 		if (event.messageType !== "user") return result;
 		state.runHops = 0;

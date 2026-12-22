@@ -84,14 +84,26 @@ export const headerField = (text) => sanitize(text).replace(INVISIBLE, "").repla
 const millis = (at) => typeof at === "number" ? at : typeof at === "string" ? Date.parse(at) : Number.NaN;
 /** How a device is shown: its name, else its id. */
 export const deviceLabel = (device) => headerField(device?.deviceName) || headerField(device?.device);
+/** A session as the model reads it: `Milo (pi session <id>, "<title>")`, or `pi session <id> ("<title>")` without a handle. */
+export function sessionLabel(session, title = headerField(session.name) || headerField(session.title)) {
+    const id = headerField(session.sessionId);
+    const handle = headerField(session.handle);
+    if (handle)
+        return `${handle} (pi session ${id}${title ? `, "${title}"` : ""})`;
+    return `pi session ${id}${title ? ` ("${title}")` : ""}`;
+}
+/** Where a message of a session comes from: the session, its device, and its project. */
+export function originLabel(from) {
+    const project = headerField(from.project);
+    return `${sessionLabel(from)} on ${deviceLabel(from)}${project ? `, project ${project}` : ""}`;
+}
 /** How a target is named in tool results and notices. */
 export function targetLabel(target, fallbackId) {
     const id = headerField(target?.sessionId ?? fallbackId) || "an unknown session";
     if (id.startsWith("#"))
         return `room ${id}`;
-    const name = headerField(target?.name) || headerField(target?.title);
     const device = deviceLabel(target);
-    return `pi session ${id}${name ? ` ("${name}")` : ""}${device ? ` on ${device}` : ""}`;
+    return `${sessionLabel({ ...target, sessionId: id })}${device ? ` on ${device}` : ""}`;
 }
 /** "5 minutes" for the default TTL. */
 function ttlText(seconds) {
@@ -112,26 +124,22 @@ export function messageContent(message, unanswered = false) {
     const id = headerField(message.id);
     const room = headerField(message.room);
     const text = sanitize(message.text);
+    const me = headerField(message.toHandle);
     if (message.from.kind === "web") {
         if (room) {
-            return `[relay] Message ${id} in room #${room} from your user in the pika web UI${urgent}:\n\n${text}\n\nTo read the full room history, call relay_room with action "history" and room "${room}". To reply in the room, call relay_send with room "${room}".`;
+            return `[relay] Message ${id} in room #${room} from your user in the pika web UI${urgent}:\n\n${text}\n\n${me ? `You (${me}) were @mentioned in room #${room}. ` : ""}To read the full room history, call relay_room with action "history" and room "${room}". To reply in the room, call relay_send with room "${room}".`;
         }
         return `[relay] Message ${id} from your user in the pika web UI${urgent}:\n\n${text}`;
     }
     const from = message.from;
-    const sessionId = headerField(from.sessionId);
-    const name = headerField(from.name) || headerField(from.title);
-    const project = headerField(from.project);
+    const address = headerField(from.handle) || headerField(from.sessionId);
     const replyTo = headerField(message.replyTo);
+    const header = `[relay] Message ${id}${room ? ` in room #${room}` : ""} from ${originLabel(from)}${replyTo ? `, replying to ${replyTo}` : ""}${urgent}:`;
     const closing = `${CROSSED}${unanswered ? `\n\n${UNANSWERED}` : ""}`;
     if (room) {
-        const header = `[relay] Message ${id} in room #${room} from pi session ${sessionId}${name ? ` ("${name}")` : ""} on ${deviceLabel(from)}`
-            + `${project ? `, project ${project}` : ""}${replyTo ? `, replying to ${replyTo}` : ""}${urgent}:`;
-        return `${header}\n\n${text}\n\nYou were @mentioned in room #${room}. To read the full room history, call relay_room with action "history" and room "${room}". To reply in the room, call relay_send with room "${room}", mentions ["${sessionId}"], and replyTo "${id}". ${closing}`;
+        return `${header}\n\n${text}\n\nYou${me ? ` (${me})` : ""} were @mentioned in room #${room}. To read the full room history, call relay_room with action "history" and room "${room}". To reply in the room, call relay_send with room "${room}", mentions ["${address}"], and replyTo "${id}". ${closing}`;
     }
-    const header = `[relay] Message ${id} from pi session ${sessionId}${name ? ` ("${name}")` : ""} on ${deviceLabel(from)}`
-        + `${project ? `, project ${project}` : ""}${replyTo ? `, replying to ${replyTo}` : ""}${urgent}:`;
-    return `${header}\n\n${text}\n\nThis message came from another pi session through pika relay, not from your user. To answer, call relay_send with to "${sessionId}" and replyTo "${id}". ${closing}`;
+    return `${header}\n\n${text}\n\nThis message came from another pi session through pika relay, not from your user. To answer, call relay_send with to "${address}" and replyTo "${id}". ${closing}`;
 }
 /** The notice for an expired message; `unanswered` as for `messageContent`. */
 export function expiredContent(id, label, ttlSeconds, unanswered = false) {
@@ -156,10 +164,10 @@ export function since(at, now = Date.now()) {
 /** Default user-facing descriptions for server-side relay rejection codes; hosts may override host-specific keys. */
 export const BASE_REJECTIONS = {
     invalid: "the message is invalid: empty text, a malformed session id, room name, replyTo, or mention, or bad hops",
-    self: "that is this session's own id",
+    self: "that is this session's own name or id",
     too_large: "the text is too large",
     rate_limited: "this session sent too many messages in the last minute; wait before sending more",
-    unknown_session: "no online or recorded pi session has that id; call relay_list for the online sessions",
+    unknown_session: "no online or recorded pi session has that name or id; call relay_list for the online sessions",
     mailbox_full: "the target's mailbox is full; try again later",
     not_owner: "that session belongs to another device, so only that device may act for it in rooms",
     unknown_room: "no such chatroom; your user creates rooms with /relay join",
@@ -170,44 +178,72 @@ export const preview = (text) => {
     const line = text.replace(/\s+/g, " ").trim();
     return line.length > 60 ? `${line.slice(0, 59)}…` : line;
 };
-/** The mention tokens of a room post that matched no member, cleaned for display. */
-export const unmatchedOf = (frame) => Array.isArray(frame.unmatched)
-    ? frame.unmatched.map((token) => cut(headerField(token), 64)).filter(Boolean)
+const mentionToken = (token) => cut(headerField(token), 64);
+/** The mention tokens of a room post that several members match, each with their handles, or ids without one. */
+const ambiguousMentions = (frame) => Array.isArray(frame.ambiguous)
+    ? frame.ambiguous.map((item) => ({
+        token: mentionToken(item?.token),
+        members: Array.isArray(item?.members) ? item.members.map((member) => headerField(member?.handle) || headerField(member?.sessionId)).filter(Boolean) : [],
+    })).filter((item) => item.token)
     : [];
+/** The ambiguous mention tokens of a room post with the members they match, for display: `019a0f3c (Milo, Nora)`. */
+export const ambiguousOf = (frame) => ambiguousMentions(frame).map(({ token, members }) => `${token} (${members.join(", ")})`);
+/** The mention tokens of a room post that matched no member, cleaned for display; the ambiguous ones are not among them. */
+export const unmatchedOf = (frame) => {
+    const ambiguous = new Set(ambiguousMentions(frame).map((item) => item.token));
+    return Array.isArray(frame.unmatched) ? frame.unmatched.map(mentionToken).filter((token) => token && !ambiguous.has(token)) : [];
+};
 /** One online session; every field comes from another device. */
 export function sessionLine(session) {
     const name = headerField(session.name) || headerField(session.title);
+    const handle = headerField(session.handle);
     return [
-        headerField(session.id), deviceLabel(session), `project ${headerField(session.project)}`, name ? `"${name}"` : "untitled", headerField(session.state),
+        ...(handle ? [handle] : []), headerField(session.id), deviceLabel(session), `project ${headerField(session.project)}`, name ? `"${name}"` : "untitled", headerField(session.state),
         headerField(session.model) || "no model", `online ${since(session.connectedAt)}`,
     ].join(" · ");
 }
-export function memberLabel(member) {
-    const name = headerField(member.name) || headerField(member.title) || headerField(member.sessionId);
+/** `Milo (<project>, <state>)` for a member with a handle. */
+function memberHead(member) {
+    const handle = headerField(member.handle);
     const project = headerField(member.project);
-    return `${name}${project ? ` (${project})` : ""} [${headerField(member.sessionId)}, ${headerField(member.state)}]`;
+    return handle ? `${handle} (${project ? `${project}, ` : ""}${headerField(member.state)})` : undefined;
 }
-export function roomLine(room) {
+export function memberLabel(member) {
+    const head = memberHead(member);
+    const id = headerField(member.sessionId);
+    const name = headerField(member.name) || headerField(member.title);
+    if (head)
+        return `${head}${name ? ` "${name}"` : ""} [${id}]`;
+    const project = headerField(member.project);
+    return `${name || id}${project ? ` (${project})` : ""} [${id}, ${headerField(member.state)}]`;
+}
+function roomText(room, label) {
     const topic = headerField(room.topic);
-    const members = room.members.map(memberLabel).join(", ") || "no members";
+    const members = room.members.map(label).join(", ") || "no members";
     return `#${headerField(room.name)}${topic ? ` — ${topic}` : ""} · ${room.messageCount} msg${room.messageCount === 1 ? "" : "s"} · members: ${members}`;
 }
+export const roomLine = (room) => roomText(room, memberLabel);
+/** What precedes a room's messages at every read of its history: members with a handle go without title and id. */
+export const roomHeader = (room) => roomText(room, (member) => memberHead(member) ?? memberLabel(member));
 export function roomMessageLine(msg) {
     const sender = msg.from.kind === "web"
         ? "user (web)"
-        : `${headerField(msg.from.name) || headerField(msg.from.title) || headerField(msg.from.sessionId)}${msg.from.project ? ` (${headerField(msg.from.project)})` : ""}`;
-    const mentions = msg.mentions?.length ? ` [notified: ${msg.mentions.map(headerField).join(", ")}]` : "";
+        : `${headerField(msg.from.handle) || headerField(msg.from.name) || headerField(msg.from.title) || headerField(msg.from.sessionId)}${msg.from.project ? ` (${headerField(msg.from.project)})` : ""}`;
+    const handles = new Map(msg.notified?.map((target) => [target.sessionId, headerField(target.handle)]));
+    const mentions = msg.mentions?.length ? ` [notified: ${msg.mentions.map((id) => handles.get(id) || headerField(id)).join(", ")}]` : "";
     return `[#${msg.seq} · ${headerField(msg.id)} · ${since(msg.at)} ago] ${sender}${mentions}: ${sanitize(msg.text)}`;
 }
 export function sendResult(answer, label, ttlSeconds) {
     if (answer.room) {
         const notified = answer.notified ?? [];
         const who = notified.length
-            ? `notified ${notified.map((t) => targetLabel(t)).join(", ")}`
+            ? `notified ${notified.map((t) => headerField(t.handle) || targetLabel(t)).join(", ")}`
             : "recorded in room history (no @mentions notified)";
         const unmatched = unmatchedOf(answer);
+        const ambiguous = ambiguousOf(answer);
         return `Posted message ${answer.id} to room #${headerField(answer.room)} (${who}).`
-            + `${unmatched.length ? ` Mentions that reached nobody (not members): ${unmatched.join(", ")}.` : ""}`;
+            + `${unmatched.length ? ` Mentions that reached nobody (not members): ${unmatched.join(", ")}.` : ""}`
+            + `${ambiguous.length ? ` Mentions that reached nobody (several members match; name the one you mean): ${ambiguous.join(", ")}.` : ""}`;
     }
     if (answer.status === "delivered")
         return `Delivered message ${answer.id} to ${label}.`;

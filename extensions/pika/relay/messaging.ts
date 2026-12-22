@@ -7,7 +7,7 @@ import {
 	answerText, askSide, automatic, busyText, type SideDetails, type SideJob, sideNote, type SideOutcome, sideRequest, SideScheduler, SIDE_TYPE,
 } from "./side.ts";
 import {
-	errorText, guard, offlineReason, peerOf, type RelayMessageDetails, type RelayNoticeDetails, type RelayState, reportsIn, roomKey, SENT_KEPT, type SendFn, type SendOptions, type SentRecord, sideSettings, talking, unreadText, waiting,
+	errorText, guard, learnHandle, offlineReason, peerOf, type RelayMessageDetails, type RelayNoticeDetails, type RelayState, reportsIn, resolveSession, roomKey, SENT_KEPT, type SendFn, type SendOptions, type SentRecord, sideSettings, talking, unreadText, waiting,
 } from "./state.ts";
 import { peerLabel, type RelaySentData, SENT_TYPE } from "./viewer.ts";
 
@@ -83,6 +83,8 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 			...(frame.mentions?.length ? { mentions: frame.mentions } : {}),
 			...(frame.replyTo ? { replyTo: frame.replyTo } : {}),
 		};
+		if (frame.from.kind === "session") learnHandle(state, frame.from.sessionId, frame.from.handle);
+		if (frame.toHandle && state.sessionId) learnHandle(state, state.sessionId, frame.toHandle);
 		const label = frame.room ? `room #${headerField(frame.room)}` : targetLabel(frame.from as Target);
 		// The user may have added this session to the room in the web UI since the last list.
 		if (frame.room && state.rooms && !state.rooms.has(roomKey(frame.room))) guard(deps.refreshRooms);
@@ -183,7 +185,8 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 		if (reason || !current) throw new Error(`This session is not connected to pika relay: ${reason ?? "it is not connected"}.`);
 		const cleanTo = to.trim();
 		const room = (options.room ? roomKey(options.room) : "") || (cleanTo.startsWith("#") ? roomKey(cleanTo) : "") || undefined;
-		const targetTo = room ? "" : cleanTo;
+		// What this session keeps of a peer goes by its session id, whichever way the model names it.
+		const targetTo = room ? "" : resolveSession(state, cleanTo);
 		const targetKey = room ? `#${room}` : targetTo;
 		const mentions = options.mentions?.map((item) => item.trim()).filter(Boolean);
 		const replyTo = options.replyTo?.trim() || undefined;
@@ -194,7 +197,7 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 			state.exchanged.set(targetKey, Date.now());
 			throw new Error(unreadText(missed.map(([id]) => id), missed[0]![1].label, missed.every(([, entry]) => entry.soon)));
 		}
-		const record: SentRecord = { to: targetKey, label: targetLabel(undefined, targetKey), status: "queued", at: Date.now(), text };
+		const record: SentRecord = { to: targetKey, label: targetLabel({ sessionId: targetKey, handle: state.handles.get(targetKey) }), status: "queued", at: Date.now(), text };
 		const remember = () => { state.sent.push(record); if (state.sent.length > SENT_KEPT) state.sent.splice(0, state.sent.length - SENT_KEPT); };
 		if (Buffer.byteLength(text, "utf8") > state.maxTextBytes) {
 			record.status = "rejected"; record.reason = "too_large"; remember();
@@ -225,7 +228,12 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 		// The user may have added this session to the room in the web UI since the last list.
 		if (answer.room && state.rooms && !state.rooms.has(answer.room)) guard(deps.refreshRooms);
 		if (answer.room) state.exchanged.set(`#${answer.room}`, now);
-		else if (answer.to?.sessionId) state.exchanged.set(answer.to.sessionId, now);
+		else if (answer.to?.sessionId) {
+			// The server resolved a handle this session did not know.
+			record.to = answer.to.sessionId;
+			state.exchanged.set(record.to, now);
+			learnHandle(state, record.to, answer.to.handle);
+		}
 		record.id = answer.id;
 		record.label = answer.room ? `room #${headerField(answer.room)}` : targetLabel(answer.to, targetTo);
 		// A status frame may already have reported it delivered.

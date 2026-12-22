@@ -89,8 +89,8 @@ it("reports every outcome of relay_send and keeps them for relay_status", async 
 	callTool(a, "relay_send", { to: a.session.sessionId, text: "me" });
 	await a.session.prompt("unknown");
 	await a.session.prompt("self");
-	expect(results(a, "relay_send")[2]).toEqual({ text: "relay rejected the message (unknown_session): no online or recorded pi session has that id; call relay_list for the online sessions.", isError: true });
-	expect(results(a, "relay_send")[3]).toEqual({ text: "relay rejected the message (self): that is this session's own id.", isError: true });
+	expect(results(a, "relay_send")[2]).toEqual({ text: "relay rejected the message (unknown_session): no online or recorded pi session has that name or id; call relay_list for the online sessions.", isError: true });
+	expect(results(a, "relay_send")[3]).toEqual({ text: "relay rejected the message (self): that is this session's own name or id.", isError: true });
 
 	relay.onSend = () => ({ status: "rejected", reason: "rate_limited" });
 	callTool(a, "relay_send", { to: target, text: "spam" });
@@ -355,7 +355,7 @@ it("treats blank or zero placeholder optional arguments as omitted across relay 
 	callTool(a, "relay_send", { to: "  ", room: " # ", text: "nowhere" });
 	await a.session.prompt("blank target");
 	expect(results(a, "relay_send")[2]).toEqual({
-		text: "relay_send requires either `to` (a session id) or `room` (a chatroom name).",
+		text: "relay_send requires either `to` (a name or session id) or `room` (a chatroom name).",
 		isError: true,
 	});
 	expect(relay.frames(a.session.sessionId, "send")).toHaveLength(framesBefore);

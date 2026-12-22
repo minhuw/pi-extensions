@@ -370,9 +370,9 @@ describe("MCP tools", () => {
         expect(stop.output.reason).toContain(`[relay] Message msg-1 from pi session ${A} ("codex-aaaa1111") on laptop`);
         expect(stop.output.reason).toContain("Can you render the slides?");
 
-        expect(await server.call(A, "relay_send", { to: " ", room: "#", text: "x" })).toEqual({ text: "relay_send requires either `to` (a session id) or `room` (a chatroom name).", isError: true });
+        expect(await server.call(A, "relay_send", { to: " ", room: "#", text: "x" })).toEqual({ text: "relay_send requires either `to` (a name or session id) or `room` (a chatroom name).", isError: true });
         expect(await server.call(A, "relay_send", { to: "nobody", text: "hi" })).toEqual({
-            text: "relay rejected the message (unknown_session): no online or recorded pi session has that id; call relay_list for the online sessions.", isError: true,
+            text: "relay rejected the message (unknown_session): no online or recorded pi session has that name or id; call relay_list for the online sessions.", isError: true,
         });
         const status = await server.call(A, "relay_status");
         expect(status.text.split("\n").map((line) => line.replace(/, sent \d+s ago/, ""))).toEqual([
@@ -395,6 +395,41 @@ describe("MCP tools", () => {
         expect(roomMessage.text).toContain(`in room #design from pi session ${A}`);
         expect((await server.call(A, "relay_room", { action: "history" })).text).toBe("relay_room (history) requires a `room` name.");
         expect((await server.call(A, "relay_room", { action: "history", room: "nowhere" })).text).toBe("no such chatroom; your user creates rooms in the pika web UI");
+    });
+
+    it("names threads and sessions by their handles, and tells a thread its own", async () => {
+        relay.names = ["Milo", "Nora", "Hugo", "Vera"];
+        await start(B);
+        const server = await mcp();
+        expect((await server.call(A, "relay_status")).isError).toBe(false);
+        await waitFor(() => relay.online(A), "A online");
+        relay.addRoom("design", [A, B]);
+        const listed = await server.call(A, "relay_list", { query: "NORA" });
+        expect(listed.text.split("\n")[1]).toMatch(new RegExp(`^Nora · ${B} · laptop · project project · "codex-bbbb2222" · `));
+        expect((await server.call(A, "relay_room", { action: "list" })).text).toContain(`Nora (project, idle) "codex-bbbb2222" [${B}]`);
+
+        const sent = await server.call(A, "relay_send", { to: "nora", text: "Can you render the slides?" });
+        expect(sent).toEqual({ text: `Delivered message msg-1 to Nora (pi session ${B}, "codex-bbbb2222") on laptop. ${ANSWER_HINT}`, isError: false });
+        const direct = (await server.call(B, "relay_wait", { timeoutSeconds: 0 })).text;
+        expect(direct).toContain(`[relay] Message msg-1 from Milo (pi session ${A}, "codex-aaaa1111") on laptop`);
+        expect(direct).toContain(`To answer, call relay_send with to "Milo" and replyTo "msg-1".`);
+        expect((await server.call(A, "relay_send", { to: "Milo", text: "me" })).text).toBe("relay rejected the message (self): that is this session's own name or id.");
+
+        // Two members share the prefix, so it wakes neither of them.
+        relay.addRoom("design", ["dddd4444-0000-7000-8000-00000000000d", "dddd4444-0000-7000-8000-00000000000e"]);
+        const posted = await server.call(A, "relay_room", { action: "send", room: "design", text: "@Nora the deck is ready", mentions: ["dddd4444", "ghost"] });
+        expect(posted.text).toBe("Posted message msg-2 to room #design (notified Nora). Mentions that reached nobody (not members): ghost. "
+            + `Mentions that reached nobody (several members match; name the one you mean): dddd4444 (Hugo, Vera). ${ANSWER_HINT}`);
+        const mention = (await server.call(B, "relay_wait", { timeoutSeconds: 0 })).text;
+        expect(mention).toContain("You (Nora) were @mentioned in room #design.");
+        expect(mention).toContain(`mentions ["Milo"], and replyTo "msg-2".`);
+        const [header, , message] = (await server.call(B, "relay_room", { action: "history", room: "design" })).text.split("\n");
+        expect(header).toMatch(/^#design · 1 msg · members: Milo \(.+, \w+\), Nora \(project, busy\), Hugo \(offline\), Vera \(offline\)$/);
+        expect(message).toMatch(/^\[#1 · msg-2 · \d+s ago\] Milo \(.+\) \[notified: Nora\]: @Nora the deck is ready$/);
+
+        // Codex starts the session again after a compaction.
+        const { output } = await runHook(env, "SessionStart", { session_id: B, cwd: env.cwd, source: "compact" });
+        expect(output.hookSpecificOutput.additionalContext).toContain(`This Codex thread is on pika relay as Nora (codex-bbbb2222, session ${B}); use`);
     });
 
     it("posts only to rooms the thread is a member of, and says which mentions reached nobody", async () => {

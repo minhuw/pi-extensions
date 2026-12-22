@@ -28,14 +28,14 @@ export const TOOLS: ToolDefinition[] = [
     {
         name: "relay_list", title: "Relay List",
         description: "List the other pi sessions (and Codex threads) that are online on pika relay right now, on this machine and on your user's other machines. "
-            + "Each line shows the session id (the address relay_send needs), the device, the project, the name or title, idle or busy, the model, and how long it has been online. "
-            + "Optional filters: device matches the device name or id and project the project, exactly but ignoring case; query matches the id, name, title, or working directory, ignoring case.",
+            + "Each line shows the session's name if it has one (such as Milo) and its id (relay_send takes either), the device, the project, the title, idle or busy, the model, and how long it has been online. "
+            + "Optional filters: device matches the device name or id and project the project, exactly but ignoring case; query matches the name, id, title, or working directory, ignoring case.",
         inputSchema: {
             type: "object", additionalProperties: false,
             properties: {
                 device: string("Only sessions on this device (its name or id)"),
                 project: string("Only sessions in this project (the git repository's name, else the basename of the working directory)"),
-                query: string("Text to find in the session id, name, title, or working directory"),
+                query: string("Text to find in the session's name, id, title, or working directory"),
             },
         },
         annotations: { readOnlyHint: true, openWorldHint: true },
@@ -43,16 +43,16 @@ export const TOOLS: ToolDefinition[] = [
     {
         name: "relay_send", title: "Relay Send",
         description: "Send a text message to another running pi session or to an explicit multi-agent chatroom through pika relay. "
-            + "For a 1:1 message, pass `to` (a session id from relay_list). For a chatroom this thread is a member of, pass `room` (or `to: \"#room\"`) and optional `mentions` (members' session ids or names, or 'all'). "
+            + "For a 1:1 message, pass `to` (a name such as Milo, or a session id from relay_list). For a chatroom this thread is a member of, pass `room` (or `to: \"#room\"`) and optional `mentions` (members' names or session ids, or 'all'). "
             + "In a chatroom, only @mentioned members receive a live notification that starts/joins a turn; members read room history on demand with relay_room. "
             + "An answer arrives as a new [relay] message in this thread after a later tool call or when this turn ends; do not sleep, poll relay_status, or call relay_list to wait for one, call relay_wait instead. "
             + "Messages that cannot be delivered within 5 minutes are dropped, and you get a notice.",
         inputSchema: {
             type: "object", additionalProperties: false, required: ["text"],
             properties: {
-                to: string("The target pi session id (or #roomName for a chatroom)"),
+                to: string("The target session's name or id (or #roomName for a chatroom)"),
                 room: string("Chatroom name to post to (alternative to `to`); only @mentioned members are woken up"),
-                mentions: strings("In a chatroom, members' session ids or names (or 'all') to notify and wake up"),
+                mentions: strings("In a chatroom, members' names or session ids (or 'all') to notify and wake up"),
                 text: string("The message text (at most 32 KiB)"),
                 urgent: { type: "boolean", description: "Steer the message into the target's current turn instead of queueing it after that turn" },
                 replyTo: string("The id of the relay message this answers"),
@@ -81,7 +81,7 @@ export const TOOLS: ToolDefinition[] = [
                 action: { type: "string", enum: ["list", "history", "send"], description: "Operation: list, history, or send" },
                 room: string("Room name (e.g. 'auth-sync'); required for history and send"),
                 text: string("Message text when action is 'send'"),
-                mentions: strings("Members' session ids or names (or 'all') to notify when action is 'send'"),
+                mentions: strings("Members' names or session ids (or 'all') to notify when action is 'send'"),
                 urgent: { type: "boolean", description: "Steer into mentioned members' active turns when action is 'send'" },
                 replyTo: string("Message id being answered when action is 'send'"),
                 limit: { type: "integer", minimum: 0, maximum: 200, description: "Max messages to read in 'history' (default 50, max 200)" },

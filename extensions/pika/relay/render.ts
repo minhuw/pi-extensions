@@ -1,7 +1,7 @@
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { size } from "../log-viewer.ts";
-import { headerField, MESSAGE_TYPE, NOTICE_TYPE, sanitize, type SentFrame, unmatchedOf } from "./protocol.ts";
+import { ambiguousOf, headerField, MESSAGE_TYPE, NOTICE_TYPE, sanitize, type SentFrame, unmatchedOf } from "./protocol.ts";
 import { type SideDetails, SIDE_TYPE } from "./side.ts";
 import { type RelayMessageDetails, type RelayNoticeDetails, roomKey } from "./state.ts";
 import { peerLabel, senderLabel } from "./viewer.ts";
@@ -37,10 +37,12 @@ export function sentSummary(frame: Partial<Extract<SentFrame, { id: string }>> |
 	if (!frame?.id || (frame.status !== "delivered" && frame.status !== "queued")) return undefined;
 	const id = theme.fg("dim", `· ${headerField(frame.id)}`);
 	if (frame.room) {
-		const notified = (frame.notified ?? []).map((target) => headerField(target.name) || headerField(target.title) || headerField(target.sessionId));
+		const notified = (frame.notified ?? []).map((target) => headerField(target.handle) || headerField(target.name) || headerField(target.title) || headerField(target.sessionId));
 		const unmatched = unmatchedOf(frame);
+		const ambiguous = ambiguousOf(frame);
 		return `${theme.fg("success", `posted to #${headerField(frame.room)}`)} · ${notified.length ? `notified ${notified.join(", ")}` : "no one notified"}`
-			+ `${unmatched.length ? ` · ${theme.fg("warning", `not members: ${unmatched.join(", ")}`)}` : ""} ${id}`;
+			+ `${unmatched.length ? ` · ${theme.fg("warning", `not members: ${unmatched.join(", ")}`)}` : ""}`
+			+ `${ambiguous.length ? ` · ${theme.fg("warning", `ambiguous: ${ambiguous.join(", ")}`)}` : ""} ${id}`;
 	}
 	return frame.status === "delivered"
 		? `${theme.fg("success", "delivered")} to ${peerLabel(frame.to)} ${id}`

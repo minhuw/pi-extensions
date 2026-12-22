@@ -5,7 +5,7 @@
  * calls it returns are never run. Nothing here touches the relay connection.
  */
 import { convertToLlm, type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { deviceLabel, headerField, type MessageFrame, sanitize, since } from "./protocol.ts";
+import { headerField, type MessageFrame, originLabel, sanitize, since } from "./protocol.ts";
 
 type AgentMessage = ContextWithSystemEvent["messages"][number];
 type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
@@ -66,13 +66,7 @@ export class Transcript {
 	}
 }
 
-/** "pi session <id> ("name") on <device>, project <p>": every part comes from another device. */
-function senderText(frame: MessageFrame): string {
-	if (frame.from.kind !== "session") return "your user in the pika web UI";
-	const name = headerField(frame.from.name) || headerField(frame.from.title);
-	const project = headerField(frame.from.project);
-	return `pi session ${headerField(frame.from.sessionId)}${name ? ` ("${name}")` : ""} on ${deviceLabel(frame.from)}${project ? `, project ${project}` : ""}`;
-}
+const senderText = (frame: MessageFrame): string => frame.from.kind === "session" ? originLabel(frame.from) : "your user in the pika web UI";
 
 /** The user message a side request ends with. */
 export function sideRequest(job: SideJob, earlier: readonly SideAnswer[], now = Date.now()): string {

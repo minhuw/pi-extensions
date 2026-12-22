@@ -8,7 +8,7 @@ export const TOKEN = "relay-test-token";
 type Frame = { type: string; [key: string]: unknown };
 /** A `sent` frame without its type and client id. */
 export type SentAnswer =
-	| { status: "delivered" | "queued"; id: string; to: Target; room?: string; notified?: Target[]; unmatched?: string[] }
+	| { status: "delivered" | "queued"; id: string; to: Target; room?: string; notified?: Target[]; unmatched?: string[]; ambiguous?: { token: string; members: Target[] }[] }
 	| { status: "rejected"; reason: string };
 
 /** One device WebSocket the server accepted. */
@@ -26,7 +26,7 @@ export interface Connection {
 	welcomed: boolean;
 }
 
-type PushedMessage = Partial<{ id: string; room: string; from: unknown; text: string; urgent: boolean; replyTo: string; hops: number; sentAt: string }>;
+type PushedMessage = Partial<{ id: string; toHandle: string; room: string; from: unknown; text: string; urgent: boolean; replyTo: string; hops: number; sentAt: string }>;
 
 /** A message the default `send` handling routed between two connections. */
 export interface Routed { id: string; from: string; to: string; text: string; hops: number; urgent: boolean; replyTo?: string }
@@ -57,6 +57,10 @@ export class FakeRelay {
 	device = "laptop";
 	/** The device's display name; undefined answers like a server older than 0.4, which sends none. */
 	deviceName: string | undefined;
+	/** The names left to give sessions as they first become a room member, in order; without any, it answers like a server before handles. */
+	names: string[] = [];
+	/** The handle of each session that got one, which it keeps after it leaves. */
+	readonly handles = new Map<string, string>();
 	/** Every upgrade request, accepted or not. */
 	readonly upgrades: { at: number; authorization?: string; path: string }[] = [];
 	readonly connections: Connection[] = [];
@@ -155,7 +159,7 @@ export class FakeRelay {
 						room.topic = body.topic;
 						room.updatedAt = now;
 					}
-					room.members.add(sid);
+					this.admit(room.members, sid);
 					if (body.action === "represent") this.setRepresentative(name, sid);
 				}
 				return json(response, 200, { room: this.roomSummary(name), messages: room.messages });
@@ -229,9 +233,20 @@ export class FakeRelay {
 		}
 	}
 
+	private admit(members: Set<string>, sid: string): void {
+		members.add(sid);
+		const name = this.handles.has(sid) ? undefined : this.names.shift();
+		if (name) this.handles.set(sid, name);
+	}
+
+	private handled(id: string): { handle?: string } {
+		const handle = this.handles.get(id);
+		return handle ? { handle } : {};
+	}
+
 	private target(id: string): Target {
 		const session = this.online(id)?.session;
-		return session ? { sessionId: id, ...named(this.online(id)!), ...(session.name ? { name: session.name } : {}), ...(session.title ? { title: session.title } : {}), project: session.project } : { sessionId: id };
+		return session ? { sessionId: id, ...this.handled(id), ...named(this.online(id)!), ...(session.name ? { name: session.name } : {}), ...(session.title ? { title: session.title } : {}), project: session.project } : { sessionId: id, ...this.handled(id) };
 	}
 
 	private roomSummary(name: string): RelayRoom {
@@ -241,6 +256,7 @@ export class FakeRelay {
 			const s = conn?.session;
 			return {
 				sessionId: sid,
+				...this.handled(sid),
 				...(conn ? named(conn) : {}),
 				...(s?.name ? { name: s.name } : {}),
 				...(s?.title ? { title: s.title } : {}),
@@ -273,7 +289,7 @@ export class FakeRelay {
 		if (!room) throw new Error(`no room ${name}`);
 		if (room.representative === sessionId) return;
 		if (sessionId === undefined) delete room.representative;
-		else { room.members.add(sessionId); room.representative = sessionId; }
+		else { this.admit(room.members, sessionId); room.representative = sessionId; }
 		const frame: Frame = { type: "room", room: name, ...(sessionId ? { representative: sessionId } : {}), at: new Date().toISOString() };
 		for (const member of room.members) {
 			const connection = this.online(member);
@@ -287,7 +303,7 @@ export class FakeRelay {
 	addRoom(name: string, members: string[], topic?: string): void {
 		const now = new Date().toISOString();
 		const room = this.rooms.get(name) ?? { name, ...(topic ? { topic } : {}), createdAt: now, updatedAt: now, members: new Set<string>(), messages: [] };
-		for (const member of members) room.members.add(member);
+		for (const member of members) this.admit(room.members, member);
 		this.rooms.set(name, room);
 	}
 
@@ -314,29 +330,29 @@ export class FakeRelay {
 			const rawMentions: string[] = [];
 			for (const token of [
 				...(Array.isArray(frame.mentions) ? frame.mentions.map((m) => String(m).replace(/^@/, "")) : []),
-				...[...text.matchAll(/(?:^|[\s([{"',:;])@([A-Za-z0-9._-]+)/g)].map((m) => m[1]!),
+				...[...text.matchAll(/(?<![A-Za-z0-9._\-+/@=`])@([A-Za-z0-9._-]{1,128})/g)].map((m) => m[1]!.replace(/[._-]+$/, "")),
 			]) if (token && !rawMentions.some((seen) => seen.toLowerCase() === token.toLowerCase())) rawMentions.push(token);
-			const isAll = (m: string) => m.toLowerCase() === "all" || m.toLowerCase() === "everyone" || m === "*";
-			const all = rawMentions.some(isAll);
-			// Mentions resolve only among the members, the sender excluded.
-			const others = [...room.members].filter((sid) => sid !== sender.id);
-			const matches = (sid: string, tok: string) => {
-				const s = this.online(sid)?.session;
-				const low = tok.toLowerCase();
-				return sid.toLowerCase() === low
-					|| (low.length >= 8 && sid.toLowerCase().startsWith(low))
-					|| s?.name?.toLowerCase() === low
-					|| s?.title?.toLowerCase() === low
-					|| s?.project?.toLowerCase() === low;
+			// Mentions resolve only among the members, by the first rule that matches; the last joined is the last in the set.
+			const members = [...room.members];
+			const resolve = (token: string): string[] => {
+				const low = token.toLowerCase();
+				if (low === "all" || low === "everyone" || low === "*") return members;
+				const one = members.find((sid) => this.handles.get(sid)?.toLowerCase() === low) ?? members.find((sid) => sid.toLowerCase() === low)
+					?? members.findLast((sid) => this.online(sid)?.session?.project.toLowerCase() === low);
+				return one ? [one] : low.length >= 8 ? members.filter((sid) => sid.toLowerCase().startsWith(low)) : [];
 			};
-			const notifiedIds = others.filter((sid) => all || rawMentions.some((tok) => matches(sid, tok)));
-			// A token naming the sender counts as matched (the sender is a member), as on the server.
-			const unmatched = rawMentions.filter((tok) => !isAll(tok) && ![...room.members].some((sid) => matches(sid, tok)));
+			const isAll = (token: string) => resolve(token) === members;
+			const ambiguous = rawMentions.filter((token) => !isAll(token) && resolve(token).length > 1);
+			const unmatched = rawMentions.filter((token) => !isAll(token) && resolve(token).length !== 1);
+			const mentioned = new Set(rawMentions.filter((token) => !unmatched.includes(token)).flatMap(resolve));
+			// A token naming the sender counts as matched, and wakes nobody.
+			const notifiedIds = members.filter((sid) => sid !== sender.id && mentioned.has(sid));
 			const id = this.nextId();
 			const notified = notifiedIds.map((sid) => this.target(sid));
 			const senderInfo = {
 				kind: "session" as const,
 				sessionId: sender.id,
+				...this.handled(sender.id),
 				...named(from),
 				...(sender.name ? { name: sender.name } : {}),
 				...(sender.title ? { title: sender.title } : {}),
@@ -362,6 +378,7 @@ export class FakeRelay {
 					this.sendTo(targetConn, {
 						type: "message",
 						id: idx === 0 ? id : this.nextId(),
+						...this.toHandle(sid),
 						room: roomName,
 						mentions: notifiedIds,
 						text,
@@ -379,10 +396,13 @@ export class FakeRelay {
 				room: roomName,
 				notified,
 				...(unmatched.length ? { unmatched } : {}),
+				...(ambiguous.length ? { ambiguous: ambiguous.map((token) => ({ token, members: resolve(token).map((sid) => this.target(sid)) })) } : {}),
 				to: { sessionId: `#${roomName}`, name: `#${roomName}` },
 			};
 		}
-		const to = typeof frame.to === "string" ? frame.to : "";
+		const given = typeof frame.to === "string" ? frame.to : "";
+		const byHandle = [...this.handles].find(([, handle]) => handle.toLowerCase() === given.toLowerCase())?.[0];
+		const to = this.online(given) || this.recorded.has(given) ? given : byHandle ?? given;
 		const hops = frame.hops as number;
 		if (!/^[A-Za-z0-9._-]{1,128}$/.test(to) || !String(frame.text ?? "") || !Number.isInteger(hops) || hops < 1) return { status: "rejected", reason: "invalid" };
 		if (to === from.session?.id) return { status: "rejected", reason: "self" };
@@ -393,12 +413,17 @@ export class FakeRelay {
 		if (!target) return { status: "queued", id, to: this.target(to) };
 		const sender = from.session!;
 		this.sendTo(target, {
-			type: "message", id, text: frame.text, urgent: frame.urgent === true, hops, sentAt: new Date().toISOString(),
-			from: { kind: "session", sessionId: sender.id, ...named(from), ...(sender.name ? { name: sender.name } : {}), ...(sender.title ? { title: sender.title } : {}), project: sender.project },
+			type: "message", id, ...this.toHandle(to), text: frame.text, urgent: frame.urgent === true, hops, sentAt: new Date().toISOString(),
+			from: { kind: "session", sessionId: sender.id, ...this.handled(sender.id), ...named(from), ...(sender.name ? { name: sender.name } : {}), ...(sender.title ? { title: sender.title } : {}), project: sender.project },
 			...(frame.replyTo ? { replyTo: frame.replyTo } : {}),
 		});
 		const acked = await this.waitForAck(to, id, this.ackWaitMs).then(() => true, () => false);
 		return { status: acked ? "delivered" : "queued", id, to: this.target(to) };
+	}
+
+	private toHandle(id: string): { toHandle?: string } {
+		const toHandle = this.handles.get(id);
+		return toHandle ? { toHandle } : {};
 	}
 
 	nextId(): string { return `msg-${++this.ids}`; }
@@ -416,7 +441,7 @@ export class FakeRelay {
 		return this.connections.filter((connection) => connection.welcomed && !connection.closed && connection.session).map((connection) => {
 			const session = connection.session!;
 			return {
-				id: session.id, ...named(connection), host: session.host, cwd: session.cwd, project: session.project, state: session.state,
+				id: session.id, ...this.handled(session.id), ...named(connection), host: session.host, cwd: session.cwd, project: session.project, state: session.state,
 				...(session.name ? { name: session.name } : {}), ...(session.title ? { title: session.title } : {}), ...(session.model ? { model: session.model } : {}),
 				...(session.piVersion ? { piVersion: session.piVersion } : {}),
 				connectedAt: new Date(connection.openedAt).toISOString(), stateSince: new Date(connection.openedAt).toISOString(), lastSeenAt: new Date().toISOString(),
@@ -447,7 +472,7 @@ export class FakeRelay {
 	push(sessionId: string, message: PushedMessage = {}): string {
 		const connection = this.online(sessionId);
 		if (!connection) throw new Error(`${sessionId} is not online`);
-		const frame = this.message(message);
+		const frame = this.message({ ...this.toHandle(sessionId), ...message });
 		this.sendTo(connection, frame);
 		return frame.id;
 	}

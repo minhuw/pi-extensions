@@ -189,12 +189,14 @@ describe("logItems", () => {
 			entry(SENT_TYPE, { id: "msg-4", to: "s-2", text: "three", status: "queued" }),
 			entry(SENT_TYPE, { id: "msg-5", text: 42 }),
 			entry(RECEIVED_TYPE, undefined),
+			entry(RECEIVED_TYPE, { id: "msg-6", from: { kind: "session", sessionId: "s-3", handle: "Milo", device: "laptop", title: "Fix the parser", project: "ntcp" }, text: "four" }),
 		], (id) => id === "msg-2" ? "expired" : undefined);
 		expect(items).toEqual<LogItem[]>([
 			{ incoming: true, id: "msg-1", at: "2026-11-09T10:01:00.000Z", peer: "your user, from the pika web UI", room: "ops", urgent: true, text: "hi" },
 			{ incoming: false, id: "msg-2", at: "2026-11-09T10:02:00.000Z", peer: "Builder on laptop", urgent: false, status: "expired", text: "one" },
 			{ incoming: false, id: "msg-3", at: "2026-11-09T10:03:00.000Z", peer: "", room: "ops", mentions: ["s-1"], urgent: false, status: "delivered", text: "two" },
 			{ incoming: false, id: "msg-4", at: "2026-11-09T10:00:00.000Z", peer: "s-2", urgent: false, status: "queued", text: "three" },
+			{ incoming: true, id: "msg-6", at: "2026-11-09T10:00:00.000Z", peer: "Milo on laptop · ntcp", urgent: false, text: "four" },
 		]);
 	});
 });

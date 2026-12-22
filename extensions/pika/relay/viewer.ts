@@ -14,11 +14,11 @@ export interface RelaySentData {
 	id: string; to?: string; room?: string; label?: string; mentions?: string[]; text: string; replyTo?: string; urgent: boolean; status: "delivered" | "queued"; at: string;
 }
 
-/** "name on device · project" for a session; each part is optional except the name, else the id. */
-export function peerLabel(peer: { sessionId?: unknown; name?: unknown; title?: unknown; device?: unknown; deviceName?: unknown; project?: unknown } | undefined): string {
+/** "name on device · project" for a session: its handle, else its name or title, else its id; the other parts are optional. */
+export function peerLabel(peer: { sessionId?: unknown; handle?: unknown; name?: unknown; title?: unknown; device?: unknown; deviceName?: unknown; project?: unknown } | undefined): string {
 	const device = deviceLabel(peer);
 	const project = headerField(peer?.project);
-	return `${headerField(peer?.name) || headerField(peer?.title) || headerField(peer?.sessionId) || "an unknown session"}${device ? ` on ${device}` : ""}${project ? ` · ${project}` : ""}`;
+	return `${headerField(peer?.handle) || headerField(peer?.name) || headerField(peer?.title) || headerField(peer?.sessionId) || "an unknown session"}${device ? ` on ${device}` : ""}${project ? ` · ${project}` : ""}`;
 }
 
 export const senderLabel = (sender: { kind?: unknown } | undefined): string =>

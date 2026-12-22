@@ -5,12 +5,12 @@ import { deviceLabel, headerField, roomLine, sessionLine } from "./protocol.ts";
 import type { RoomManager } from "./rooms.ts";
 import type { SideScheduler } from "./side.ts";
 import {
-	blocked, errorText, guard, offlineReason, type RelayState, roomKey, type SendFn, sideSettings, SWARM,
+	blocked, errorText, guard, offlineReason, ownHandle, type RelayState, roomKey, type SendFn, sideSettings, SWARM,
 } from "./state.ts";
 import { logItems, showRelayLog } from "./viewer.ts";
 import { commandArgs, recordCommand, subcommandCompletions } from "../usage.ts";
 
-const USAGE = "Usage: /relay [status|send <sessionId> <text>|rooms|join <room> [topic]|leave <room>|represent <room>|represent off [<room>]|log|side [on|off]|off|on]";
+const USAGE = "Usage: /relay [status|send <name|sessionId> <text>|rooms|join <room> [topic]|leave <room>|represent <room>|represent off [<room>]|log|side [on|off]|off|on]";
 const SUBCOMMANDS = ["status", "send", "join", "leave", "represent", "rooms", "log", "side", "off", "on"];
 
 interface CommandDeps {
@@ -26,23 +26,25 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 		const current = credentialsRegistry().current;
 		const reason = offlineReason(state);
 		const connState = state.connection?.state;
+		let sessions: string | undefined;
+		if (!reason) {
+			try { const items = await deps.rooms.relayRooms(); guard(() => deps.rooms.learnRooms(items)); } catch { /* the rooms it knows */ }
+			try {
+				const others = (await deps.rooms.onlineSessions()).filter((session) => session.id !== state.sessionId);
+				sessions = others.length ? `Online sessions:\n${others.map((session) => `  ${sessionLine(session)}`).join("\n")}` : "No other pi session is online.";
+			} catch (error) {
+				sessions = `Online sessions: ${errorText(error)}`;
+			}
+		}
+		const id = state.sessionId ?? context.sessionManager.getSessionId();
+		const handle = ownHandle(state);
 		const lines = [
 			reason ? `Relay is offline: ${reason}.` : `Relay is online${connState?.kind === "online" ? ` as device ${deviceLabel(connState.welcome)}` : ""}.`,
 			`Server: ${current ? current.url : "none (pika is not logged in)"}`,
-			`This session: ${state.sessionId ?? context.sessionManager.getSessionId()}`,
+			`This session: ${handle ? `${handle} (${id})` : id}`,
+			...deps.rooms.roleLines(),
+			...(sessions ? [sessions] : []),
 		];
-		if (!reason) {
-			try { const items = await deps.rooms.relayRooms(); guard(() => deps.rooms.learnRooms(items)); } catch { /* the rooms it knows */ }
-		}
-		lines.push(...deps.rooms.roleLines());
-		if (!reason) {
-			try {
-				const others = (await deps.rooms.onlineSessions()).filter((session) => session.id !== state.sessionId);
-				lines.push(others.length ? `Online sessions:\n${others.map((session) => `  ${sessionLine(session)}`).join("\n")}` : "No other pi session is online.");
-			} catch (error) {
-				lines.push(`Online sessions: ${errorText(error)}`);
-			}
-		}
 		context.ui.notify(lines.join("\n"), "info");
 	}
 
@@ -53,7 +55,8 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 				if (!hasMode(id, SWARM)) { context.ui.notify("Turn on /swarm first: a representative must stay responsive.", "warning"); return; }
 				const detail = await deps.rooms.updateRoomMembership(rest[0]!, "represent");
 				deps.rooms.learnRoom(detail.room);
-				context.ui.notify(`This session now represents you in #${headerField(detail.room.name)}: the room's other members report to it.`, "info");
+				const handle = ownHandle(state);
+				context.ui.notify(`This session${handle ? ` (${handle})` : ""} now represents you in #${headerField(detail.room.name)}: the room's other members report to it.`, "info");
 				return;
 			}
 			if (!state.rooms) { const items = await deps.rooms.relayRooms(); deps.rooms.learnRooms(items); }
@@ -90,7 +93,7 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 
 	async function sendCommand(context: ExtensionCommandContext, args: string): Promise<void> {
 		const match = /^(\S+)\s+([\s\S]+)$/.exec(args.trim());
-		if (!match) { context.ui.notify("Usage: /relay send <sessionId> <text>", "error"); return; }
+		if (!match) { context.ui.notify("Usage: /relay send <name|sessionId> <text>", "error"); return; }
 		try {
 			const { text } = await deps.send(match[1]!, match[2]!.trim(), { hops: 1 });
 			context.ui.notify(text, "info");
@@ -125,7 +128,8 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 					const topic = rest.slice(1).join(" ").trim() || undefined;
 					const detail = await deps.rooms.updateRoomMembership(rest[0]!, "join", topic);
 					guard(() => deps.rooms.learnRoom(detail.room));
-					context.ui.notify(`Joined room #${headerField(detail.room.name)}.`, "info");
+					const handle = ownHandle(state);
+					context.ui.notify(`Joined room #${headerField(detail.room.name)}${handle ? ` as ${handle}` : ""}.`, "info");
 				} catch (error) {
 					context.ui.notify(errorText(error), "error");
 				}

@@ -4,7 +4,7 @@ import { hasMode } from "./modes.ts";
 import { headerField, type OnlineSession, type RelayRoom, type RelayRoomDetail, type RoomFrame, timing } from "./protocol.ts";
 import { representativeLabel, roleStatus } from "./roles.ts";
 import {
-	blocked, errorText, guard, isMember, type RelayState, represented, ROLE_STATUS, roomKey, ROOMS_STATUS, SWARM,
+	blocked, errorText, guard, isMember, learnHandle, ownHandle, type RelayState, represented, ROLE_STATUS, roomKey, ROOMS_STATUS, SWARM,
 } from "./state.ts";
 
 export interface RoomManager {
@@ -33,32 +33,45 @@ export function createRoomManager(state: RelayState): RoomManager {
 
 	async function onlineSessions(): Promise<OnlineSession[]> {
 		const body = await relayFetch<{ items?: unknown }>("/api/relay/v1/sessions");
-		return Array.isArray(body.items) ? body.items as OnlineSession[] : [];
+		const items = Array.isArray(body.items) ? body.items as OnlineSession[] : [];
+		for (const session of items) learnHandle(state, session.id, session.handle);
+		return items;
+	}
+
+	function learnMembers(room: RelayRoom): void {
+		if (Array.isArray(room?.members)) for (const member of room.members) learnHandle(state, member.sessionId, member.handle);
 	}
 
 	async function relayRooms(): Promise<RelayRoom[]> {
 		const body = await relayFetch<{ items?: unknown }>("/api/relay/v1/rooms");
-		return Array.isArray(body.items) ? body.items as RelayRoom[] : [];
+		const items = Array.isArray(body.items) ? body.items as RelayRoom[] : [];
+		items.forEach(learnMembers);
+		return items;
 	}
 
 	async function roomDetail(room: string, limit = 50, after = 0): Promise<RelayRoomDetail> {
 		const clean = room.trim().replace(/^#/, "");
 		const params = new URLSearchParams({ limit: String(limit), ...(after > 0 ? { after: String(after) } : {}) });
-		return relayFetch<RelayRoomDetail>(`/api/relay/v1/rooms/${encodeURIComponent(clean)}?${params}`);
+		const detail = await relayFetch<RelayRoomDetail>(`/api/relay/v1/rooms/${encodeURIComponent(clean)}?${params}`);
+		learnMembers(detail.room);
+		return detail;
 	}
 
 	async function updateRoomMembership(room: string, action: "join" | "leave" | "represent" | "unrepresent", topic?: string): Promise<RelayRoomDetail> {
 		const clean = room.trim().replace(/^#/, "");
-		return relayFetch<RelayRoomDetail>("/api/relay/v1/rooms", {
+		const detail = await relayFetch<RelayRoomDetail>("/api/relay/v1/rooms", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ room: clean, sessionId: state.sessionId!, action, ...(topic ? { topic } : {}) }),
 		});
+		learnMembers(detail.room);
+		return detail;
 	}
 
 	function showRoomStatuses(): void {
 		const names = [...(state.rooms?.keys() ?? [])].map(headerField).sort();
-		const joined = names.length ? names.map((name) => `#${name}`).join(" ") : undefined;
+		const handle = ownHandle(state);
+		const joined = names.length ? [...(handle ? [handle] : []), ...names.map((name) => `#${name}`)].join(" ") : undefined;
 		if (joined !== state.roomsShown) {
 			state.roomsShown = joined;
 			try { state.ctx?.ui.setStatus(ROOMS_STATUS, joined); } catch { /* a closed UI */ }

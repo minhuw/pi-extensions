@@ -10,7 +10,7 @@ import { loadRelaySettings } from "../../config.ts";
 import type { RelayConnection } from "../../relay/connection.ts";
 import { createMessaging } from "../../relay/messaging.ts";
 import { MESSAGE_TYPE, type MessageFrame, type SentFrame, timing } from "../../relay/protocol.ts";
-import { parseSide, SIDE_TYPE } from "../../relay/side.ts";
+import { parseSide, sideRequest, SIDE_TYPE } from "../../relay/side.ts";
 import { createRelayState } from "../../relay/state.ts";
 import type { FakeRelay } from "./support/relay-server.ts";
 import { Notes, relaySuite, sleep, texts, waitFor, type Harness, type Workspace } from "./support/runtime.ts";
@@ -515,6 +515,12 @@ describe("parseSide", () => {
 		["", { kind: "defer", reason: "" }],
 		["The build is green.", { kind: "answer", text: "The build is green." }],
 	])("%j", (text, outcome) => { expect(parseSide(text)).toEqual(outcome); });
+});
+
+it("names the sender of a side request by its handle", () => {
+	const from = { kind: "session" as const, sessionId: "peer", handle: "Milo", device: "desktop", name: "Peer", project: "api" };
+	const frame: MessageFrame = { type: "message", id: "m-1", room: "ops", from, text: "status?", urgent: false, hops: 1, sentAt: "" };
+	expect(sideRequest({ frame, label: "room #ops", soon: false, at: 0 }, [], 5_000)).toContain(`\n\nMessage m-1 in room #ops from Milo (pi session peer, "Peer") on desktop, project api, received 5s ago:\n\nstatus?`);
 });
 
 describe("loadRelaySettings", () => {

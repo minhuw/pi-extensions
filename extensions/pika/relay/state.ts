@@ -78,6 +78,8 @@ export interface RelayState {
 	readonly exchanged: Map<string, number>;
 	/** Delivered messages the model has not read yet, by id, in arrival order. */
 	readonly unread: Map<string, Unread>;
+	/** The handle of every session this one has heard of, itself included, by session id; empty for one without. */
+	readonly handles: Map<string, string>;
 	/** The turn's last model request and what followed it, which a side request repeats. */
 	readonly transcript: Transcript;
 	/** The turn's top-level tool calls that have not finished, by id, in start order. */
@@ -130,6 +132,7 @@ export function createRelayState(): RelayState {
 		sent: [],
 		exchanged: new Map(),
 		unread: new Map(),
+		handles: new Map(),
 		transcript: new Transcript(),
 		running: new Map(),
 		turnStartedAt: undefined,
@@ -154,6 +157,22 @@ export const cwdOf = (context: ExtensionContext): string => context.sessionManag
 
 /** The conversation a message belongs to: `#room`, else the sending session's id; none for the web UI. */
 export const peerOf = (frame: MessageFrame): string | undefined => frame.room ? `#${frame.room}` : frame.from.kind === "session" ? frame.from.sessionId : undefined;
+
+/** Remembers a session's handle, which never changes once it has one. */
+export function learnHandle(state: RelayState, sessionId: string, handle: string | undefined): void {
+	const known = headerField(handle);
+	if (known || !state.handles.has(sessionId)) state.handles.set(sessionId, known);
+}
+
+/** This session's own handle, once it was in a room. */
+export const ownHandle = (state: RelayState): string | undefined => state.sessionId && state.handles.get(state.sessionId) || undefined;
+
+/** The session id `to` stands for: itself when it is one, else that of the session with this handle; `to` as given when none is known. */
+export function resolveSession(state: RelayState, to: string): string {
+	if (state.handles.has(to)) return to;
+	const handle = to.toLowerCase();
+	return [...state.handles].find(([, known]) => known.toLowerCase() === handle)?.[0] ?? to;
+}
 
 export const talking = (state: RelayState, peer: string): boolean => {
 	const at = state.exchanged.get(peer);

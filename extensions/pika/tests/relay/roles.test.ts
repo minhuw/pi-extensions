@@ -103,6 +103,39 @@ it("tells the member and representative their roles in #auth-sync", () => {
 	expect(roleUpdate(joined, "x", [])!.content).toBe(expectedRepresentative("auth-sync"));
 });
 
+it("tells a session its handle once per context while it is in a room, before its roles", () => {
+	const text = `You are Milo in your user's chatrooms: your user and the other sessions call you that, and @Milo wakes you. `
+		+ "Call other members by their names, as in @<name>, not by session id. @<project> reaches only the newest member of that project.";
+	const joined = rooms(room("ops", undefined, [member(ME)]), room("auth", ME, [member(ME)]));
+	const first = roleUpdate(joined, ME, [message()], "Milo")!;
+	expect(first).toEqual({ content: `${text}\n\n${expectedRepresentative("auth")}`, details: { rooms: { auth: { role: "representative" } }, handle: "Milo" } });
+	const told = [message(), role(first.details)];
+	expect(roleUpdate(joined, ME, told, "Milo")).toBeUndefined();
+	// A compaction drops it; without a representative it comes alone.
+	const ops = rooms(room("ops", undefined, [member(ME)]));
+	expect(roleUpdate(ops, ME, [...told, compaction("elsewhere")], "Milo")).toEqual({ content: text, details: { rooms: {}, handle: "Milo" } });
+	// In no room, or without a handle, there is nothing to tell.
+	expect(roleUpdate(rooms(), ME, [message()], "Milo")).toBeUndefined();
+	expect(roleUpdate(undefined, ME, [message()], "Milo")).toBeUndefined();
+	expect(roleUpdate(ops, ME, [message()])).toBeUndefined();
+
+	// A role message from before handles still counts for its roles, and leaves the handle to tell.
+	const old = role({ rooms: { auth: { role: "representative" } } });
+	expect(roleUpdate(joined, ME, [old], "Milo")).toEqual({ content: text, details: { rooms: {}, handle: "Milo" } });
+	// A message that only told the handle ends no role.
+	expect(roleUpdate(ops, ME, [old, role({ rooms: {}, handle: "Milo" })], "Milo")!.content).toBe("You no longer represent your user in #auth.");
+});
+
+it("names a representative by its handle, for the model and in the footer", () => {
+	const lead: RoomMember = { ...member(LEAD, "A very long session name that goes on and on and on"), handle: "Nora\u202e" };
+	const auth = room("auth-sync", LEAD, [member(ME), lead]);
+	expect(representativeLabel(auth)).toBe(`Nora (pi session ${LEAD}, "A very long session name that goes on an")`);
+	expect(roleStatus(rooms(auth), ME)).toBe("→ rep Nora #auth-sync");
+	const content = roleUpdate(rooms(auth), ME, [])!.content;
+	expect(content).toBe(expectedMember("auth-sync", representativeLabel(auth)));
+	expect(Buffer.byteLength(content)).toBeLessThan(400);
+});
+
 it("shows the representative status in the representative and in the other members", () => {
 	const auth = room("auth", ME, [member(ME), member(LEAD, "Lead")]);
 	const ops = room("ops", LEAD, [member(ME), member(LEAD, "Lead")]);

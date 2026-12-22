@@ -58,6 +58,12 @@ it("renders a relay_send result as one status line, the full text when expanded,
 	// Mentions that matched no member come from the server, as the model or another device wrote them.
 	expect(result(args, { content: text("Posted …"), details: { ...posted, notified: [], unmatched: ["ghost", "x\x1b[2J\ny", ""] } }))
 		.toEqual(["posted to #ops · no one notified · not members: ghost, x y · msg-3"]);
+	// Handles come first, and an ambiguous mention is not one of a non-member.
+	expect(result(args, { content: text(full), details: { ...delivered, to: { ...delivered.to, handle: "Milo" } } })).toEqual(["delivered to Milo on laptop · api · msg-1"]);
+	expect(result(args, { content: text("Posted …"), details: {
+		...posted, notified: [{ sessionId: "s-2", handle: "Nora", name: "Docs" }], unmatched: ["019a0f3c", "ghost"],
+		ambiguous: [{ token: "019a0f3c", members: [{ sessionId: "s-4", handle: "Milo" }, { sessionId: "s-5\x1b[2J" }] }],
+	} })).toEqual(["posted to #ops · notified Nora · not members: ghost · ambiguous: 019a0f3c (Milo, s-5) · msg-3"]);
 	const error = "relay rejected the message (self): that is this session's own id.\nsecond line";
 	expect(result(args, { content: text(error), details: {} }, { isError: true })).toEqual(["relay rejected the message (self): that is this session's own id."]);
 	expect(result(args, { content: text(error), details: {} }, { isError: true, expanded: true })).toEqual(error.split("\n"));
