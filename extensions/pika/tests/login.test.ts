@@ -355,9 +355,10 @@ describe("/pika login", () => {
 			ui.choices = [PASTE];
 			await h.session.prompt(`/pika login ${other.url}`);
 			expect(currentUploader()?.options.url).toBe(other.url);
-			const sent = ingest.bodies.length;
 			// The stream stays open on the new uploader after it has scanned the file.
 			await new Promise((resolve) => setTimeout(resolve, 1_200));
+			// Counted only now: the first server may still be receiving the entry of the login command itself.
+			const sent = ingest.bodies.length;
 			await h.session.prompt("switched");
 			// The cursor is the first server's; the second reports a gap and gets the whole file.
 			await waitFor(async () => other.data(key) === await readText(file) && other.sessionRequests(h.session.sessionId).length === 1, 5_000, "upload to the second server");
