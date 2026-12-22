@@ -39,8 +39,14 @@ function firstRow(lines: string[]): string | undefined {
   return lines.join("\n").match(/row-\d+/)?.[0];
 }
 
+/** Lets real time pass like a loaded machine: enough to move the header's elapsed time unless the clock is frozen. */
+function stall(): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+}
+
 describe("regular conversation viewer", () => {
   it("retains its floating frame, height cap, and keyboard-only navigation", () => {
+    vi.useFakeTimers();
     const { viewer, render, terminal, mouse, steer } = setup(30, 90, undefined, "always", "regular");
     try {
       const before = render();
@@ -50,6 +56,7 @@ describe("regular conversation viewer", () => {
       expect(before.every(line => visibleWidth(line) === 90)).toBe(true);
       expect(before.slice(1, -1).every(line => line.startsWith("│ ") && line.endsWith(" │"))).toBe(true);
       expect(mouse({ wheelDelta: -10 })).toMatchObject({ handled: false });
+      stall();
       expect(render()).toEqual(before);
       viewer.handleInput("\x1b[H");
       expect(render().join("\n")).toContain("row-000");
@@ -66,6 +73,7 @@ describe("regular conversation viewer", () => {
       expect(viewer.render(5)).toEqual([]);
     } finally {
       viewer.dispose();
+      vi.useRealTimers();
     }
   });
 });
@@ -299,16 +307,23 @@ describe("fullscreen conversation observer", () => {
   });
 
   it("consumes unused mouse events rather than allowing main-view selection or clicks", () => {
-    const { render, mouse, done, stop, steer } = setup();
-    const before = render();
-    for (const type of ["press", "drag", "release", "click", "move"] as const) {
-      expect(mouse({ type, button: "left", x: 10, y: 10 })).toMatchObject({ handled: true });
+    vi.useFakeTimers();
+    const { viewer, render, mouse, done, stop, steer } = setup();
+    try {
+      const before = render();
+      for (const type of ["press", "drag", "release", "click", "move"] as const) {
+        expect(mouse({ type, button: "left", x: 10, y: 10 })).toMatchObject({ handled: true });
+      }
+      expect(mouse({ type: "press", button: "right" })).toMatchObject({ handled: true });
+      stall();
+      expect(render()).toEqual(before);
+      expect(done).not.toHaveBeenCalled();
+      expect(stop).not.toHaveBeenCalled();
+      expect(steer).not.toHaveBeenCalled();
+    } finally {
+      viewer.dispose();
+      vi.useRealTimers();
     }
-    expect(mouse({ type: "press", button: "right" })).toMatchObject({ handled: true });
-    expect(render()).toEqual(before);
-    expect(done).not.toHaveBeenCalled();
-    expect(stop).not.toHaveBeenCalled();
-    expect(steer).not.toHaveBeenCalled();
   });
 });
 
