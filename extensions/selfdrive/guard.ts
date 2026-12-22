@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { forEachChild, parse, type Assignment, type Command, type SyntaxNode, type Word, type WordPart } from "unbash";
+import { forEachChild, parse, type AndOr, type Assignment, type Command, type ParsedScript, type SyntaxNode, type Word, type WordPart } from "unbash";
 import { grants, type StandingApproval } from "./grants.ts";
 
 /** Runtime seams for tests. */
@@ -295,8 +295,12 @@ const READ_ONLY_JJ = new Set([
 	"util backend name", "util completion", "util config-schema", "util diff", "util markdown-help",
 ]);
 const DECLARATIONS = new Set(["export", "declare", "typeset", "local", "readonly"]);
-/** Variables the shell sets itself as it runs, so the inherited value is stale. */
-const SHELL_SET_VARS = new Set(["_", "OLDPWD"]);
+/** Variables the shell sets itself, so no value the guard sees is theirs. */
+const SHELL_SET_VARS = new Set([
+	"_", "OLDPWD", "REPLY", "MAPFILE", "OPTARG", "OPTIND", "COPROC", "RANDOM", "SECONDS", "LINENO", "PIPESTATUS", "BASH_REMATCH", "FUNCNAME", "DIRSTACK",
+]);
+/** Builtins that assign to the names among their arguments. */
+const NAMING = new Set([...DECLARATIONS, "read", "readarray", "mapfile", "getopts", "unset", "let"]);
 const PACKAGE_INSTALLS: Record<string, Set<string>> = {
 	npm: new Set(["install", "i", "in", "add", "ci", "clean-install", "ic", "install-clean", "isntall", "remove", "rm", "r", "un", "uninstall", "unlink", "update", "up", "upgrade", "dedupe", "prune", "link", "ln"]),
 	pnpm: new Set(["install", "i", "add", "remove", "rm", "uninstall", "un", "update", "up", "upgrade", "prune", "link", "unlink"]),
@@ -356,7 +360,7 @@ const optionValue = (args: string[], names: string[]): string | undefined => {
  * `jj git push`, mutating `gh`, publishing, privileges, other machines, and system settings; and, in a grant's checkout
  * (see `insideCheckout`; the directory is the cwd as changed by `cd`, `git -C`, and `jj -R`), mutating git and jj,
  * package installs, and file writes (`sed -i`, `perl -i`, redirections, `tee`, `rm`, `mv`, `cp`, `truncate`, …) whose
- * targets are inside it. `$NAME` and `${NAME}` count as their value when it is known (see `valueIn`).
+ * targets are inside it. `$NAME` and `${NAME}` count as their value when it is proven (see `scanVars`).
  */
 export function bashBlockReason(command: string, cwd: string, toplevels: string[], commonDirs: string[] = []): string | undefined {
 	const found: string[] = [];
@@ -370,28 +374,22 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 	let stdinCwd: string | undefined;
 	let shellVars = new Map<string, string>();
 	let exportedEnv = new Map<string, string>();
-	// Variables whose value the guard cannot know: those `scanUnknown` finds, and those a branch may change or that are not a plain string.
-	let unknown: Unknown = { all: false, names: new Set() };
+	let vars!: ScriptVars;
+	/** Whether the script being judged gets a variable's value from outside: always at the top, in a nested script when the outer one passes it. */
+	let inherits = (_name: string): boolean => true;
 
-	/**
-	 * Looks up what a variable expands to: the value the command assigned, then `env`'s, then the inherited one. Undefined
-	 * when unknown; a value with `$` or a backtick left in it holds an expansion the guard could not resolve.
-	 */
-	const valueIn = (env?: Map<string, string>): ValueOf => (name) => {
-		if (unknown.all || unknown.names.has(name) || SHELL_SET_VARS.has(name)) return undefined;
-		if (name === "PWD") return effectiveCwd;
-		const value = shellVars.get(name) ?? env?.get(name) ?? process.env[name];
-		return value === undefined || /[$`]/.test(value) ? undefined : value;
+	/** The value a variable expands to; undefined when it is not proven, or when an expansion, pattern, or `~` is left in it. */
+	const valueOf: ValueOf = (name) => {
+		if (!vars.proven(name)) return undefined;
+		if (name === "PWD") return vars.assigned.has(name) ? undefined : effectiveCwd;
+		if (!vars.done.has(name) && !inherits(name)) return undefined;
+		const value = shellVars.get(name) ?? process.env[name];
+		return value === undefined || /^~|[$`*?[(]/.test(value) ? undefined : value;
 	};
 
-	/** Runs `body` over commands that may not run: a variable they change is unknown afterwards. */
-	const maybe = (body: () => void): void => {
-		const before = new Map(shellVars);
-		body();
-		for (const [name, value] of shellVars) {
-			const old = before.get(name) ?? process.env[name];
-			if (old !== undefined && old !== value) unknown.names.add(name);
-		}
+	const assign = (name: string, value: string): void => {
+		shellVars.set(name, value);
+		vars.done.add(name);
 	};
 
 	const writes = (what: string, targets: string[], dir: string): void => {
@@ -449,9 +447,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 				const flag = args.findIndex((arg) => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
 				return flag >= 0 ? args.slice(flag + 1).find((arg) => !arg.startsWith("-")) : undefined;
 			})();
-			if (script) run(script, depth + 1, cmdEnv, dir);
-			// `run` drops what the script assigned, but `eval` assigns in this shell.
-			if (script && verb === "eval") unknown = scanUnknown(guardRuntime.parse(script), unknown, true);
+			if (script) run(script, depth + 1, cmdEnv, dir, verb === "eval");
 			return;
 		}
 
@@ -469,7 +465,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 				if (eq > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(arg.slice(0, eq))) {
 					const name = arg.slice(0, eq);
 					const val = arg.slice(eq + 1);
-					shellVars.set(name, val);
+					assign(name, val);
 					if (unexport) exportedEnv.delete(name);
 					else if (exports) exportedEnv.set(name, val);
 				} else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(arg)) {
@@ -660,7 +656,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 		if (targets) writes(verb, targets.length > 0 ? targets : ["."], dir);
 	};
 
-	const run = (script: string, depth: number, nextEnv?: Map<string, string>, nextCwd?: string): void => {
+	const run = (script: string, depth: number, nextEnv = new Map<string, string>(), nextCwd?: string, evaluated = false): void => {
 		if (depth > MAX_NESTING_DEPTH) {
 			found.push(reasons.nesting);
 			return;
@@ -671,18 +667,17 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 		const savedStdinCwd = stdinCwd;
 		const savedShellVars = new Map(shellVars);
 		const savedExported = new Map(exportedEnv);
-		const savedUnknown = unknown;
+		const outer = { vars, inherits };
 		if (nextCwd !== undefined) effectiveCwd = nextCwd;
-		if (nextEnv) {
-			shellVars = new Map(nextEnv);
-			exportedEnv = new Map(nextEnv);
-		}
+		shellVars = new Map(nextEnv);
+		exportedEnv = new Map(nextEnv);
 		shellReadsStdin = false;
 		stdinEnv = undefined;
 		stdinCwd = undefined;
 		try {
 			const parsed = guardRuntime.parse(script);
-			unknown = scanUnknown(parsed, unknown);
+			vars = scanVars(script, parsed, evaluated);
+			if (depth > 0) inherits = (name) => outer.vars.passes(name, script, nextEnv) && (outer.vars.assigned.has(name) || outer.inherits(name));
 			visit(parsed, depth);
 		} catch {
 			found.push(reasons.analysis);
@@ -693,7 +688,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 		stdinCwd = savedStdinCwd;
 		shellVars = savedShellVars;
 		exportedEnv = savedExported;
-		unknown = savedUnknown;
+		({ vars, inherits } = outer);
 	};
 
 	const visit = (node: SyntaxNode, depth: number): void => {
@@ -729,7 +724,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 					exportedEnv: new Map(exportedEnv),
 				};
 				for (const stage of node.commands) {
-					const stageShell = shellCommandContext(stage, valueIn, saved.exportedEnv, saved.cwd, depth);
+					const stageShell = shellCommandContext(stage, valueOf, saved.exportedEnv, saved.cwd, depth);
 					if (stageShell) {
 						shellReadsStdin = true;
 						stdinEnv = stageShell.env;
@@ -752,32 +747,15 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 				return;
 			}
 			case "AndOr": {
-				visit(node.commands[0]!, depth);
-				// A command after `&&` runs only when the one before it did, so it sees that one's variables; one after `||` may not.
-				for (let i = 1; i < node.commands.length; ) {
-					maybe(() => {
-						do visit(node.commands[i++]!, depth);
-						while (node.operators[i - 1] === "&&");
-					});
-				}
+				// Only the first command surely runs: what a later one of its `&&` chain assigns is proven for the rest of that chain.
+				const chain = andChain(node);
+				node.commands.forEach((command, i) => {
+					visit(command, depth);
+					if (i !== chain.length - 1) return;
+					for (const link of chain.slice(1)) for (const { name } of ownAssignments(link)) vars.disqualified.add(name);
+				});
 				return;
 			}
-			case "If": {
-				visit(node.clause, depth);
-				maybe(() => visit(node.then, depth));
-				for (const branch of node.elif) visit(branch, depth);
-				const otherwise = node.else;
-				if (otherwise) maybe(() => visit(otherwise, depth));
-				return;
-			}
-			case "CaseItem":
-			case "Elif":
-				maybe(children);
-				return;
-			case "Assignment":
-				if (node.append || node.index || node.value.type !== "Word") unknown.names.add(node.name);
-				children();
-				return;
 			case "Redirected": {
 				// A compound command's redirections open before its body runs.
 				const before = effectiveCwd;
@@ -789,7 +767,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 				return;
 			}
 			case "Redirect": {
-				const target = node.target && wordText(node.target, valueIn());
+				const target = node.target && wordText(node.target, valueOf);
 				if (!target || !WRITE_REDIRECTS.has(node.operator) || PSEUDO_DEVICE.test(target)) return;
 				if (node.operator === ">&" && /^(?:\d+|-)$/.test(target)) return;
 				writes(`a redirection to`, [target], effectiveCwd);
@@ -798,7 +776,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 			case "HereDoc":
 			case "HereString": {
 				children();
-				const script = node.type === "HereDoc" ? (partsText(node.body.parts ?? [], valueIn()) || node.body.text) : node.target && wordText(node.target, valueIn());
+				const script = node.type === "HereDoc" ? (partsText(node.body.parts ?? [], valueOf) || node.body.text) : node.target && wordText(node.target, valueOf);
 				if (shellReadsStdin && script) run(script, depth + 1, stdinEnv, stdinCwd);
 				return;
 			}
@@ -806,7 +784,7 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 				const savedStdin = shellReadsStdin;
 				const savedStdinEnv = stdinEnv;
 				const savedStdinCwd = stdinCwd;
-				const stageShell = shellCommandContext(node, valueIn, exportedEnv, effectiveCwd, depth);
+				const stageShell = shellCommandContext(node, valueOf, exportedEnv, effectiveCwd, depth);
 				if (stageShell) {
 					shellReadsStdin = true;
 					stdinEnv = stageShell.env;
@@ -819,15 +797,14 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 				if (node.name === undefined) {
 					for (const item of node.prefix) {
 						if (item.type !== "Assignment") continue;
-						const value = assignmentValue(item, valueIn());
-						shellVars.set(item.name, value);
+						const value = assignmentValue(item, valueOf);
+						assign(item.name, value);
 						// An inherited variable is already exported.
 						if (exportedEnv.has(item.name) || process.env[item.name] !== undefined) exportedEnv.set(item.name, value);
 					}
 					return;
 				}
-				const prefix = prefixEnv(node, valueIn);
-				inspect(commandWords(node, valueIn(prefix)), depth, prefix);
+				inspect(commandWords(node, valueOf), depth, prefixEnv(node, valueOf));
 				return;
 			}
 			default:
@@ -839,112 +816,121 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 	return found[0];
 }
 
-/** The arguments of `eval` or `let`, which take no option but a leading `--`. */
+/** The arguments of `eval`, which takes no option but a leading `--`. */
 function afterDashes(args: string[]): string[] {
 	return args[0] === "--" ? args.slice(1) : args;
 }
 
-/** Variables whose value the guard cannot know: `names`, or every one. */
-interface Unknown {
-	all: boolean;
-	names: Set<string>;
+/** What one script's text proves about its variables (see `scanVars`). */
+interface ScriptVars {
+	/** Where the script assigns each name. */
+	assigned: Map<string, number[]>;
+	/** Names assigned so far, as the guard goes through the script. */
+	done: Set<string>;
+	/** Names assigned where it may not run, or not in this shell. */
+	disqualified: Set<string>;
+	/** Whether the script itself may use the name by value. */
+	proven(name: string): boolean;
+	/** Whether `nested`, a script this one hands to a shell with `env`, may. */
+	passes(name: string, nested: string, env: Map<string, string>): boolean;
 }
 
 /**
- * `known` plus the variables whose value `script` leaves unknown wherever it reads them: assigned in a loop, function, or
- * coprocess (anywhere with `everyAssignment`), or by a builtin, arithmetic, or `${X=…}`. All of them when it sources a
- * file, evaluates text that is not literal, or assigns to a name that is not literal.
+ * Finds the variables that may be judged by value. A text rule, so that it needs no list of what assigns: every mention
+ * of the name must be a plain `$NAME` or `${NAME}`, or a plain `NAME=value` that surely runs in the script's own shell.
+ * None may in an `opaque` script, or one that `hidesNames` or changes how words split.
  */
-function scanUnknown(script: SyntaxNode, known: Unknown, everyAssignment = false): Unknown {
-	const found: Unknown = { all: known.all, names: new Set(known.names) };
-	const assign = (target: string): void => {
-		const name = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[.*)?$/s.exec(target)?.[1];
-		if (name === undefined) found.all = true;
-		else found.names.add(name);
-	};
-	/** The operands after a builtin's options; `valued` options take a value, and `naming`'s is a variable to assign. */
-	const operands = (args: string[], valued = "", naming = ""): string[] => {
-		let i = 0;
-		for (; i < args.length && /^-./.test(args[i]!); i++) {
-			const arg = args[i]!;
-			if (arg === "--") return args.slice(i + 1);
-			const at = [...arg].findIndex((flag, k) => k > 0 && valued.includes(flag));
-			if (at < 0) continue;
-			const value = arg.slice(at + 1) || args[++i];
-			if (arg[at] === naming && value !== undefined) assign(value);
+function scanVars(source: string, script: ParsedScript, opaque: boolean): ScriptVars {
+	opaque ||= /(?<!\w)IFS(?!\w)/.test(source);
+	const assigned = new Map<string, number[]>();
+	const disqualified = new Set<string>();
+	const prefixes = new Set<string>();
+	const frozen = new Set<string>();
+	const plain = new Set<number>();
+	const reads = new Set<string>();
+	const firstReader = new Map<string, number>();
+	const topLevel = script.commands.filter((statement) => !statement.background).map((statement) => statement.command);
+	const own = new Set(topLevel.flatMap((command) => (command.type === "AndOr" ? andChain(command) : [command])).flatMap(ownAssignments));
+	const walk = (node: SyntaxNode, inFunction?: number, notPlain = false): void => {
+		const read = (name: string, pos: number): void => {
+			reads.add(name);
+			if (!notPlain) plain.add(pos);
+			if (inFunction !== undefined && !firstReader.has(name)) firstReader.set(name, inFunction);
+		};
+		// Names in arithmetic are not plain, and positions in an escaped backtick script are not the source's.
+		notPlain ||= (node.type.startsWith("Arithmetic") && node.type !== "ArithmeticFor") || (node.type === "Script" && node.source !== undefined);
+		if (node.type === "Function") inFunction ??= node.pos;
+		else if (node.type === "SimpleExpansion") read(node.text.slice(1), node.pos + 1);
+		else if (node.type === "ParameterExpansion" && !node.prefix && !node.index && !node.operation) read(node.parameter, node.parameterPos);
+		else if (node.type === "Assignment") {
+			assigned.set(node.name, [...(assigned.get(node.name) ?? []), node.pos]);
+			if (!notPlain && !node.append && !node.index && node.value.type === "Word") plain.add(node.pos);
+			if (!own.has(node) && !prefixes.has(node.name)) disqualified.add(node.name);
+		} else if (node.type === "Command" && node.name) {
+			opaque ||= hidesNames(node);
+			for (const item of node.prefix) if (item.type === "Assignment") prefixes.add(item.name);
+			if (node.name.value === "readonly") for (const { name } of ownAssignments(node)) frozen.add(name);
 		}
-		return args.slice(i);
+		forEachChild(node, (child) => walk(child, inFunction, notPlain));
 	};
-	const command = (node: Command, repeated: boolean): void => {
-		let words = commandWords(node, () => undefined);
-		while (words[0] === "command" || words[0] === "builtin") words = operands(words.slice(1));
-		const [verb, ...args] = words;
-		if (verb === "source" || verb === ".") found.all = true;
-		else if (verb === "eval") {
-			const literal = node.args.every((arg) => arg.type === "Word" && (!arg.parts || partsText(arg.parts, () => undefined) !== undefined));
-			if (literal) walk(guardRuntime.parse(afterDashes(args).join(" ")), repeated);
-			else found.all = true;
-		} else if (verb === "read") {
-			const names = operands(args, "adinNptu", "a");
-			for (const name of names.length > 0 ? names : ["REPLY"]) assign(name);
-		} else if (verb === "readarray" || verb === "mapfile") assign(operands(args, "dnOsuCc")[0] ?? "MAPFILE");
-		else if (verb === "printf") operands(args, "v", "v");
-		else if (verb === "getopts") {
-			const name = operands(args)[1];
-			if (name !== undefined) assign(name);
-		} else if (verb === "unset") operands(args).forEach(assign);
-		else if (verb === "let") walk(guardRuntime.parse(`((${afterDashes(args).join(",")}))`), repeated);
-		else if (verb !== undefined && DECLARATIONS.has(verb)) {
-			const nameref = verb !== "export" && verb !== "readonly" && args.some((arg) => /^-[A-Za-z]*n/.test(arg));
-			for (const arg of args) {
-				if (/^[-+]/.test(arg)) continue;
-				const eq = arg.indexOf("=");
-				if (nameref || (repeated && eq > 0)) assign(eq > 0 ? arg.slice(0, eq).replace(/\+$/, "") : arg);
-				// Assigning to the reference assigns to the variable it names.
-				if (nameref && eq > 0) assign(arg.slice(eq + 1));
-			}
-		}
+	walk(script);
+	const otherMentions = new Map<string, number[]>();
+	// Each end of an option's letters is a mention too: `printf -vD` names D.
+	for (const { 1: name = "", index } of source.matchAll(/(?:(?<!\w)|(?<=(?<![\w./-])-\w+))(?=([A-Za-z_]\w*))/g)) {
+		if (!plain.has(index)) otherMentions.set(name, [...(otherMentions.get(name) ?? []), index]);
+	}
+	const usable = (name: string): boolean => !opaque && !disqualified.has(name) && !SHELL_SET_VARS.has(name) && name !== "HOME";
+	return {
+		assigned,
+		done: new Set(),
+		disqualified,
+		proven: (name) => {
+			const places = assigned.get(name) ?? [];
+			const reader = firstReader.get(name);
+			// A function reads the value of the moment it is called, and a second assignment to a readonly name fails.
+			const settled = places.length > 1 ? reader === undefined && !frozen.has(name) : places.every((pos) => reader === undefined || pos < reader);
+			return usable(name) && !prefixes.has(name) && !otherMentions.has(name) && settled;
+		},
+		passes: (name, nested, env) => {
+			const start = source.indexOf(nested);
+			const places = assigned.get(name) ?? [];
+			// The shell expands a read in a double-quoted script before it makes the prefix assignment.
+			return usable(name) && !(prefixes.has(name) && reads.has(name))
+				&& (otherMentions.get(name) ?? []).every((pos) => start >= 0 && pos >= start && pos < start + nested.length)
+				&& (places.length === 0 || (places.length === 1 && env.has(name)));
+		},
 	};
-	const walk = (node: SyntaxNode, repeated: boolean): void => {
-		switch (node.type) {
-			case "For":
-			case "Select":
-				assign(node.name.value);
-				if (node.type === "Select") assign("REPLY");
-				repeated = true;
-				break;
-			case "ArithmeticFor":
-			case "While":
-			case "Function":
-			case "Coproc":
-				repeated = true;
-				break;
-			case "Assignment":
-				if (repeated) assign(node.name);
-				break;
-			case "ParameterExpansion":
-				if (node.operation?.type === "Default" && /^:?=$/.test(node.operation.operator)) assign(`${node.prefix ?? ""}${node.parameter}`);
-				break;
-			case "ArithmeticBinary":
-				if (node.operator.endsWith("=") && !["==", "!=", "<=", ">="].includes(node.operator)) assign(node.left.type === "ArithmeticWord" ? node.left.value : "");
-				break;
-			case "ArithmeticUnary":
-				if (node.operator === "++" || node.operator === "--") assign(node.operand.type === "ArithmeticWord" ? node.operand.value : "");
-				break;
-			case "ArithmeticWord": {
-				// The parser leaves a subscript as text, but it is an expression too.
-				const subscript = /^[A-Za-z_][A-Za-z0-9_]*\[(.+)\]$/s.exec(node.value)?.[1];
-				if (subscript !== undefined) walk(guardRuntime.parse(`((${subscript}))`), repeated);
-				break;
-			}
-			case "Command":
-				command(node, repeated);
-				break;
-		}
-		forEachChild(node, (child) => walk(child, repeated));
-	};
-	walk(script, everyAssignment);
-	return found;
+}
+
+/** The commands of a list up to its first `||`: each runs only when all before it succeeded. */
+function andChain(list: AndOr): readonly SyntaxNode[] {
+	const or = list.operators.indexOf("||");
+	return or < 0 ? list.commands : list.commands.slice(0, or + 1);
+}
+
+/** The assignments a command makes in the shell that runs it: a bare `NAME=value`, or a declaration without options. */
+function ownAssignments(node: SyntaxNode): Assignment[] {
+	if (node.type !== "Command") return [];
+	const declares = node.name && ["export", "readonly", "declare"].includes(node.name.value) && !node.args.some((arg) => /^[-+]/.test(arg.text));
+	return [...(node.name ? (declares ? node.args : []) : node.prefix)].filter((item) => item.type === "Assignment");
+}
+
+/** True for a command that may assign to names its text does not show, or clears the environment. */
+function hidesNames(command: Command): boolean {
+	let words = [command.name!, ...command.args];
+	const text = (word: Word | Assignment | undefined): string => (word?.type === "Word" ? word.value : (word?.text ?? ""));
+	while (["command", "builtin"].includes(text(words[0]))) {
+		words = words.slice(1);
+		while (text(words[0]).startsWith("-")) words = words.slice(1);
+	}
+	if (/[$`*?{(]|\[./.test(words[0]?.text ?? "")) return true;
+	const [verb = "", ...args] = words.map(text);
+	if (["eval", "source", ".", "trap"].includes(verb)) return true;
+	if (verb === "exec" && args.every((arg) => arg.startsWith("-"))) return true;
+	const env = [verb, ...args].findIndex((word) => basename(word) === "env");
+	if (env >= 0 && args.slice(env).some((arg) => /^(?:-|-\w*i\w*|--i.*)$/.test(arg))) return true;
+	const names = NAMING.has(verb) || ((verb === "printf" || verb === "wait") && args[0]?.startsWith("-"));
+	return Boolean(names) && words.some((word) => word.type === "Word" && /[^\w.,:/=+-]/.test(word.text));
 }
 
 /** The value a variable expands to, or undefined when it is unknown. */
@@ -990,10 +976,10 @@ function assignmentValue(assignment: Assignment, valueOf: ValueOf): string {
 	return assignment.value.type === "Word" ? wordText(assignment.value, valueOf) : "";
 }
 
-function prefixEnv(command: Command, valueIn: (env: Map<string, string>) => ValueOf): Map<string, string> {
+function prefixEnv(command: Command, valueOf: ValueOf): Map<string, string> {
 	const env = new Map<string, string>();
 	for (const item of command.prefix) {
-		if (item.type === "Assignment") env.set(item.name, assignmentValue(item, valueIn(env)));
+		if (item.type === "Assignment") env.set(item.name, assignmentValue(item, valueOf));
 	}
 	return env;
 }
@@ -1353,16 +1339,15 @@ function unwrapCommandWrappers(
 
 function shellCommandContext(
 	node: SyntaxNode,
-	valueIn: (env: Map<string, string>) => ValueOf,
+	valueOf: ValueOf,
 	baseEnv: Map<string, string>,
 	baseCwd: string,
 	initialDepth = 0,
 ): { env: Map<string, string>; cwd: string } | undefined {
 	if (node.type !== "Command") return undefined;
 	const env = new Map(baseEnv);
-	const prefix = prefixEnv(node, valueIn);
-	for (const [name, value] of prefix) env.set(name, value);
-	const unwrapped = unwrapCommandWrappers(commandWords(node, valueIn(prefix)), env, baseCwd, initialDepth, { unwrapSudo: true });
+	for (const [name, value] of prefixEnv(node, valueOf)) env.set(name, value);
+	const unwrapped = unwrapCommandWrappers(commandWords(node, valueOf), env, baseCwd, initialDepth, { unwrapSudo: true });
 	if (!unwrapped.ok) return undefined;
 	const first = unwrapped.words[0];
 	return first !== undefined && LOCAL_SHELLS.has(basename(first)) ? { env, cwd: unwrapped.dir } : undefined;

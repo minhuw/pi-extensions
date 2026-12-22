@@ -544,11 +544,14 @@ describe("bash", () => {
 		["jj -RREPO new main", "out", "checkout"],
 		["jj abandon @ --repository ALIAS", "out", "checkout"],
 		["jj --repository=REPO squash", "out", "checkout"],
-		["R=REPO; jj -R \"$R\" squash", "out", "checkout"],
+		["DIR=REPO; jj -R \"$DIR\" squash", "out", "checkout"],
+		// The option's letter is a mention of R that is not a plain read.
+		["R=REPO; jj -R \"$R\" squash", "out", "allow"],
 		["jj -R=REPO new main", "out", "checkout"],
 		["jj -R=OUT new main", "repo", "allow"],
 		["jj -R=REPO log", "out", "allow"],
-		["R=REPO; jj squash -R=\"$R\"", "out", "checkout"],
+		["DIR=REPO; jj squash -R=\"$DIR\"", "out", "checkout"],
+		["R=REPO; jj squash -R=\"$R\"", "out", "allow"],
 		["jj -R=OUT -R=REPO squash", "out", "checkout"],
 		["jj -R=REPO git push", "out", "remote"],
 		// One "=" only, and for no other option.
@@ -574,7 +577,8 @@ describe("bash", () => {
 		["R=REPO; GIT_DIR=\"$R/.git\" git commit -m x", "out", "checkout"],
 		["R=REPO; dd if=/tmp/x of=\"$R/img\"", "out", "checkout"],
 		["R=REPO; npm --prefix=\"$R\" install", "out", "checkout"],
-		["R=REPO git -C \"$R\" reset --hard", "out", "checkout"],
+		// The shell expands $R before it makes a prefix assignment.
+		["R=REPO git -C \"$R\" reset --hard", "out", "allow"],
 		["R=REPO bash -c 'cd \"$R\" && git commit -am x'", "out", "checkout"],
 		["export R=REPO; bash -c 'rm -rf \"$R/src\"'", "out", "checkout"],
 		["R=REPO; bash -c \"rm -rf $R/src\"", "out", "checkout"],
@@ -653,15 +657,49 @@ describe("bash", () => {
 		["LOG=/tmp/o; npm test > $LOG", "repo", "allow"],
 		["O=/tmp/o; for i in 1 2; do echo \"$i\" > /tmp/o; done", "repo", "allow"],
 		["O=/tmp/o; for i in 1 2; do echo \"$i\" > \"$O\"; done", "repo", "allow"],
-		["O=/tmp/o; read -r -p O i < f; ((i == O)); echo ${O:-x} > \"$O\"", "repo", "allow"],
-		["O=/tmp/o; bash -c 'read O'; npm test > \"$O\"", "repo", "allow"],
-		["eval 'O=/tmp/o; npm test > \"$O\"'", "repo", "allow"],
+		["O=/tmp/o; read -r -p O i < f; ((i == O)); echo ${O:-x} > \"$O\"", "repo", "checkout"],
+		["O=/tmp/o; bash -c 'read O'; npm test > \"$O\"", "repo", "checkout"],
+		["eval 'O=/tmp/o; npm test > \"$O\"'", "repo", "checkout"],
 		["source env.sh; rm -rf /tmp/x", "repo", "allow"],
 		["eval -- 'git commit -am x'", "repo", "checkout"],
 		["D=/tmp/x; ((a[b[D = 1]]++)); rm $D/x", "repo", "checkout"],
-		["O=/tmp/o; ((a[O] = b[@] + a[O == 1])); echo x > \"$O\"", "repo", "allow"],
-		["O=/tmp/o; ((O >= 1 && O != 2)); let 'i = O <= 3'; echo x > \"$O\"", "repo", "allow"],
-		["O=/tmp/o; printf '%s' -v O; getopts O i; read -t O i; echo x > \"$O\"", "repo", "allow"],
+		["O=/tmp/o; ((a[O] = b[@] + a[O == 1])); echo x > \"$O\"", "repo", "checkout"],
+		["O=/tmp/o; ((O >= 1 && O != 2)); let 'i = O <= 3'; echo x > \"$O\"", "repo", "checkout"],
+		["O=/tmp/o; printf '%s' -v O; getopts O i; read -t O i; echo x > \"$O\"", "repo", "checkout"],
+		// A name is proven only by plain assignments that surely run at the script's top level.
+		...["D=\"\"; if ! D=$(git rev-parse --show-toplevel); then exit 1; fi; rm -rf \"$D/dist\"",
+			"DEST=/tmp/a; run() { rm -rf \"$DEST\"; }; run; DEST=dist; run", "DEST=/tmp/a; run() { rm -rf \"$DEST\"; }; run; DEST=dist run",
+			"w() { echo x > \"$TMPDIR/f\"; }; TMPDIR=src; w", "w() { bash -c 'echo x > \"$TMPDIR/f\"'; }; TMPDIR=src; w",
+			"D=src; D=/tmp/x & rm $D/a", "D=src; ! D=/tmp/x; rm $D/a", "D=src; time D=/tmp/x; rm $D/a", "D=src; D=/tmp/x | cat; rm $D/a",
+			"D=src; true || D=/tmp/x && rm $D/a", "test -d x && D=/tmp/x; rm $D/a", "readonly D=src\nD=/tmp/x\nrm $D/a",
+			"bash -c 'rm $TMPDIR/x; TMPDIR=/tmp'; read TMPDIR < f", "D='~/x'; rm \"$D/a\"", "D='s*'; rm $D/a"]
+			.map((command): [string, "repo", Verdict] => [command, "repo", "checkout"]),
+		...["exec {D}>/tmp/f; rm $D/x", "wait -p D $!; rm $D/x", "wait -pD $!; rm $D/x", "IFS=m; rm $D/x", "env -u D rm $D/x", "env -i rm $D/x", "env - rm $D/x",
+			"trap 'D=src' DEBUG; rm $D/x", "trap - EXIT; rm $D/x", "exec > /tmp/f; rm $D/x", "$cmd D; rm $D/x", "unset \"$n\"; rm $D/x", "D=src true; rm $D/x"]
+			.map((rest): [string, "repo", Verdict] => [`D=/tmp/x; ${rest}`, "repo", "checkout"]),
+		["DIR=REPO; cd \"$DIR\" && git commit -am x", "repo", "checkout"],
+		["DIR=REPO; git -C \"$DIR\" reset --hard", "repo", "checkout"],
+		["DEST=/tmp/o.txt; npm test > $DEST", "repo", "allow"],
+		["DEST=/tmp/a; run() { rm -rf \"$DEST\"; }; run", "repo", "allow"],
+		["D=/tmp/a; rm $D/x; D=/tmp/b; rm $D/x", "repo", "allow"],
+		["WT=REPO/.pi/workspaces/side; cd \"$WT\" && git commit -m x", "repo", "allow"],
+		["export D=/tmp/x; bash -c 'rm $D/a'", "repo", "allow"],
+		["D=/tmp/x bash -c 'rm $D/a'", "repo", "allow"],
+		// The shell expands a double-quoted script before it makes a prefix assignment, so this removes src.
+		["D=/tmp/ bash -c \"rm ${D}src\"", "repo", "checkout"],
+		// No name is proven in a script that sources or evaluates, wherever it does.
+		...["echo $(( $(. ./env.sh; bash -c 'rm $D/x') + 0 ))", "(( $(. ./env.sh; bash -c 'rm $D/x') + 0 ))", "echo $(( $(eval :) + 0 )); rm $D/x",
+			"echo `. ./env.sh; bash -c 'rm $D/x'`", "echo $(. ./env.sh; bash -c 'rm $D/x')", "cat <<E\n$(. ./env.sh; bash -c 'rm $D/x')\nE",
+			"a=(1 $(. ./env.sh; bash -c 'rm $D/x'))", "cat <(. ./env.sh; bash -c 'rm $D/x')", "f() { . ./env.sh; }; f; rm $D/x"]
+			.map((rest): [string, "repo", Verdict] => [`export D=/tmp/x; ${rest}`, "repo", "checkout"]),
+		// Expansions with a modifier, and names split by a line continuation.
+		...["echo ${#D}; rm $D/x", "echo ${D[0]}; rm $D/x", "D\\\n=src; rm $D/x", "re\\\nad D < f; rm $D/x"]
+			.map((rest): [string, "repo", Verdict] => [`D=/tmp/x; ${rest}`, "repo", "checkout"]),
+		["E=/tmp/x; D=$E/y; read E < f; rm $D/a", "repo", "checkout"],
+		["export D=src; (export D=/tmp/x); bash -c 'rm $D/x'", "repo", "checkout"],
+		// Reading a proven name inside a compound command keeps it proven.
+		...["if true; then rm $D/a; fi", "while true; do rm $D/a; break; done", "(rm $D/a)", "E=$D/y; rm $E/a"]
+			.map((rest): [string, "repo", Verdict] => [`D=/tmp/x; ${rest}`, "repo", "allow"]),
 	];
 
 	it.each(table)("%j in %s: %s", (command, where, expected) => {
@@ -701,6 +739,18 @@ describe("bash", () => {
 				expect(verdict(`${command}; rm -rf "$TMPDIR/x"`, repo), command).toBe("checkout");
 				expect(verdict(`${command}; bash -c 'rm -rf "$TMPDIR/x"'`, repo), command).toBe("checkout");
 			}
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("does not judge a double-quoted nested script by the prefix assignment made after it is expanded", () => {
+		vi.stubEnv("TMPDIR", "src");
+		try {
+			for (const command of ['TMPDIR=/tmp bash -c "rm $TMPDIR/x"', 'TMPDIR=/tmp sh -c "rm ${TMPDIR}/x"', 'env TMPDIR=/tmp bash -c "rm $TMPDIR/x"']) {
+				expect.soft(verdict(command, repo), command).toBe("checkout");
+			}
+			expect.soft(verdict("TMPDIR=/tmp bash -c 'rm $TMPDIR/x'", repo)).toBe("allow");
 		} finally {
 			vi.unstubAllEnvs();
 		}
