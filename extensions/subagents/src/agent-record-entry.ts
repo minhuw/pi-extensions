@@ -6,7 +6,8 @@
  * carries only a preview of the result and points at `get_subagent_result` for
  * the rest, so that pointer has to outlive the record: the final record is
  * appended to the session as this entry, and `get_subagent_result` falls back
- * to it.
+ * to it. An agent whose run a session shutdown cuts short never settles into a
+ * live session, so the shutdown handler appends its entry instead.
  *
  * It is also what lets `Agent({ resume })` reopen an evicted agent: the entry
  * names the session file the conversation lives in, so the id the model holds
@@ -46,6 +47,8 @@ export interface AgentRecordEntryData {
   alias?: string;
   /** Set when the agent's work lived in a worktree that is now gone — see {@link worktreeLost}. */
   worktreeLost?: boolean;
+  /** Set when the session closed before the run finished, so its `stopped` was not the user's. */
+  sessionClosed?: boolean;
 }
 
 /**
@@ -81,6 +84,27 @@ export function agentRecordEntryData(record: AgentRecord): AgentRecordEntryData 
     handle: record.handle,
     alias: record.alias,
     worktreeLost: worktreeLost(record) || undefined,
+  };
+}
+
+/**
+ * Snapshot an agent whose run a session shutdown cuts short, taken before the
+ * shutdown aborts it. A finished run that is still settling keeps its status.
+ * The shutdown does not wait for a worktree cleanup, which fails partway once
+ * `pi` goes stale, so the error names both places the edits may end up: the
+ * worktree, or the branch of a cleanup that finished in time.
+ */
+export function closedAgentRecordEntryData(record: AgentRecord): AgentRecordEntryData {
+  const unfinished = record.status === "running" || record.status === "queued";
+  const { worktree, worktreeResult } = record;
+  let error = `The session closed while the agent was ${unfinished ? record.status : "still finishing its run"}.`;
+  if (worktree && (worktreeResult === undefined || worktreeResult.error !== undefined)) {
+    error += ` Its edits may still be in its worktree \`${worktree.path}\`, or on branch \`${worktree.branch}\` if the cleanup finished.`;
+  }
+  return {
+    ...agentRecordEntryData(record),
+    ...(unfinished ? { status: "stopped", completedAt: Date.now(), sessionClosed: true } : {}),
+    error: record.error ? `${record.error}\n\n${error}` : error,
   };
 }
 

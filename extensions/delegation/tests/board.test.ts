@@ -663,6 +663,87 @@ describe("unblocking on steer and resume", () => {
 	});
 });
 
+describe("agents that died with an earlier session", () => {
+	const CLOSED = "agent's session closed";
+	const reopen = (file: string) => start({ sessionManager: SessionManager.open(file, sandbox.sessionDir) });
+
+	it("fails the restored doing cards of agents, keeps every other card, and persists that once", async () => {
+		const h = await start();
+		h.telemetry({ phase: "started", agentId: "a1", description: "Running" });
+		h.telemetry({ phase: "started", agentId: "a2", description: "Noted" });
+		const child = await startChild(h, { agentId: "a2" });
+		await child.call({ action: "note", note: "halfway" });
+		await h.call({ action: "add", title: "Blocked", status: "blocked", agentId: "a3", note: "which API?" });
+		await h.call({ action: "add", title: "Planned", agentId: "a4" });
+		await h.call({ action: "add", title: "Finished", status: "done", agentId: "a5" });
+		await h.call({ action: "add", title: "My own", status: "doing" });
+		const before = h.board!.cards;
+		const file = h.session.sessionFile!;
+		await h.dispose();
+		const written = h.snapshots().length;
+
+		const reopened = await reopen(file);
+		expect(reopened.board!.cards.map((card) => [card.title, card.status, card.note])).toEqual([
+			["Running", "failed", CLOSED],
+			["Noted", "failed", `halfway; ${CLOSED}`],
+			["Blocked", "blocked", "which API?"],
+			["Planned", "todo", undefined],
+			["Finished", "done", undefined],
+			["My own", "doing", undefined],
+		]);
+		expect(reopened.board!.cards.slice(2)).toEqual(before.slice(2));
+		await vi.waitFor(() => expect(reopened.snapshots()).toHaveLength(written + 1));
+		expect(reopened.snapshots().at(-1)).toEqual(reopened.board);
+
+		// Nothing is left to fail, so the next restore writes nothing.
+		await reopened.dispose();
+		const again = await reopen(file);
+		expect(again.board!.cards).toEqual(reopened.snapshots().at(-1)!.cards);
+		await again.dispose();
+		expect(again.snapshots()).toHaveLength(written + 1);
+	});
+
+	it("shortens a note that leaves no room for the reason", async () => {
+		const h = await start();
+		await h.call({ action: "add", title: "Long", status: "doing", agentId: "a1", note: "N".repeat(MAX_NOTE_CHARS) });
+		const file = h.session.sessionFile!;
+		await h.dispose();
+		const { note } = (await reopen(file)).board!.cards[0]!;
+		expect(note).toHaveLength(MAX_NOTE_CHARS);
+		expect(note).toMatch(new RegExp(`^N+…; ${CLOSED}$`));
+	});
+
+	it("moves the card back to doing without the reason when the agent is resumed, and fails it again once", async () => {
+		const h = await start();
+		h.telemetry({ phase: "started", agentId: "a1", description: "Bare" });
+		await h.call({ action: "add", title: "Noted", status: "doing", agentId: "a2", note: "halfway" });
+		const file = h.session.sessionFile!;
+		await h.dispose();
+
+		const reopened = await reopen(file);
+		expect(reopened.board!.cards.map((card) => card.status)).toEqual(["failed", "failed"]);
+		reopened.telemetry({ phase: "started", agentId: "a1", description: "Bare" });
+		reopened.telemetry({ phase: "started", agentId: "a2", description: "Noted" });
+		expect(reopened.board!.cards.map((card) => [card.status, card.note])).toEqual([["doing", undefined], ["doing", "halfway"]]);
+		await reopened.dispose();
+
+		expect((await reopen(file)).board!.cards.map((card) => [card.status, card.note])).toEqual([["failed", CLOSED], ["failed", `halfway; ${CLOSED}`]]);
+	});
+
+	it("leaves running agents' cards alone on /tree and when a live session is activated again", async () => {
+		const h = await start();
+		await h.call({ action: "add", title: "Running", status: "doing", agentId: "a1" });
+		const leaf = h.session.sessionManager.getLeafId()!;
+		await h.call({ action: "add", title: "Later" });
+		await h.session.navigateTree(leaf);
+		expect(h.board!.cards.map((card) => [card.title, card.status])).toEqual([["Running", "doing"]]);
+
+		const second = await reopen(h.session.sessionFile!);
+		expect(second.sessionId).toBe(h.sessionId);
+		expect(second.board!.cards[0]).toMatchObject({ title: "Running", status: "doing" });
+	});
+});
+
 describe("monotonic IDs", () => {
 	it("never reuses card IDs after prune, linkAgent absorption, or session reopen", async () => {
 		const h = await start();

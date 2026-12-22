@@ -19,7 +19,7 @@ import { type AutocompleteItem, Container, isKeyRelease, matchesKey, type Scroll
 import { Type } from "typebox";
 import { hasAgentBadge, renderAgentName } from "./agent-color.js";
 import { AgentManager, assertValidSpawnCwd, isTopLevelAgent } from "./agent-manager.js";
-import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, findAgentRecordEntry, reopenTarget, worktreeLost } from "./agent-record-entry.js";
+import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, closedAgentRecordEntryData, findAgentRecordEntry, reopenTarget, worktreeLost } from "./agent-record-entry.js";
 import { resolveChildSessionRoot } from "./agent-runner.js";
 import { validateReopenSessionFile } from "./reopen.js";
 import { validateLinkData } from "./child-session-hooks.js";
@@ -1185,14 +1185,18 @@ export default function (pi: ExtensionAPI) {
    * get_subagent_result's answer from a persisted record, once the live record
    * is gone. The record lasts as long as the session file, so it states when
    * the run finished: a days-old result must not read as current (#436).
+   * An error on a run that did not fail is why it was cut short, or where a
+   * closing session left its worktree.
    */
   const formatSavedAgentRecord = (saved: AgentRecordEntryData): string =>
     `Agent: ${saved.id}\n` +
-    `Type: ${getDisplayName(saved.type)} | Status: ${saved.status}${getStatusNote(saved.status)} | Duration: ${formatDuration(saved.startedAt, saved.completedAt)}\n` +
+    `Type: ${getDisplayName(saved.type)} | Status: ${saved.status}${saved.sessionClosed ? "" : getStatusNote(saved.status)} | Duration: ${formatDuration(saved.startedAt, saved.completedAt)}\n` +
     (saved.completedAt ? `Finished: ${new Date(saved.completedAt).toISOString().slice(0, 16)}Z (${formatAge(saved.completedAt)} ago)\n` : "") +
     `Description: ${saved.description}\n` +
     `(From the session's saved record: the live record has been cleaned up, so its stats and conversation are gone.)\n\n` +
-    (saved.status === "error" ? `Error: ${saved.error}${partialOutputSuffix(saved)}` : saved.result?.trim() || "No output.");
+    (saved.status === "error"
+      ? `Error: ${saved.error}${partialOutputSuffix(saved)}`
+      : [saved.error, saved.result?.trim()].filter(Boolean).join("\n\n") || "No output.");
 
   // --- Cross-extension RPC via pi.events ---
   // RPC handlers + the `subagents:ready` broadcast are wired on `session_start`
@@ -1604,6 +1608,19 @@ export default function (pi: ExtensionAPI) {
     // as well as its children, and only its own signal terminates that.
     for (const task of workflowTasks.values()) task.abortController.abort();
     workflowTasks.clear();
+    // The completion callback records nothing from here on, so every agent whose
+    // run this cuts short is recorded now — before abortAll, which would make a
+    // running agent look like one the user had stopped.
+    for (const record of manager.listAgents()) {
+      if (record.owner || !isTopLevelAgent(record)) continue;
+      if (record.status !== "running" && record.status !== "queued" && !manager.isInFlight(record.id)) continue;
+      // A failed write must not keep the agents below from being stopped.
+      try {
+        pi.appendEntry<AgentRecordEntryData>(AGENT_RECORD_ENTRY_TYPE, closedAgentRecordEntryData(record));
+      } catch (err) {
+        console.error(`[pi-subagents] Failed to record agent ${record.id} at shutdown:`, err);
+      }
+    }
     manager.abortAll();
     // Activation-owned UI and group state (#256): `session_shutdown` also runs for
     // reload and session replacement, where the Node process survives, so a live

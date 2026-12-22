@@ -37,6 +37,8 @@ const HOOK_NAME = "swarm-board";
 /** How long changes from outside the coordinator's own tool calls (children, telemetry) gather before one snapshot. */
 const PERSIST_DELAY_MS = 100;
 const COORDINATOR = "coordinator";
+/** Why a restored card failed, at the end of its note until its agent runs again. */
+const CLOSED_NOTE = "agent's session closed";
 
 export const MAX_TITLE_CHARS = 240;
 export const MAX_NOTE_CHARS = 500;
@@ -129,6 +131,16 @@ const formatTitle = (text: string) => truncate(oneLine(text), MAX_TITLE_CHARS);
 function formatNote(text?: string): string | undefined {
 	const trimmed = text?.trim();
 	return trimmed ? truncate(trimmed, MAX_NOTE_CHARS) : undefined;
+}
+
+const CLOSED_SUFFIX = new RegExp(`(?:^|; )${CLOSED_NOTE}$`);
+const withoutClosedNote = (note?: string) => note?.replace(CLOSED_SUFFIX, "") || undefined;
+
+/** `note` ending in CLOSED_NOTE once, shortened where both would not fit. */
+function withClosedNote(note?: string): string {
+	const kept = withoutClosedNote(note);
+	const added = `; ${CLOSED_NOTE}`;
+	return kept ? `${truncate(kept, MAX_NOTE_CHARS - added.length)}${added}` : CLOSED_NOTE;
 }
 
 const serializedBytes = (sessionId: string, updatedAt: number, cards: SwarmCard[]) =>
@@ -592,7 +604,7 @@ export function registerBoard(pi: ExtensionAPI, isOn: (ctx: ExtensionContext) =>
 		timer = setTimeout(flush, PERSIST_DELAY_MS);
 	};
 
-	function restore(_event: unknown, ctx: ExtensionContext): void {
+	function restore(event: { type: string }, ctx: ExtensionContext): void {
 		if (timer) clearTimeout(timer);
 		timer = undefined;
 		current = undefined;
@@ -621,6 +633,14 @@ export function registerBoard(pi: ExtensionAPI, isOn: (ctx: ExtensionContext) =>
 		const board: SwarmBoard = { version: 1, sessionId: id, updatedAt: nextTime(live), cards, nextId: initialNextId(saved) };
 		persisted = board.updatedAt;
 		publish(board);
+		// The agents of a session that starts without a live board died with the earlier one, after its last snapshot.
+		const orphaned = (card: SwarmCard) => card.status === "doing" && card.agentId !== undefined;
+		if (event.type !== "session_start" || live || !cards.some(orphaned)) return;
+		mutate(id, (copies, now) => {
+			for (const card of copies.filter(orphaned)) {
+				Object.assign(card, { status: "failed", note: withClosedNote(card.note), updatedBy: COORDINATOR, updatedAt: now });
+			}
+		});
 	}
 
 	pi.on("session_start", async (event, ctx) => {
@@ -703,7 +723,9 @@ function trackAgent(sessionId: string, telemetry: Telemetry): void {
 		mutate(sessionId, (cards, now, allocateId) => {
 			const linked = cards.find((candidate) => candidate.agentId === telemetry.agentId);
 			if (linked) {
-				if (linked.status === "blocked") delete linked.note;
+				const note = linked.status === "blocked" ? undefined : withoutClosedNote(linked.note);
+				if (note) linked.note = note;
+				else delete linked.note;
 				Object.assign(linked, { status: "doing", updatedBy: COORDINATOR, updatedAt: now });
 			} else {
 				newCard(cards, now, allocateId, { title: formatTitle(telemetry.description || telemetry.type), status: "doing", agentId: telemetry.agentId, agent: telemetry.type, createdBy: COORDINATOR });
