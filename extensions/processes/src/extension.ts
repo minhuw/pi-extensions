@@ -37,7 +37,8 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 	const gateFor = registerSandbox(pi, requireManager);
 	registerTools(pi, requireManager, gateFor);
 	registerPsCommand(pi, requireManager, gateFor);
-	registerBash(pi, requireManager, gateFor);
+	// Every session but the root is a child (see SharedState.root).
+	registerBash(pi, requireManager, gateFor, () => sharedState().root !== instance);
 	registerBashGuard(pi);
 	pi.registerMessageRenderer<ProcessEventDetails>(MESSAGE_TYPE, (message, { expanded }, theme) => {
 		const content = typeof message.content === "string" ? message.content : "";

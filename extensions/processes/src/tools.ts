@@ -11,7 +11,7 @@ import { sharedState } from "./state.ts";
 import type { GateFor } from "./sandbox/adapter.ts";
 import type { ProcessInfo, ProcessManager, StartOptions } from "./types.ts";
 
-const NOTIFIED = "You will be notified when it becomes ready, prints errors, or exits. Do not sleep or poll; continue other work or end your turn.";
+const NOTIFIED = "You will be notified when it becomes ready, prints errors, or exits. Do not sleep or poll; continue other work or end your turn (in a child session, only once your work is done).";
 
 export const StartParameters = Type.Object({
 	command: Type.String({ minLength: 1, description: "Shell command line." }),
@@ -110,11 +110,11 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, g
 		name: "process_start",
 		label: "Process Start",
 		description:
-			'Start a long-running command (dev server, watcher) or a one-shot background job (kind "task", e.g. a build) in its own process group, with output logged. Returns at once; you are notified when it becomes ready, prints errors, or exits. Starting the same name, command, and cwd again reuses the live process if the owner and permissions still match.',
+			'Start a long-running command (dev server, watcher) or a one-shot background job (kind "task", e.g. a build) in its own process group, with output logged. Returns at once; you are notified when it becomes ready, prints errors, or exits. Starting the same name, command, and cwd again reuses the live process if the owner and permissions still match. In a child session (a subagent), use it only for services you need while you work: run a build, test, or other one-shot command in bash with `timeout` set, and report after it has ended.',
 		promptSnippet: "Start dev servers, watchers, and long builds in the background with notifications (process_*).",
 		promptGuidelines: [
-			"Use process_start instead of bash for anything long-running or backgrounded; do not use `&`, nohup, or setsid in bash.",
-			"After process_start or process_wait, do not sleep or poll process_logs; continue other work or end your turn until notified.",
+			"Use process_start instead of bash for anything long-running or backgrounded; do not use `&`, nohup, or setsid in bash. In a child session (a subagent), use it only for services you need while you work: run a build, test, or other one-shot command in bash with `timeout` set, and report after it has ended.",
+			"After process_start or process_wait, do not sleep or poll process_logs; continue other work or end your turn until notified. In a child session, ending your turn is reporting: do it only once your work is done.",
 		],
 		parameters: StartParameters,
 		prepareArguments: prepareStart,
@@ -214,7 +214,7 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, g
 			// Registered before the next tick, when an already-met condition reports.
 			sharedState().waits.set(waitId, session(ctx));
 			return {
-				content: text(`Waiting for ${target.name} (${params.until}) as ${waitId}. You will be notified when it is done; end your turn if you have nothing else to do.`),
+				content: text(`Waiting for ${target.name} (${params.until}) as ${waitId}. You will be notified when it is done; end your turn if you have nothing else to do (in a child session, only once your work is done).`),
 				details: { waitId, process: target, until: params.until },
 			};
 		},

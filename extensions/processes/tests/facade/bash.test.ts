@@ -17,7 +17,7 @@ afterEach(async () => {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function setup(timing: Partial<BashTiming> = {}) {
+function setup(timing: Partial<BashTiming> = {}, child = false) {
 	const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "processes-bash-")));
 	cleanups.push(() => fs.rmSync(cwd, { recursive: true, force: true }));
 	const manager: ProcessManager = createProcessManager({ stateDir: path.join(cwd, "state"), shell: { shell: "/bin/sh", args: ["-c"] } });
@@ -26,7 +26,7 @@ function setup(timing: Partial<BashTiming> = {}) {
 	manager.subscribe((event) => events.push(event));
 	const pi = createPi();
 	const ctx = createCtx("session-a", { cwd });
-	registerBash(pi.api, () => manager, testGate(pi, ctx, manager), { promoteAfterMs: 60_000, urlSettleMs: 200, inputMinRunMs: 0, ...timing });
+	registerBash(pi.api, () => manager, testGate(pi, ctx, manager), () => child, { promoteAfterMs: 60_000, urlSettleMs: 200, inputMinRunMs: 0, ...timing });
 	const bash = (params: { command: string; timeout?: number }, signal?: AbortSignal) => pi.tools.get("bash")!.execute("call-1", params, signal, undefined, ctx);
 	return { manager, events, pi, ctx, cwd, bash };
 }
@@ -98,6 +98,23 @@ describe("bash override", () => {
 		expect(exit?.process).toMatchObject({ id: process!.id, attached: false, exitCode: 0 });
 	});
 
+	it("keeps a child session's command in the foreground past promoteAfterMs and returns its exit code", async () => {
+		const { manager, events, bash } = setup({ promoteAfterMs: 100 }, true);
+		const result = await bash({ command: "echo started; sleep 1; echo done; exit 3" });
+		expect(text(result)).toContain("done");
+		expect(text(result)).not.toContain("moved to the background");
+		expect(result.isError).toBe(true);
+		expect(result.structuredContent.exit_code).toBe(3);
+		expect(events.find((event) => event.type === "exit")?.process).toMatchObject({ attached: true, exitCode: 3 });
+		expect(manager.list()).toEqual([]);
+	});
+
+	it("kills a child session's command on an explicit timeout", async () => {
+		const { manager, bash } = setup({ promoteAfterMs: 100 }, true);
+		await expect(bash({ command: "echo started; sleep 30", timeout: 1 })).rejects.toThrow("Command timed out after 1 seconds");
+		expect(manager.list()).toEqual([]);
+	});
+
 	it("never promotes a command that starts with sleep", async () => {
 		const { bash } = setup({ promoteAfterMs: 100 });
 		const result = await bash({ command: "sleep 0.5; echo woke" });
@@ -105,8 +122,8 @@ describe("bash override", () => {
 		expect(result.structuredContent.exit_code).toBe(0);
 	});
 
-	it("moves a server to the background once it prints a local URL and stays up", async () => {
-		const { manager, bash } = setup();
+	it.each([["top-level", false], ["child", true]])("moves a %s session's server to the background once it prints a local URL and stays up", async (_kind, child) => {
+		const { manager, bash } = setup({}, child);
 		const server = `${NODE} -e 'require("http").createServer((q,r)=>r.end("ok")).listen(0,"127.0.0.1",function(){console.log("Local: http://127.0.0.1:"+this.address().port+"/")})'`;
 		const result = await bash({ command: server });
 		expect(text(result)).toMatch(/because it printed http:\/\/127\.0\.0\.1:\d+\/ and kept running/);
@@ -116,8 +133,8 @@ describe("bash override", () => {
 		expect(await response.text()).toBe("ok");
 	});
 
-	it("moves running commands to the background when the user sends a message", async () => {
-		const { pi, ctx, manager, bash } = setup();
+	it.each([["top-level", false], ["child", true]])("moves a %s session's running commands to the background when the user sends a message", async (_kind, child) => {
+		const { pi, ctx, manager, bash } = setup({}, child);
 		const pending = bash({ command: "sleep 30" });
 		await sleep(300);
 		expect(await pi.fire("input", { type: "input", text: "hi", source: "extension", streamingBehavior: "steer" }, ctx)).toEqual([{ action: "continue" }]);
@@ -203,7 +220,7 @@ describe("bash override", () => {
 		const fake = new FakeManager();
 		const pi = createPi();
 		const ctx = createCtx("session-a");
-		registerBash(pi.api, () => fake, testGate(pi, ctx, fake), { promoteAfterMs: 60_000, urlSettleMs: 50, inputMinRunMs: 0 });
+		registerBash(pi.api, () => fake, testGate(pi, ctx, fake), () => false, { promoteAfterMs: 60_000, urlSettleMs: 50, inputMinRunMs: 0 });
 		const bash = (params: { command: string; timeout?: number }, signal?: AbortSignal) => pi.tools.get("bash")!.execute("call-1", params, signal, undefined, ctx);
 
 		// 1. Record is already gone when checkUrl() runs on output after start() resolved.
@@ -286,7 +303,7 @@ describe("bash override", () => {
 			fake.discard = failDiscard;
 			const pi = createPi();
 			const ctx = createCtx("session-a");
-			registerBash(pi.api, () => fake, testGate(pi, ctx, fake), { promoteAfterMs: 60_000, urlSettleMs: 50, inputMinRunMs: 0 });
+			registerBash(pi.api, () => fake, testGate(pi, ctx, fake), () => false, { promoteAfterMs: 60_000, urlSettleMs: 50, inputMinRunMs: 0 });
 			const bash = (params: { command: string; timeout?: number }, signal?: AbortSignal) => pi.tools.get("bash")!.execute("call-1", params, signal, undefined, ctx);
 			return { fake, bash };
 		};

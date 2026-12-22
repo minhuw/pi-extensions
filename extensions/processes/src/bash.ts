@@ -1,7 +1,9 @@
 // Pi's bash tool, executed through the process manager. A command runs attached: the call waits for it and Pi formats
 // the result as usual. When it keeps running (the user sends a message, it prints a local URL and stays up, or it runs
 // past PROMOTE_AFTER_MS without an explicit timeout) it is detached into a managed process instead of blocking the
-// turn, and the result tells the model so; its exit then arrives as a process-event notification.
+// turn, and the result tells the model so; its exit then arrives as a process-event notification. In a child session
+// elapsed time alone detaches nothing: a child has nobody to talk to meanwhile, and once it ends its turn it has
+// reported, without the result.
 import { realpathSync } from "node:fs";
 import { constants } from "node:os";
 import { createBashToolDefinition, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -11,7 +13,7 @@ import type { GateFor } from "./sandbox/adapter.ts";
 import type { ProcessInfo, ProcessManager, StopResult } from "./types.ts";
 
 export interface BashTiming {
-	/** A command without an explicit timeout moves to the background after this long. */
+	/** In a top-level session, a command without an explicit timeout moves to the background after this long. */
 	promoteAfterMs: number;
 	/** A command that printed a local URL moves once it is still running this long afterwards. */
 	urlSettleMs: number;
@@ -52,7 +54,7 @@ function discardIfPresent(processes: ProcessManager, id: string): void {
 }
 
 /** Runs commands for one bash call; `promoted` is set when the command was detached instead of finishing. */
-function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: LaunchGate, timing: BashTiming, calls: Set<Foreground>, call: { promoted?: Promotion }): BashOperations {
+function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: LaunchGate, child: boolean, timing: BashTiming, calls: Set<Foreground>, call: { promoted?: Promotion }): BashOperations {
 	return {
 		exec: (command, cwd, { onData, signal, timeout, env }) =>
 			new Promise((resolve, reject) => {
@@ -178,7 +180,7 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: 
 						checkUrl();
 						if (timeout !== undefined && timeout > 0) {
 							timers.push(setTimeout(() => stopWith(new Error(`timeout:${timeout}`)), timeout * 1000));
-						} else if (!/^\s*sleep\b/.test(command)) {
+						} else if (!child && !/^\s*sleep\b/.test(command)) {
 							timers.push(setTimeout(() => foreground.promote(`it was still running after ${Math.round(timing.promoteAfterMs / 1000)}s`), timing.promoteAfterMs));
 						}
 					})
@@ -195,16 +197,16 @@ function backgroundNotice({ process, reason }: Promotion): string {
 	return `Command still running; moved to the background as process ${process.name} (${process.id}) because ${reason}.${urls} You will be notified when it exits. Use process_logs to read its output and process_stop to end it.`;
 }
 
-export function registerBash(pi: ExtensionAPI, manager: () => ProcessManager, gateFor: GateFor, timing: BashTiming = DEFAULT_TIMING): void {
+export function registerBash(pi: ExtensionAPI, manager: () => ProcessManager, gateFor: GateFor, isChild: () => boolean, timing: BashTiming = DEFAULT_TIMING): void {
 	const calls = new Set<Foreground>();
 	const base = createBashToolDefinition(process.cwd());
 
 	pi.registerTool({
 		...base,
-		description: `${base.description} A command that keeps running (the user sends a message, it prints a local URL and stays up, or it passes ${Math.round(timing.promoteAfterMs / 1000)}s without a timeout) moves to the background as a managed process; the result says so and you are notified when it exits. An explicit timeout still kills the command.`,
+		description: `${base.description} A command that keeps running (the user sends a message, it prints a local URL and stays up, or, in a top-level session, it passes ${Math.round(timing.promoteAfterMs / 1000)}s without a timeout) moves to the background as a managed process; the result says so and you are notified when it exits. An explicit timeout still kills the command. In a child session (a subagent), elapsed time never moves a command: set \`timeout\` for one that could hang.`,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const call: { promoted?: Promotion } = {};
-			const definition = createBashToolDefinition(ctx.cwd, { operations: operations(manager, ctx, gateFor(ctx, signal), timing, calls, call) });
+			const definition = createBashToolDefinition(ctx.cwd, { operations: operations(manager, ctx, gateFor(ctx, signal), isChild(), timing, calls, call) });
 			const result = await definition.execute(toolCallId, params, signal, onUpdate, ctx);
 			if (!call.promoted) return result;
 			const first = result.content[0];
