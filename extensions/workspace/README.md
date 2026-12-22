@@ -1,6 +1,6 @@
 # Workspace
 
-Workspace checks agent writes, manages side checkouts and scratch directories under `<cwd>/.pi/workspaces/<name>`, and controls the local command sandbox. The collection loads it with [Processes](../processes/README.md#command-write-protection).
+Workspace checks the files that agent tools write, manages side checkouts and scratch directories under `<cwd>/.pi/workspaces/<name>`, and controls the sandbox that limits what local commands can write. The collection loads it with [Processes](../processes/README.md#command-write-protection).
 
 ```text
 /workspace                            list project workspaces, safety states, and allowed external paths
@@ -16,15 +16,17 @@ Workspace checks agent writes, manages side checkouts and scratch directories un
 
 ## `/sandbox`
 
-Command write protection is **on by default on macOS** and **opt-in on Linux** with [Bubblewrap](#linux-bubblewrap). Other platforms default to off and have no backend. Only interactive top-level sessions (TUI or RPC) accept these commands.
+The operating system enforces command write protection. It is **on by default on macOS** and **opt-in on Linux** with [Bubblewrap](#linux-bubblewrap). Other platforms default to off and have no backend. Workspace never reads the text of a command: **with the sandbox off, nothing checks what commands write.** Only interactive top-level sessions (TUI or RPC) accept these commands.
 
 | Command | Effect |
 | --- | --- |
 | `/sandbox status` or `/sandbox` | Show the setting and its source, project root, backend, probe result, and running managed commands with their owners. |
-| `/sandbox on` | Require protection for this session. If the backend is unavailable or the probe fails, Pi blocks launches and reports why. It never retries outside the sandbox. |
-| `/sandbox off` | Disable OS enforcement for this session. Workspace still checks tool arguments and asks about recognized external writes. |
+| `/sandbox on` | Require protection for this session. |
+| `/sandbox off` | Run commands without any write checks in this session. The [argument checks](#tool-argument-checks) for file, browser and desktop tools still apply. |
 
-To change the global default, put `{"enabled":true}` or `{"enabled":false}` in `<agentDir>/sandbox.json` (normally `~/.pi/agent/sandbox.json`). Top-level sessions without a saved setting record this choice, including in print and JSON modes. An absent file selects the platform default. An invalid or unreadable file blocks launches in those sessions until you fix it and run `/reload` or choose `/sandbox on` or `/sandbox off`.
+If the backend is unavailable or its probe fails while protection is on, Pi blocks launches and reports the cause. It never retries outside the sandbox.
+
+To set the default for this machine, put `{"enabled":true}` or `{"enabled":false}` in `<agentDir>/sandbox.json` (normally `~/.pi/agent/sandbox.json`). Top-level sessions without a saved setting record this choice, including in print and JSON modes. An absent file selects the platform default. An invalid or unreadable file blocks launches in those sessions until you fix it and run `/reload` or choose `/sandbox on` or `/sandbox off`.
 
 `/sandbox` leaves the global file unchanged. Saved settings survive reload and resume, even if the default changes. A fork starts with the current setting, even from an older turn, without copying session approvals. Children inherit the setting and session approvals from their active parent chain. A missing or ambiguous parent blocks launches.
 
@@ -35,9 +37,11 @@ Manual shell commands (including Pi's `!`) and programs launched directly by ext
 ### Where protected commands can write
 
 - The directory where Pi started (`<cwd>`). Starting at a Git checkout root also allows writes to verified Git metadata, including shared refs, configuration and hooks. Linked worktree `.git` pointer files stay read-only. Within Git's `herder/` directory only the current verified worktree is writable.
-- Side workspaces owned by this session or its active ancestors in this project's `.pi/workspaces/`. The rest of that directory stays read-only, including the registry, policy, and recovery copies. Pinning a workspace grants no access.
-- `/tmp` and, on macOS, the verified user temp directory. These are **shared**. Scripts can reach neighboring files there even when a direct `../` write would prompt. Changing `TMPDIR` adds no permission.
+- Side workspaces owned by this session or its active ancestors in this project's `.pi/workspaces/`. The agent must [create them first](#the-workspace-tool). The rest of that directory stays read-only, including the registry, policy, and recovery copies. Pinning a workspace grants no access.
+- `/tmp` and, on macOS, the verified user temp directory. These are **shared**. Commands can change any of your files there, including those of other projects. Changing `TMPDIR` adds no permission.
 - [Approved external paths](#external-path-confirmation). Changing directories grants no write access. For an external build cache, approve just that directory (for example, `/workspace allow ~/.cache/pika-target`) or put it inside the project.
+
+A write anywhere else fails while the command runs, after its earlier steps took effect.
 
 **Starting below a Git root.** Protected commands can write in the starting directory, but the rest of the checkout and its Git metadata stay read-only, even under `/tmp`. Commands such as `git commit` can fail on `index.lock`.
 
@@ -51,11 +55,15 @@ Run `/sandbox status` to test Bubblewrap before opting in with `/sandbox on`. Pi
 
 Bubblewrap mounts the host filesystem read-only and reopens writable paths at launch. It supplies a minimal `/dev` instead of the host device tree. Do not assume GPU or CUDA access. Each launch has its own PID namespace but shares the host network. See [process signals and shutdown](../processes/README.md#lifecycle).
 
-Bubblewrap can mount only existing paths. An exact file approval permits in-place writes. It cannot create a missing file or replace the file with a temporary one. If a nested `.pi/workspaces/` or `<git-common-dir>/herder/` is absent at launch, it gets no separate read-only mount. Workspace still blocks recognized writes there, but scripts can create the directory under a writable parent. Restart running commands after these directories are initialized.
+Bubblewrap can mount only existing paths. An exact file approval permits in-place writes. It cannot create a missing file or replace the file with a temporary one. If a nested `.pi/workspaces/` or `<git-common-dir>/herder/` is absent at launch, it gets no separate read-only mount, and commands can create the directory under a writable parent. Restart running commands after these directories are initialized.
 
 ### Limits of protection
 
 The sandbox limits accidental writes. Commands can still read secrets and use the network. Host services and inherited writable file descriptors can allow writes elsewhere. Run only trusted code.
+
+The sandbox keeps `<cwd>`, `<cwd>/.git`, `.pi/workspaces/` and workspace roots from being removed or renamed, but not the writable contents of `<cwd>`, `<cwd>/.git` and workspaces from being deleted. `rm -rf .git` destroys the repository's history and then fails on the directory itself. There is no rollback.
+
+If `<cwd>` has no `.git` of its own, a command can create one. `write` and `edit` treat a valid Git directory named by that file as part of the project.
 
 On macOS, Processes uses `/usr/bin/sandbox-exec` and sets `CLANG_MODULE_CACHE_PATH` to a temporary cache only when unset. The write profile leaves normal process visibility and signal permissions in place. Nested macOS sandboxes are unsupported, so tools that start their own sandbox can fail.
 
@@ -65,9 +73,9 @@ For macOS compatibility, only the verified setuid system binary at `/bin/ps` run
 
 Use `/workspace allow <path>` to approve a path for this project and `/workspace deny <path>` to revoke it. `/workspace list` shows allowed paths. These commands are separate from `/sandbox`.
 
-In an interactive root session, recognized external writes offer `Allow for this session`, `Allow for this project`, or `Deny`. Session approvals last until reload or session close. Project approvals persist in `.pi/workspaces/policy.json`. **Protected shell commands and restarts have no `Allow once`.** Use `write` or `edit` for a single approved write.
+In an interactive root session, an external write by a file, browser or desktop tool offers `Allow once`, `Allow for this session`, `Allow for this project`, or `Deny`. Session approvals last until reload or session close. Project approvals persist in `.pi/workspaces/policy.json`. Child and non-interactive sessions block unapproved writes without prompting.
 
-Child and non-interactive sessions block unapproved writes without prompting. A script that computes its own path can also hit a permission error without a prompt. Approve the path before retrying.
+**Commands never prompt.** With the sandbox on, approve the path with `/workspace allow` before retrying, or have the agent use `write` or `edit` and choose `Allow once` for a single write.
 
 With the sandbox on, approve the real path. A file approval such as `/workspace allow ~/notes/a.txt` covers only a regular file with that name in its original directory. Hard links and symbolic links are excluded. Programs that save via a neighboring temporary file may fail. Approving `~/notes` covers the whole directory tree. Replacing the directory invalidates its approval.
 
@@ -79,53 +87,24 @@ Older `allowedPaths` entries and approvals made while protection is off are igno
 
 ### Tool argument checks
 
-The extension inspects `write`, `edit`, mutating `bash` tool calls (`mkdir`, `touch`, `rm`, `rmdir`, `cp`, `mv`, `ln`, `install`, `tee`, `dd of=`, `tar -C`/`-cf`, `unzip -d`, `git clone`, `git init`, `git worktree add`, `cargo new`/`init`, `npm`/`pnpm`/`yarn` `--prefix`/`-C`/`--dir`/`--cwd`, `cd <dir> && ...`, and shell output redirections `>`, `>>`, `>|`, `&>`, `&>>`, and `<>`), `process_start` shell commands and optional `cwd`, `agent_browser` optional `cwd`, write flags (`--profile <path>`/`--profile=<path>`, `--download-path <path>`/`--download-path=<path>`), and file-writing subcommands (`screenshot <path>`, `pdf <path>`, `trace start`/`stop <path>`, `state save <path>`, `download [ref] <path>`, `record start <path>`), and `agent_desktop` write flags (`--screenshot <path>`/`--screenshot=<path>`, `--trace <path>`/`--trace=<path>`) and file-writing subcommands (`screenshot <path>`, `trace export [--out <path>|--out=<path>]`, resolving relative targets and omitted `--out` against optional `cwd`; read-only `agent_desktop` calls and bare `screenshot` without an output path are not blocked even with an external `cwd`).
+These tools run outside the command sandbox and name the paths they write, so Workspace checks their arguments, with the sandbox on or off: `write`, `edit`, `agent_browser` optional `cwd`, write flags (`--profile <path>`/`--profile=<path>`, `--download-path <path>`/`--download-path=<path>`), and file-writing subcommands (`screenshot <path>`, `pdf <path>`, `trace start`/`stop <path>`, `state save <path>`, `download [ref] <path>`, `record start <path>`), and `agent_desktop` write flags (`--screenshot <path>`/`--screenshot=<path>`, `--trace <path>`/`--trace=<path>`) and file-writing subcommands (`screenshot <path>`, `trace export [--out <path>|--out=<path>]`, resolving relative targets and omitted `--out` against optional `cwd`; read-only `agent_desktop` calls and bare `screenshot` without an output path are not blocked even with an external `cwd`).
 
 All candidate paths are canonicalized before evaluation:
 
 - A leading `~` is expanded in a `write` or `edit` `path`; `$HOME` and `${HOME}` are not.
-- A word of a `bash` command is read the way bash reads it, and the result is final: it is resolved as written and never expanded again.
-  - `$HOME` and `${HOME}` become the home directory, bare or inside double quotes: `$HOME/f`, `"${HOME}/f"`.
-  - `~` becomes the home directory when it starts the word, nothing quotes it, and `/` or the end of the word follows: `~`, `~/f`. The same holds right after the first `=` of a word whose text before that `=` is a variable name: `dd of=~/f`, but not `--out=~/f`.
-  - A quoted or escaped `~`, `$HOME`, or space is literal, and nothing is trimmed: `'~/f'`, `"~/f"`, and `\~/f` name a file in a directory named `~` under `<cwd>`, `'$HOME/f'` and `\$HOME/f` a file in a directory named `$HOME`, and `' f'` a file whose name starts with a space. Quote characters inside quotes stay: `"'q'"` is `'q'`.
-  - Every other expansion keeps its source text; see [Limits](#limits).
-- A `write` or `edit` `path` is first normalized the way Pi's file tools resolve it: Unicode spaces become plain spaces, one leading `@` is dropped, and a `file://` URL becomes its filesystem path, so `@/x/f` and `file:///x/f` are judged as `/x/f`. A `file://` URL that names no local file is blocked. After that normalization the path is taken literally, with no trimming, quote stripping, or `$HOME` expansion, as in Pi: `$HOME/f` is a file in a directory named `$HOME` under `<cwd>`, and ` f` is a file whose name starts with a space. Words in `bash` commands keep `@` and `file:` literal.
+- A `write` or `edit` `path` is first normalized the way Pi's file tools resolve it: Unicode spaces become plain spaces, one leading `@` is dropped, and a `file://` URL becomes its filesystem path, so `@/x/f` and `file:///x/f` are judged as `/x/f`. A `file://` URL that names no local file is blocked. After that normalization the path is taken literally, with no trimming, quote stripping, or `$HOME` expansion, as in Pi: `$HOME/f` is a file in a directory named `$HOME` under `<cwd>`, and ` f` is a file whose name starts with a space.
 - Symlinks are resolved through the deepest existing ancestor on disk, so a symlink inside `<cwd>` that points outside `<cwd>` is evaluated by its real external target. A link's target text is read literally, as the OS reads it.
-- The guard normally allows the project, verified Git directories, temporary files and approved paths, subject to [workspace ownership](#lifecycle-quota-release-sweep-and-telemetry) and [guard state protections](#guard-state-files). With the sandbox off, the shell uses these checks alone and the prompt also offers `Allow once`.
+- The guard normally allows the project, verified Git directories, temporary files and approved paths, subject to [workspace ownership](#lifecycle-quota-release-sweep-and-telemetry) and [guard state protections](#guard-state-files). A relative `../` path into a temporary directory still prompts.
 
 ### Guard state files
 
-The extension manages `policy.json` (project policy), `.registry.json` (workspace registry), and the entire `.recovery/` tree under `<cwd>/.pi/workspaces/`. The guard blocks writes to these paths through `write`, `edit`, `bash`, `process_start`, `agent_browser`, and `agent_desktop` without prompting, including in child and non-interactive sessions. It compares canonical paths without regard to case, including paths reached through `..` or symlinks. Session and project allowlists cannot override the block.
+The extension manages `policy.json` (project policy), `.registry.json` (workspace registry), and the entire `.recovery/` tree under `<cwd>/.pi/workspaces/`. The guard blocks writes to these paths and to `<cwd>/.git` itself through `write`, `edit`, `agent_browser`, and `agent_desktop` without prompting, including in child and non-interactive sessions. It compares canonical paths without regard to case, including paths reached through `..` or symlinks. Session and project allowlists cannot override the block.
 
-For `bash` and `process_start`, the guard also blocks recognized destructive operations on ancestors, including `rm`, `rmdir`, and `mv` that would remove or move a parent directory (`rm -rf .pi/workspaces`, `mv .pi .pi-old`). It checks write targets and redirections even on read-only commands (`cat a > .pi/workspaces/policy.json`). Two further rules apply to commands outside the read-only list below.
-
-1. **Block commands that name a protected path.** Examples include `sed -i s/a/b/ .pi/workspaces/policy.json`, `truncate -s 0 .pi/workspaces/.registry.json`, and `python3 tool.py --out=.pi/workspaces/.recovery/copy`.
-2. **Block a same-named entry dropped into the directory.** One word resolves to `<cwd>/.pi/workspaces` itself and another has the basename `policy.json`, `.registry.json`, or `.recovery`, as in `cp /tmp/policy.json .pi/workspaces/` or `install -t .pi/workspaces /tmp/.registry.json`.
-
-The read-only list is exactly `cat`, `head`, `tail`, `wc`, `ls`, `stat`, `test`, `[`, `diff`, `cmp`, `jq`, and `grep`. The verb is the command name after leading `KEY=VALUE` assignments and `sudo`, `env`, `command`, `nohup`, `nice`, and `timeout` wrappers (including their option flags and `env -C`/`--chdir` or `sudo -D`/`--chdir` directory shifts). The guard tracks `cd` and `pushd` into `.recovery/` as directory changes. Other unlisted verbs that name a protected path are blocked, even when they would only read the file or pass its name to another machine (`ssh host rm .pi/workspaces/policy.json`), so `echo .pi/workspaces/policy.json | xargs truncate -s 0` is blocked at `echo`. A word resolves the way a write target does: read as bash reads it, against the working directory after `cd` and `pushd`, with symlinks followed, ignoring letter case. It resolves as itself and, when it contains `=`, also as the text after its first `=` (`--file=PATH`, `of=PATH`). For these two rules only, that text is also read with a leading `~` or `~/` as the home directory whatever precedes the `=`: bash passes `--out=~/f` on unchanged, and the program may expand the `~` itself. Either reading blocks. The rules apply to the same commands the write guard walks: subshells, pipelines, command substitutions, and heredocs read by a local shell.
-
-Reading with a listed verb (`jq . .pi/workspaces/policy.json`), writing inside an authorized workspace (`cp /tmp/policy.json .pi/workspaces/side/`), and editing a same-named file in the project root stay allowed.
-
-### Shell output
-
-For `bash` and `process_start`, output redirections, `tee`, and `dd of=` skip the external write prompt for these exact shell words only.
-
-- `/dev/stdout`, `/dev/stderr`, `/dev/fd/1`, and `/dev/fd/2` name standard output or error.
-- `/dev/null`, `/dev/zero`, and `/dev/tty` qualify only when verified as the corresponding character device on Linux or macOS.
-
-Each destination is checked separately. In `tee /dev/stderr ../outside/result.txt`, the file still needs approval if outside the allowed paths. Protected paths take precedence. Other descriptors and devices, unverified device nodes, ordinary `write` and `edit` calls, and operations such as deleting, replacing, renaming, or creating directories still use normal path checks. No `/dev` permission is saved for stream output.
-
-Read-only input, descriptor duplication or closure (`2>&1`, `>&-`), and Bash network redirections (`/dev/tcp/...`, `/dev/udp/...`) do not count as file writes. The OS may still refuse to reopen a pipe or provide a terminal. Use `>&2` to send output directly to standard error.
-
-### Limits
-
-The guard checks `write` and `edit` against the resolved file path. For shell commands it uses [`unbash`](https://github.com/webpro-nl/unbash) to inspect command text before launch. It follows `cd`, pipelines, subshells, and heredocs read by a local shell. For `ssh host cmd > /x/log`, it checks the local redirection only.
-
-Static checks can miss writes through interpreters, nested shells, in-place editors, variables, globs, `eval`, or `xargs`. For example, `python3 experiment.py` may write a file without naming it in the command. With the sandbox on, the OS still enforces the [write restrictions](#where-protected-commands-can-write) when the script runs. With it off, indirect writes can also change [guard state files](#guard-state-files).
+For commands, the sandbox keeps the whole `.pi/workspaces/` directory read-only apart from the workspaces they may use. With the sandbox off, a command can change these files, including the approvals in `policy.json`.
 
 ## The `workspace` tool
 
-Workspace keeps side directories out of Git with `<cwd>/.pi/workspaces/.gitignore` containing `*`. A recognized write can register a new workspace automatically, subject to the [per-session quota](#lifecycle-quota-release-sweep-and-telemetry). For scripts that choose paths at runtime, ask the agent to create the workspace first.
+Workspace keeps side directories out of Git with `<cwd>/.pi/workspaces/.gitignore` containing `*`. **The agent creates a workspace with this tool before a command uses it.** Commands never register one, and the sandbox stops them from creating one. The new directory is empty, so `git clone <url> .pi/workspaces/<name>` and `git worktree add .pi/workspaces/<name>` accept it. A file, browser or desktop tool that writes into a new `.pi/workspaces/<name>/` registers it automatically, subject to the [per-session quota](#lifecycle-quota-release-sweep-and-telemetry).
 
 ```ts
 workspace({
@@ -156,8 +135,8 @@ The limits are `WORKSPACE_LIMITS` in `registry.ts`: `maxHeldPerSession` 3, `swee
 - **Lease.** Every registration (the `workspace` tool's `"create"` and the guard's automatic registration) records the session id and `process.pid`. A workspace is `ACTIVE` while its session is open in this process, or while its `pid` is another live process. This process's own pid counts only through its open sessions. `/reload` keeps the session open: its workspaces are neither closed nor collected.
 - **Resume.** Returning to the original session restores access to its verified pinned and unpinned workspaces before the startup sweep, subject to quota and process holds. Released, moved or replaced directories stay excluded. Copying a session file or forking the session grants no ownership.
 - **Ownership.** With protection on, claiming an existing workspace requires the `workspace` tool's `"create"` action and your confirmation. This includes older pinned workspaces without a verified owner. Another active owner's workspace, a pin with a recorded owner, or a workspace still held by a process group cannot be claimed. With protection off, touching a workspace can transfer ownership once the old owner releases it or leaves.
-- **Quota.** A session holds a workspace it owns that is neither released nor pinned. A call that would make a session hold more than `maxHeldPerSession` fails: `"create"` throws, and the guard blocks the `write`, `edit`, or `bash` call before any approval prompt. The error lists the held workspaces and asks to release or pin one first. Touching a workspace the session already holds never counts; child sessions have their own quota.
-- **Removal.** Deletion alone never registers a workspace. The sandbox prevents removing or renaming project and workspace roots and their ancestors. Use `"release"` or `/workspace gc` instead of `rm` or `git worktree remove`. A script can still delete writable contents or change Git metadata before failing. There is no rollback.
+- **Quota.** A session holds a workspace it owns that is neither released nor pinned. A call that would make a session hold more than `maxHeldPerSession` fails: `"create"` throws, and the guard blocks the file, browser or desktop tool call before any approval prompt. The error lists the held workspaces and asks to release or pin one first. Touching a workspace the session already holds never counts; child sessions have their own quota.
+- **Removal.** Use `"release"` or `/workspace gc` instead of `rm` or `git worktree remove`. With the sandbox on, those commands delete the contents and then fail, because the workspace root cannot be removed. If that leaves broken Git metadata behind, Pi blocks further commands until the workspace is released, and the error names it.
 - **Running commands.** Each protected launch holds every writable side workspace, even unused ones, until the entire process group exits. Release frees quota and ends access for new launches immediately. GC and new claims wait for the last group to exit. If exit cannot be confirmed, the workspace stays in `REVIEW`.
 - **Sweep.** At `session_start` of a top-level `tui` or `rpc` session (not a child session or a `print`/`json` run), the extension runs `/workspace gc --yes` for the project in the background, at most once per `sweepIntervalMs` per project and once at a time per project in the process. It removes `SAFE` workspaces only. A failure is shown with an error notification. When `reviewNoticeThreshold` or more `REVIEW` workspaces remain, one notification gives their count and size and suggests `/workspace gc`. The system prompt never changes.
 - **Telemetry.** Bound sessions append `pi-extensions.workspace` custom entries with `data.event`:
@@ -221,4 +200,4 @@ npm run test:workspace
 npm run typecheck
 ```
 
-The offline Vitest suite covers path canonicalization, symlink escape detection, bash write target extraction, `.pi/workspaces` closure and registry persistence, `PINNED` / `ACTIVE` / `SAFE` / `REVIEW` safety classification, pid leases, ownership, the per-session quota, deletions that never register, release removal, sweep gating, telemetry entries, linked `git worktree` cleanup, symlinked `.pi/workspaces/<name>` entries that garbage collection must not follow, and real Pi session runs on the faux provider.
+The offline Vitest suite covers path canonicalization, symlink escape detection, the sandbox write policy, `.pi/workspaces` closure and registry persistence, `PINNED` / `ACTIVE` / `SAFE` / `REVIEW` safety classification, pid leases, ownership, the per-session quota, release removal, sweep gating, telemetry entries, linked `git worktree` cleanup, symlinked `.pi/workspaces/<name>` entries that garbage collection must not follow, and real Pi session runs on the faux provider.

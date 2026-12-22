@@ -11,7 +11,7 @@ import {
 	WORKSPACE_SHARED_KEY,
 	type WorkspaceSharedState,
 } from "../index.ts";
-import { inspectBashCommand, resolveCanonicalPath, workspacesDir } from "../policy.ts";
+import { workspacesDir } from "../policy.ts";
 import {
 	assertWorkspaceQuota,
 	hasLiveOtherOwner,
@@ -99,7 +99,7 @@ async function startSession(options?: { child?: boolean }) {
 const create = (name: string) => fauxToolCall("workspace", { action: "create", name });
 
 describe("workspace names", () => {
-	it("rejects glob metacharacters so bash-parsed globs are never registered", () => {
+	it("rejects glob metacharacters", () => {
 		for (const name of ["processes-test-*", "a?", "[ab]", "x]", "{a,b}", "y}"]) {
 			expect(() => validateWorkspaceName(name), name).toThrow(/glob characters/);
 		}
@@ -123,12 +123,12 @@ describe("pid lease", () => {
 		expect((await inspectWorkspaceSafety(own, { activeSessionIds: new Set(["ended"]) })).status).toBe("ACTIVE");
 	});
 
-	it("records process.pid from the tool and the guard, and keeps a reloaded session's workspaces active and unclosed", async () => {
+	it("records process.pid from the tool and the write guard, and keeps a reloaded session's workspaces active and unclosed", async () => {
 		const h = await startSession();
 		try {
 			await h.runTools([
 				create("by-tool"),
-				fauxToolCall("bash", { command: "mkdir -p .pi/workspaces/by-guard/sub" }),
+				fauxToolCall("write", { path: ".pi/workspaces/by-guard/sub/f", content: "x" }),
 			]);
 			const entries = await readRegistry(projectCwd);
 			for (const name of ["by-tool", "by-guard"]) {
@@ -221,18 +221,15 @@ describe("per-session quota", () => {
 		try {
 			await h.runTools([create("one"), create("two"), create("three")]);
 			await h.runTools([
-				fauxToolCall("bash", { command: "mkdir -p .pi/workspaces/four/x .pi/workspaces/one/y" }),
+				fauxToolCall("write", { path: ".pi/workspaces/four/x", content: "x" }),
 				fauxToolCall("write", { path: ".pi/workspaces/two/f.txt", content: "x" }),
-				fauxToolCall("bash", { command: "touch .pi/workspaces/processes-test-*" }),
 			]);
-			const [blocked, held, glob] = h.toolResults().slice(-3);
+			const [blocked, held] = h.toolResults().slice(-2);
 			expect(blocked!.isError).toBe(true);
 			expect(blocked!.text).toContain('cannot start holding "four"');
 			expect(blocked!.text).toContain('workspace({action: "release", name})');
 			expect(fs.existsSync(path.join(workspacesDir(projectCwd), "four"))).toBe(false);
-			expect(fs.existsSync(path.join(workspacesDir(projectCwd), "one", "y"))).toBe(false);
 			expect(held!.isError).toBe(false);
-			expect(glob!.isError).toBe(false);
 			expect((await readRegistry(projectCwd)).map((entry) => entry.name).sort()).toEqual(["one", "three", "two"]);
 			expect(h.telemetry().filter((data) => data.event === "quota_refused")).toEqual([
 				{ event: "quota_refused", name: "four", held: ["one", "two", "three"], limit: 3 },
@@ -240,7 +237,7 @@ describe("per-session quota", () => {
 
 			const child = await startSession({ child: true });
 			try {
-				await child.runTools([fauxToolCall("bash", { command: "mkdir -p .pi/workspaces/child-ws" })]);
+				await child.runTools([fauxToolCall("write", { path: ".pi/workspaces/child-ws/f", content: "x" })]);
 				expect(child.toolResults().at(-1)!.isError).toBe(false);
 				const childEntry = (await readRegistry(projectCwd)).find((entry) => entry.name === "child-ws");
 				expect(childEntry?.sessionId).toBe(child.session.sessionId);
@@ -258,76 +255,6 @@ describe("per-session quota", () => {
 	});
 });
 
-describe("removal is never a touch", () => {
-	it("tags rm and rmdir targets as deletions unless the same command also writes them", () => {
-		const ws = workspacesDir(projectCwd);
-		expect(
-			inspectBashCommand(
-				"rm -rf .pi/workspaces/a; rmdir .pi/workspaces/b; rm -rf .pi/workspaces/c && mkdir .pi/workspaces/c; rm x > .pi/workspaces/d/log",
-				projectCwd,
-			).writeTargets,
-		).toEqual([
-			{ path: path.join(ws, "a"), deletes: true },
-			{ path: path.join(ws, "b"), deletes: true },
-			{ path: path.join(ws, "c"), deletes: false },
-			// A command's redirections are visited before its words.
-			{ path: path.join(ws, "d", "log"), deletes: false },
-			{ path: path.join(resolveCanonicalPath(projectCwd), "x"), deletes: true },
-		]);
-	});
-
-	it("keeps the first target position when writes precede or follow deletions", () => {
-		const cwd = resolveCanonicalPath(projectCwd);
-		const command = "rm first; touch second; rm ./second gone > log 2>> errors; touch ./first; rm log; rmdir gone";
-		expect(inspectBashCommand(command, projectCwd).writeTargets).toEqual([
-			{ path: path.join(cwd, "first"), deletes: false },
-			{ path: path.join(cwd, "second"), deletes: false },
-			{ path: path.join(cwd, "log"), deletes: false },
-			{ path: path.join(cwd, "errors"), deletes: false },
-			{ path: path.join(cwd, "gone"), deletes: true },
-		]);
-	});
-
-	it("lets a session at quota rm -rf any workspace without registering it, while the write guard still sees the targets", async () => {
-		await touchWorkspace(projectCwd, { name: "unheld" }, agentDir);
-		await mkdir(path.join(workspacesDir(projectCwd), "unregistered", "sub"), { recursive: true });
-		await recordWorkspaceSweep(projectCwd, new Date());
-		const outside = path.join(sandboxRoot, "outside");
-		await mkdir(outside);
-		const h = await startSession();
-		try {
-			await h.runTools([create("one"), create("two"), create("three")]);
-			await h.runTools([
-				fauxToolCall("bash", { command: "rm -rf .pi/workspaces/unheld .pi/workspaces/unregistered" }),
-				fauxToolCall("bash", { command: "rm -rf .pi/workspaces/one" }),
-				fauxToolCall("bash", { command: "rmdir .pi/workspaces/two" }),
-				fauxToolCall("bash", { command: "rm .pi/workspaces/.registry.json" }),
-				fauxToolCall("bash", { command: `rm -rf ${outside}` }),
-			]);
-			const [unheld, one, two, stateFile, external] = h.toolResults().slice(-5);
-			for (const result of [unheld, one, two]) expect(result!.isError, result!.text).toBe(false);
-			for (const name of ["unheld", "unregistered", "one", "two"]) {
-				expect(fs.existsSync(path.join(workspacesDir(projectCwd), name)), name).toBe(false);
-			}
-			expect(stateFile!.text).toContain("managed by the workspace extension");
-			expect(external!.text).toContain("Blocked write outside project working directory");
-			expect(fs.existsSync(outside)).toBe(true);
-
-			const registry = await readRegistry(projectCwd);
-			expect(registry.find((entry) => entry.name === "unheld")?.sessionId).toBeUndefined();
-			expect(registry.some((entry) => entry.name === "unregistered")).toBe(false);
-			expect(h.telemetry().filter((data) => data.event === "create").map((data) => data.name)).toEqual([
-				"one",
-				"two",
-				"three",
-			]);
-			expect(h.telemetry().some((data) => data.event === "quota_refused")).toBe(false);
-		} finally {
-			await h.dispose();
-		}
-	});
-});
-
 describe("ownership", () => {
 	it("keeps a live owner when a child touches its workspace, and transfers ownership once the owner ends", async () => {
 		const parent = await startSession();
@@ -335,7 +262,7 @@ describe("ownership", () => {
 		try {
 			await parent.runTools([create("p-ws")]);
 			await child.runTools([
-				fauxToolCall("bash", { command: "touch .pi/workspaces/p-ws/f" }),
+				fauxToolCall("write", { path: ".pi/workspaces/p-ws/f", content: "x" }),
 				create("p-ws"),
 				create("c1"),
 				create("c2"),
@@ -354,11 +281,11 @@ describe("ownership", () => {
 
 			await parent.dispose();
 			// The owner is gone: touching now takes the workspace over, which counts toward the child's quota.
-			await child.runTools([fauxToolCall("bash", { command: "touch .pi/workspaces/p-ws/g" })]);
+			await child.runTools([fauxToolCall("write", { path: ".pi/workspaces/p-ws/g", content: "x" })]);
 			expect(child.toolResults().at(-1)!.text).toContain('cannot start holding "p-ws"');
 			await child.runTools([
 				fauxToolCall("workspace", { action: "release", name: "c1" }),
-				fauxToolCall("bash", { command: "touch .pi/workspaces/p-ws/g" }),
+				fauxToolCall("write", { path: ".pi/workspaces/p-ws/g", content: "x" }),
 			]);
 			expect(child.toolResults().at(-1)!.isError).toBe(false);
 			const transferred = (await readRegistry(projectCwd)).find((entry) => entry.name === "p-ws");

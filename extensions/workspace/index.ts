@@ -18,7 +18,6 @@ import {
 	extractAgentBrowserWriteTargets,
 	extractAgentDesktopWriteTargets,
 	extractWorkspaceNameFromPath,
-	inspectBashCommand,
 	normalizeAgentDesktopCwd,
 	normalizeFileToolPath,
 	policyFilePath,
@@ -146,7 +145,7 @@ function findManagedStateFile(targetPaths: string[], cwd: string): string | unde
 }
 
 export function buildWorkspaceSystemPromptSection(cwd: string): string {
-	return `Workspace rules: Keep file writes inside the current project (${cwd}). When you need a side checkout, clone, worktree, or isolated experiment, create it under ${cwd}/.pi/workspaces/<name> (which is git-ignored) or use the workspace tool. Ephemeral temporary files may use /tmp. Do not create or modify directories in ~/projects or other paths outside ${cwd} unless explicitly approved by the user.`;
+	return `Workspace rules: Keep file writes inside the current project (${cwd}). When you need a side checkout, clone, worktree, or isolated experiment, first create ${cwd}/.pi/workspaces/<name> (which is git-ignored) with the workspace tool, then use it in commands. git clone and git worktree add accept the empty directory. Commands do not register workspaces, and the command sandbox stops them from creating one. Remove one with the tool's release action, not with rm or git worktree remove. Ephemeral temporary files may use /tmp. Do not create or modify directories in ~/projects or other paths outside ${cwd} unless explicitly approved by the user.`;
 }
 
 export const WorkspaceToolParameters = Type.Object({
@@ -389,8 +388,7 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 	pi.on("session_start", async (event, ctx) => {
 		const state = getSharedState();
 		activation?.close({ type: "session_shutdown", reason: "reload" });
-		const session = new SandboxSession(pi, ctx, state.sandbox, state.activeSessionIds,
-			(result) => recordTouch(result, "guard"), recordQuotaRefusal, fromChildHook);
+		const session = new SandboxSession(pi, ctx, state.sandbox, state.activeSessionIds, fromChildHook);
 		activation = session;
 		bound = true;
 		syncChildSessionHook();
@@ -475,23 +473,17 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 		const sandbox = current(ctx);
 		const { id: sessionId } = sandbox;
 		const guard = sandbox.guard();
-		if (guard.enabled && (event.toolName === "bash" || event.toolName === "process_start" || event.toolName === "process_restart")) {
-			// Early checks neither register workspaces nor supply a permit to the eventual launcher.
-			// Only the manager knows the final command and directory for a restart.
-			if (event.toolName === "process_restart") return sandbox.check();
-			const input = event.input as { command: string; cwd?: string };
-			const start = event.toolName === "process_start";
-			// Preserve relative parent traversal for the static guard. Processes supplies the final real cwd at launch.
-			const cwd = start && input.cwd ? input.cwd.replace(/^@/, "") : sandbox.root;
-			return sandbox.check({ kind: start ? "start" : "bash", command: input.command, cwd });
+		if (event.toolName === "bash" || event.toolName === "process_start" || event.toolName === "process_restart") {
+			// Never judge a command by its text. The sandbox limits what it writes, and with the sandbox off nothing does.
+			if (guard.enabled) await sandbox.check();
+			return undefined;
 		}
 
 		let targetPaths: string[] = [];
-		// Every local write target, deletions included: the state-file block sees them all.
+		// Every local write target, for the state-file block.
 		let localWritePaths: string[] = [];
-		// Targets that create or change files; a deletion (`rm`, `rmdir`) never registers a workspace.
+		// Targets that can register a workspace.
 		let workspaceTouchPaths: string[] = [];
-		let namedStateFile: string | undefined;
 		const isFileTool = event.toolName === "write" || event.toolName === "edit";
 
 		if (isFileTool) {
@@ -512,32 +504,6 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 			targetPaths = [filePath];
 			localWritePaths = [resolveLiteralPath(filePath, ctx.cwd, "entry")];
 			workspaceTouchPaths = [filePath];
-		} else if (event.toolName === "bash") {
-			const input = event.input as { command?: unknown } | undefined;
-			const command = typeof input?.command === "string" ? input.command : undefined;
-			if (!command || !command.trim()) return undefined;
-			// The extractor reads each word the way bash does and resolves it, so every check below reads these paths literally too.
-			// A command that names a state file counts whatever it is, not only the writes the extractor knows.
-			const inspected = inspectBashCommand(command, ctx.cwd, ctx.cwd, managedStateFiles(ctx.cwd));
-			localWritePaths = inspected.writeTargets.map((target) => target.path);
-			workspaceTouchPaths = inspected.writeTargets.filter((target) => !target.deletes).map((target) => target.path);
-			namedStateFile = inspected.namedStateFile;
-			targetPaths = localWritePaths;
-		} else if (event.toolName === "process_start") {
-			const input = event.input as { command?: unknown; cwd?: unknown } | undefined;
-			const command = typeof input?.command === "string" ? input.command : undefined;
-			const rawCwd = typeof input?.cwd === "string" && input.cwd.length > 0 ? input.cwd : undefined;
-			const cleanedCwd = rawCwd ? (rawCwd.startsWith("@") ? rawCwd.slice(1) : rawCwd) : undefined;
-			if ((!command || !command.trim()) && !cleanedCwd) return undefined;
-			const targetCwd = cleanedCwd ? resolveLiteralPath(cleanedCwd, ctx.cwd) : ctx.cwd;
-			if (command && command.trim()) {
-				const inspected = inspectBashCommand(command, targetCwd, ctx.cwd, managedStateFiles(ctx.cwd));
-				localWritePaths = inspected.writeTargets.map((target) => target.path);
-				workspaceTouchPaths = inspected.writeTargets.filter((target) => !target.deletes).map((target) => target.path);
-				namedStateFile = inspected.namedStateFile;
-			}
-			// Keep raw `cleanedCwd` first so `isRelativeParentTraversal` still fires in `evaluatePathAccess`.
-			targetPaths = [...(cleanedCwd ? [cleanedCwd] : []), ...localWritePaths];
 		} else if (event.toolName === "agent_browser") {
 			const input = event.input as { argv?: unknown; cwd?: unknown } | undefined;
 			const argv = Array.isArray(input?.argv)
@@ -570,7 +536,7 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 		}
 
 		// The guard's own state and <cwd>/.git are never a tool's to write: no prompt, and no allow list unblocks them.
-		const managedFile = findManagedStateFile(localWritePaths, ctx.cwd) ?? namedStateFile;
+		const managedFile = findManagedStateFile(localWritePaths, ctx.cwd);
 		if (managedFile) {
 			if (managedFile.endsWith("/.recovery")) {
 				return {
@@ -710,7 +676,7 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 		name: "workspace",
 		label: "Workspace",
 		description:
-			"Create, list, pin, unpin, or release isolated project workspaces under <cwd>/.pi/workspaces/<name>. Use this for side git clones, worktrees, or scratch directories that belong to this project.",
+			"Create, list, pin, unpin, or release isolated project workspaces under <cwd>/.pi/workspaces/<name>. Use this for side git clones, worktrees, or scratch directories that belong to this project. Create a workspace before a command writes to it. The new directory is empty, so git clone and git worktree add accept it.",
 		promptSnippet: "Manage isolated side workspaces under .pi/workspaces/<name> (create, list, pin, unpin, release).",
 		parameters: WorkspaceToolParameters,
 		prepareArguments: prepareWorkspaceArguments,

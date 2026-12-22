@@ -2,7 +2,6 @@ import {
 	evaluatePathAccess,
 	extractAgentBrowserWriteTargets,
 	extractAgentDesktopWriteTargets,
-	inspectBashCommand,
 	normalizeAgentDesktopCwd,
 	resolveLiteralPath,
 } from "../../policy.ts";
@@ -17,16 +16,6 @@ export function filterExternalPaths(targetPaths: readonly string[], cwd: string)
 		}
 	}
 	return [...new Set(external)];
-}
-
-/** Collects write target paths from `inspectBashCommand`. */
-export function bashWritePaths(command: string, cwd: string, projectCwd?: string): string[] {
-	return inspectBashCommand(command, cwd, projectCwd).writeTargets.map((target) => target.path);
-}
-
-/** Collects external write target paths from `inspectBashCommand` + `evaluatePathAccess`. */
-export function bashExternalWritePaths(command: string, cwd: string, baseCwd?: string): string[] {
-	return filterExternalPaths(bashWritePaths(command, baseCwd ?? cwd, cwd), cwd);
 }
 
 /** Collects external paths from `extractAgentBrowserWriteTargets` + optional `cwd` + `evaluatePathAccess`. */

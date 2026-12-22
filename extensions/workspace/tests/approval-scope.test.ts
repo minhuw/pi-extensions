@@ -42,13 +42,12 @@ function startUiSession(choices: string[] = []) {
 	});
 }
 
-const TOOLS = ["write", "edit", "bash"] as const;
+const TOOLS = ["write", "edit"] as const;
 
-/** A call of `tool` that turns the content of `file` from `from` into `to`; the bash form is a redirect. */
+/** A call of `tool` that turns the content of `file` from `from` into `to`. */
 function rewriteCall(tool: (typeof TOOLS)[number], file: string, from: string, to: string) {
 	if (tool === "write") return fauxToolCall("write", { path: file, content: `${to}\n` });
-	if (tool === "edit") return fauxToolCall("edit", { path: file, edits: [{ oldText: from, newText: to }] });
-	return fauxToolCall("bash", { command: `echo ${to} > "${file}"` });
+	return fauxToolCall("edit", { path: file, edits: [{ oldText: from, newText: to }] });
 }
 
 function promptTitle(target: string): string {
@@ -143,43 +142,6 @@ describe("workspace write guard — an approval covers exactly the path the prom
 		},
 	);
 
-	it.each(["Allow for this session", "Allow for this project"])(
-		'"%s" on a bash target that is an existing outside directory allows files in it, and nothing next to it',
-		async (choice) => {
-			const dir = path.join(outsideDir, "existing-dir");
-			const sibling = path.join(outsideDir, "b.txt");
-			await mkdir(dir);
-			await writeFile(path.join(projectCwd, "seed.txt"), "seed\n", "utf8");
-
-			const h = await startUiSession([choice]);
-			try {
-				h.faux.setResponses([
-					// The copy's target is the directory, so the directory is the path the prompt shows.
-					fauxAssistantMessage([fauxToolCall("bash", { command: `cp seed.txt "${dir}"` })]),
-					fauxAssistantMessage([fauxToolCall("bash", { command: `echo bash > "${dir}/bash.txt"` })]),
-					fauxAssistantMessage([
-						fauxToolCall("write", { path: path.join(dir, "nested", "write.txt"), content: "write\n" }),
-					]),
-					fauxAssistantMessage([fauxToolCall("write", { path: sibling, content: "sibling\n" })]),
-					fauxAssistantMessage("done"),
-				]);
-				await h.session.prompt("copy into the outside directory, then write in it and next to it");
-
-				expect(h.prompts).toEqual([promptTitle(dir), promptTitle(sibling)]);
-				expect(await readFile(path.join(dir, "seed.txt"), "utf8")).toBe("seed\n");
-				expect(await readFile(path.join(dir, "bash.txt"), "utf8")).toBe("bash\n");
-				expect(await readFile(path.join(dir, "nested", "write.txt"), "utf8")).toBe("write\n");
-				expect(fs.existsSync(sibling)).toBe(false);
-				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual(
-					choice === "Allow for this project" ? [resolveCanonicalPath(dir)] : [],
-				);
-				expect(h.errors).toEqual([]);
-			} finally {
-				await h.dispose();
-			}
-		},
-	);
-
 	it("matches the approved file by its real path: a symlinked spelling of it passes, of its sibling prompts", async () => {
 		const { a, b } = await seedSiblings();
 		const link = path.join(projectCwd, "link");
@@ -189,14 +151,13 @@ describe("workspace write guard — an approval covers exactly the path the prom
 			h.faux.setResponses([
 				fauxAssistantMessage([rewriteCall("write", a, "seed", "one")]),
 				fauxAssistantMessage([rewriteCall("edit", path.join(link, "a.txt"), "one", "two")]),
-				fauxAssistantMessage([rewriteCall("bash", "link/a.txt", "two", "three")]),
 				fauxAssistantMessage([rewriteCall("write", path.join(link, "b.txt"), "seed", "one")]),
 				fauxAssistantMessage("done"),
 			]);
 			await h.session.prompt("write a.txt, then a.txt and b.txt through the link");
 
 			expect(h.prompts).toEqual([promptTitle(a), promptTitle(b)]);
-			expect(await readFile(a, "utf8")).toBe("three\n");
+			expect(await readFile(a, "utf8")).toBe("two\n");
 			expect(await readFile(b, "utf8")).toBe("seed\n");
 			expect(h.errors).toEqual([]);
 		} finally {
@@ -225,13 +186,11 @@ describe("workspace write guard — an approval covers exactly the path the prom
 
 			h.faux.setResponses([
 				fauxAssistantMessage([fauxToolCall("write", { path: b, content: "b\n" })]),
-				fauxAssistantMessage([fauxToolCall("bash", { command: `echo c > "${outsideDir}/c.txt"` })]),
 				fauxAssistantMessage("done"),
 			]);
-			await h.session.prompt("write b.txt and c.txt");
+			await h.session.prompt("write b.txt");
 			expect(h.prompts).toHaveLength(2);
 			expect(await readFile(b, "utf8")).toBe("b\n");
-			expect(await readFile(path.join(outsideDir, "c.txt"), "utf8")).toBe("c\n");
 			expect(h.errors).toEqual([]);
 		} finally {
 			await h.dispose();
@@ -295,11 +254,10 @@ describe("workspace write guard — lasting approvals store and match the exact 
 					fauxAssistantMessage([
 						fauxToolCall("edit", { path: rawTarget, edits: [{ oldText: "v2", newText: "v3" }] }),
 					]),
-					fauxAssistantMessage([fauxToolCall("bash", { command: `touch '${rawTarget}'` })]),
 					fauxAssistantMessage([fauxToolCall("write", { path: expanded, content: "expanded\n" })]),
 					fauxAssistantMessage("done"),
 				]);
-				await h.session.prompt("write, edit, and touch <outside>/$HOME/a.txt, then try the expanded path");
+				await h.session.prompt("write and edit <outside>/$HOME/a.txt, then try the expanded path");
 
 				expect(h.prompts).toEqual([
 					`Allow write outside workspace (${exact})?`,
@@ -307,7 +265,7 @@ describe("workspace write guard — lasting approvals store and match the exact 
 				]);
 				expect(await readFile(exact, "utf8")).toBe("v3\n");
 				expect(fs.existsSync(expanded)).toBe(false);
-				expect(h.toolResults().map((r) => r.isError)).toEqual([false, false, false, false, true]);
+				expect(h.toolResults().map((r) => r.isError)).toEqual([false, false, false, true]);
 				expect(h.errors).toEqual([]);
 			} finally {
 				await h.dispose();
@@ -326,7 +284,6 @@ describe("workspace write guard — lasting approvals store and match the exact 
 						fauxAssistantMessage([
 							fauxToolCall("edit", { path: rawTarget, edits: [{ oldText: "v3", newText: "v4" }] }),
 						]),
-						fauxAssistantMessage([fauxToolCall("bash", { command: `touch '${rawTarget}'` })]),
 						fauxAssistantMessage([fauxToolCall("write", { path: expanded, content: "expanded\n" })]),
 						fauxAssistantMessage("done"),
 					]);
@@ -447,71 +404,6 @@ describe("workspace write guard — lasting approvals store and match the exact 
 					expect(later.prompts).toEqual([`Allow write outside workspace (${canonicalTrimmed})?`]);
 					expect(await readFile(exactSpaced, "utf8")).toBe("v3\n");
 					expect(fs.existsSync(canonicalTrimmed)).toBe(false);
-					expect(later.errors).toEqual([]);
-				} finally {
-					await later.dispose();
-				}
-			} else {
-				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([]);
-			}
-		},
-	);
-
-	it.each(LASTING_CHOICES)(
-		'"%s" on bash target touch \'<outside>/$HOME/b.txt\' stores and matches that exact path',
-		async (choice) => {
-			const literalDir = path.join(outsideDir, "$HOME");
-			await mkdir(literalDir, { recursive: true });
-			const rawTarget = path.join(literalDir, "b.txt");
-			const exact = path.join(canonicalOutside, "$HOME", "b.txt");
-			const expanded = path.join(canonicalOutside, canonicalHome, "b.txt");
-
-			const h = await startUiSession([choice]);
-			try {
-				h.faux.setResponses([
-					fauxAssistantMessage([fauxToolCall("bash", { command: `touch '${rawTarget}'` })]),
-					fauxAssistantMessage([fauxToolCall("bash", { command: `touch '${rawTarget}'` })]),
-					fauxAssistantMessage([fauxToolCall("write", { path: rawTarget, content: "v1\n" })]),
-					fauxAssistantMessage([
-						fauxToolCall("edit", { path: rawTarget, edits: [{ oldText: "v1", newText: "v2" }] }),
-					]),
-					fauxAssistantMessage([fauxToolCall("bash", { command: `touch "${rawTarget}"` })]),
-					fauxAssistantMessage([fauxToolCall("write", { path: expanded, content: "expanded\n" })]),
-					fauxAssistantMessage("done"),
-				]);
-				await h.session.prompt("approve bash touch on literal $HOME path, then reuse and test expanded path");
-
-				expect(h.prompts).toEqual([
-					`Allow write outside workspace (${exact})?`,
-					`Allow write outside workspace (${expanded})?`,
-					`Allow write outside workspace (${expanded})?`,
-				]);
-				expect(await readFile(exact, "utf8")).toBe("v2\n");
-				expect(fs.existsSync(expanded)).toBe(false);
-				expect(h.toolResults().map((r) => r.isError)).toEqual([false, false, false, false, true, true]);
-				expect(h.errors).toEqual([]);
-			} finally {
-				await h.dispose();
-			}
-
-			if (choice === "Allow for this project") {
-				expect(JSON.parse(await readFile(policyFilePath(projectCwd), "utf8"))).toEqual({
-					allowedPaths: [exact],
-				});
-				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([exact]);
-
-				delete (globalThis as Record<symbol, unknown>)[WORKSPACE_SHARED_KEY];
-				const later = await startUiSession();
-				try {
-					later.faux.setResponses([
-						fauxAssistantMessage([fauxToolCall("bash", { command: `touch '${rawTarget}'` })]),
-						fauxAssistantMessage([fauxToolCall("write", { path: expanded, content: "expanded\n" })]),
-						fauxAssistantMessage("done"),
-					]);
-					await later.session.prompt("reuse bash project approval in a new session");
-
-					expect(later.prompts).toEqual([`Allow write outside workspace (${expanded})?`]);
-					expect(fs.existsSync(expanded)).toBe(false);
 					expect(later.errors).toEqual([]);
 				} finally {
 					await later.dispose();

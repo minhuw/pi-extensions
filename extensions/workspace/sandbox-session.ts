@@ -2,9 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { isAbsolute } from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionHeader, SessionShutdownEvent, SessionStartEvent } from "@earendil-works/pi-coding-agent";
-import { SANDBOX_ENTRY, SANDBOX_EVENT, type SandboxAuthority, type SandboxExecutor, type SandboxOperation, type SandboxRequest } from "../sandbox-contract.ts";
+import { SANDBOX_ENTRY, SANDBOX_EVENT, type SandboxAuthority, type SandboxExecutor, type SandboxRequest } from "../sandbox-contract.ts";
 import { containsPath, readProjectPolicy, resolveLiteralPath } from "./policy.ts";
-import { WorkspaceQuotaError, type WorkspaceTouchResult } from "./registry.ts";
 import { sandboxBackend, sandboxDefault, switchOrigin, type SandboxSwitch } from "./sandbox-config.ts";
 import { canonicalDirectoryIdentity, isCurrentGrant, sameDirectory } from "./sandbox-grants.ts";
 import { createSandboxPolicy, type SandboxGrant } from "./sandbox-policy.ts";
@@ -64,8 +63,8 @@ function readHeader(file: string): string {
 }
 
 const modeText = (enabled: boolean) => enabled
-	? "The command sandbox is on. Bash and managed commands require session or project approval for external writes. Use write or edit for a single approved write."
-	: "The command sandbox is off. Workspace write approvals still apply.";
+	? "The command sandbox is on. Commands can write only in the project, temporary directories, approved paths and workspaces already created with the workspace tool. A write anywhere else fails while the command runs. Ask the user to run /workspace allow <path>, or use write or edit for a single approved write."
+	: "The command sandbox is off. Nothing checks what commands write. Approvals still apply to file, browser and desktop tools.";
 
 export class SandboxSession {
 	readonly manager: Manager;
@@ -92,8 +91,6 @@ export class SandboxSession {
 		private readonly ctx: ExtensionContext,
 		private readonly state: State,
 		private readonly activeSessionIds: Set<string>,
-		private readonly onTouch: (result: WorkspaceTouchResult) => void,
-		private readonly onQuota: (error: WorkspaceQuotaError) => void,
 		fromChildHook: boolean,
 	) {
 		const manager = ctx.sessionManager;
@@ -118,15 +115,7 @@ export class SandboxSession {
 		this.authority = {
 			owner: this.owner,
 			required: () => this.required(),
-			authorize: async (operation) => {
-				try {
-					const policy = await this.protectedPolicy();
-					return await policy.authorize(operation);
-				} catch (error) {
-					if (error instanceof WorkspaceQuotaError) this.onQuota(error);
-					throw error;
-				}
-			},
+			authorize: async (operation) => (await this.protectedPolicy()).authorize(operation),
 		};
 		state.active.add(this);
 		activeSessionIds.add(this.id);
@@ -276,11 +265,11 @@ export class SandboxSession {
 			if (root.revision !== revision) throw new Error("Sandbox mode changed during authorization.");
 			if (executor && this.executor() !== executor) throw new Error("Processes sandbox executor changed during authorization.");
 		};
-		// Static off-mode checks and ordinary direct writes do not require a viable command sandbox.
+		// Off mode and ordinary direct writes do not require a viable command sandbox.
 		const policy = () => createSandboxPolicy({
 			ctx: this.ctx, owner: this.owner, sessions: () => sessions, activeSessionIds: this.activeSessionIds,
 			projectSessions: () => this.projectSessions().map((session) => session.grants),
-			interactive: () => this.interactive(), assertCurrent, onTouch: this.onTouch,
+			interactive: () => this.interactive(), assertCurrent,
 		});
 		const access = {
 			activeSessionIds: this.activeSessionIds,
@@ -328,9 +317,9 @@ export class SandboxSession {
 		return guard.policy;
 	}
 
-	async check(operation?: SandboxOperation): Promise<void> {
-		const policy = await this.protectedPolicy();
-		if (operation) await policy.check(operation);
+	/** Fails when a launch could not be protected. What a command writes is up to the kernel profile. */
+	async check(): Promise<void> {
+		await this.protectedPolicy();
 	}
 
 	message() {

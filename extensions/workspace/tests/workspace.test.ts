@@ -1,7 +1,6 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { Session } from "node:inspector/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,8 +21,6 @@ import workspaceExtension, {
 import {
 	agentBrowserExternalPaths,
 	agentDesktopExternalPaths,
-	bashExternalWritePaths,
-	bashWritePaths,
 } from "./support/policy-helpers.ts";
 import {
 	createWorkspaceSandbox,
@@ -38,7 +35,6 @@ import {
 	evaluatePathAccess,
 	extractAgentBrowserWriteTargets,
 	extractAgentDesktopWriteTargets,
-	inspectBashCommand,
 	isSubpath,
 	readProjectPolicy,
 	resolveCanonicalPath,
@@ -98,7 +94,7 @@ afterEach(async () => {
 	await sandbox.cleanup();
 });
 
-describe("policy.ts — path canonicalization, access policy, and bash extraction", () => {
+describe("policy.ts — path canonicalization and access policy", () => {
 	it("creates <cwd>/.pi/workspaces/.gitignore with '*' without touching <cwd>/.gitignore", async () => {
 		const wsDir = await ensureWorkspacesClosure(projectCwd);
 		expect(wsDir).toBe(workspacesDir(projectCwd));
@@ -268,267 +264,6 @@ describe("policy.ts — path canonicalization, access policy, and bash extractio
 		expect(
 			evaluatePathAccess({ targetPath: path.join(outsideDir, "secret.txt"), cwd: linkedWt }).allowed,
 		).toBe(false);
-	});
-
-	it("extracts external write targets from bash commands while permitting internal and /tmp writes", () => {
-		expect(bashExternalWritePaths("mkdir -p ~/projects/new-repo", projectCwd)).toEqual([
-			resolveCanonicalPath("~/projects/new-repo", projectCwd),
-		]);
-
-		expect(
-			bashExternalWritePaths(
-				`git clone https://github.com/example/repo.git ${outsideDir}/repo`,
-				projectCwd,
-			),
-		).toEqual([path.join(resolveCanonicalPath(outsideDir), "repo")]);
-
-		expect(
-			bashExternalWritePaths("git worktree add ../wt-leak HEAD", projectCwd),
-		).toEqual([path.join(resolveCanonicalPath(sandboxRoot), "wt-leak")]);
-
-		expect(
-			bashExternalWritePaths(`cd ${outsideDir} && touch created.txt`, projectCwd),
-		).toEqual([path.join(resolveCanonicalPath(outsideDir), "created.txt")]);
-
-		expect(
-			bashExternalWritePaths(`echo "hello" > ${outsideDir}/out.log`, projectCwd),
-		).toEqual([path.join(resolveCanonicalPath(outsideDir), "out.log")]);
-
-		// dd, tar, unzip, and npm/pnpm/yarn explicit target options are inspected without a preceding cd
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-		for (const [command, target] of [
-			[`dd if=/dev/zero of=${outsideDir}/disk.img`, path.join(canonicalOutside, "disk.img")],
-			[`tar -xzf archive.tgz -C ${outsideDir}`, canonicalOutside],
-			[`tar xf archive.tar --directory=${outsideDir}`, canonicalOutside],
-			[`tar -czf ${outsideDir}/out.tgz src`, path.join(canonicalOutside, "out.tgz")],
-			[`tar cf ${outsideDir}/out.tar src`, path.join(canonicalOutside, "out.tar")],
-			[`unzip archive.zip -d ${outsideDir}`, canonicalOutside],
-			[`npm install --prefix ${outsideDir}`, canonicalOutside],
-			[`pnpm -C ${outsideDir} install`, canonicalOutside],
-			[`yarn --cwd ${outsideDir} add left-pad`, canonicalOutside],
-		]) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual([target]);
-		}
-		// Reading an external archive or packing an external directory into the project is not a write outside
-		expect(bashExternalWritePaths(`tar -xzf ${outsideDir}/in.tgz`, projectCwd)).toEqual([]);
-		expect(bashExternalWritePaths(`tar -cf out.tar -C ${outsideDir} .`, projectCwd)).toEqual([]);
-		expect(bashWritePaths("dd if=/dev/zero of=/dev/null count=1", projectCwd)).toEqual([]);
-
-		// Internal and /tmp writes produce no external targets
-		expect(
-			bashExternalWritePaths(
-				"mkdir -p .pi/workspaces/exp1 && git clone https://github.com/example/repo.git .pi/workspaces/exp1/repo",
-				projectCwd,
-			),
-		).toEqual([]);
-		expect(bashExternalWritePaths("echo 'temp' > /tmp/pi-temp-test.txt", projectCwd)).toEqual([]);
-		expect(bashExternalWritePaths(`ls -la ${outsideDir} && git -C ${outsideDir} status`, projectCwd)).toEqual([]);
-	});
-
-	it("uses the changed directory for known writers without targets, including deletion-only commands", () => {
-		const outside = resolveCanonicalPath(outsideDir);
-		for (const [command, deletes] of [
-			["mkdir -m 755", false],
-			["touch", false],
-			["rm -f", true],
-			["rmdir", true],
-			["tee -a", false],
-			["cp src", false],
-			["ln src", false],
-			["install src", false],
-			["mv -f", false],
-			["dd if=input", false],
-			["tar xf archive.tar", false],
-			["unzip archive.zip", false],
-			["npm install", false],
-			["pnpm install", false],
-			["yarn", false],
-			["cargo build", false],
-		] as const) {
-			expect(bashWritePaths(command, projectCwd), command).toEqual([]);
-			const inspected = inspectBashCommand(`cd ../outside && ${command}`, projectCwd);
-			expect(inspected.writeTargets, command).toEqual([{ path: outside, deletes }]);
-		}
-	});
-
-	it("distinguishes cargo creation, other cargo commands, read-only git and unknown writers", () => {
-		const project = resolveCanonicalPath(projectCwd);
-		const outside = resolveCanonicalPath(outsideDir);
-		for (const command of ["cargo init", "cargo new"]) {
-			expect(bashWritePaths(command, projectCwd), command).toEqual([project]);
-			expect(bashWritePaths(`${command} --lib crate`, outsideDir, projectCwd), command).toEqual([
-				path.join(outside, "crate"),
-			]);
-		}
-		expect(bashWritePaths("cargo check", projectCwd)).toEqual([]);
-		expect(bashWritePaths("cargo check", outsideDir, projectCwd)).toEqual([outside]);
-		for (const command of ["git status", "git -C repo diff", "rsync src dest", "custom-writer --out=file"]) {
-			expect(bashWritePaths(`cd ../outside && ${command}`, projectCwd), command).toEqual([]);
-		}
-	});
-
-	it("treats ssh remote commands and heredoc bodies as data unless a local shell reads them", () => {
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-		// Remote commands, remote heredoc scripts, script files written for later remote runs, and
-		// quoted or escaped `>` are not local writes.
-		for (const command of [
-			`ssh host "mkdir -p ${outsideDir}/x"`,
-			`ssh host echo hi \\> ${outsideDir}/motd`,
-			`echo ">" ${outsideDir}/x "a>${outsideDir}/y"`,
-			`ssh host <<'EOF'\nmkdir -p ${outsideDir}/x\ncd ${outsideDir}\ntouch built\nEOF`,
-			`ssh -p 2222 user@host bash -s <<EOF\nrm -rf ${outsideDir}/old\nEOF`,
-			`cat <<'EOF' | ssh host bash\necho done >> ${outsideDir}/log\nEOF`,
-			`cat > lab.sh <<'EOS'\npython3 ~/n3/summary.py "$tag" >> ${outsideDir}/results.txt\nEOS\nscp lab.sh host:`,
-			`python3 - <<-PY\n\topen("${outsideDir}/x", "w") > 0\n\tPY`,
-			`ssh host bash <<< "touch ${outsideDir}/x"`,
-		]) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual([]);
-		}
-
-		// Local writes around heredocs, local shells reading heredocs, and lines after arithmetic `<<` are still inspected.
-		for (const [command, target] of [
-			[`ssh host 'cat /etc/hosts' > ${outsideDir}/hosts`, path.join(canonicalOutside, "hosts")],
-			[`cat > ${outsideDir}/conf <<EOF\nkey=1\nEOF`, path.join(canonicalOutside, "conf")],
-			[`ssh host <<EOF\nls\nEOF\ntouch ${outsideDir}/after`, path.join(canonicalOutside, "after")],
-			[`bash <<'EOF'\nmkdir -p ${outsideDir}/x\nEOF`, path.join(canonicalOutside, "x")],
-			[`cat <<EOF | sudo sh\ntouch ${outsideDir}/y\nEOF`, path.join(canonicalOutside, "y")],
-			[`echo $((1 << 2))\ntouch ${outsideDir}/z`, path.join(canonicalOutside, "z")],
-			[`bash <<< "touch ${outsideDir}/s"`, path.join(canonicalOutside, "s")],
-			[`cat <<EOF\n$(touch ${outsideDir}/e)\nEOF`, path.join(canonicalOutside, "e")],
-		]) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual([target]);
-		}
-	});
-
-	it("inspects compound commands, subshell cd scope, and redirect operators through the bash AST", () => {
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-		for (const [command, expected] of [
-			[`for a in x y; do touch ${outsideDir}/$a; done`, [path.join(canonicalOutside, "$a")]],
-			[`if true; then mkdir ${outsideDir}/d; fi`, [path.join(canonicalOutside, "d")]],
-			[`cd ${outsideDir}; for a in arm x86; do nohup make > build-$a.log 2>&1 < /dev/null & done`, [path.join(canonicalOutside, "build-$a.log")]],
-			[`(cd ${outsideDir}; touch a); touch b`, [path.join(canonicalOutside, "a")]],
-			[`{ cd ${outsideDir}; } > log; touch c`, [path.join(canonicalOutside, "c")]],
-			[`echo hi >| ${outsideDir}/f; make &> ${outsideDir}/g; make >${outsideDir}/h 2>&1`, ["f", "g", "h"].map((name) => path.join(canonicalOutside, name))],
-			// Descriptor duplication, bash pseudo-devices, and redirections inside quoted substitutions.
-			["make 2>&1 >&2 >&- > /dev/stderr", []],
-			["for p in 1 2; do (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null && echo open; done", []],
-			['n=$(for d in a b; do [ -n "$(git -C $d status 2>/dev/null)" ] && echo y; done | wc -l)', []],
-		] as const) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual(expected);
-		}
-	});
-
-	it("normalizes explicit command paths and extracts target-directory and -C flags without affecting read-only commands", () => {
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-		const canonicalProject = resolveCanonicalPath(projectCwd);
-
-		// Explicit paths for mutating verbs
-		for (const [command, expected] of [
-			[`/bin/rm -rf ${outsideDir}/old`, [path.join(canonicalOutside, "old")]],
-			[`/bin/rmdir ${outsideDir}/empty`, [path.join(canonicalOutside, "empty")]],
-			[`/bin/mv local.txt ${outsideDir}/moved.txt`, [path.join(canonicalOutside, "moved.txt")]],
-			[`/usr/bin/git clone https://github.com/example/repo.git ${outsideDir}/repo`, [path.join(canonicalOutside, "repo")]],
-			[`/usr/bin/git -C${outsideDir} init`, [canonicalOutside]],
-			[`/usr/bin/cp local.txt ${outsideDir}/copied.txt`, [path.join(canonicalOutside, "copied.txt")]],
-			[`/usr/bin/ln -s local.txt ${outsideDir}/link.txt`, [path.join(canonicalOutside, "link.txt")]],
-			[`/usr/bin/install local.txt ${outsideDir}/bin/app`, [path.join(canonicalOutside, "bin", "app")]],
-			[`/usr/bin/tee ${outsideDir}/out.log`, [path.join(canonicalOutside, "out.log")]],
-			[`/bin/mkdir -p ${outsideDir}/dir`, [path.join(canonicalOutside, "dir")]],
-			[`/usr/bin/touch ${outsideDir}/file.txt`, [path.join(canonicalOutside, "file.txt")]],
-			[`/bin/dd if=/dev/zero of=${outsideDir}/disk.img`, [path.join(canonicalOutside, "disk.img")]],
-			[`/usr/bin/tar -xzf archive.tgz -C${outsideDir}`, [canonicalOutside]],
-			[`/usr/bin/unzip archive.zip -d${outsideDir}`, [canonicalOutside]],
-			[`/usr/local/bin/cargo init ${outsideDir}/crate`, [path.join(canonicalOutside, "crate")]],
-			[`/usr/local/bin/npm install --prefix ${outsideDir}`, [canonicalOutside]],
-			[`sudo /bin/rm -rf ${outsideDir}/wrapped`, [path.join(canonicalOutside, "wrapped")]],
-			[`env -u FOO /bin/mv -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`cd ${outsideDir} && /usr/bin/tar -xzf /tmp/in.tgz`, [canonicalOutside]],
-		] as const) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual(expected);
-		}
-
-		// Explicit deleting verbs keep deletes: true tagging
-		expect(inspectBashCommand("/bin/rm -rf .pi/workspaces/temp-ws", projectCwd).writeTargets).toEqual([
-			{ path: path.join(canonicalProject, ".pi", "workspaces", "temp-ws"), deletes: true },
-		]);
-		expect(inspectBashCommand("/bin/rmdir .pi/workspaces/temp-ws", projectCwd).writeTargets).toEqual([
-			{ path: path.join(canonicalProject, ".pi", "workspaces", "temp-ws"), deletes: true },
-		]);
-
-		// mv target-directory flags (all spellings)
-		for (const [command, expected] of [
-			[`mv --target-directory=${outsideDir} local.txt`, [canonicalOutside]],
-			[`mv --target-directory ${outsideDir} local.txt`, [canonicalOutside]],
-			[`mv -t ${outsideDir} local.txt`, [canonicalOutside]],
-			[`mv -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`mv -ft${outsideDir} local.txt`, [canonicalOutside]],
-			[`/bin/mv --target-directory=${outsideDir} local.txt`, [canonicalOutside]],
-			[`mv --target-directory=./local ${outsideDir}/src.txt`, [path.join(canonicalOutside, "src.txt")]],
-			[`mv -t${outsideDir}/dst ${outsideDir}/src.txt`, [path.join(canonicalOutside, "src.txt"), path.join(canonicalOutside, "dst")]],
-			[`mv -t${outsideDir} -- -weird`, [canonicalOutside]],
-		] as const) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual(expected);
-		}
-		expect(bashWritePaths("mv --target-directory=.pi/workspaces/ws1 local.txt", projectCwd)).toEqual([
-			path.join(canonicalProject, "local.txt"),
-			path.join(canonicalProject, ".pi", "workspaces", "ws1"),
-		]);
-
-		// cp / ln / install attached -t<dir> and existing forms
-		for (const [command, expected] of [
-			[`cp -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`cp -rt${outsideDir} src`, [canonicalOutside]],
-			[`cp -t ${outsideDir} local.txt`, [canonicalOutside]],
-			[`cp --target-directory=${outsideDir} local.txt`, [canonicalOutside]],
-			[`cp --target-directory ${outsideDir} local.txt`, [canonicalOutside]],
-			[`/usr/bin/cp -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`ln -s -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`ln -sft${outsideDir} local.txt`, [canonicalOutside]],
-			[`/usr/bin/ln -s -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`install -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`install -D -m0755 -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`install -oroot -m0755 -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`/usr/bin/install -t${outsideDir} local.txt`, [canonicalOutside]],
-		] as const) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual(expected);
-		}
-
-		// git and tar attached -C<dir> and existing forms
-		for (const [command, expected] of [
-			[`git -C${outsideDir} init`, [canonicalOutside]],
-			[`git -C${outsideDir} clone https://github.com/example/repo.git`, [path.join(canonicalOutside, "repo")]],
-			[`git -C${outsideDir} worktree add wt HEAD`, [path.join(canonicalOutside, "wt")]],
-			[`git -C${outsideDir} -Csub init`, [path.join(canonicalOutside, "sub")]],
-			[`tar -xzf archive.tgz -C${outsideDir}`, [canonicalOutside]],
-			[`tar -C${outsideDir} -xzf archive.tgz`, [canonicalOutside]],
-			[`tar -xC${outsideDir} -f archive.tgz`, [canonicalOutside]],
-			[`tar -xzf archive.tgz -C../outside`, [canonicalOutside]],
-			[`tar -xzf archive.tgz -C${outsideDir} -Csub`, [canonicalOutside, path.join(canonicalOutside, "sub")]],
-			[`tar -czf${outsideDir}/out.tgz src`, [path.join(canonicalOutside, "out.tgz")]],
-			[`tar xf archive.tar --directory ${outsideDir}`, [canonicalOutside]],
-		] as const) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual(expected);
-		}
-
-		// Read-only commands and internal bare/flagged commands stay unaffected
-		for (const command of [
-			`/bin/ls -la ${outsideDir}`,
-			`/bin/cat ${outsideDir}/notes.txt`,
-			`/usr/bin/git -C${outsideDir} status`,
-			`/usr/bin/git -C ${outsideDir} diff`,
-			`git -C${outsideDir} log -1`,
-			`/usr/bin/tar -xzf ${outsideDir}/in.tgz`,
-			`/usr/bin/tar -cf out.tar -C${outsideDir} .`,
-			`tar -tzf ${outsideDir}/in.tgz`,
-			`cp -a ${outsideDir}/src ./local`,
-			`cp -t./local ${outsideDir}/src`,
-			`cp -S.txt local.txt ./dest`,
-			`install -oroot -m0755 local.txt ./dest`,
-			`mv local1.txt local2.txt`,
-			`mv -t./local local1.txt`,
-		]) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual([]);
-		}
 	});
 });
 
@@ -978,7 +713,8 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 			expect(await readFile(path.join(projectCwd, ".gitignore"), "utf8")).toBe("dist/\n");
 
 			const reg = await readRegistry(projectCwd);
-			expect(reg.map((e) => e.name).sort()).toEqual(["bash-exp", "side-exp", "side-exp-2"]);
+			// Only the file tools register the workspace they write to.
+			expect(reg.map((e) => e.name).sort()).toEqual(["side-exp", "side-exp-2"]);
 			expect(h.errors).toEqual([]);
 		} finally {
 			await h.dispose();
@@ -986,12 +722,12 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 		}
 	});
 
-	it("AC-2 enforces interactive approval choices (Deny, Allow once, Allow for this session, Allow for this project) and child/non-UI blocking across write, edit, bash, and symlinks", async () => {
+	it("AC-2 enforces interactive approval choices (Deny, Allow once, Allow for this session, Allow for this project) and child/non-UI blocking across write, edit, and symlinks", async () => {
 		const choicesQueue: string[] = [];
 		const parent = await startPiSession({
 			selectHandler: async () => choicesQueue.shift() ?? "Deny",
 		});
-		// bash expands the `~` of the home target below, so the home directory is pinned inside the sandbox.
+		// `~` in the home target below expands, so the home directory is pinned inside the sandbox.
 		const prevHome = process.env.HOME;
 		process.env.HOME = path.join(sandboxRoot, "home");
 
@@ -1005,7 +741,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 			const homeTarget = `~/projects/pi-workspace-unapproved-${Date.now()}`;
 			const resolvedHomeTarget = resolveCanonicalPath(homeTarget, projectCwd);
 
-			// 1. Deny across write (sibling dir), edit (sibling dir), bash (~/projects/...), and symlink inside cwd pointing outside
+			// 1. Deny across write (sibling dir), edit (sibling dir), write (~/projects/...), and symlink inside cwd pointing outside
 			choicesQueue.push("Deny", "Deny", "Deny", "Deny");
 			const deniedWriteFile = path.join(outsideDir, "denied-write.txt");
 			const deniedSymlinkFile = path.join(symlinkToOutside, "denied-symlink.txt");
@@ -1017,7 +753,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 						path: preExistingExternal,
 						edits: [{ oldText: "original line", newText: "mutated line" }],
 					}),
-					fauxToolCall("bash", { command: `mkdir -p ${homeTarget}` }),
+					fauxToolCall("write", { path: homeTarget, content: "nope" }),
 					fauxToolCall("write", { path: deniedSymlinkFile, content: "symlink escape" }),
 				]),
 				fauxAssistantMessage("all four denied"),
@@ -1070,7 +806,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 			// 3. Allow for this session permits the approved path for the session AND child sessions without writing policy.json; sibling files prompt again
 			choicesQueue.push("Allow for this session");
 			const sessionFile = path.join(outsideDir, "session-allowed.txt");
-			const sessionBashFile = path.join(outsideDir, "session-bash.txt");
+			const sessionSiblingFile = path.join(outsideDir, "session-sibling.txt");
 			const sessionSymlinkFile = path.join(symlinkToOutside, "session-via-link.txt");
 			const promptsBeforeSessionAllow = parent.ui.prompts.length;
 
@@ -1081,21 +817,21 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 						path: sessionFile,
 						edits: [{ oldText: "v1", newText: "v2" }],
 					}),
-					fauxToolCall("bash", { command: `echo "from bash" > "${sessionBashFile}"` }),
+					fauxToolCall("write", { path: sessionSiblingFile, content: "sibling\n" }),
 					fauxToolCall("write", { path: sessionSymlinkFile, content: "via symlink\n" }),
 				]),
 				fauxAssistantMessage("session allow verified"),
 			]);
-			await parent.session.prompt("write, edit, and bash with session allow");
-			// Prompted for the first write and not for the edit of the same path; the bash and symlink writes to sibling files in outsideDir each prompted again and were denied
+			await parent.session.prompt("write and edit with session allow");
+			// Prompted for the first write and not for the edit of the same path; the direct and symlink writes to sibling files in outsideDir each prompted again and were denied
 			expect(parent.ui.prompts.length).toBe(promptsBeforeSessionAllow + 3);
 			expect(await readFile(sessionFile, "utf8")).toBe("v2\n");
-			expect(fs.existsSync(sessionBashFile)).toBe(false);
+			expect(fs.existsSync(sessionSiblingFile)).toBe(false);
 			expect(fs.existsSync(path.join(outsideDir, "session-via-link.txt"))).toBe(false);
 			expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([]);
 
 			// 4. Child session via bindAsChild AND child session via pi-extensions.session-link entry (even with UI bound)
-			// inherit the session allowlist entry for sessionFile and immediately block unapproved external write/edit/bash without prompting
+			// inherit the session allowlist entry for sessionFile and immediately block unapproved external write/edit without prompting
 			const hooks = [
 				...((globalThis as Record<symbol, Set<ChildSessionHook> | undefined>)[CHILD_SESSION_HOOKS] ?? []),
 			];
@@ -1121,7 +857,6 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 			try {
 				const childInheritedFile = sessionFile;
 				const childBlockedWrite = path.join(unapprovedChildDir, "blocked-write.txt");
-				const childBlockedBash = path.join(unapprovedChildDir, "blocked-bash.txt");
 
 				child1.faux.setResponses([
 					fauxAssistantMessage([
@@ -1131,7 +866,6 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 							path: unapprovedExisting,
 							edits: [{ oldText: "keep", newText: "mutated" }],
 						}),
-						fauxToolCall("bash", { command: `touch "${childBlockedBash}"` }),
 					]),
 					fauxAssistantMessage("done child 1"),
 				]);
@@ -1140,9 +874,8 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 				expect(await readFile(childInheritedFile, "utf8")).toBe("child ok\n");
 				expect(fs.existsSync(childBlockedWrite)).toBe(false);
 				expect(await readFile(unapprovedExisting, "utf8")).toBe("keep\n");
-				expect(fs.existsSync(childBlockedBash)).toBe(false);
 				const child1Errors = child1.toolResults().filter((r) => r.isError);
-				expect(child1Errors).toHaveLength(3);
+				expect(child1Errors).toHaveLength(2);
 				for (const err of child1Errors) {
 					expect(err.text).toContain(workspacesDir(projectCwd));
 				}
@@ -1198,23 +931,23 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 
 			const laterSession = await startPiSession();
 			try {
-				const laterBashFile = path.join(projectAllowedDir, "later-bash.txt");
+				const laterSiblingFile = path.join(projectAllowedDir, "later-sibling.txt");
 				laterSession.faux.setResponses([
 					fauxAssistantMessage([
 						fauxToolCall("edit", {
 							path: projectAllowedFile,
 							edits: [{ oldText: "project v1", newText: "project v2" }],
 						}),
-						fauxToolCall("bash", { command: `echo "later" > "${laterBashFile}"` }),
+						fauxToolCall("write", { path: laterSiblingFile, content: "later\n" }),
 					]),
 					fauxAssistantMessage("later session done"),
 				]);
 				await laterSession.session.prompt("write to project-allowed dir in new session");
 				expect(laterSession.ui.prompts.map((prompt) => prompt.title)).toEqual([
-					`Allow write outside workspace (${resolveCanonicalPath(laterBashFile)})?`,
+					`Allow write outside workspace (${resolveCanonicalPath(laterSiblingFile)})?`,
 				]);
 				expect(await readFile(projectAllowedFile, "utf8")).toBe("project v2\n");
-				expect(fs.existsSync(laterBashFile)).toBe(false);
+				expect(fs.existsSync(laterSiblingFile)).toBe(false);
 			} finally {
 				await laterSession.dispose();
 			}
@@ -1347,7 +1080,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 			expect(gcAllMsg).toContain("Pruned missing projects (1)");
 			expect(fs.existsSync(otherSafe.path)).toBe(false);
 
-			// 9. Auto-records workspace in .registry.json when write or bash touches .pi/workspaces/<name>/...
+			// 9. Auto-records workspace in .registry.json when write touches .pi/workspaces/<name>/...
 			const autoFile = path.join(workspacesDir(projectCwd), "auto-tracked", "hello.txt");
 			h.faux.setResponses([
 				fauxAssistantMessage([fauxToolCall("write", { path: autoFile, content: "auto tracked!" })]),
@@ -1431,7 +1164,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 	});
 });
 
-describe("AC-10: wrapper option flags, process_start, and agent_browser external-path guards", () => {
+describe("AC-10: agent_browser and agent_desktop external-path guards", () => {
 	function makeCtx(options: {
 		hasUI: boolean;
 		child?: boolean;
@@ -1458,355 +1191,6 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 			},
 		} as unknown as ExtensionContext;
 	}
-
-	it("skips wrapper option flags for env, sudo, command, nohup, nice, and timeout and tracks env -C / sudo -D", () => {
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-
-		expect(bashExternalWritePaths(`env -u FOO cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`env -i -0 -u FOO cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`env --unset=FOO VAR=1 tee ${outsideDir}/f`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "f"),
-		]);
-		expect(bashExternalWritePaths(`env -- cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`env -S "VAR=1" cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`env -S "-C ${outsideDir}" touch x`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "x"),
-		]);
-		// env -C / --chdir shifts cwd only for the wrapped command, not later commands.
-		expect(
-			bashExternalWritePaths(`env -C ${outsideDir} touch x && touch local.txt`, projectCwd),
-		).toEqual([path.join(canonicalOutside, "x")]);
-		expect(bashExternalWritePaths(`env --chdir=${outsideDir} touch x`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "x"),
-		]);
-
-		expect(bashExternalWritePaths(`sudo -u root cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`sudo -u root tee ${outsideDir}/file`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "file"),
-		]);
-		expect(bashExternalWritePaths(`sudo -g wheel -E rm ${outsideDir}/f`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "f"),
-		]);
-		expect(bashExternalWritePaths(`sudo -H -n -u root -C 3 cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`sudo -D ${outsideDir} touch x`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "x"),
-		]);
-		expect(bashExternalWritePaths(`sudo --chdir=${outsideDir} cp /tmp/a b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-
-		expect(bashExternalWritePaths(`command -p mv a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`command -- cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`command -v rm ${outsideDir}/f`, projectCwd)).toEqual([]);
-
-		expect(bashExternalWritePaths(`nohup cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`nice -n 10 cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`timeout -s TERM 5 cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-	});
-
-	it("consumes separate and attached wrapper values, stopping a cluster at its first value option", () => {
-		const project = resolveCanonicalPath(projectCwd);
-		for (const [wrapper, dir] of [
-			["env - -iu X -iC one --chdir two", "one/two"],
-			["env -iuCignored -iCone --chdir=two=three", "one/two=three"],
-			["env --unset -C -P bin --argv0=name --chdir= -C ''", "."],
-			["sudo -nu root -C 3 -nD one --chdir two", "one/two"],
-			["sudo -nuDignored --close-from=3 -nDone --chdir=two", "one/two"],
-			["nice --adjustment 1 nice --adjustment=2", "."],
-			["timeout --signal TERM --kill-after=2s -- 5s", "."],
-			["timeout -k1s -s TERM 5s", "."],
-			["timeout -", "."], // A bare dash ends option scanning and counts as the duration.
-			["command --verbose -p", "."],
-		] as const) {
-			expect(bashWritePaths(`${wrapper} touch out`, projectCwd), wrapper).toEqual([path.join(project, dir, "out")]);
-		}
-	});
-
-	it("stops at non-wrappers, command queries, bare dashes outside env, and missing operands", () => {
-		for (const command of [
-			"/bin/command -p touch out",
-			"command -V touch out",
-			"command -pv touch out",
-			"env -- -C ignored touch out",
-			"env BAD-NAME=value touch out",
-			"sudo - touch out",
-			"command - touch out",
-			"nohup - touch out",
-			"nice - touch out",
-			"timeout touch out",
-			"timeout --kill-after",
-			"sudo -nD",
-			"env --split-string",
-		]) {
-			expect(bashWritePaths(command, projectCwd), command).toEqual([]);
-		}
-	});
-
-	it("inserts only the first nonempty split string per env, even if that payload yields no words", () => {
-		const project = resolveCanonicalPath(projectCwd);
-		for (const [command, targets] of [
-			[`env -iS'-C sub touch "two words"' last`, ["sub/two words", "sub/last"]],
-			["env --split-string '-C first' -S '-C ignored' touch out", ["first/out"]],
-			["env --split-string= -S '' --split-string='touch first' last", ["first", "last"]],
-			["env -S '(' --split-string='-C ignored' touch out", ["out"]],
-			["env --split-string='touch a; touch b' -S 'touch ignored' touch out", ["out"]],
-			["env -S '-C outer' env --split-string='-C inner touch first' last", ["outer/inner/first", "outer/inner/last"]],
-		] as const) {
-			expect(bashWritePaths(command, projectCwd), command).toEqual(targets.map((target) => path.join(project, target)));
-		}
-	});
-
-	it("scopes nested wrapper directories to the wrapped verb and preserves target order and deletion tags", () => {
-		const base = path.join(resolveCanonicalPath(projectCwd), "base");
-		const command = [
-			"cd base; A=1 /usr/bin/env -C outer -S 'B=2 /usr/bin/sudo -nDinner' C=3",
-			"command -p /usr/bin/nohup -- /usr/bin/nice -n3 /usr/bin/timeout -sTERM -k 1s -- 5s",
-			"/bin/rm first second > log; touch after",
-		].join(" ");
-		expect(inspectBashCommand(command, projectCwd).writeTargets).toEqual([
-			{ path: path.join(base, "log"), deletes: false },
-			{ path: path.join(base, "outer", "inner", "first"), deletes: true },
-			{ path: path.join(base, "outer", "inner", "second"), deletes: true },
-			{ path: path.join(base, "after"), deletes: false },
-		]);
-	});
-
-	it("scans each wrapper once and splits at most once per env in pipelines and local shell input", async () => {
-		const project = resolveCanonicalPath(projectCwd);
-		const profiler = new Session();
-		profiler.connect();
-		try {
-			await profiler.post("Profiler.enable");
-			await profiler.post("Profiler.startPreciseCoverage", { callCount: true });
-			for (const [command, scans, splits, targets, visits] of [
-				['env -C sub -S "touch a"', 1, 1, ["sub/a"]],
-				['env -C sub -S "touch a" | wc', 1, 1, ["sub/a"]],
-				['echo ok | env -C sub -S "bash"', 1, 1, []],
-				["env -S '(' -S 'touch ignored' touch out | wc", 1, 1, ["out"]],
-				[
-					'cd base; env -C left -S "rm a" >log | sudo -D right env -C inner -S "tee b"; touch end',
-					3, 2, ["base/log", "base/left/a", "base/right/inner/b", "base/end"],
-				],
-				// Both shells inspect touch, in addition to the visits to echo and bash.
-				[`bash <<< "echo $(env -C sub -S 'touch a')"`, 1, 1, ["sub/a"], 4],
-				["bash <<EOF\necho $(env -C sub -S 'touch a')\nEOF", 1, 1, ["sub/a"], 4],
-				[
-					`env -C other bash <<< "echo $(env -C sub -S 'touch a' >log)"`,
-					3, 2, ["log", "sub/a", "other/log", "other/sub/a"],
-				],
-				["bash <<EOF\ncd other; echo $(env -C sub -S 'touch a')\nEOF", 2, 2, ["sub/a", "other/sub/a"]],
-				[
-					`bash <<EOF\necho $(env -C sub -S 'bash' <<< "echo $(env -C left -S 'touch a') >log")\nEOF`,
-					3, 3, ["left/a", "sub/left/a", "sub/log"],
-				],
-			] as const) {
-				const paths = bashWritePaths(command, projectCwd);
-				// Taking coverage resets the counters for the next inspection.
-				const { result } = await profiler.post("Profiler.takePreciseCoverage");
-				const policy = result.find((script) => script.url.endsWith("/extensions/workspace/policy.ts"));
-				const calls = (name: string) => policy?.functions.find((fn) => fn.functionName === name)?.ranges[0].count;
-				expect(paths, command).toEqual(targets.map((target) => path.join(project, target)));
-				expect(calls("consumeWrapperOptions"), command).toBe(scans);
-				expect(calls("splitEnvString"), command).toBe(splits);
-				if (visits !== undefined) expect(calls("extractCommandTargets"), command).toBe(visits);
-			}
-		} finally {
-			profiler.disconnect();
-		}
-	});
-
-	it("keeps literal word boundaries, redirects and expansion order when a shell reads its input", () => {
-		const project = resolveCanonicalPath(projectCwd);
-		const command = [
-			"bash <<EOF",
-			"touch before",
-			"echo $(env -C sub -S 'touch' 'a b' >first | wc)",
-			"env -C sub -S 'touch' a b >second",
-			"EOF",
-		].join("\n");
-		expect(bashWritePaths(command, projectCwd)).toEqual(
-			["first", "sub/a b", "before", "second", "sub/a", "sub/b"].map((target) => path.join(project, target)),
-		);
-	});
-
-	it("uses the first wrapped shell's directory for piped heredocs and each shell's own directory for its input", () => {
-		const base = path.join(resolveCanonicalPath(projectCwd), "base");
-		const command = [
-			`cd base; cat <<'EOF' | env -C sub -S "bash" | sudo -D other sh <<< "touch y"`,
-			"env -C nested -S 'touch x' | wc",
-			"EOF",
-			"cat <<< 'touch data' | env -S 'wc'; touch z",
-		].join("\n");
-		expect(bashWritePaths(command, projectCwd)).toEqual([
-			path.join(base, "sub", "nested", "x"),
-			path.join(base, "other", "y"),
-			path.join(base, "z"),
-		]);
-	});
-
-	it("keeps nested pipelines, substitutions and redirects in their starting directories", () => {
-		const base = path.join(resolveCanonicalPath(projectCwd), "base");
-		const command = [
-			`cd base; env -C outer -S 'echo' "$(env -C sub -S 'touch a')" >log`,
-			"(cd inner; env -C sub -S 'touch a' | wc) >out; touch end",
-		].join(" | ");
-		expect(bashWritePaths(command, projectCwd)).toEqual([
-			path.join(base, "sub", "a"),
-			path.join(base, "log"),
-			path.join(base, "inner", "sub", "a"),
-			path.join(base, "out"),
-			path.join(base, "end"),
-		]);
-	});
-
-	it("guards bash wrapper commands with option flags in tool_call", async () => {
-		const toolCall = loadToolCallHandler();
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-		const cases: [command: string, expectedPath: string][] = [
-			[`env -u FOO cp a ${outsideDir}/b`, path.join(canonicalOutside, "b")],
-			[`sudo -u root tee ${outsideDir}/file`, path.join(canonicalOutside, "file")],
-			[`command -p mv a ${outsideDir}/b`, path.join(canonicalOutside, "b")],
-			[`env -C ${outsideDir} touch created.txt`, path.join(canonicalOutside, "created.txt")],
-			[`sudo -D ${outsideDir} touch created2.txt`, path.join(canonicalOutside, "created2.txt")],
-			["env --split-string='-C ../outside sudo -nDsub' timeout 5s touch out", path.join(canonicalOutside, "sub", "out")],
-		];
-
-		for (const [command, expectedPath] of cases) {
-			const headlessPrompts: string[] = [];
-			const headlessRes = await toolCall(
-				{ toolName: "bash", input: { command } },
-				makeCtx({ hasUI: false, prompts: headlessPrompts }),
-			);
-			expect(headlessRes, command).toMatchObject({ block: true });
-			expect(headlessRes?.reason, command).toContain(expectedPath);
-			expect(headlessPrompts).toEqual([]);
-
-			const uiPrompts: string[] = [];
-			const uiRes = await toolCall(
-				{ toolName: "bash", input: { command } },
-				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
-			);
-			expect(uiRes, command).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside workspace (${expectedPath})?`]);
-		}
-	});
-
-	it.each(["bash", "process_start"])("%s prompts once per external path in first-seen order", async (toolName) => {
-		const toolCall = loadToolCallHandler();
-		const outside = resolveCanonicalPath(outsideDir);
-		const command = "rm first; rm old > log 2>> errors; touch ./first";
-		const input = toolName === "bash" ? { command: `cd ../outside && ${command}` } : { cwd: "../outside", command };
-		const prompts: string[] = [];
-		const result = await toolCall({ toolName, input }, makeCtx({ hasUI: true, prompts, choice: "Allow once" }));
-		expect(result).toBeUndefined();
-		const targets = ["first", "log", "errors", "old"].map((name) => path.join(outside, name));
-		if (toolName === "process_start") targets.unshift(outside);
-		expect(prompts).toEqual(targets.map((target) => `Allow write outside workspace (${target})?`));
-	});
-
-	it.each(["bash", "process_start"])("%s preserves registration order and checks quota first", async (toolName) => {
-		const toolCall = loadToolCallHandler();
-		const prompts: string[] = [];
-		const ctx = makeCtx({ hasUI: true, prompts, choice: "Allow once" });
-		const call = (command: string) => toolCall({ toolName, input: { command: `cd .pi/workspaces; ${command}` } }, ctx);
-		expect(await call("rm -rf z gone; touch a/file > m/log; mkdir z; rm a/file")).toBeUndefined();
-		expect((await readRegistry(projectCwd)).map((entry) => entry.name)).toEqual(["z", "m", "a"]);
-
-		expect(await call("rm -rf unheld; rmdir empty")).toBeUndefined();
-		const blocked = await call("touch ../../../outside/file; rm -rf fourth; mkdir fourth");
-		expect(blocked).toMatchObject({ block: true });
-		expect(blocked?.reason).toContain('cannot start holding "fourth"');
-		expect(prompts).toEqual([]);
-		expect((await readRegistry(projectCwd)).map((entry) => entry.name)).toEqual(["z", "m", "a"]);
-	});
-
-	it("guards process_start external write targets and external cwd while allowing in-project and /tmp writes", async () => {
-		const toolCall = loadToolCallHandler();
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-
-		// Blocked / prompted external targets
-		const externalCases: [input: { command: string; cwd?: string }, expectedPath: string][] = [
-			[{ command: `echo hi > ${outsideDir}/a` }, path.join(canonicalOutside, "a")],
-			[{ command: `env -u FOO tee ${outsideDir}/b` }, path.join(canonicalOutside, "b")],
-			[{ command: "echo hi > rel.txt", cwd: outsideDir }, canonicalOutside],
-			[{ command: "node server.js", cwd: outsideDir }, canonicalOutside],
-		];
-
-		for (const [input, expectedPath] of externalCases) {
-			const headlessPrompts: string[] = [];
-			const blocked = await toolCall(
-				{ toolName: "process_start", input },
-				makeCtx({ hasUI: false, prompts: headlessPrompts }),
-			);
-			expect(blocked, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(blocked?.reason, JSON.stringify(input)).toContain(expectedPath);
-			expect(headlessPrompts).toEqual([]);
-
-			const uiPrompts: string[] = [];
-			const denied = await toolCall(
-				{ toolName: "process_start", input },
-				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
-			);
-			expect(denied, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside workspace (${expectedPath})?`]);
-		}
-
-		// Approving for session allows a subsequent process_start write to the same external path
-		const allowPrompts: string[] = [];
-		const targetFile = path.join(outsideDir, "approved.log");
-		const allowedFirst = await toolCall(
-			{ toolName: "process_start", input: { command: `echo hi > ${targetFile}` } },
-			makeCtx({ hasUI: true, prompts: allowPrompts, choice: "Allow for this session" }),
-		);
-		expect(allowedFirst).toBeUndefined();
-		expect(allowPrompts).toEqual([`Allow write outside workspace (${resolveCanonicalPath(targetFile)})?`]);
-
-		const secondPrompts: string[] = [];
-		const allowedSecond = await toolCall(
-			{ toolName: "process_start", input: { command: `echo hi >> ${targetFile}` } },
-			makeCtx({ hasUI: true, prompts: secondPrompts, choice: "Deny" }),
-		);
-		expect(allowedSecond).toBeUndefined();
-		expect(secondPrompts).toEqual([]);
-
-		// In-project and /tmp writes stay allowed without prompting
-		for (const input of [
-			{ command: "echo hi > local-output.txt" },
-			{ command: "echo hi > /tmp/process-start-ok.txt" },
-			{ command: "echo hi > ok.txt", cwd: "/tmp" },
-			{ command: "echo hi > sub.txt", cwd: "." },
-		]) {
-			const prompts: string[] = [];
-			const res = await toolCall(
-				{ toolName: "process_start", input },
-				makeCtx({ hasUI: true, prompts, choice: "Deny" }),
-			);
-			expect(res, JSON.stringify(input)).toBeUndefined();
-			expect(prompts, JSON.stringify(input)).toEqual([]);
-		}
-	});
 
 	it("extracts and guards agent_browser external cwd and file-writing targets while allowing safe calls", async () => {
 		const canonicalOutside = resolveCanonicalPath(outsideDir);
@@ -2314,28 +1698,19 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 		expect(overQuota?.reason).toContain("desktop-ws-over");
 	});
 
-	it('prompts only once on "Allow once" when a relative ../ cwd matches a write target in process_start or agent_browser', async () => {
+	it('prompts only once on "Allow once" when a relative ../ cwd matches a write target in agent_browser', async () => {
 		const toolCall = loadToolCallHandler();
 		const canonicalOutside = resolveCanonicalPath(outsideDir);
 		const canonicalTmpdir = resolveCanonicalPath(os.tmpdir());
 
-		const cases: [toolName: "process_start" | "agent_browser", input: Record<string, unknown>, expectedPath: string][] = [
-			["process_start", { command: "touch .", cwd: "../outside" }, canonicalOutside],
-			["process_start", { command: "touch .", cwd: "../.." }, canonicalTmpdir],
-			["agent_browser", { argv: ["--profile", ".", "open", "https://example.com"], cwd: "../outside" }, canonicalOutside],
-			["agent_browser", { argv: ["--profile", ".", "open", "https://example.com"], cwd: "../.." }, canonicalTmpdir],
-		];
-
-		for (const [toolName, input, expectedPath] of cases) {
+		for (const [cwd, expectedPath] of [["../outside", canonicalOutside], ["../..", canonicalTmpdir]]) {
 			const prompts: string[] = [];
 			const res = await toolCall(
-				{ toolName, input },
+				{ toolName: "agent_browser", input: { argv: ["--profile", ".", "open", "https://example.com"], cwd } },
 				makeCtx({ hasUI: true, prompts, choice: "Allow once" }),
 			);
-			expect(res, `${toolName} ${JSON.stringify(input)}`).toBeUndefined();
-			expect(prompts, `${toolName} ${JSON.stringify(input)}`).toEqual([
-				`Allow write outside workspace (${expectedPath})?`,
-			]);
+			expect(res, cwd).toBeUndefined();
+			expect(prompts, cwd).toEqual([`Allow write outside workspace (${expectedPath})?`]);
 		}
 	});
 });

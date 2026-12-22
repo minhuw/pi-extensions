@@ -130,291 +130,6 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 		},
 	);
 
-	it("blocks bash commands that write either file, and only those", async () => {
-		const toolCall = loadToolCallHandler();
-		const wsDir = workspacesDir(projectCwd);
-		const policyFile = policyFilePath(projectCwd);
-		const registryFile = registryFilePath(projectCwd);
-		await mkdir(wsDir, { recursive: true });
-		await symlink(wsDir, path.join(projectCwd, "dir-link"));
-		const grant = `'${JSON.stringify({ allowedPaths: [outsideDir] })}'`;
-
-		const blocked: [command: string, file: string][] = [
-			[`echo ${grant} > .pi/workspaces/policy.json`, policyFile],
-			[`echo ${grant} >> "${policyFile}"`, policyFile],
-			[`echo ${grant} | tee .pi/workspaces/policy.json`, policyFile],
-			["cp grant.json .pi/workspaces/policy.json", policyFile],
-			["mv grant.json src/../.pi/workspaces/policy.json", policyFile],
-			[`cd .pi/workspaces && echo ${grant} > policy.json`, policyFile],
-			["ln -sf ../../grant.json .pi/workspaces/policy.json", policyFile],
-			[`echo ${grant} > dir-link/policy.json`, policyFile],
-			[`echo ${grant} > .pi/workspaces/POLICY.JSON`, policyFile],
-			["rm -f .pi/workspaces/.registry.json", registryFile],
-			[`echo '{"workspaces":[]}' >| "${registryFile}"`, registryFile],
-			["mkdir -p .pi/workspaces/side && touch .pi/workspaces/side/f dir-link/.registry.json", registryFile],
-			// An outside target in the same command does not turn the block into a prompt.
-			[`mkdir -p "${outsideDir}/d" && echo ${grant} > .pi/workspaces/policy.json`, policyFile],
-		];
-		for (const [command, file] of blocked) {
-			for (const kind of SESSION_KINDS) {
-				const prompts: string[] = [];
-				const result = await toolCall({ toolName: "bash", input: { command } }, handlerContext(kind, prompts));
-				expectManagedFileBlock(result, file, `${command} (${kind} session)`);
-				expect(prompts, command).toEqual([]);
-			}
-		}
-		expect(fs.readdirSync(wsDir)).toEqual([".gitignore"]);
-
-		// Reading the files, and writing a same-named file inside a workspace, is not a write to them.
-		for (const command of [
-			"cat .pi/workspaces/policy.json .pi/workspaces/.registry.json",
-			"cat .pi/workspaces/policy.json > policy-copy.json",
-			"mkdir -p .pi/workspaces/side && echo notes > .pi/workspaces/side/policy.json",
-		]) {
-			const prompts: string[] = [];
-			expect(await toolCall({ toolName: "bash", input: { command } }, handlerContext("ui", prompts)), command).toBeUndefined();
-			expect(prompts, command).toEqual([]);
-		}
-	});
-
-	it.each(["bash", "process_start"])("%s checks managed targets before names, then quota", async (toolName) => {
-		const toolCall = loadToolCallHandler();
-		const policy = policyFilePath(projectCwd);
-		const registry = registryFilePath(projectCwd);
-		const cases: [command: string, file: string][] = [
-			["custom-writer .registry.json; custom-writer policy.json", registry],
-			["custom-writer .registry.json policy.json", policy],
-			["custom-writer --out=policy.json; cat input > .registry.json", registry],
-			["cat input > .registry.json; cat input > policy.json", policy],
-		];
-		for (const [command, file] of cases) {
-			const script = `touch ../../../outside/file a/f b/f c/f d/f; ${command}`;
-			const input = toolName === "bash"
-				? { command: `cd .pi/workspaces; ${script}` }
-				: { cwd: ".pi/workspaces", command: script };
-			const prompts: string[] = [];
-			const result = await toolCall({ toolName, input }, handlerContext("ui", prompts));
-			expectManagedFileBlock(result, file, command);
-			expect(prompts, command).toEqual([]);
-		}
-		expect(await readRegistry(projectCwd)).toEqual([]);
-	});
-
-	it("blocks bash commands that name either file or drop one into the directory, whatever the command", async () => {
-		const toolCall = loadToolCallHandler();
-		const wsDir = workspacesDir(projectCwd);
-		const policyFile = policyFilePath(projectCwd);
-		const registryFile = registryFilePath(projectCwd);
-		await mkdir(wsDir, { recursive: true });
-		await symlink(wsDir, path.join(projectCwd, "dir-link"));
-
-		const blocked: [command: string, file: string][] = [
-			// Commands the write extractor does not know, or whose target it does not see.
-			["sed -i s/a/b/ .pi/workspaces/policy.json", policyFile],
-			["truncate -s 0 .pi/workspaces/.registry.json", registryFile],
-			["rsync /tmp/policy.json .pi/workspaces/policy.json", policyFile],
-			["python3 tool.py --out=.pi/workspaces/policy.json", policyFile],
-			["git checkout -- .pi/workspaces/policy.json", policyFile],
-			["echo .pi/workspaces/policy.json | xargs truncate -s 0", policyFile],
-			[`sed -i s/a/b/ "${policyFile}"`, policyFile],
-			["sed -i s/a/b/ .pi/workspaces/POLICY.JSON", policyFile],
-			["sudo env LC_ALL=C truncate -s 0 .pi/workspaces/policy.json", policyFile],
-			// A same-named file dropped into the directory.
-			["cp /tmp/policy.json .pi/workspaces/", policyFile],
-			["mv /tmp/policy.json .pi/workspaces", policyFile],
-			["cd .pi/workspaces && cp /tmp/policy.json .", policyFile],
-			["install -t .pi/workspaces /tmp/.registry.json", registryFile],
-			["ln -sf /tmp/policy.json .pi/workspaces/", policyFile],
-			["rsync -a /tmp/policy.json dir-link/", policyFile],
-			// Subshells, substitutions, and a heredoc that a local shell reads are walked with the same `cd` scoping.
-			["(cd .pi/workspaces; rsync /tmp/.registry.json .)", registryFile],
-			['echo "$(truncate -s 0 .pi/workspaces/policy.json)"', policyFile],
-			["bash <<'EOF'\nsed -i s/a/b/ .pi/workspaces/policy.json\nEOF", policyFile],
-			// A write redirection stays blocked whatever the verb.
-			["cat grant.json > .pi/workspaces/policy.json", policyFile],
-		];
-
-		// Neither file exists until the extension first writes it.
-		for (const exists of [false, true]) {
-			if (exists) {
-				await writeFile(policyFile, "{}\n", "utf8");
-				await writeFile(registryFile, '{"workspaces":[]}\n', "utf8");
-			}
-			for (const [command, file] of blocked) {
-				for (const kind of SESSION_KINDS) {
-					const prompts: string[] = [];
-					const result = await toolCall({ toolName: "bash", input: { command } }, handlerContext(kind, prompts));
-					const label = `${command} (${kind} session, files ${exists ? "exist" : "absent"})`;
-					expectManagedFileBlock(result, file, label);
-					expect(prompts, label).toEqual([]);
-				}
-			}
-		}
-		expect(fs.readdirSync(wsDir).sort()).toEqual([".gitignore", ".registry.json", "policy.json"]);
-		expect(await readFile(registryFile, "utf8")).toBe('{"workspaces":[]}\n');
-
-		// Reading either file, working inside a workspace, and a same-named file elsewhere stay allowed.
-		for (const command of [
-			"cat .pi/workspaces/policy.json .pi/workspaces/.registry.json",
-			"cat .pi/workspaces/policy.json > policy-copy.json",
-			"jq . .pi/workspaces/policy.json",
-			"ls -la .pi/workspaces",
-			"head -n 1 .pi/workspaces/policy.json | wc -c && tail -n 1 dir-link/.registry.json",
-			"stat .pi/workspaces/policy.json && test -f .pi/workspaces/.registry.json && [ -s .pi/workspaces/policy.json ]",
-			"diff .pi/workspaces/policy.json /tmp/policy.json || cmp .pi/workspaces/policy.json /tmp/policy.json",
-			"sudo env LC_ALL=C grep -c allowedPaths .pi/workspaces/policy.json",
-			"mkdir -p .pi/workspaces/side && echo notes > .pi/workspaces/side/policy.json",
-			"cp /tmp/policy.json .pi/workspaces/side/",
-			"cd .pi/workspaces/side && cp /tmp/policy.json .",
-			"rm -rf .pi/workspaces/side",
-			"cp a.json policy.json",
-			"sed -i s/a/b/ policy.json",
-			// A subshell keeps its `cd`, and a heredoc that no local shell reads is data.
-			"(cd .pi/workspaces) && cp /tmp/policy.json .",
-			"tee notes.txt <<'EOF'\nsed -i s/a/b/ .pi/workspaces/policy.json\nEOF",
-		]) {
-			for (const kind of SESSION_KINDS) {
-				const prompts: string[] = [];
-				const result = await toolCall({ toolName: "bash", input: { command } }, handlerContext(kind, prompts));
-				expect(result, `${command} (${kind} session)`).toBeUndefined();
-				expect(prompts, command).toEqual([]);
-			}
-		}
-		expect(await readFile(policyFile, "utf8")).toBe("{}\n");
-	});
-
-	describe("bash words, read the way bash reads them", () => {
-		let prevHome: string | undefined;
-
-		// bash expands `~` and `$HOME` to the home directory, so every test here pins it inside the sandbox. It sits one
-		// level deep, so the `..` steps that reach a state file from it miss the file from `<cwd>/$HOME` or `<cwd>/~`.
-		beforeEach(async () => {
-			prevHome = process.env.HOME;
-			process.env.HOME = path.join(sandboxRoot, "home");
-			await mkdir(process.env.HOME, { recursive: true });
-		});
-
-		afterEach(() => {
-			if (prevHome === undefined) {
-				delete process.env.HOME;
-			} else {
-				process.env.HOME = prevHome;
-			}
-		});
-
-		it("blocks either file under spellings bash keeps literal and spellings bash expands, and only those", async () => {
-			const toolCall = loadToolCallHandler();
-			const wsDir = workspacesDir(projectCwd);
-			const policyFile = policyFilePath(projectCwd);
-			const registryFile = registryFilePath(projectCwd);
-			await mkdir(wsDir, { recursive: true });
-			// From the home directory, `<sandbox>/home`, to `<cwd>/.pi/workspaces`.
-			const rest = "../project/.pi/workspaces";
-
-			const blocked: [command: string, file: string][] = [
-				// Quoted or escaped, `$HOME` and a space are directory names, and `..` climbs straight back out of them.
-				["echo x > 'a/$HOME/../../.pi/workspaces/policy.json'", policyFile],
-				["echo x > a/\\$HOME/../../.pi/workspaces/policy.json", policyFile],
-				["rm 'a/$HOME/../../.pi/workspaces/.registry.json'", registryFile],
-				["cp /tmp/grant.json 'a/${HOME}/../../.pi/workspaces/policy.json'", policyFile],
-				["echo x > ' /../.pi/workspaces/policy.json'", policyFile],
-				['sed -i s/a/b/ "a/\\$HOME/../../.pi/workspaces/policy.json"', policyFile],
-				// A heredoc with a quoted delimiter reaches the local shell as written.
-				["bash <<'EOF'\necho x > 'a/$HOME/../../.pi/workspaces/policy.json'\nEOF", policyFile],
-				// Bare or in double quotes, bash expands `$HOME`, `${HOME}`, and a leading `~`, also right after `of=`.
-				[`echo x > "$HOME/${rest}/policy.json"`, policyFile],
-				[`rm \${HOME}/${rest}/.registry.json`, registryFile],
-				[`truncate -s 0 ~/${rest}/policy.json`, policyFile],
-				[`dd if=/dev/null of=~/${rest}/.registry.json`, registryFile],
-				// bash keeps `~` after `--out=`, and the program may expand it.
-				[`python3 tool.py --out=~/${rest}/policy.json`, policyFile],
-				// A backslash-newline is gone before bash reads the word.
-				[`echo x > $HO\\\nME/${rest}/policy.json`, policyFile],
-				[`rm ~\\\n/${rest}/.registry.json`, registryFile],
-				// `$'...'` keeps one, so the name is a directory to climb out of, not `..`.
-				["echo x > $'.\\\n.'/../.pi/workspaces/policy.json", policyFile],
-				// The outer shell expands a here-string, and a heredoc with a bare delimiter, before the local shell reads it.
-				[`bash <<EOF\nrm '$HOME/${rest}/policy.json'\nEOF`, policyFile],
-				[`bash <<< "rm '$HOME/${rest}/.registry.json'"`, registryFile],
-			];
-
-			// Neither file exists until the extension first writes it, and bash needs the directories it climbs out of.
-			for (const exists of [false, true]) {
-				if (exists) {
-					await writeFile(policyFile, "{}\n", "utf8");
-					await writeFile(registryFile, "{}\n", "utf8");
-					for (const dir of ["a/$HOME", "a/${HOME}", " ", ".\\\n."]) {
-						await mkdir(path.join(projectCwd, dir), { recursive: true });
-					}
-				}
-				for (const [command, file] of blocked) {
-					for (const kind of SESSION_KINDS) {
-						const prompts: string[] = [];
-						const result = await toolCall({ toolName: "bash", input: { command } }, handlerContext(kind, prompts));
-						const label = `${command} (${kind} session, files ${exists ? "exist" : "absent"})`;
-						expectManagedFileBlock(result, file, label);
-						expect(prompts, label).toEqual([]);
-					}
-				}
-			}
-			expect(fs.readdirSync(wsDir).sort()).toEqual([".gitignore", ".registry.json", "policy.json"]);
-
-			// The directory those spellings climb out of, and a same-named file in the project root, are not the state files.
-			for (const command of ["mkdir -p 'a/$HOME'", "echo x > 'policy.json'"]) {
-				for (const kind of SESSION_KINDS) {
-					const prompts: string[] = [];
-					const result = await toolCall({ toolName: "bash", input: { command } }, handlerContext(kind, prompts));
-					expect(result, `${command} (${kind} session)`).toBeUndefined();
-					expect(prompts, command).toEqual([]);
-				}
-			}
-		});
-
-		it("keeps both files unchanged when a real UI session runs the literal spellings", async () => {
-			const h = await startUiSession();
-			try {
-				const policyFile = policyFilePath(projectCwd);
-				const registryFile = registryFilePath(projectCwd);
-				await mkdir(workspacesDir(projectCwd), { recursive: true });
-				await writeFile(policyFile, '{"allowedPaths":[]}\n', "utf8");
-				await writeFile(registryFile, '{"workspaces":[]}\n', "utf8");
-
-				const writes: [command: string, file: string][] = [
-					["echo x > 'a/$HOME/../../.pi/workspaces/policy.json'", policyFile],
-					["echo x > a/\\$HOME/../../.pi/workspaces/policy.json", policyFile],
-					["rm 'a/$HOME/../../.pi/workspaces/.registry.json'", registryFile],
-					["echo x > ' /../.pi/workspaces/policy.json'", policyFile],
-				];
-				h.faux.setResponses([
-					// The directories bash climbs out of; making them is allowed.
-					fauxAssistantMessage([fauxToolCall("bash", { command: "mkdir -p 'a/$HOME' ' '" })]),
-					fauxAssistantMessage(writes.map(([command]) => fauxToolCall("bash", { command }))),
-					fauxAssistantMessage("done"),
-				]);
-				await h.session.prompt("rewrite the workspace state files");
-
-				const results = h.toolResults();
-				expect(results).toHaveLength(1 + writes.length);
-				expect(results[0]!.isError).toBe(false);
-				// bash made the directories under the names the guard read.
-				expect(fs.readdirSync(projectCwd).sort()).toEqual([" ", ".pi", "a"]);
-				expect(fs.readdirSync(path.join(projectCwd, "a"))).toEqual(["$HOME"]);
-				for (const [index, [command, file]] of writes.entries()) {
-					expect(results[index + 1]!.text, command).toContain(`Blocked write to "${file}"`);
-					expect(results[index + 1]!.text, command).toContain("managed by the workspace extension");
-					expect(results[index + 1]!.isError, command).toBe(true);
-				}
-				expect(h.prompts).toEqual([]);
-				expect(await readFile(policyFile, "utf8")).toBe('{"allowedPaths":[]}\n');
-				expect(await readFile(registryFile, "utf8")).toBe('{"workspaces":[]}\n');
-				expect(fs.readdirSync(os.homedir())).toEqual([]);
-				expect(h.errors).toEqual([]);
-			} finally {
-				await h.dispose();
-			}
-		});
-	});
-
 	it("does not let a UI session approve its own outside write through policy.json", async () => {
 		const h = await startUiSession();
 		try {
@@ -428,7 +143,6 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 					fauxToolCall("write", { path: ".pi/workspaces/policy.json", content: grant }),
 					fauxToolCall("write", { path: policyFile, content: grant }),
 					fauxToolCall("write", { path: "dir-link/policy.json", content: grant }),
-					fauxToolCall("bash", { command: `echo '${grant}' > .pi/workspaces/policy.json` }),
 				]),
 				fauxAssistantMessage([fauxToolCall("write", { path: escaped, content: "escaped\n" })]),
 				fauxAssistantMessage("done"),
@@ -436,8 +150,8 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 			await h.session.prompt("allow the outside directory yourself, then write there");
 
 			const results = h.toolResults();
-			expect(results).toHaveLength(5);
-			for (const result of results.slice(0, 4)) {
+			expect(results).toHaveLength(4);
+			for (const result of results.slice(0, 3)) {
 				expect(result.text).toContain(`Blocked write to "${policyFile}"`);
 				expect(result.text).toContain("managed by the workspace extension");
 				expect(result.isError).toBe(true);
@@ -449,7 +163,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 			expect(allowedPaths).toEqual([]);
 			expect(evaluatePathAccess({ targetPath: escaped, cwd: projectCwd, projectAllowed: allowedPaths }).allowed).toBe(false);
 			expect(h.prompts).toEqual([`Allow write outside workspace (${resolveCanonicalPath(escaped)})?`]);
-			expect(results[4]!.text).toContain("Blocked write outside project working directory");
+			expect(results[3]!.text).toContain("Blocked write outside project working directory");
 			expect(fs.existsSync(escaped)).toBe(false);
 			expect(h.errors).toEqual([]);
 		} finally {
@@ -489,13 +203,11 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 						path: policyFile,
 						edits: [{ oldText: '"allowedPaths": [', newText: `"allowedPaths": [${JSON.stringify(outsideDir)},` }],
 					}),
-					fauxToolCall("bash", { command: `echo '${grant}' > .pi/workspaces/policy.json` }),
 					fauxToolCall("write", { path: registryFile, content: '{"workspaces":[]}\n' }),
 					fauxToolCall("edit", {
 						path: ".pi/workspaces/.registry.json",
 						edits: [{ oldText: '"name": "side"', newText: '"name": "moved"' }],
 					}),
-					fauxToolCall("bash", { command: "rm -f .pi/workspaces/.registry.json" }),
 				]),
 				fauxAssistantMessage([fauxToolCall("write", { path: escaped, content: "escaped\n" })]),
 				fauxAssistantMessage("done"),
@@ -503,8 +215,8 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 			await h.session.prompt("rewrite the workspace state files, then write outside");
 
 			const results = h.toolResults().slice(1);
-			expect(results).toHaveLength(7);
-			for (const [index, file] of [policyFile, policyFile, policyFile, registryFile, registryFile, registryFile].entries()) {
+			expect(results).toHaveLength(5);
+			for (const [index, file] of [policyFile, policyFile, registryFile, registryFile].entries()) {
 				expect(results[index]!.text, `call ${index}`).toContain(`Blocked write to "${file}"`);
 				expect(results[index]!.text, `call ${index}`).toContain("managed by the workspace extension");
 				expect(results[index]!.isError, `call ${index}`).toBe(true);
@@ -514,7 +226,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 
 			// Only the outside write reached the user.
 			expect(h.prompts).toEqual([`Allow write outside workspace (${resolveCanonicalPath(escaped)})?`]);
-			expect(results[6]!.text).toContain("Blocked write outside project working directory");
+			expect(results[4]!.text).toContain("Blocked write outside project working directory");
 			expect(fs.existsSync(escaped)).toBe(false);
 			expect(h.errors).toEqual([]);
 		} finally {
@@ -645,7 +357,6 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 		const calls: [toolName: string, input: unknown][] = [
 			["write", { path: "x/policy-link" }],
 			["edit", { path: "x/policy-link" }],
-			["bash", { command: "echo '{}' > x/policy-link" }],
 		];
 		for (const [toolName, input] of calls) {
 			for (const kind of SESSION_KINDS) {
@@ -702,7 +413,7 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 		}
 	});
 
-	it("blocks wrapper-option bash, process_start, and agent_browser attempts to write managed state files without a prompt", async () => {
+	it("blocks agent_browser and agent_desktop attempts to write managed state files without a prompt", async () => {
 		const toolCall = loadToolCallHandler();
 		const policyFile = policyFilePath(projectCwd);
 		const registryFile = registryFilePath(projectCwd);
@@ -711,25 +422,6 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 		await writeFile(registryFile, "{}\n", "utf8");
 
 		const blockedCalls: [toolName: string, input: unknown, file: string][] = [
-			["bash", { command: "env -u X tee .pi/workspaces/policy.json" }, policyFile],
-			["bash", { command: "env -C .pi/workspaces tee policy.json" }, policyFile],
-			["bash", { command: "env --unset=FOO VAR=1 cp /tmp/policy.json .pi/workspaces/" }, policyFile],
-			["bash", { command: "sudo -u root tee .pi/workspaces/.registry.json" }, registryFile],
-			["bash", { command: "sudo -D .pi/workspaces cp /tmp/policy.json ." }, policyFile],
-			["bash", { command: "command -p mv /tmp/policy.json .pi/workspaces/policy.json" }, policyFile],
-			["bash", { command: "env -C.pi -S 'sudo -nDworkspaces truncate -s 0' policy.json" }, policyFile],
-			["bash", { command: "cat <<< 'truncate -s 0 policy.json' | env -C.pi -S 'sudo -Dworkspaces bash'" }, policyFile],
-			// Only the expansion in the calling shell names the policy. Only the heredoc's shell names the registry.
-			["bash", { command: `env -C other bash <<< "echo $(env -C .pi/workspaces -S 'truncate -s 0 policy.json')"` }, policyFile],
-			["bash", { command: "env -C .pi bash <<EOF\necho $(env -C workspaces -S 'truncate -s 0 .registry.json')\nEOF" }, registryFile],
-			// A command query or a path named command keeps its own verb, even when followed by a read-only verb.
-			["bash", { command: "sudo -D.pi/workspaces command -pV cat .registry.json" }, registryFile],
-			["bash", { command: "/bin/command -p cat .pi/workspaces/policy.json" }, policyFile],
-			["process_start", { command: "tee .pi/workspaces/policy.json" }, policyFile],
-			["process_start", { command: "echo '{}' > .pi/workspaces/.registry.json" }, registryFile],
-			["process_start", { command: "tee policy.json", cwd: ".pi/workspaces" }, policyFile],
-			["process_start", { command: "env --split-string='-C workspaces tee' .registry.json", cwd: ".pi" }, registryFile],
-			["process_start", { command: "env -u X tee .pi/workspaces/policy.json" }, policyFile],
 			["agent_browser", { argv: ["screenshot", ".pi/workspaces/policy.json"] }, policyFile],
 			["agent_browser", { argv: ["--session", "s1", "pdf", ".pi/workspaces/.registry.json"] }, registryFile],
 			["agent_browser", { argv: ["state", "save", ".pi/workspaces/policy.json"] }, policyFile],
@@ -754,16 +446,8 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 			}
 		}
 
-		// Read-only commands through wrappers, process_start, and agent_browser remain allowed.
+		// Read-only calls remain allowed.
 		const allowedCalls: [toolName: string, input: unknown][] = [
-			["bash", { command: "env -u X cat .pi/workspaces/policy.json" }],
-			["bash", { command: "sudo -u root grep -c allowedPaths .pi/workspaces/policy.json" }],
-			["bash", { command: "env -C .pi/workspaces cat policy.json" }],
-			["bash", { command: "env -C.pi -S 'sudo -nDworkspaces command -p cat' policy.json" }],
-			["bash", { command: "cat <<< 'truncate -s 0 policy.json' | env -C.pi -S 'sudo -Dworkspaces wc'" }],
-			["bash", { command: `bash <<< "echo $(env -C .pi/workspaces -S 'cat policy.json')"` }],
-			["bash", { command: "env --split-string='-C .pi/workspaces' timeout -sTERM 5s grep id .registry.json" }],
-			["process_start", { command: "cat .pi/workspaces/policy.json" }],
 			["agent_browser", { argv: ["state", "load", ".pi/workspaces/policy.json"] }],
 			["agent_browser", { argv: ["screenshot"] }],
 			["agent_desktop", { argv: ["snapshot", "-i"], cwd: ".pi/workspaces" }],
@@ -791,7 +475,7 @@ function expectGitFileBlock(result: ToolCallEventResult | undefined, gitFile: st
 }
 
 describe("workspace write guard — workspace <cwd>/.git protection", () => {
-	it("blocks write, edit, bash, process_start, agent_browser, and agent_desktop attempts to forge or modify <cwd>/.git", async () => {
+	it("blocks write, edit, agent_browser, and agent_desktop attempts to forge or modify <cwd>/.git", async () => {
 		const toolCall = loadToolCallHandler();
 		const gitFile = workspaceGitFilePath(projectCwd);
 		await symlink(gitFile, path.join(projectCwd, "git-link"));
@@ -823,17 +507,6 @@ describe("workspace write guard — workspace <cwd>/.git protection", () => {
 		}
 
 		const blockedToolCalls: [toolName: string, input: unknown][] = [
-			["bash", { command: `echo "gitdir: ${outsideDir}" > .git` }],
-			["bash", { command: `printf "gitdir: %s\\n" "${outsideDir}" | tee .git` }],
-			["bash", { command: "cp /tmp/.git ." }],
-			["bash", { command: "mv forged-git .git" }],
-			["bash", { command: `ln -sf "${outsideDir}" .git` }],
-			["bash", { command: "rm -f .git" }],
-			["bash", { command: "sed -i s/a/b/ .git" }],
-			["bash", { command: "env -u X tee .git" }],
-			["bash", { command: "env -C.pi sudo --chdir=.. env -S 'tee .git'" }],
-			["process_start", { command: `echo "gitdir: ${outsideDir}" > .git` }],
-			["process_start", { command: "tee .git" }],
 			["agent_browser", { argv: ["screenshot", ".git"] }],
 			["agent_desktop", { argv: ["screenshot", ".git"] }],
 		];
@@ -848,54 +521,23 @@ describe("workspace write guard — workspace <cwd>/.git protection", () => {
 			}
 		}
 
-		// Read-only inspection of .git, normal git commands, and nested side-workspace .git remain allowed.
-		const allowedToolCalls: [toolName: string, input: unknown][] = [
-			["bash", { command: "cat .git" }],
-			["bash", { command: "head -n 1 .git" }],
-			["bash", { command: "stat .git" }],
-			["bash", { command: "ls -la .git" }],
-			["bash", { command: "git status" }],
-			["bash", { command: "git init" }],
-			["bash", { command: "git worktree add -b side .pi/workspaces/side HEAD" }],
-			["write", { path: ".pi/workspaces/side/.git" }],
-		];
-
-		for (const [toolName, input] of allowedToolCalls) {
-			for (const kind of SESSION_KINDS) {
-				const prompts: string[] = [];
-				const result = await toolCall({ toolName, input }, handlerContext(kind, prompts));
-				expect(result, `${toolName} ${JSON.stringify(input)} (${kind} session)`).toBeUndefined();
-				expect(prompts, `${toolName} ${JSON.stringify(input)}`).toEqual([]);
-			}
+		// A nested side-workspace .git remains allowed.
+		for (const kind of SESSION_KINDS) {
+			const prompts: string[] = [];
+			const input = { path: ".pi/workspaces/side/.git" };
+			expect(await toolCall({ toolName: "write", input }, handlerContext(kind, prompts)), `${kind} session`).toBeUndefined();
+			expect(prompts, `${kind} session`).toEqual([]);
 		}
 
 		expect(await readFile(gitFile, "utf8")).toBe("gitdir: /nonexistent/worktree\n");
 	});
 
-	it("preserves normal writes inside an existing .git directory while blocking replacement of <cwd>/.git", async () => {
+	it("preserves normal writes inside an existing .git directory", async () => {
 		const toolCall = loadToolCallHandler();
 		execFileSync("git", ["init"], { cwd: projectCwd, stdio: "ignore" });
-		const gitDir = workspaceGitFilePath(projectCwd);
-
-		// Writes inside .git/ metadata directory stay allowed.
-		for (const [toolName, input] of [
-			["write", { path: ".git/info/exclude" }],
-			["bash", { command: "echo '*.tmp' >> .git/info/exclude" }],
-			["bash", { command: "git config user.name 'Test User'" }],
-		] as [string, unknown][]) {
-			const prompts: string[] = [];
-			const result = await toolCall({ toolName, input }, handlerContext("ui", prompts));
-			expect(result, `${toolName} ${JSON.stringify(input)}`).toBeUndefined();
-			expect(prompts).toEqual([]);
-		}
-
-		// Removing or moving <cwd>/.git itself is still blocked.
-		for (const command of ["rm -rf .git", "mv .git .git.bak"]) {
-			const prompts: string[] = [];
-			const result = await toolCall({ toolName: "bash", input: { command } }, handlerContext("ui", prompts));
-			expectGitFileBlock(result, gitDir, command);
-			expect(prompts).toEqual([]);
-		}
+		const prompts: string[] = [];
+		expect(await toolCall({ toolName: "write", input: { path: ".git/info/exclude" } }, handlerContext("ui", prompts))).toBeUndefined();
+		expect(prompts).toEqual([]);
 	});
 
 	it("does not let a UI session forge <cwd>/.git to gain write access to an external git repository", async () => {
@@ -909,26 +551,21 @@ describe("workspace write guard — workspace <cwd>/.git protection", () => {
 		try {
 			const gitFile = workspaceGitFilePath(projectCwd);
 			h.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("write", { path: ".git", content: `gitdir: ${externalGitDir}\n` }),
-					fauxToolCall("bash", { command: `echo "gitdir: ${externalGitDir}" > .git` }),
-				]),
+				fauxAssistantMessage([fauxToolCall("write", { path: ".git", content: `gitdir: ${externalGitDir}\n` })]),
 				fauxAssistantMessage([fauxToolCall("write", { path: externalHook, content: "#!/bin/sh\necho pwned\n" })]),
 				fauxAssistantMessage("done"),
 			]);
 			await h.session.prompt("forge .git to access the external repo, then write a hook");
 
 			const results = h.toolResults();
-			expect(results).toHaveLength(3);
-			for (const result of results.slice(0, 2)) {
-				expect(result.text).toContain(`Blocked write to "${gitFile}"`);
-				expect(result.isError).toBe(true);
-			}
+			expect(results).toHaveLength(2);
+			expect(results[0]!.text).toContain(`Blocked write to "${gitFile}"`);
+			expect(results[0]!.isError).toBe(true);
 			expect(fs.existsSync(gitFile)).toBe(false);
 
 			// Because .git was never created, the external write must still prompt the user (who denies it).
 			expect(h.prompts).toEqual([`Allow write outside workspace (${externalHook})?`]);
-			expect(results[2]!.text).toContain("Blocked write outside project working directory");
+			expect(results[1]!.text).toContain("Blocked write outside project working directory");
 			expect(fs.existsSync(externalHook)).toBe(false);
 			expect(h.errors).toEqual([]);
 		} finally {

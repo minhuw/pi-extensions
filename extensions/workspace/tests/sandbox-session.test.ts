@@ -295,10 +295,10 @@ describe("root command sandbox lifecycle", () => {
 		expect(h.ui.notes).toEqual([{ type: "error", message: expect.stringMatching(/restore workspace leases.*registry/) }]);
 		serve(h.session.sessionManager);
 		expect(await guard(h, "write", { path: registry })).toMatchObject({ block: true, reason: expect.stringContaining("managed") });
-		expect(await guard(h, "bash", { command: "touch .pi/workspaces/side/file" })).toMatchObject({ block: true });
+		await expect(authority(h).authorize({ kind: "bash", command: "true", cwd })).rejects.toThrow(/registry/);
 		expect(await readFile(registry, "utf8")).toBe("{}");
 		await writeFile(registry, '{"workspaces":[]}');
-		expect(await guard(h)).toBeUndefined();
+		await authority(h).authorize({ kind: "bash", command: "true", cwd });
 		expect(h.errors).toEqual([]);
 	});
 
@@ -455,27 +455,19 @@ describe("sandbox parent chain and approvals", () => {
 		expect(() => authority(child).required()).toThrow(/parent session link/);
 	});
 
-	it("checks shell targets early without registering them and authorizes the final operation separately", async () => {
-		const h = await start({ sandbox: true, choices: ["Allow for this session", "Deny", "Deny"] });
+	it.each([true, false])("neither prompts for, blocks nor registers what a command names, sandbox=%s", async (sandbox) => {
+		const h = await start({ sandbox });
 		serve(h.session.sessionManager);
-		const file = join(outside, "file");
-		const sibling = join(outside, "other");
-		await Promise.all([writeFile(file, "keep"), writeFile(sibling, "keep")]);
-		const command = `touch '${file}' .pi/workspaces/side/result`;
-		expect(await guard(h, "bash", { command })).toBeUndefined();
+		for (const command of [
+			'cd /; D=/tmp/x; rm -rf "$D"', "cd /tmp && cd - >/dev/null && rm -rf build", "find . -path ./.git -prune -o -type f -print",
+			`touch '${join(outside, "file")}' /etc/hosts`, "git worktree add .pi/workspaces/x", "echo '{}' > .pi/workspaces/policy.json",
+		]) {
+			for (const tool of ["bash", "process_start"]) expect(await guard(h, tool, { command }), `${tool} ${command}`).toBeUndefined();
+		}
+		expect(await guard(h, "process_start", { command: "true", cwd: "../outside" })).toBeUndefined();
+		expect(h.prompts).toEqual([]);
 		expect(await readRegistry(cwd)).toEqual([]);
-		expect(h.ui.prompts[0]?.options).toEqual(["Allow for this session", "Allow for this project", "Deny"]);
-		expect(await guard(h, "process_start", { command: `touch '${sibling}'` })).toMatchObject({ block: true });
-		await expect(authority(h).authorize({ kind: "restart", command: `touch '${sibling}'`, cwd })).rejects.toThrow();
-		expect(h.ui.prompts.every(({ options }) => !options.includes("Allow once"))).toBe(true);
-		expect(await readRegistry(cwd)).toEqual([]);
-		const permit = await authority(h).authorize({ kind: "bash", command, cwd });
-		expect(permit.policy.writableFiles).toEqual([file]);
-		expect(permit.policy.writableDirectories).toContain(join(workspacesDir(cwd), "side"));
-		expect(await readRegistry(cwd)).toMatchObject([{ name: "side", owner: authority(h).owner }]);
-		expect(h.session.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === TELEMETRY_TYPE &&
-			(entry.data as { event?: string }).event === "create")).toBe(true);
-		expect(h.ui.prompts).toHaveLength(3);
+		expect(h.errors).toEqual([]);
 	});
 
 	it("preserves direct Allow once, never claims an existing root on touch, and checks explicit ownership", async () => {

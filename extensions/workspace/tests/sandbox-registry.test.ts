@@ -13,7 +13,7 @@ import {
 	setWorkspacePin, syncWorkspaces, touchWorkspace, withRegistryLock, WorkspaceQuotaError, writeRegistry,
 } from "../registry.ts";
 import {
-	authorizeWorkspaceRoots, commitWorkspaceLaunch, reopenOwnedWorkspaces, touchAuthorizedWorkspace, WorkspaceClaimRequiredError,
+	authorizedWorkspaceRoots, commitWorkspaceLaunch, reopenOwnedWorkspaces, touchAuthorizedWorkspace, WorkspaceClaimRequiredError,
 	type WorkspaceAccess, type WorkspaceRoots,
 } from "../sandbox-registry.ts";
 import { backdate } from "./support/backdate.ts";
@@ -25,7 +25,11 @@ const parent = { id: "parent", owner: "parent-file" };
 const child = { id: "child", owner: "child-file" };
 const stranger = { id: "other", owner: "other-file" };
 const access = (...sessions: typeof parent[]): WorkspaceAccess => ({ sessions, activeSessionIds });
-const register = (...names: string[]) => authorizeWorkspaceRoots(cwd, names, access(parent), "register");
+const touch = (name: string, ...sessions: typeof parent[]) => touchAuthorizedWorkspace(cwd, { name, source: "guard" }, access(...sessions));
+async function register(...names: string[]) {
+	for (const name of names) await touch(name, parent);
+	return authorizedWorkspaceRoots(cwd, access(parent));
+}
 const workspace = (name: string) => path.join(store, name);
 const launch = (prepared: WorkspaceRoots) => commitWorkspaceLaunch(cwd, prepared, access(parent), (hold) => hold!);
 async function claim(name: string) {
@@ -49,23 +53,20 @@ afterEach(() => {
 });
 
 describe("protected workspace authorization", () => {
-	it("checks proposed names without creating state, registers one atomic batch and returns the entire baseline", async () => {
-		const onTouch = vi.fn();
-		const session = { ...access(parent), onTouch };
-		expect(await authorizeWorkspaceRoots(cwd, ["a", "b"], session, "check")).toEqual({ roots: [], identities: [] });
+	it("reads the baseline without creating state and registers only within the quota", async () => {
+		expect(await authorizedWorkspaceRoots(cwd, access(parent))).toEqual({ roots: [], identities: [] });
 		expect(fs.existsSync(store)).toBe(false);
-		await authorizeWorkspaceRoots(cwd, ["a", "a", "b"], session, "register");
-		expect(onTouch).toHaveBeenCalledTimes(2);
-		expect(onTouch.mock.calls[1][0]).toMatchObject({ acquired: true, held: ["a", "b"], projectTotal: 2 });
+		await touch("a", parent);
+		expect(await touch("b", parent)).toMatchObject({ acquired: true, held: ["a", "b"], projectTotal: 2 });
+		expect((await register("a", "c")).roots).toEqual(["a", "b", "c"].map(workspace));
 		const entries = await readRegistry(cwd);
 		for (const entry of entries) {
 			expect(entry).toMatchObject({ sessionId: parent.id, owner: parent.owner, directoryId: directoryIdentity(entry.path) });
 			expect(entry.managedId).toBeUndefined();
 		}
-		expect((await authorizeWorkspaceRoots(cwd, ["c"], session, "check")).roots).toEqual([workspace("a"), workspace("b")]);
-		await expect(register("c", "d")).rejects.toBeInstanceOf(WorkspaceQuotaError);
+		await expect(touch("d", parent)).rejects.toBeInstanceOf(WorkspaceQuotaError);
 		expect(await readRegistry(cwd)).toEqual(entries);
-		expect(fs.existsSync(workspace("c"))).toBe(false);
+		expect(fs.existsSync(workspace("d"))).toBe(false);
 	});
 
 	it("keeps authorized ancestor pins and leases, excluding unrelated and same-ID imported sessions", async () => {
@@ -73,15 +74,16 @@ describe("protected workspace authorization", () => {
 		expect(original.entry.managedId).toBe(original.entry.directoryId);
 		expect(original.entry.ttlMs).toBe(24 * 3600_000);
 		await setWorkspacePin(cwd, "shared", true);
-		await authorizeWorkspaceRoots(cwd, ["foreign"], access(stranger), "register");
+		await touch("foreign", stranger);
 		const root = workspace("shared");
 		const inherited = access(child, parent);
-		expect((await authorizeWorkspaceRoots(cwd, ["shared", "mine"], inherited, "register")).roots).toEqual([root, workspace("mine")]);
+		await touch("mine", child, parent);
+		expect((await authorizedWorkspaceRoots(cwd, inherited)).roots).toEqual([root, workspace("mine")]);
 		const result = await touchAuthorizedWorkspace(cwd, { name: "shared", source: "tool", purpose: "changed", ttlMs: 1 }, inherited);
 		expect(result).toMatchObject({ acquired: false, ownedByOther: true, held: ["mine"],
 			entry: { pinned: true, owner: parent.owner, sessionId: parent.id, purpose: "parent", ttlMs: 24 * 3600_000 } });
 		const copy = { ...parent, owner: "copy" };
-		expect((await authorizeWorkspaceRoots(cwd, [], access(copy), "check")).roots).toEqual([]);
+		expect((await authorizedWorkspaceRoots(cwd, access(copy))).roots).toEqual([]);
 		await expect(setWorkspacePin(cwd, "shared", false, undefined, copy.owner)).rejects.toThrow(/another session/);
 		await expect(touchAuthorizedWorkspace(cwd, { name: "shared", source: "tool" }, access(copy), true)).rejects.toThrow(/pinned/);
 		await setWorkspacePin(cwd, "shared", false, undefined, parent.owner);
@@ -90,21 +92,20 @@ describe("protected workspace authorization", () => {
 		expect((await register()).roots).toEqual([root]);
 		await expect(touchAuthorizedWorkspace(cwd, { name: "shared", source: "tool" }, access(copy), true)).rejects.toThrow(/active/);
 		activeSessionIds.delete(parent.id);
-		expect((await authorizeWorkspaceRoots(cwd, [], inherited, "check")).roots).toEqual([workspace("mine")]);
+		expect((await authorizedWorkspaceRoots(cwd, inherited)).roots).toEqual([workspace("mine")]);
 	});
 
-	it("rejects a mixed batch before changing anything and claims old roots only after explicit confirmation", async () => {
+	it("claims old roots only after explicit confirmation", async () => {
 		await register("owned");
 		await setWorkspacePin(cwd, "owned", true);
 		const legacy = await touchWorkspace(cwd, { name: "old", sessionId: parent.id, pid: process.pid, source: "tool" });
 		fs.mkdirSync(workspace("unowned"));
 		const before = fs.readFileSync(registryFilePath(cwd));
 		for (const name of ["old", "unowned"]) {
-			await expect(register("new", "owned", name)).rejects.toBeInstanceOf(WorkspaceClaimRequiredError);
+			await expect(register(name)).rejects.toBeInstanceOf(WorkspaceClaimRequiredError);
 			await expect(touchAuthorizedWorkspace(cwd, { name, source: "guard" }, access(parent), true)).rejects.toThrow(/claim/);
 		}
 		expect(fs.readFileSync(registryFilePath(cwd))).toEqual(before);
-		expect(fs.existsSync(workspace("new"))).toBe(false);
 		const claimed = await claim("unowned");
 		expect(claimed.entry.managedId).toBeUndefined();
 		expect(claimed.entry.directoryId).toBe(directoryIdentity(workspace("unowned")));
@@ -129,7 +130,7 @@ describe("protected workspace authorization", () => {
 		expect(await readRegistry(cwd)).toEqual([]);
 	});
 
-	it("rejects a changed claim target, a symlink and a racing pre-existing directory", async () => {
+	it("rejects a changed claim target, a symlink and a pre-existing directory", async () => {
 		await policy.ensureWorkspacesClosure(cwd);
 		const input = { name: "take", source: "tool" } as const;
 		const dir = workspace("take");
@@ -140,7 +141,6 @@ describe("protected workspace authorization", () => {
 		await expect(touchAuthorizedWorkspace(cwd, input, access(parent), true)).rejects.toThrow(/changed/);
 		fs.symlinkSync(dir, workspace("sym"));
 		await expect(register("sym")).rejects.toThrow(/invalid workspace directory/);
-		await authorizeWorkspaceRoots(cwd, ["race"], access(parent), "check");
 		fs.mkdirSync(workspace("race"));
 		await expect(register("race")).rejects.toBeInstanceOf(WorkspaceClaimRequiredError);
 		expect(await readRegistry(cwd)).toEqual([]);
@@ -372,7 +372,7 @@ describe("workspace process group holds", () => {
 		expect((await runWorkspaceGc({ cwd, activeSessionIds })).removed.map((report) => report.entry.name)).toEqual(["a"]);
 	});
 
-	it("does not spawn on registry failure, and removes only new empty directories after failed batch creation", async () => {
+	it("does not spawn on registry failure, and removes the new empty directory after a failed creation", async () => {
 		const roots = await register("existing");
 		const before = await readRegistry(cwd);
 		const spawn = vi.fn();
@@ -383,10 +383,9 @@ describe("workspace process group holds", () => {
 		});
 		await expect(commitWorkspaceLaunch(cwd, roots, access(parent), spawn)).rejects.toThrow(/unavailable/);
 		expect(spawn).not.toHaveBeenCalled();
-		await expect(register("existing", "x", "y")).rejects.toThrow(/unavailable/);
+		await expect(register("x")).rejects.toThrow(/unavailable/);
 		expect(await readRegistry(cwd)).toEqual(before);
 		expect(fs.existsSync(workspace("x"))).toBe(false);
-		expect(fs.existsSync(workspace("y"))).toBe(false);
 	});
 
 	it("serializes early exits and late starts without inheriting the launch lock or resurrecting holds", async () => {
@@ -520,11 +519,12 @@ describe("workspace process group holds", () => {
 		const worker = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", `
 			import { spawn } from "node:child_process";
 			import { once } from "node:events";
-			import { authorizeWorkspaceRoots, commitWorkspaceLaunch } from ${JSON.stringify(module)};
+			import { authorizedWorkspaceRoots, commitWorkspaceLaunch, touchAuthorizedWorkspace } from ${JSON.stringify(module)};
 			import { releaseWorkspace } from ${JSON.stringify(registry)};
 			const cwd = process.argv[1];
 			const access = { sessions: [{ id: "host", owner: "host-file" }], activeSessionIds: new Set(["host"]) };
-			const roots = await authorizeWorkspaceRoots(cwd, ["orphan"], access, "register");
+			await touchAuthorizedWorkspace(cwd, { name: "orphan", source: "guard" }, access);
+			const roots = await authorizedWorkspaceRoots(cwd, access);
 			await commitWorkspaceLaunch(cwd, roots, access, (hold) => {
 				const shell = spawn("/bin/sh", ["-c", "sleep 20 </dev/null >/dev/null 2>&1 &"], { detached: true, stdio: "ignore" });
 				return Promise.all([once(shell, "exit"), hold.started(shell.pid)]);

@@ -5,6 +5,8 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { workspacesDir } from "../policy.ts";
 import { createSandboxPolicy, type SandboxGrant } from "../sandbox-policy.ts";
+import { touchAuthorizedWorkspace } from "../sandbox-registry.ts";
+import { profileAllows } from "./support/profile.ts";
 
 let root: string, library: string, main: string, common: string, sub: string, modules: string, admin: string;
 
@@ -43,7 +45,7 @@ function resolver(caller: ReturnType<typeof session>, ...parents: ReturnType<typ
 	});
 }
 
-const bash = (cwd: string, command = "true") => ({ kind: "bash" as const, command, cwd });
+const bash = (cwd: string) => ({ kind: "bash" as const, command: "true", cwd });
 
 beforeEach(() => {
 	root = fs.realpathSync.native(fs.mkdtempSync("/tmp/pi-sandbox-submodule-"));
@@ -71,35 +73,32 @@ describe("submodule checkouts", () => {
 		expect(permit.policy.readOnly).toContain(path.join(sub, ".git"));
 		expect(permit.policy.readOnly).not.toContain(admin);
 		for (const dir of [main, common, modules, path.join(modules, "sibling")]) expect(permit.policy.writableDirectories).not.toContain(dir);
-		await guard.check(bash(sub, `touch src/new ${admin}/index.lock`));
-		for (const file of ["HEAD", "config", "modules/mods/sibling/HEAD"]) {
-			await expect(guard.check(bash(sub, `touch ${common}/${file}`)), file).rejects.toThrow(/workspace allow/);
-		}
-		await expect(guard.check(bash(sub, "touch .git"))).rejects.toThrow(/protected/);
+		for (const file of [path.join(sub, "src/new"), path.join(admin, "index.lock")]) expect(profileAllows(permit.policy, file), file).toBe(true);
+		expect(profileAllows(permit.policy, path.join(sub, ".git"))).toBe(false);
 		expect(await permit.commit(() => 42)).toBe(42);
 	});
 
 	it("keeps superproject metadata closed when its directory is approved", async () => {
 		const guard = resolver(session(sub));
 		await guard.allow(main, "session");
-		const { policy } = await guard.authorize(bash(sub, `touch ../../out ${admin}/index.lock`));
+		const { policy } = await guard.authorize(bash(sub));
 		expect(policy.writableDirectories).toEqual(expect.arrayContaining([main, sub, admin]));
 		expect(policy.readOnly).toContain(common);
 		for (const file of ["HEAD", "modules/mods/sibling/HEAD"]) {
-			await expect(guard.check(bash(sub, `touch ${common}/${file}`)), file).rejects.toThrow(/protected/);
+			expect(profileAllows(policy, path.join(common, file)), file).toBe(false);
 		}
 	});
 
 	it("keeps the checkout and its metadata closed below the root until the checkout is approved", async () => {
 		const cwd = path.join(sub, "src");
 		const guard = resolver(session(cwd));
-		const { policy } = await guard.authorize(bash(cwd, "touch here"));
+		const { policy } = await guard.authorize(bash(cwd));
 		expect(policy.readOnly).toEqual(expect.arrayContaining([sub, admin]));
 		expect(policy.writableDirectories).toContain(cwd);
 		for (const dir of [sub, admin, common]) expect(policy.writableDirectories).not.toContain(dir);
-		await expect(guard.check(bash(cwd, `touch ${admin}/index.lock`))).rejects.toThrow(/protected.*workspace allow/);
+		expect(profileAllows(policy, path.join(admin, "index.lock"))).toBe(false);
 		await guard.allow(sub, "session");
-		const approved = await guard.authorize(bash(cwd, `touch ../new ${admin}/index.lock`));
+		const approved = await guard.authorize(bash(cwd));
 		expect(approved.policy.writableDirectories).toEqual(expect.arrayContaining([sub, admin]));
 		expect(approved.policy.writableDirectories).not.toContain(common);
 		expect(approved.policy.readOnly).toContain(path.join(sub, ".git"));
@@ -122,12 +121,12 @@ describe("submodule checkouts", () => {
 		fs.mkdirSync(cwd);
 		const guard = resolver(session(cwd));
 		await guard.allow(sub, "project");
-		const { policy } = await guard.authorize(bash(cwd, `touch ${sub}/src/new`));
+		const { policy } = await guard.authorize(bash(cwd));
 		expect(policy.writableDirectories).toContain(sub);
 		for (const dir of [admin, common]) expect(policy.writableDirectories).not.toContain(dir);
 		expect(policy.readOnly).toEqual(expect.arrayContaining([admin, path.join(sub, ".git")]));
 		for (const file of [path.join(admin, "HEAD"), path.join(sub, ".git")]) {
-			await expect(guard.check(bash(cwd, `touch ${file}`)), file).rejects.toThrow(/protected/);
+			expect(profileAllows(policy, file), file).toBe(false);
 		}
 	});
 
@@ -159,13 +158,13 @@ describe("submodule checkouts", () => {
 			const cwd = path.join(top, "mods/sub");
 			const own = git(cwd, "rev-parse", "--absolute-git-dir");
 			const guard = resolver(session(cwd));
-			const { policy } = await guard.authorize(bash(cwd, `touch src/new ${own}/index.lock`));
+			const { policy } = await guard.authorize(bash(cwd));
 			expect(policy.writableDirectories).toEqual(expect.arrayContaining([cwd, own]));
 			expect(policy.writableDirectories).not.toContain(path.join(outer, ".git"));
 			expect(policy.readOnly).toContain(store);
 			if (top === slot) expect(policy.readOnly).toContain(path.join(outer, ".git/herder"));
 			for (const file of [path.join(store, "peer/file"), path.join(outer, ".git/HEAD"), path.join(slot, "../peer/file")]) {
-				await expect(guard.check(bash(cwd, `touch ${file}`)), file).rejects.toThrow(/protected/);
+				expect(profileAllows(policy, file), file).toBe(false);
 			}
 		}
 	});
@@ -176,24 +175,24 @@ describe("unverified standalone metadata", () => {
 		const { dir, metadata } = separate();
 		const guard = resolver(session(dir));
 		await guard.allow(root, "project");
-		const permit = await guard.authorize(bash(dir, "mkdir -p build && touch src/new"));
+		const permit = await guard.authorize(bash(dir));
 		expect(permit.policy.writableDirectories).toContain(dir);
 		expect(permit.policy.writableDirectories).not.toContain(metadata);
 		expect(permit.policy.readOnly).toEqual(expect.arrayContaining([metadata, path.join(dir, ".git")]));
 		expect(permit.policy.readOnly).not.toContain(dir);
 		expect(await permit.commit(() => 42)).toBe(42);
-		await expect(guard.check(bash(dir, `touch ${metadata}/index.lock`))).rejects.toThrow(/protected/);
+		expect(profileAllows(permit.policy, path.join(metadata, "index.lock"))).toBe(false);
 		await expect(guard.allow(metadata, "session")).rejects.toThrow(/protected/);
 
 		const below = path.join(dir, "src");
 		const nested = resolver(session(below));
 		await nested.allow(dir, "session");
-		const { policy } = await nested.authorize(bash(below, "touch ../new"));
+		const { policy } = await nested.authorize(bash(below));
 		expect(policy.writableDirectories).toEqual(expect.arrayContaining([below, dir]));
 		expect(policy.readOnly).toContain(metadata);
 
 		git(dir, "config", "core.worktree", dir);
-		const verified = await guard.authorize(bash(dir, `touch ${metadata}/index.lock`));
+		const verified = await guard.authorize(bash(dir));
 		expect(verified.policy.writableDirectories).toContain(metadata);
 		expect(verified.policy.readOnly).not.toContain(metadata);
 	});
@@ -204,11 +203,11 @@ describe("unverified standalone metadata", () => {
 		const guard = resolver(session(forged));
 		for (const target of [path.join(library, ".git"), admin]) {
 			fs.writeFileSync(path.join(forged, ".git"), `gitdir: ${target}\n`);
-			const { policy } = await guard.authorize(bash(forged, "touch here"));
+			const { policy } = await guard.authorize(bash(forged));
 			expect(policy.writableDirectories).toContain(forged);
 			expect(policy.writableDirectories).not.toContain(target);
 			expect(policy.readOnly).toContain(target);
-			await expect(guard.check(bash(forged, `touch ${target}/HEAD`)), target).rejects.toThrow(/protected/);
+			expect(profileAllows(policy, path.join(target, "HEAD")), target).toBe(false);
 		}
 		fs.rmSync(path.join(library, ".git/objects"), { recursive: true });
 		fs.writeFileSync(path.join(forged, ".git"), `gitdir: ${library}/.git\n`);
@@ -217,11 +216,12 @@ describe("unverified standalone metadata", () => {
 
 	it("does not close this checkout's metadata or open a peer workspace through a side workspace pointer", async () => {
 		const store = workspacesDir(sub);
-		const side = path.join(store, "side");
-		const guard = resolver(session(sub));
-		await guard.authorize(bash(sub, "mkdir .pi/workspaces/side"));
+		const owner = session(sub);
+		const guard = resolver(owner);
+		const { entry: { path: side } } = await touchAuthorizedWorkspace(sub, { name: "side", source: "tool" },
+			{ sessions: [owner], activeSessionIds: new Set([owner.id]) });
 		fs.writeFileSync(path.join(side, ".git"), `gitdir: ${admin}\n`);
-		const { policy } = await guard.authorize(bash(sub, "touch .pi/workspaces/side/out"));
+		const { policy } = await guard.authorize(bash(sub));
 		expect(policy.writableDirectories).toEqual(expect.arrayContaining([admin, side]));
 		expect(policy.readOnly).not.toContain(admin);
 
@@ -229,7 +229,7 @@ describe("unverified standalone metadata", () => {
 		fs.rmSync(path.join(side, ".git"));
 		git(root, "init", "-q", "--separate-git-dir", peer, side);
 		git(side, "config", "core.worktree", side);
-		const owned = await guard.authorize(bash(sub, "touch .pi/workspaces/side/out"));
+		const owned = await guard.authorize(bash(sub));
 		expect(owned.policy.writableDirectories).toContain(side);
 		expect(owned.policy.writableDirectories).not.toContain(peer);
 		expect(owned.policy.readOnly).toContain(store);

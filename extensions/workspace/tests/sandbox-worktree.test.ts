@@ -8,6 +8,8 @@ import { allowProjectPath, denyProjectPath, policyFilePath, workspacesDir } from
 import { withRegistryLock } from "../registry.ts";
 import { inspectApproval } from "../sandbox-grants.ts";
 import { createSandboxPolicy, effectiveProjectGrants, type SandboxGrant } from "../sandbox-policy.ts";
+import { touchAuthorizedWorkspace } from "../sandbox-registry.ts";
+import { profileAllows } from "./support/profile.ts";
 
 let root: string, main: string, common: string, outside: string;
 let env: NodeJS.ProcessEnv;
@@ -37,6 +39,12 @@ function resolver(caller: ReturnType<typeof session>, ...parents: ReturnType<typ
 
 const bash = (cwd: string, command = "sh script.sh") => ({ kind: "bash" as const, command, cwd });
 
+/** What the workspace tool's create action does. */
+async function own(caller: ReturnType<typeof session>, name: string) {
+	const access = { sessions: [caller], activeSessionIds: new Set([caller.id]) };
+	return (await touchAuthorizedWorkspace(caller.root, { name, source: "tool" }, access)).entry.path;
+}
+
 beforeEach(() => {
 	root = fs.realpathSync.native(fs.mkdtempSync("/tmp/pi-sandbox-worktree-"));
 	vi.stubEnv("PI_CODING_AGENT_DIR", path.join(root, "agent"));
@@ -65,18 +73,17 @@ describe("worktree project approvals", () => {
 		const parent = session(main);
 		const child = session(checkout(kind));
 		const guard = resolver(child, parent);
-		const target = bash(child.root, `touch ${outside}/output`);
+		const writable = async (caller = guard) => (await caller.authorize(bash(child.root))).policy.writableDirectories;
 		await allowProjectPath(main, outside);
-		await expect(guard.check(target)).rejects.toThrow(/workspace allow/);
+		expect(await writable()).not.toContain(outside);
 		await resolver(parent).allow(outside, "project");
 		expect(effectiveProjectGrants(child.root, [child, parent])).toEqual([inspectApproval(outside)]);
-		await guard.check(target);
-		await guard.authorize(bash(child.root, "mkdir .pi/workspaces/owned"));
+		await own(child, "owned");
 		const permit = await guard.authorize(bash(child.root));
 		expect(permit.policy.writableDirectories).toContain(outside);
 		expect(fs.existsSync(policyFilePath(child.root))).toBe(false);
 		expect(child.grants.size + parent.grants.size).toBe(0);
-		await expect(resolver(child).check(target)).rejects.toThrow(/workspace allow/);
+		expect(await writable(resolver(child))).not.toContain(outside);
 
 		const spawn = vi.fn();
 		let entered!: () => void, release!: () => void;
@@ -94,7 +101,7 @@ describe("worktree project approvals", () => {
 		await expect(committed).rejects.toThrow(/changed/);
 		expect(spawn).not.toHaveBeenCalled();
 		expect(effectiveProjectGrants(child.root, [child, parent])).toEqual([]);
-		await expect(guard.authorize(target)).rejects.toThrow(/workspace allow/);
+		expect(await writable()).not.toContain(outside);
 	});
 
 	it("stops at a different project or scratch cwd, and preserves independently approved session entries", async () => {
@@ -126,7 +133,7 @@ describe("worktree project approvals", () => {
 		const { policy } = await guard.authorize(bash(child.root));
 		expect(policy.readOnly).toContain(workspacesDir(parent.root));
 		expect(policy.fixed).toContain(path.join(parent.root, ".pi"));
-		await expect(guard.check(bash(child.root, `touch ${policyFilePath(parent.root)}`))).rejects.toThrow(/protected/);
+		expect(profileAllows(policy, policyFilePath(parent.root))).toBe(false);
 	});
 
 	it.each(["linked", "herder"] as const)("allows a verified %s slot and its own common directory within an outer workspace", async (kind) => {
@@ -142,7 +149,7 @@ describe("worktree project approvals", () => {
 		expect(policy.writableDirectories).toEqual(expect.arrayContaining([child.root, common]));
 		expect(policy.writableDirectories).not.toContain(main);
 		expect(policy.readOnly).toContain(outer);
-		await expect(guard.check(bash(child.root, `touch ${outer}/peer/file`))).rejects.toThrow(/protected/);
+		expect(profileAllows(policy, path.join(outer, "peer/file"))).toBe(false);
 	});
 
 	it("rejects a stale grant, a replaced parent registration, and a copied pointer", async () => {
@@ -166,20 +173,19 @@ describe("worktree project approvals", () => {
 });
 
 describe("secondary native protections", () => {
-	it("keeps missing stores in the static guard, preserves empty worktrees and rechecks presence at launch", async () => {
-		const guard = resolver(session(main));
+	it("protects missing stores where the backend can, preserves empty worktrees and rechecks presence at launch", async () => {
+		const owner = session(main);
+		const guard = resolver(owner);
 		const store = workspacesDir(main);
 		const nested = path.join(store, "owned/.pi/workspaces");
 		const herder = path.join(common, "herder");
-		const fresh = await guard.authorize(bash(main, "mkdir .pi/workspaces/owned"));
+		await own(owner, "owned");
+		const fresh = await guard.authorize(bash(main));
 		expect(fresh.policy.readOnly).toContain(store);
 		expect(fresh.policy.fixed).toEqual(expect.arrayContaining([store, path.dirname(store)]));
 		expect(fs.readdirSync(path.join(store, "owned"))).toEqual([]);
 		expect(fs.existsSync(herder)).toBe(false);
-		for (const target of [herder, nested]) {
-			expect(fresh.policy.readOnly.includes(target)).toBe(process.platform !== "linux");
-			await expect(guard.check(bash(main, `mkdir -p ${target}`))).rejects.toThrow(/protected|nested/);
-		}
+		for (const target of [herder, nested]) expect(profileAllows(fresh.policy, target), target).toBe(process.platform === "linux");
 		if (process.platform === "linux") {
 			for (const target of Object.values(fresh.policy).flat()) expect(fs.existsSync(target), target).toBe(true);
 		}
@@ -199,9 +205,9 @@ describe("secondary native protections", () => {
 	});
 
 	it("refuses linked or non-directory secondary protections even inside shared temp", async () => {
-		const guard = resolver(session(main));
-		const owned = path.join(workspacesDir(main), "owned");
-		await guard.authorize(bash(main, "mkdir .pi/workspaces/owned"));
+		const owner = session(main);
+		const guard = resolver(owner);
+		const owned = await own(owner, "owned");
 		for (const dir of [path.join(common, "herder"), path.join(owned, ".pi"), workspacesDir(owned)]) {
 			fs.mkdirSync(path.dirname(dir), { recursive: true });
 			fs.symlinkSync(outside, dir);
@@ -222,21 +228,21 @@ describe("starting below the Git top", () => {
 		const guard = resolver(session(cwd));
 		fs.mkdirSync(workspacesDir(top), { recursive: true });
 		await guard.allow(root, "project");
-		const { policy } = await guard.authorize(bash(cwd, "touch here"));
+		const { policy } = await guard.authorize(bash(cwd));
 		expect(policy.readOnly).toEqual(expect.arrayContaining([top, common, admin, workspacesDir(top)]));
 		expect(policy.fixed).toContain(path.join(top, ".pi"));
 		expect(policy.readOnly.includes(path.join(common, "herder"))).toBe(kind === "herder" || process.platform !== "linux");
 		expect(policy.writableDirectories).toEqual(expect.arrayContaining([cwd, root, fs.realpathSync.native("/tmp")]));
 		for (const dir of [common, admin, top]) expect(policy.writableDirectories).not.toContain(dir);
 		for (const target of ["../sentinel", `${admin}/index.lock`, `${common}/config`]) {
-			await expect(guard.check(bash(cwd, `touch ${target}`))).rejects.toThrow(/protected.*workspace allow/);
+			expect(profileAllows(policy, path.resolve(cwd, target)), target).toBe(false);
 		}
 		await expect(guard.allow(admin, "session")).rejects.toThrow(/protected/);
 		await guard.allow(top, "session");
-		const approved = await guard.authorize(bash(cwd, "touch ../sentinel"));
+		const approved = await guard.authorize(bash(cwd));
 		expect(approved.policy.writableDirectories).toEqual(expect.arrayContaining([top, admin, common]));
 		expect(approved.policy.readOnly).toContain(workspacesDir(top));
-		await expect(guard.check(bash(cwd, "touch ../.pi/workspaces/policy.json"))).rejects.toThrow(/protected/);
+		expect(profileAllows(approved.policy, policyFilePath(top))).toBe(false);
 		if (kind !== "main") expect(approved.policy.readOnly).toContain(path.join(top, ".git"));
 		if (kind !== "herder") expect(fs.existsSync(path.join(common, "herder"))).toBe(false);
 		await guard.deny(top);
@@ -245,11 +251,11 @@ describe("starting below the Git top", () => {
 
 	it("does not reopen the parent common directory through an owned linked workspace", async () => {
 		const cwd = path.join(main, "sub");
-		const guard = resolver(session(cwd));
-		const nested = path.join(workspacesDir(cwd), "owned");
-		await guard.authorize(bash(cwd, "mkdir .pi/workspaces/owned"));
+		const owner = session(cwd);
+		const guard = resolver(owner);
+		const nested = await own(owner, "owned");
 		git(main, "worktree", "add", "--detach", nested);
-		const { policy } = await guard.authorize(bash(cwd, "touch .pi/workspaces/owned/out"));
+		const { policy } = await guard.authorize(bash(cwd));
 		expect(policy.writableDirectories).toContain(nested);
 		expect(policy.writableDirectories).not.toContain(common);
 		expect(policy.writableDirectories).not.toContain(git(nested, "rev-parse", "--absolute-git-dir"));

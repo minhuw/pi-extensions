@@ -31,7 +31,6 @@ export type WorkspaceAccess = {
 	/** The caller followed by its verified active ancestors. */
 	sessions: { id: string; owner: string; root?: string }[];
 	activeSessionIds: Set<string>;
-	onTouch?: (result: WorkspaceTouchResult) => void;
 };
 
 export class WorkspaceClaimRequiredError extends Error {
@@ -113,7 +112,7 @@ export async function reopenOwnedWorkspaces(cwd: string, access: WorkspaceAccess
 
 function verifiedEntries(root: string, entries: WorkspaceEntry[], access: WorkspaceAccess) {
 	caller(access);
-	// Explicit targets are checked strictly in inspectTargets. Omit stale unrelated grants from
+	// An explicit target is checked strictly in inspectTarget. Omit stale unrelated grants from
 	// the baseline. A previously prepared permit still fails if its snapshot loses any root.
 	const allowed = entries.filter((entry) => authorized(entry, access)).filter((entry) => currentDirectory(root, entry));
 	for (const entry of allowed) assertNoMovedHold(entries, entry.name, identity(entry.path));
@@ -142,19 +141,19 @@ const pendingClaims = new WeakMap<CreateOrTouchWorkspaceInput, {
 	input: CreateOrTouchWorkspaceInput; target: Target; id: string; owner: string;
 }>();
 
-function inspectTargets(
+function inspectTarget(
 	root: string,
 	entries: WorkspaceEntry[],
 	access: WorkspaceAccess,
-	names: string[],
-	input?: CreateOrTouchWorkspaceInput,
-	claim = false,
-): Target[] {
+	input: CreateOrTouchWorkspaceInput,
+	claim: boolean,
+): Target {
 	const session = caller(access);
-	const targets = [...new Set(names.map(validateWorkspaceName))].map((name): Target => {
-		if (name.toLowerCase() === "policy.json") throw new Error(`Invalid workspace name "${name}".`);
-		const dir = path.join(root, name);
-		const entry = entries.find((item) => item.name === name);
+	const name = validateWorkspaceName(input.name);
+	if (name.toLowerCase() === "policy.json") throw new Error(`Invalid workspace name "${name}".`);
+	const dir = path.join(root, name);
+	const entry = entries.find((item) => item.name === name);
+	function inspect(): Target {
 		if (!fs.lstatSync(dir, { throwIfNoEntry: false })) {
 			if (entry || claim) throw new Error(`Workspace directory disappeared: ${name}`);
 			return { name, path: dir, action: "create" };
@@ -175,111 +174,88 @@ function inspectTargets(
 			)) throw new Error(`Workspace "${name}" belongs to another active session.`);
 		}
 		return { name, path: dir, directoryId, entry, action: "claim" };
-	});
+	}
+	const target = inspect();
 	if (claim) {
-		const pending = input && pendingClaims.get(input);
-		if (!pending || !isDeepStrictEqual(pending, { input, target: targets[0], id: session.id, owner: session.owner })) {
+		const pending = pendingClaims.get(input);
+		if (!pending || !isDeepStrictEqual(pending, { input, target, id: session.id, owner: session.owner })) {
 			throw new Error("Workspace claim is missing or changed while waiting for approval.");
 		}
 	}
-	// Existing authorized roots, including ancestors' leases, only get a timestamp update.
-	const acquisitions = targets.filter((target) => target.action !== "touch").map((target) => target.name);
-	assertWorkspaceQuota(entries, session.id, acquisitions, input?.maxHeld ?? WORKSPACE_LIMITS.maxHeldPerSession);
-	const proposed = targets.find((target) => target.action === "claim");
-	if (proposed && (!claim || input?.source !== "tool")) {
-		if (input?.source === "tool") {
-			pendingClaims.set(input, { input: structuredClone(input), target: proposed, id: session.id, owner: session.owner });
+	// An existing authorized root, including an ancestor's lease, only gets a timestamp update.
+	assertWorkspaceQuota(entries, session.id, target.action === "touch" ? [] : [name], input.maxHeld ?? WORKSPACE_LIMITS.maxHeldPerSession);
+	if (target.action === "claim" && (!claim || input.source !== "tool")) {
+		if (input.source === "tool") {
+			pendingClaims.set(input, { input: structuredClone(input), target, id: session.id, owner: session.owner });
 		}
-		throw new WorkspaceClaimRequiredError(proposed.name);
+		throw new WorkspaceClaimRequiredError(name);
 	}
-	return targets;
+	return target;
 }
 
-async function register(
-	cwd: string,
-	names: string[],
-	access: WorkspaceAccess,
-	input?: CreateOrTouchWorkspaceInput,
-	claim = false,
-) {
+async function register(cwd: string, input: CreateOrTouchWorkspaceInput, access: WorkspaceAccess, claim: boolean): Promise<WorkspaceTouchResult> {
 	return withRegistryLock(cwd, async () => {
 		const root = checkWorkspaceRoot(cwd);
 		const rootId = identity(root);
 		const state = await readRegistryState(cwd);
 		const { entries } = state;
-		const targets = inspectTargets(root, entries, access, names, input, claim);
-		const additions = targets.some((target) => !target.entry);
-		const policy = additions ? await readProjectPolicy(cwd) : undefined;
-		// Do the fallible index update before changing the registry or creating any directories.
-		if (additions) await registerProjectInIndex(cwd);
+		const target = inspectTarget(root, entries, access, input, claim);
+		const policy = target.entry ? undefined : await readProjectPolicy(cwd);
+		// Do the fallible index update before changing the registry or creating the directory.
+		if (!target.entry) await registerProjectInIndex(cwd);
 		const session = caller(access);
-		if (identity(root) !== rootId || !isDeepStrictEqual(targets, inspectTargets(root, entries, access, names, input, claim))) {
+		if (identity(root) !== rootId || !isDeepStrictEqual(target, inspectTarget(root, entries, access, input, claim))) {
 			throw new Error("Workspace changed during authorization.");
 		}
-		const now = (input?.now ?? new Date()).toISOString();
-		const results: WorkspaceTouchResult[] = [];
-		const created = new Map<string, string>();
+		const now = (input.now ?? new Date()).toISOString();
+		const { name, path: dir, action } = target;
+		let created: string | undefined;
 		try {
-			for (const target of targets) {
-				const { name, path: dir, action } = target;
-				const entry = target.entry ?? {
-					name, path: dir, createdAt: now, lastAccessedAt: now, pinned: false,
-					ttlMs: policy?.defaultTtlMs ?? (action === "create" && input?.source === "tool" ? 24 * 3600_000 : 0),
-				};
-				const acquired = action !== "touch" && !entry.pinned && !isHeldBy(entry, session.id);
-				if (action !== "touch") {
-					if (action === "create") {
-						fs.mkdirSync(dir);
-						entry.directoryId = identity(dir);
-						created.set(dir, entry.directoryId);
-						if (input?.source === "tool") entry.managedId = entry.directoryId;
-					} else {
-						entry.directoryId = target.directoryId;
-					}
-					entry.path = dir;
-					entry.sessionId = session.id;
-					entry.owner = session.owner;
-					entry.pid = process.pid;
-					delete entry.closedAt;
-					delete entry.releasedAt;
-					delete entry.holds; // Only confirmed stale holds can reach a claim.
-					if (input?.purpose !== undefined) entry.purpose = input.purpose;
-					if (input?.ttlMs !== undefined) entry.ttlMs = input.ttlMs;
-					if (!target.entry) entries.push(entry);
+			const entry = target.entry ?? {
+				name, path: dir, createdAt: now, lastAccessedAt: now, pinned: false,
+				ttlMs: policy?.defaultTtlMs ?? (action === "create" && input.source === "tool" ? 24 * 3600_000 : 0),
+			};
+			const acquired = action !== "touch" && !entry.pinned && !isHeldBy(entry, session.id);
+			if (action !== "touch") {
+				if (action === "create") {
+					fs.mkdirSync(dir);
+					created = identity(dir);
+					entry.directoryId = created;
+					if (input.source === "tool") entry.managedId = created;
+				} else {
+					entry.directoryId = target.directoryId;
 				}
-				entry.lastAccessedAt = now;
-				results.push({ entry, acquired, ownedByOther: entry.sessionId !== session.id,
-					held: heldWorkspaceNames(entries, session.id), projectTotal: entries.length });
+				entry.path = dir;
+				entry.sessionId = session.id;
+				entry.owner = session.owner;
+				entry.pid = process.pid;
+				delete entry.closedAt;
+				delete entry.releasedAt;
+				delete entry.holds; // Only confirmed stale holds can reach a claim.
+				if (input.purpose !== undefined) entry.purpose = input.purpose;
+				if (input.ttlMs !== undefined) entry.ttlMs = input.ttlMs;
+				if (!target.entry) entries.push(entry);
 			}
-			const allowed = verifiedEntries(root, entries, access);
-			for (const target of targets) {
-				if (!allowed.some((entry) => entry.name === target.name)) throw new Error(`Workspace directory changed: ${target.name}`);
+			entry.lastAccessedAt = now;
+			if (!verifiedEntries(root, entries, access).some((allowed) => allowed === entry)) {
+				throw new Error(`Workspace directory changed: ${name}`);
 			}
-			const prepared = snapshot(allowed);
-			if (targets.length) writeRegistryStateUnlocked(cwd, state);
-			return { prepared, results };
+			writeRegistryStateUnlocked(cwd, state);
+			return { entry, acquired, ownedByOther: entry.sessionId !== session.id,
+				held: heldWorkspaceNames(entries, session.id), projectTotal: entries.length };
 		} catch (error) {
 			// Never remove a concurrently replaced or populated directory during rollback.
-			for (const [dir, id] of created) {
-				if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() && identity(dir) === id) fs.rmdirSync(dir);
-			}
+			if (created && fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() && identity(dir) === created) fs.rmdirSync(dir);
 			throw error;
 		}
 	});
 }
 
-export async function authorizeWorkspaceRoots(
-	cwd: string, names: string[], access: WorkspaceAccess, mode: "check" | "register",
-): Promise<WorkspaceRoots> {
-	if (mode === "check") {
-		const root = checkWorkspaceRoot(cwd);
-		const { entries } = await readRegistryState(cwd);
-		inspectTargets(root, entries, access, names);
-		return snapshot(verifiedEntries(root, entries, access));
-	}
-	const { prepared, results } = await register(cwd, names, access);
-	for (const result of results) access.onTouch?.(result);
-	return prepared;
+/** Every side workspace a launch may write to. A launch never registers or claims one. */
+export async function authorizedWorkspaceRoots(cwd: string, access: WorkspaceAccess): Promise<WorkspaceRoots> {
+	const root = checkWorkspaceRoot(cwd);
+	const { entries } = await readRegistryState(cwd);
+	return snapshot(verifiedEntries(root, entries, access));
 }
 
 export async function touchAuthorizedWorkspace(
@@ -288,8 +264,7 @@ export async function touchAuthorizedWorkspace(
 	if (!claim) pendingClaims.delete(input);
 	try {
 		if (input.sessionId !== undefined && input.sessionId !== caller(access).id) throw new Error("Workspace session changed.");
-		const { results } = await register(cwd, [input.name], access, input, claim);
-		return results[0];
+		return await register(cwd, input, access, claim);
 	} finally {
 		if (claim) pendingClaims.delete(input);
 	}

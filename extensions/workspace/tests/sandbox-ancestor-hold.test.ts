@@ -57,8 +57,6 @@ describe("workspace holds for a protected child launch", () => {
 		const caller = session(path.join(child.root, suffix), child.id);
 		fs.mkdirSync(caller.root, { recursive: true });
 		const resolver = guard(caller, parent);
-		await resolver.check(bash(caller));
-		expect(fs.existsSync(policy.workspacesDir(caller.root))).toBe(false);
 		const permit = await resolver.authorize(bash(caller));
 		expect(permit.policy.writableDirectories).toContain(caller.root);
 		expect(permit.policy.writableDirectories).not.toContain(peer);
@@ -102,8 +100,9 @@ describe("workspace holds for a protected child launch", () => {
 		fs.mkdirSync(grandchild.root);
 		const local = await create(grandchild, "local");
 		const sameProject = session(parent.root, "other");
+		await create(grandchild, "second");
 		const resolver = guard(grandchild, child, sameProject, parent);
-		const permit = await resolver.authorize(bash(grandchild, "mkdir .pi/workspaces/second"));
+		const permit = await resolver.authorize(bash(grandchild));
 		expect(permit.policy.writableDirectories).toContain(local);
 		for (const dir of [parent.root, child.root, inner]) expect(permit.policy.writableDirectories).not.toContain(dir);
 		const stores = [parent, child, grandchild];
@@ -137,8 +136,7 @@ describe("workspace holds for a protected child launch", () => {
 			}
 			const before = await readRegistry(parent.root);
 			const resolver = guard(child, parent);
-			await expect(resolver.check(bash(child))).rejects.toThrow(/enclosing workspace/i);
-			await expect(resolver.authorize(bash(child, "mkdir .pi/workspaces/new"))).rejects.toThrow(/enclosing workspace/i);
+			await expect(resolver.authorize(bash(child))).rejects.toThrow(/enclosing workspace/i);
 			expect(await readRegistry(parent.root)).toEqual(before);
 			expect(fs.existsSync(policy.workspacesDir(child.root))).toBe(false);
 		});
@@ -157,9 +155,10 @@ describe("workspace holds for a protected child launch", () => {
 		expect(fs.existsSync(child.root)).toBe(true);
 	});
 
-	it("locks outermost before initializing local roots, then never recreates a removed parent", async () => {
+	it("locks outermost before reading local roots, then never recreates a removed parent", async () => {
+		await create(child, "local");
 		const resolver = guard(child, parent);
-		const op = bash(child, "mkdir .pi/workspaces/local");
+		const op = bash(child);
 		let pending!: ReturnType<typeof resolver.authorize>, removal!: ReturnType<typeof release>;
 		await withRegistryLock(child.root, async () => {
 			pending = outsideRegistryLock(() => resolver.authorize(op));

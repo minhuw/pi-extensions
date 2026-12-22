@@ -8,10 +8,12 @@ import type { GroupHold, SandboxOperation } from "../../sandbox-contract.ts";
 import {
 	allowProjectPath, denyProjectPath, evaluatePathAccess, policyFilePath, readProjectPolicy, workspacesDir,
 } from "../policy.ts";
-import { readRegistry, registryLockFilePath, withRegistryLock } from "../registry.ts";
+import { readRegistry, registryFilePath, registryLockFilePath, releaseWorkspace, withRegistryLock } from "../registry.ts";
 import { inspectApproval } from "../sandbox-grants.ts";
 import { createSandboxPolicy, effectiveProjectGrants, isCurrentGrant, type SandboxGrant } from "../sandbox-policy.ts";
+import { touchAuthorizedWorkspace } from "../sandbox-registry.ts";
 import { backdate } from "./support/backdate.ts";
+import { profileAllows } from "./support/profile.ts";
 
 const session = (id: string) => ({ id, owner: `owner-${id}`, grants: new Map<string, SandboxGrant>() });
 let root: string, cwd: string, outside: string;
@@ -25,6 +27,11 @@ function resolver(chain = [current], interactive = false, assertCurrent = () => 
 		owner: chain[0]!.owner, sessions: () => chain, activeSessionIds,
 		projectSessions: () => [current.grants, peer.grants], interactive: () => interactive, assertCurrent,
 	});
+}
+/** What the workspace tool's create action does for the current session. */
+async function own(name: string) {
+	const { entry } = await touchAuthorizedWorkspace(cwd, { name, source: "tool" }, { sessions: [current], activeSessionIds });
+	return entry.path;
 }
 
 beforeEach(() => {
@@ -51,7 +58,6 @@ describe("typed Workspace approvals", () => {
 		await caller.allow(outside, "session");
 		const independent = resolver([peer]);
 		expect((await independent.authorize(bash())).policy.writableDirectories).not.toContain(outside);
-		await expect(independent.check(bash("touch ../outside/a"))).rejects.toThrow(/workspace allow/);
 		const child = resolver([peer, current]);
 		const permit = await child.authorize(bash());
 		expect(permit.policy.writableDirectories).toEqual(expect.arrayContaining([cwd, outside, fs.realpathSync.native("/tmp")]));
@@ -65,7 +71,7 @@ describe("typed Workspace approvals", () => {
 		await resolver().allow(outside, "project");
 		const chain = [{ ...peer, root: cwd }, { ...current, root: cwd }];
 		expect(effectiveProjectGrants(cwd, chain)).toEqual([inspectApproval(outside)]);
-		await resolver(chain).check(bash("touch ../outside/output"));
+		expect((await resolver(chain).authorize(bash())).policy.writableDirectories).toContain(outside);
 		await resolver().deny(outside);
 		expect(effectiveProjectGrants(cwd, chain)).toEqual([]);
 	});
@@ -73,7 +79,7 @@ describe("typed Workspace approvals", () => {
 	it("skips legacy strings, migrates an approved path, and serializes typed and legacy edits", async () => {
 		const guard = resolver();
 		await allowProjectPath(cwd, outside);
-		await expect(guard.check(bash("touch ../outside/x"))).rejects.toThrow(/workspace allow/);
+		expect((await guard.authorize(bash())).policy.writableDirectories).not.toContain(outside);
 		const sibling = path.join(root, "sibling");
 		fs.mkdirSync(sibling);
 		await Promise.all([allowProjectPath(cwd, sibling), guard.allow(outside, "project")]);
@@ -160,11 +166,10 @@ describe("typed Workspace approvals", () => {
 		expect(await guard.paths()).toEqual([created, file]);
 	});
 
-	it("refuses the filesystem root, an unknown missing type and an absent or changed parent", async () => {
+	it("refuses the filesystem root and an absent or changed parent", async () => {
 		const guard = resolver([current], true);
 		await expect(guard.allow("/", "project")).rejects.toThrow();
 		await expect(guard.allow(`${outside}/missing/file`, "project")).rejects.toThrow();
-		await expect(guard.check(bash("cp a ../outside/new"))).rejects.toThrow(/type/);
 		select.mockImplementationOnce(async (_title, choices) => {
 			fs.renameSync(outside, `${outside}-old`);
 			fs.mkdirSync(outside);
@@ -173,22 +178,6 @@ describe("typed Workspace approvals", () => {
 		await expect(guard.allow(`${outside}/child`, "project")).rejects.toThrow(/changed/);
 		expect(fs.existsSync(`${outside}/child`)).toBe(false);
 		expect(await guard.paths()).toEqual([]);
-	});
-
-	it("rechecks a shell target after the dialog before persisting the approved path", async () => {
-		const guard = resolver([current], true);
-		const link = path.join(cwd, "link");
-		const other = path.join(root, "other");
-		fs.mkdirSync(other);
-		fs.symlinkSync(outside, link);
-		select.mockImplementationOnce(async () => {
-			fs.unlinkSync(link);
-			fs.symlinkSync(other, link);
-			return "Allow for this project";
-		});
-		await expect(guard.authorize(bash("mkdir link/report"))).rejects.toThrow(/changed/);
-		expect(await guard.paths()).toEqual([]);
-		expect(fs.existsSync(path.join(outside, "report"))).toBe(false);
 	});
 
 	it("keeps direct file approvals literal and reuses the identity observed before the direct prompt", async () => {
@@ -207,26 +196,27 @@ describe("typed Workspace approvals", () => {
 
 	it("requires explicit directory creation and rejects a raced name", async () => {
 		const guard = resolver([current], true);
-		select.mockResolvedValueOnce("Allow for this session");
-		await guard.check(bash("mkdir -p ../outside/reports && touch ../outside/reports/log"));
+		const create = "Create and allow this directory and its contents";
+		select.mockResolvedValueOnce(create);
+		await guard.allow(path.join(outside, "reports"), "session");
 		expect(select).toHaveBeenCalledTimes(1);
 		expect(fs.statSync(path.join(outside, "reports")).isDirectory()).toBe(true);
-		expect(select.mock.calls[0]![0]).toMatch(/directory.*contents/);
 		select.mockImplementationOnce(async () => {
 			fs.mkdirSync(path.join(outside, "race"));
-			return "Allow for this project";
+			return create;
 		});
-		await expect(guard.check(bash("mkdir ../outside/race"))).rejects.toThrow(/changed/);
+		await expect(guard.allow(path.join(outside, "race"), "project")).rejects.toThrow(/changed/);
 		expect(await guard.paths()).toEqual([path.join(outside, "reports")]);
 	});
 
-	it.skipIf(process.platform !== "darwin")("allows only a missing regular filename, with no single-use option", async () => {
+	it.skipIf(process.platform !== "darwin")("allows only a missing regular filename", async () => {
 		const guard = resolver([current], true);
-		select.mockResolvedValueOnce("Allow for this project");
-		await guard.check(bash("echo result > ../outside/report"));
+		const regular = "Allow only this regular file";
+		select.mockResolvedValueOnce(regular);
+		await guard.allow(path.join(outside, "report"), "project");
 		const permit = await guard.authorize(bash());
-		expect(select).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("regular file"),
-			["Allow for this session", "Allow for this project", "Deny"]);
+		expect(select).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("report"),
+			[regular, "Create and allow this directory and its contents", "Deny"]);
 		expect(permit.policy.writableFiles).toEqual([path.join(outside, "report")]);
 		expect(permit.policy.writableDirectories).not.toContain(outside);
 		fs.writeFileSync(path.join(outside, "report"), "raced");
@@ -234,18 +224,28 @@ describe("typed Workspace approvals", () => {
 	});
 });
 
-describe("protected shell guards", () => {
-	it("checks final cwd and state separately, including redirections on read commands and mixed stream outputs", async () => {
+describe("protected launches", () => {
+	it("restricts where a command starts", async () => {
 		const guard = resolver();
 		const nested = path.join(cwd, "nested");
 		fs.mkdirSync(nested);
-		await guard.check({ kind: "start", command: "touch ../inside", cwd: nested });
-		await expect(guard.check({ kind: "restart", command: "touch ../../outside/secret", cwd: nested })).rejects.toThrow(/outside/);
-		await expect(guard.check({ ...bash(), cwd: nested })).rejects.toThrow(/cwd/);
-		await guard.check(bash("echo hello > /dev/null"));
-		await expect(guard.check(bash("tee /dev/stderr ../outside/o"))).rejects.toThrow(/outside/);
-		await expect(guard.check(bash("cat a > .pi/workspaces/policy.json"))).rejects.toThrow(/protected/);
-		await expect(guard.check(bash("rm -rf .pi/workspaces/.recovery/id"))).rejects.toThrow(/protected/);
+		await guard.authorize({ kind: "start", command: "true", cwd: nested });
+		await guard.authorize({ kind: "restart", command: "true", cwd: "/tmp" });
+		await expect(guard.authorize({ ...bash(), cwd: nested })).rejects.toThrow(/cwd/);
+		await expect(guard.authorize({ kind: "start", command: "true", cwd: "/usr" })).rejects.toThrow(/cwd/);
+	});
+
+	it("never reads the paths a command names", async () => {
+		const guard = resolver([current], true);
+		const { policy } = await guard.authorize(bash("true"));
+		for (const command of [
+			'cd /; D=/tmp/x; rm -rf "$D"', "cd /tmp && cd - >/dev/null && rm -rf build", "find . -path ./.git -prune -o -type f -print",
+			"touch /etc/hosts ../outside/file", "mkdir -p .pi/workspaces/new", "rm -rf .pi/workspaces", "echo '{}' > .pi/workspaces/policy.json",
+			"echo 'unterminated",
+		]) expect((await guard.authorize(bash(command))).policy, command).toEqual(policy);
+		expect(select).not.toHaveBeenCalled();
+		expect(await readRegistry(cwd)).toEqual([]);
+		expect(fs.readdirSync(workspacesDir(cwd))).toEqual([".gitignore"]);
 	});
 
 	it("keeps protected stores closed under broad grants, nested projects and environment temp overrides", async () => {
@@ -263,8 +263,8 @@ describe("protected shell guards", () => {
 		expect(permit.policy.readOnly).toContain(store);
 		expect(permit.policy.writableDirectories).toContain(own);
 		expect(permit.policy.writableDirectories).not.toContain(other);
-		await expect(guard.check(bash("touch ../peer/x"))).rejects.toThrow(/protected/);
-		await expect(guard.check(bash("touch ../.recovery/copy"))).rejects.toThrow(/protected/);
+		expect(profileAllows(permit.policy, path.join(own, "x"))).toBe(true);
+		for (const file of ["peer/x", ".recovery/copy"]) expect(profileAllows(permit.policy, path.join(store, file)), file).toBe(false);
 	});
 
 	it("does not use a linked policy or write through a linked workspace .gitignore", async () => {
@@ -281,19 +281,18 @@ describe("protected shell guards", () => {
 		expect(fs.readFileSync(file, "utf8")).toBe("{}");
 	});
 
-	it("checks without registering, then registers only after all approvals and holds roots through launch", async () => {
+	it("keeps Workspace state read-only and holds the caller's workspaces through launch", async () => {
 		const guard = resolver();
 		const store = workspacesDir(cwd);
-		const workspace = path.join(store, "side");
-		const op = bash("mkdir -p .pi/workspaces/side/build");
-		await guard.check(op);
-		expect(fs.existsSync(workspace)).toBe(false);
-		await expect(guard.authorize(bash(`${op.command} && touch ../outside/report`))).rejects.toThrow(/outside/);
-		expect(await readRegistry(cwd)).toEqual([]);
-		const permit = await guard.authorize(op);
+		const workspace = await own("side");
+		const permit = await guard.authorize(bash());
 		expect(permit.policy.readOnly).toContain(store);
 		expect(permit.policy.fixed).toEqual(expect.arrayContaining([cwd, path.dirname(store), store, workspace]));
-		expect(permit.policy.writableDirectories).toContain(workspace);
+		expect(profileAllows(permit.policy, path.join(workspace, "build"))).toBe(true);
+		for (const file of [
+			policyFilePath(cwd), registryFilePath(cwd), registryLockFilePath(cwd),
+			...[".gitignore", ".recovery/id/files/f", "unowned/f"].map((name) => path.join(store, name)),
+		]) expect(profileAllows(permit.policy, file), file).toBe(false);
 		let hold: GroupHold | undefined;
 		expect(await permit.commit((group) => {
 			expect(fs.existsSync(registryLockFilePath(cwd))).toBe(true);
@@ -303,9 +302,7 @@ describe("protected shell guards", () => {
 		await expect(permit.commit(() => 1)).rejects.toThrow(/consumed/);
 		expect(hold).toBeDefined();
 		await hold!.finish("not-started");
-		const other = resolver([peer]);
-		expect((await other.authorize(bash("cd .pi/workspaces/side && make"))).policy.writableDirectories).not.toContain(workspace);
-		await expect(other.check(op)).rejects.toThrow(/another active session/);
+		expect((await resolver([peer]).authorize(bash())).policy.writableDirectories).not.toContain(workspace);
 	});
 
 	it("launches with no writable workspaces while GC holds the lock, and still rejects a revoked approval", async () => {
@@ -339,8 +336,8 @@ describe("protected shell guards", () => {
 	it("never adds newly acquired roots to a prepared read-only workspace policy", async () => {
 		const guard = resolver();
 		const permit = await guard.authorize(bash("true"));
-		const root = path.join(workspacesDir(cwd), "new");
-		const later = await guard.authorize(bash("mkdir .pi/workspaces/new"));
+		const root = await own("new");
+		const later = await guard.authorize(bash("true"));
 		expect(later.policy.writableDirectories).toContain(root);
 		await permit.commit((hold) => {
 			expect(hold).toBeUndefined();
@@ -352,7 +349,7 @@ describe("protected shell guards", () => {
 	it("rereads disk after the final lock wait and refuses changed inputs, bindings and directory identities", async () => {
 		let valid = true;
 		const guard = resolver([current], false, () => { if (!valid) throw new Error("Inactive"); });
-		await guard.authorize(bash("mkdir .pi/workspaces/owned"));
+		await own("owned");
 		await guard.allow(outside, "project");
 		const permit = await guard.authorize(bash());
 		const spawn = vi.fn();
@@ -396,29 +393,32 @@ function initGit() {
 }
 
 describe("verified Git worktrees", () => {
-	it("guards the linked checkout and rejects all recognized root removals before Git can touch it", async () => {
+	it("keeps a linked side checkout's pointer read-only and its root in place, and rechecks its registration", async () => {
 		initGit();
 		const guard = resolver();
-		const relative = ".pi/workspaces/side";
-		const side = path.join(cwd, relative);
-		await guard.authorize(bash(`git worktree add --detach ${relative}`));
+		const side = await own("side");
 		git(cwd, "worktree", "add", "--detach", side);
-		fs.writeFileSync(path.join(side, "sentinel"), "kept");
-		const before = git(cwd, "worktree", "list", "--porcelain");
 		const admin = git(side, "rev-parse", "--absolute-git-dir").trim();
 		const permit = await guard.authorize(bash());
 		expect(permit.policy.writableDirectories).toEqual(expect.arrayContaining([side, admin, path.join(cwd, ".git")]));
 		expect(permit.policy.readOnly).toContain(path.join(side, ".git"));
-		for (const command of [
-			`rm -rf ${relative}`, `mv ${relative} elsewhere`, `rmdir ${relative}`, `rm -rf ${relative} && mkdir ${relative}`,
-			`git worktree remove --force ${relative}`, "git worktree remove side", `git -C ${relative} worktree remove .`,
-			`env git -c foo.bar=true -C .pi/workspaces worktree move side other`,
-		]) await expect(guard.authorize(bash(command)), command).rejects.toThrow(/release|gc/);
-		expect(fs.readFileSync(path.join(side, "sentinel"), "utf8")).toBe("kept");
-		expect(git(cwd, "worktree", "list", "--porcelain")).toEqual(before);
-		expect(fs.existsSync(path.join(admin, "gitdir"))).toBe(true);
+		expect(permit.policy.fixed).toEqual(expect.arrayContaining([side, path.join(side, ".git"), admin, path.join(cwd, ".git")]));
 		fs.writeFileSync(path.join(admin, "gitdir"), path.join(outside, ".git"));
 		await expect(permit.commit(() => 1)).rejects.toThrow();
+	});
+
+	it("names the workspace to release after a command deleted its contents", async () => {
+		initGit();
+		const guard = resolver();
+		const side = await own("side");
+		git(cwd, "clone", "-q", ".", side);
+		await guard.authorize(bash());
+		// `rm -rf` under the profile leaves only the fixed directories.
+		fs.rmSync(path.join(side, ".git"), { recursive: true });
+		fs.mkdirSync(path.join(side, ".git"));
+		await expect(guard.authorize(bash())).rejects.toThrow(`workspace "${side}". If a command deleted its contents, release it`);
+		await releaseWorkspace(cwd, "side", undefined, undefined, { sessionId: current.id, owner: current.owner });
+		expect((await guard.authorize(bash())).policy.writableDirectories).not.toContain(side);
 	});
 
 	it("protects Herder peers and the main checkout's workspace store even under shared temp", async () => {
@@ -434,8 +434,7 @@ describe("verified Git worktrees", () => {
 		const { policy } = await guard.authorize(bash());
 		expect(policy.readOnly).toEqual(expect.arrayContaining([store, herder, path.join(slot, ".git")]));
 		expect(policy.writableDirectories).toEqual(expect.arrayContaining([slot, common]));
-		await expect(guard.check(bash("touch ../peer/secret"))).rejects.toThrow(/protected/);
-		await expect(guard.check(bash(`touch ${store}/other/file`))).rejects.toThrow(/protected/);
+		for (const file of [path.join(slot, "../peer/secret"), path.join(store, "other/file")]) expect(profileAllows(policy, file), file).toBe(false);
 	});
 
 	it("does not turn external approvals or copied pointers into implicit Git grants", async () => {
@@ -449,7 +448,7 @@ describe("verified Git worktrees", () => {
 		const { policy } = await guard.authorize(bash());
 		expect(policy.writableDirectories).not.toContain(path.join(original, ".git"));
 		expect(policy.readOnly).toEqual(expect.arrayContaining([path.join(outside, ".git"), path.join(original, ".git")]));
-		await expect(guard.check(bash(`touch ${outside}/.git`))).rejects.toThrow(/protected/);
+		expect(profileAllows(policy, path.join(outside, ".git"))).toBe(false);
 		fs.copyFileSync(path.join(outside, ".git"), path.join(cwd, ".git"));
 		await expect(guard.authorize(bash())).rejects.toThrow(/does not match/);
 	});

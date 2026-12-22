@@ -7,7 +7,6 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/provid
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { normalizeFileToolPath, resolveCanonicalPath } from "../policy.ts";
 import { readRegistry } from "../registry.ts";
-import { bashExternalWritePaths, bashWritePaths } from "./support/policy-helpers.ts";
 import {
 	createWorkspaceSandbox,
 	loadToolCallHandler,
@@ -177,19 +176,7 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 		}
 	});
 
-	it("keeps in-project @ spellings allowed and bash words literal", async () => {
-		const canonicalCwd = resolveCanonicalPath(projectCwd);
-		// In a shell, `@name` and `file://...` are ordinary relative names.
-		expect(bashWritePaths("echo shell > @at-name.txt", projectCwd)).toEqual([
-			path.join(canonicalCwd, "@at-name.txt"),
-		]);
-		expect(
-			bashExternalWritePaths(
-				`echo shell > @${outsideDir}/f.txt; touch @~/f.txt @../f.txt; mkdir -p file://${outsideDir}/d`,
-				projectCwd,
-			),
-		).toEqual([]);
-
+	it("keeps in-project @ spellings allowed", async () => {
 		const h = await startHeadlessSession();
 		try {
 			h.faux.setResponses([
@@ -201,11 +188,10 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 				]),
 				fauxAssistantMessage([
 					fauxToolCall("edit", { path: "@src/at-relative.txt", edits: [{ oldText: "v1", newText: "v2" }] }),
-					fauxToolCall("bash", { command: "echo shell > @at-name.txt" }),
 				]),
 				fauxAssistantMessage("done"),
 			]);
-			await h.session.prompt("write, edit, and bash inside the project");
+			await h.session.prompt("write and edit inside the project");
 
 			expect(h.toolResults().filter((result) => result.isError)).toEqual([]);
 			expect(await readFile(path.join(projectCwd, "src", "at-relative.txt"), "utf8")).toBe("v2\n");
@@ -215,7 +201,6 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 			// `@@/abs/...` and a leading space keep the path relative: Pi writes these inside the project.
 			expect(await readFile(path.join(projectCwd, `@${outsideDir}`, "double-at.txt"), "utf8")).toBe("double\n");
 			expect(await readFile(path.join(projectCwd, ` @${outsideDir}`, "spaced.txt"), "utf8")).toBe("spaced\n");
-			expect(await readFile(path.join(projectCwd, "@at-name.txt"), "utf8")).toBe("shell\n");
 			expect(fs.readdirSync(outsideDir)).toEqual([]);
 		} finally {
 			await h.dispose();
@@ -453,130 +438,11 @@ describe("workspace write guard — a write or edit path is taken literally once
 				);
 			}
 		}
-		// A shell follows the same links.
-		expect(bashExternalWritePaths("touch a/home-link space-link", projectCwd)).toEqual(
-			links.map(([, target]) => target),
-		);
 
 		// Writing through each link creates exactly the file the guard named.
 		for (const [spelling, target] of links) {
 			await writeFile(path.join(projectCwd, spelling), "followed\n", "utf8");
 			expect(await readFile(target, "utf8"), spelling).toBe("followed\n");
-		}
-	});
-
-	it("still expands ~ and $HOME in bash words", async () => {
-		const toolCall = loadToolCallHandler();
-		const home = path.join(canonicalRoot, "home", "user");
-		expect(bashWritePaths('touch $HOME/a.txt ~/b.txt "${HOME}/c.txt"; mkdir -p ~', projectCwd)).toEqual([
-			path.join(home, "a.txt"),
-			path.join(home, "b.txt"),
-			path.join(home, "c.txt"),
-			home,
-		]);
-		// The spelling `write` and `edit` are blocked for stays inside the project once a shell expands `$HOME`.
-		expect(bashExternalWritePaths("echo shell > a/$HOME/../../../outside/f.txt", projectCwd)).toEqual([]);
-
-		const result = await toolCall(
-			{ toolName: "bash", input: { command: 'mkdir -p "$HOME/d" && touch ~/e.txt' } },
-			handlerContext(),
-		);
-		expect(result).toMatchObject({ block: true });
-		expect(result?.reason).toContain(`Blocked write outside project working directory: "${path.join(home, "d")}"`);
-	});
-
-	it("judges a quoted or escaped $HOME in a bash word as the directory name bash keeps", async () => {
-		const toolCall = loadToolCallHandler();
-		// For bash `a/$HOME` is two directories deep, so `../../..` leaves the project for the sibling directory.
-		const target = path.join(canonicalRoot, "outside", "f.txt");
-		for (const command of [
-			"touch 'a/$HOME/../../../outside/f.txt'",
-			"touch a/\\$HOME/../../../outside/f.txt",
-			// The directory `cd` entered keeps its name for the words that follow.
-			"cd 'a/$HOME' && touch ../../../outside/f.txt",
-		]) {
-			expect(bashWritePaths(command, projectCwd), command).toEqual([target]);
-			const blocked = await toolCall({ toolName: "bash", input: { command } }, handlerContext());
-			expect(blocked, command).toMatchObject({ block: true });
-			expect(blocked?.reason, command).toContain(`Blocked write outside project working directory: "${target}"`);
-
-			const titles: string[] = [];
-			const denied = await toolCall(
-				{ toolName: "bash", input: { command } },
-				handlerContext(async (title) => {
-					titles.push(title);
-					return "Deny";
-				}),
-			);
-			expect(denied, command).toMatchObject({ block: true });
-			expect(titles, command).toEqual([`Allow write outside workspace (${target})?`]);
-		}
-	});
-
-	it("allows bash words that a quoted or escaped ~, $HOME, or space keeps inside the project, without a prompt", async () => {
-		const toolCall = loadToolCallHandler();
-		const canonicalCwd = resolveCanonicalPath(projectCwd);
-		// Quoted or escaped, `~` and `$HOME` are directory names, and a leading space is part of the file name.
-		const inProject: [command: string, file: string][] = [
-			["touch '~/f.txt'", path.join(canonicalCwd, "~", "f.txt")],
-			['touch "~/f.txt"', path.join(canonicalCwd, "~", "f.txt")],
-			["touch \\~/f.txt", path.join(canonicalCwd, "~", "f.txt")],
-			["touch '$HOME/f'", path.join(canonicalCwd, "$HOME", "f")],
-			["echo x > ' notes.txt'", path.join(canonicalCwd, " notes.txt")],
-			["cd '$HOME' && touch f", path.join(canonicalCwd, "$HOME", "f")],
-		];
-		const titles: string[] = [];
-		const ui = handlerContext(async (title) => {
-			titles.push(title);
-			return "Deny";
-		});
-		for (const [command, file] of inProject) {
-			expect(bashWritePaths(command, projectCwd), command).toEqual([file]);
-			expect(await toolCall({ toolName: "bash", input: { command } }, ui), command).toBeUndefined();
-			expect(await toolCall({ toolName: "bash", input: { command } }, handlerContext()), command).toBeUndefined();
-		}
-		expect(titles).toEqual([]);
-
-		const h = await startHeadlessSession();
-		try {
-			h.faux.setResponses([
-				fauxAssistantMessage([fauxToolCall("bash", { command: "mkdir -p '~' '$HOME'" })]),
-				...inProject.map(([command]) => fauxAssistantMessage([fauxToolCall("bash", { command })])),
-				fauxAssistantMessage("done"),
-			]);
-			await h.session.prompt("create files inside the project");
-
-			expect(h.toolResults().filter((result) => result.isError)).toEqual([]);
-			// bash created exactly the files the guard named.
-			expect(fs.readdirSync(projectCwd).sort()).toEqual([" notes.txt", "$HOME", ".pi", "~"]);
-			expect(fs.readdirSync(path.join(projectCwd, "~"))).toEqual(["f.txt"]);
-			expect(fs.readdirSync(path.join(projectCwd, "$HOME"))).toEqual(["f"]);
-			expect(await readFile(path.join(projectCwd, " notes.txt"), "utf8")).toBe("x\n");
-			expect(fs.readdirSync(outsideDir)).toEqual([]);
-			expect(fs.readdirSync(os.homedir())).toEqual([]);
-		} finally {
-			await h.dispose();
-		}
-	});
-
-	it("judges bash words whose ~, $HOME, or ${HOME} bash expands in the home directory", async () => {
-		const toolCall = loadToolCallHandler();
-		const home = path.join(canonicalRoot, "home", "user");
-		for (const [command, target] of [
-			["touch ~/e.txt", path.join(home, "e.txt")],
-			['mkdir -p "$HOME/d"', path.join(home, "d")],
-			["touch ${HOME}/e.txt", path.join(home, "e.txt")],
-			// A leading `~` also expands right after `of=`, and `cd` alone goes home.
-			["dd if=/dev/zero of=~/x", path.join(home, "x")],
-			["cd && touch f", path.join(home, "f")],
-			// A backslash-newline is gone before bash reads the word.
-			["touch ~\\\n/e.txt", path.join(home, "e.txt")],
-			["touch $HO\\\nME/e.txt", path.join(home, "e.txt")],
-		] as const) {
-			expect(bashWritePaths(command, projectCwd), command).toEqual([target]);
-			const result = await toolCall({ toolName: "bash", input: { command } }, handlerContext());
-			expect(result, command).toMatchObject({ block: true });
-			expect(result?.reason, command).toContain(`Blocked write outside project working directory: "${target}"`);
 		}
 	});
 });

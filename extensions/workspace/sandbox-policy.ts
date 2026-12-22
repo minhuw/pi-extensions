@@ -4,13 +4,13 @@ import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { GroupHold, SandboxOperation, SandboxPermit, SandboxPolicy } from "../sandbox-contract.ts";
 import {
-	containsPath, denyProjectPath, ensureWorkspacesClosure, expandHomeTokens, inspectBashCommand, policyFilePath, readProjectPolicySync,
-	resolveLiteralPath, revocationPaths, updateProjectPolicy, workspacesDir,
+	containsPath, denyProjectPath, ensureWorkspacesClosure, expandHomeTokens, readProjectPolicySync, revocationPaths, updateProjectPolicy,
+	workspacesDir,
 } from "./policy.ts";
-import { registryFilePath, validateWorkspaceName, withRegistryLock, type WorkspaceTouchResult } from "./registry.ts";
+import { validateWorkspaceName, withRegistryLock } from "./registry.ts";
 import { canonicalDirectoryIdentity, inspectApproval, isCurrentGrant, sameDirectory, type SandboxGrant } from "./sandbox-grants.ts";
 import {
-	authorizeWorkspaceRoots, commitWorkspaceLaunch, enclosingWorkspaces, withLaunchRegistries, type WorkspaceAccess, type WorkspaceRoots,
+	authorizedWorkspaceRoots, commitWorkspaceLaunch, enclosingWorkspaces, withLaunchRegistries, type WorkspaceAccess, type WorkspaceRoots,
 } from "./sandbox-registry.ts";
 
 export { isCurrentGrant, type SandboxGrant } from "./sandbox-grants.ts";
@@ -31,7 +31,6 @@ interface Options {
 	projectSessions?(): Iterable<Map<string, SandboxGrant>>;
 	interactive(): boolean;
 	assertCurrent(): void;
-	onTouch?(result: WorkspaceTouchResult): void;
 }
 
 const realpath = fs.realpathSync.native;
@@ -56,7 +55,7 @@ function temporaryRoots(): string[] {
 		roots.push(userTemp);
 	}
 	// os.tmpdir() is covered only if it lies within these roots. An environment override
-	// must never reopen a read-only child or bypass the static temp-sibling check.
+	// must never reopen a read-only child.
 	return roots;
 }
 
@@ -172,8 +171,8 @@ function layout(cwd: string, roots: string[], grants: SandboxGrant[], policyRoot
 	const secondary = new Map<string, string | undefined>();
 	const activeStore = path.join(cwd, ".pi", "workspaces");
 	// Bubblewrap can bind only existing paths. Never populate an empty checkout or
-	// Git admin directory for it. Keep absent paths in the static guard and record
-	// presence and identity so a change before the synchronous launch invalidates the permit.
+	// Git admin directory for it. Record presence and identity so a change before the
+	// synchronous launch invalidates the permit.
 	function protectSecondary(dir: string, store = false) {
 		if (dir === activeStore || secondary.has(dir)) return;
 		readOnly.add(dir);
@@ -209,7 +208,14 @@ function layout(cwd: string, roots: string[], grants: SandboxGrant[], policyRoot
 		protectAncestors(root);
 		if (root === cwd) protectAncestors(activeStore);
 		else protectSecondary(path.join(root, ".pi", "workspaces"), true);
-		const git = gitLayout(root, root === cwd);
+		let git: ReturnType<typeof gitLayout>;
+		try {
+			git = gitLayout(root, root === cwd);
+		} catch (error) {
+			if (root === cwd) throw error;
+			// `rm -rf` and `git worktree remove` can empty a side workspace but never remove its fixed root.
+			throw new Error(`Cannot verify the Git metadata of workspace "${root}". If a command deleted its contents, release it with the workspace tool. ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+		}
 		if (!git) continue;
 		repositories.push(git.identity);
 		gitEntries.add(git.entry);
@@ -278,109 +284,28 @@ function layout(cwd: string, roots: string[], grants: SandboxGrant[], policyRoot
 		if (protectedPath(grant.path)) continue;
 		(grant.kind === "directory" ? directories : files).add(grant.path);
 	}
-	const staticReadOnly = sorted(readOnly);
 	const policy: SandboxPolicy = {
 		writableDirectories: sorted([...directories, ...temporary]), writableFiles: sorted(files),
-		readOnly: process.platform === "linux" ? staticReadOnly.filter((dir) =>
-			fixed.has(dir) || !secondary.has(dir) || secondary.get(dir) !== undefined) : staticReadOnly,
+		readOnly: sorted(readOnly).filter((dir) => process.platform !== "linux" ||
+			fixed.has(dir) || !secondary.has(dir) || secondary.get(dir) !== undefined),
 		fixed: sorted(fixed),
 	};
 	// The wire-format policy contains paths only. Keep their identities private to this invocation.
 	const identities = policy.writableDirectories.map(canonicalDirectoryIdentity);
 	const exactFiles = policy.writableFiles.map((file) => inspectApproval(file));
 	const key = JSON.stringify([policy, identities, exactFiles, repositories, [...secondary]]);
-	return { policy, key, directories, temporary, gitEntries, protectedPath, restricted, staticReadOnly, secondary };
+	return { policy, key, temporary, protectedPath, secondary };
 }
 
-type Layout = ReturnType<typeof layout>;
 type Kind = SandboxGrant["kind"];
-interface Target {
-	path: string;
-	kind?: Kind;
-	traversal: boolean;
-	deletes: boolean;
-}
 
-function shellTargets(op: SandboxOperation, cwd: string, spec: Layout) {
+/** Where a command starts, not where it writes. Only the kernel profile decides that. */
+function workingDirectory(op: SandboxOperation, cwd: string, temporary: string[]): string {
 	const actual = realpath(path.resolve(cwd, op.cwd));
-	const directory = canonicalDirectoryIdentity(actual);
-	if (op.kind === "bash" ? actual !== cwd :
-		!containsPath(cwd, actual) && !spec.temporary.some((dir) => containsPath(dir, actual))) {
+	if (op.kind === "bash" ? actual !== cwd : ![cwd, ...temporary].some((dir) => containsPath(dir, actual))) {
 		throw new Error(`Sandbox cwd "${actual}" is outside the permitted working directories.`);
 	}
-	const store = workspacesDir(cwd);
-	const state = [policyFilePath(cwd), registryFilePath(cwd), path.join(store, ".registry.lock"),
-		{ tree: path.join(store, ".recovery") }, ...spec.gitEntries];
-	const hints = new Map<string, { kind?: Kind; traversal: boolean }>();
-	const inspection = inspectBashCommand(op.command, actual, cwd, state, {
-		target(file, verb, args, effectiveCwd) {
-			const kind = verb === "mkdir" ? "directory" : ["touch", ">", "tee", "dd"].includes(verb) ? "file" : undefined;
-			const prior = hints.get(file);
-			const traversal = !!prior?.traversal || args.some((arg) => {
-				const word = arg.replace(/^(?:of|--[\w-]+)=/, "");
-				return /^\.\.(?:\/|$)/.test(word) && resolveLiteralPath(word, effectiveCwd) === file;
-			});
-			hints.set(file, { kind: prior && prior.kind !== kind ? undefined : kind, traversal });
-		},
-		removing(target, argument) {
-			const suffix = argument && !path.isAbsolute(argument) ? path.normalize(argument).replace(/\/$/, "") : undefined;
-			const removesRoot = spec.staticReadOnly.some((dir) => {
-				if (!dir.endsWith(`${path.sep}.pi${path.sep}workspaces`)) return false;
-				if (inside(target, dir) || path.dirname(target).toLowerCase() === dir.toLowerCase()) return true;
-				if (!suffix) return false;
-				const candidate = path.join(dir, path.basename(suffix));
-				return candidate.toLowerCase().endsWith(`/${suffix.toLowerCase()}`) && !!optionalStat(candidate);
-			});
-			const removesCheckout = suffix && [...spec.gitEntries].some((entry) =>
-				path.dirname(entry).toLowerCase().endsWith(`/${suffix.toLowerCase()}`));
-			if (removesRoot || removesCheckout) {
-				throw new Error(`Cannot remove or rename a workspace root "${argument ?? target}". Use workspace release or /workspace gc.`);
-			}
-		},
-	});
-	if (inspection.namedStateFile) throw new Error(`Blocked change to protected Workspace state "${inspection.namedStateFile}".`);
-	const targets: Target[] = inspection.writeTargets.map((target) => ({ traversal: false, ...target, ...hints.get(target.path) }));
-	if (actual !== cwd) targets.unshift({ path: actual, traversal: /^\.\.(?:\/|$)/.test(op.cwd), deletes: false });
-	const names = new Set<string>();
-	for (const target of targets) {
-		if (!inside(store, target.path)) continue;
-		const name = path.relative(store, target.path).split(path.sep)[0]!;
-		if (!name || name.toLowerCase() === "policy.json" || validateWorkspaceName(name) !== name) {
-			throw new Error(`Blocked write to protected workspace path "${target.path}".`);
-		}
-		if (inside(path.join(store, name, ".pi", "workspaces"), target.path)) {
-			throw new Error(`Blocked write to a nested workspace store at "${target.path}".`);
-		}
-		if (!target.deletes) names.add(name);
-	}
-	return { targets, names: [...names], key: JSON.stringify([op.kind, op.command, op.cwd, actual, directory, targets]) };
-}
-
-/** Retain the static sibling and ../ checks even though the native policy also covers shared temp. */
-function needsApproval(cwd: string, target: Target, spec: Layout, names: string[]) {
-	const file = target.path;
-	if (spec.protectedPath(file)) {
-		if (names.some((name) => {
-			const proposed = path.join(workspacesDir(cwd), name);
-			return !optionalStat(proposed) && containsPath(proposed, file);
-		})) return false;
-		if (spec.restricted && (inside(spec.restricted.top, file) || inside(spec.restricted.common, file))) {
-			throw new Error(`Blocked write to protected Git checkout at "${file}". To allow the entire checkout, ask the user to run /workspace allow ${spec.restricted.top}.`);
-		}
-		throw new Error(`Blocked write to protected path "${file}". Use workspace create to claim a workspace.`);
-	}
-	if ([...spec.directories].some((dir) => containsPath(dir, file))) return false;
-	if (spec.policy.writableFiles.includes(file)) {
-		if (target.kind === "directory") throw new Error(`A file approval cannot create a directory at "${file}".`);
-		return false;
-	}
-	if (target.traversal) return true;
-	return !spec.temporary.some((temp) => {
-		if (!containsPath(temp, file)) return false;
-		if (!containsPath(temp, cwd)) return true;
-		const first = path.relative(temp, cwd).split(path.sep)[0];
-		return !first || !containsPath(path.join(temp, first), file);
-	});
+	return JSON.stringify([actual, canonicalDirectoryIdentity(actual)]);
 }
 
 function denied(file: string) {
@@ -392,7 +317,7 @@ function changed(): never {
 }
 
 export function createSandboxPolicy(options: Options) {
-	const { ctx, owner, activeSessionIds, onTouch } = options;
+	const { ctx, owner, activeSessionIds } = options;
 	const cwd = realpath(ctx.cwd);
 	const store = workspacesDir(cwd);
 	const ignore = path.join(store, ".gitignore");
@@ -411,11 +336,9 @@ export function createSandboxPolicy(options: Options) {
 		return [...project, ...chain.flatMap((session) => [...session.grants.values()].filter(isCurrentGrant))];
 	}
 
-	async function save(
-		observed: ReturnType<typeof inspectApproval>, kind: Kind, scope: "project" | "session", assertInput: () => void,
-	) {
+	async function save(observed: ReturnType<typeof inspectApproval>, kind: Kind, scope: "project" | "session") {
 		function confirmGrant() {
-			assertInput();
+			sessions();
 			const current = inspectApproval(observed.path);
 			if (current.kind !== observed.kind || !sameDirectory(observed.identity, current.identity) || current.path !== observed.path) changed();
 			const spec = layout(cwd, [], current.kind === "directory" ? [current] : []);
@@ -464,7 +387,7 @@ export function createSandboxPolicy(options: Options) {
 			if (choice !== directory && choice !== regular) throw denied(file);
 			kind = choice === directory ? "directory" : "file";
 		} else kind = observed.kind;
-		await save(observed, kind, scope, sessions);
+		await save(observed, kind, scope);
 	}
 
 	async function deny(raw: string) {
@@ -483,61 +406,6 @@ export function createSandboxPolicy(options: Options) {
 		return sorted(grants(chain, effectiveProjectGrants(cwd, chain)).map((grant) => grant.path));
 	}
 
-	async function preflight(op: SandboxOperation) {
-		const chain = sessions().map(({ id, owner, root, grants }) => ({ id, owner, root, grants }));
-		const access: WorkspaceAccess = { sessions: chain, activeSessionIds, onTouch };
-		const { identity, roots: policyRoots } = projectApprovals(cwd, chain);
-		const original = [op.kind, op.command, op.cwd];
-		function assertInput() {
-			const current = sessions();
-			ancestors.assertCurrent();
-			if (op.kind !== original[0] || op.command !== original[1] || op.cwd !== original[2] ||
-				current.length !== chain.length || current.some(({ id, owner, root, grants }, i) =>
-					id !== chain[i]!.id || owner !== chain[i]!.owner || root !== chain[i]!.root || grants !== chain[i]!.grants)) changed();
-		}
-		// First check the entire target batch and its quota. No registry changes or approvals here.
-		const base = layout(cwd, [], [], policyRoots);
-		const initial = shellTargets(op, cwd, base);
-		const ancestors = await enclosingWorkspaces(cwd, access);
-		const { roots: proposed } = await authorizeWorkspaceRoots(cwd, initial.names, access, "check");
-		function resolve(roots: string[], requireApproval: boolean) {
-			assertInput();
-			const project = projectApprovals(cwd, chain);
-			if (project.identity !== identity) changed();
-			const spec = layout(cwd, roots, grants(chain, project.grants), policyRoots);
-			for (const [dir, id] of base.secondary) {
-				if (!spec.secondary.has(dir) || spec.secondary.get(dir) !== id) changed();
-			}
-			const inspected = shellTargets(op, cwd, spec);
-			if (inspected.key !== initial.key) changed();
-			const pending = inspected.targets.filter((target) => needsApproval(cwd, target, spec, inspected.names));
-			if (requireApproval && pending.length) throw denied(pending[0]!.path);
-			return { spec, pending };
-		}
-		const checked = resolve(proposed, false);
-		for (const [dir, id] of checked.spec.secondary) base.secondary.set(dir, id);
-		let { pending } = checked;
-		while (pending.length) {
-			const target = pending[0]!;
-			if (!options.interactive() || !ctx.ui?.select) throw denied(target.path);
-			const observed = inspectApproval(target.path);
-			const kind = observed.kind === "missing" ? target.kind : observed.kind;
-			if (!kind) throw new Error(`Cannot infer the type of "${target.path}". Ask the user to run /workspace allow ${target.path}.`);
-			const description = kind === "directory"
-				? `${observed.kind === "missing" ? "Create and allow" : "Allow"} directory "${observed.path}" and its contents?`
-				: `Allow writes to the regular file "${observed.path}" only?`;
-			const choice = await ctx.ui.select(description, ["Allow for this session", "Allow for this project", "Deny"]);
-			if (choice !== "Allow for this session" && choice !== "Allow for this project") throw denied(target.path);
-			await save(observed, kind, choice === "Allow for this session" ? "session" : "project", () => {
-				assertInput();
-				if (shellTargets(op, cwd, layout(cwd, proposed, [])).key !== initial.key) changed();
-			});
-			pending = resolve(proposed, false).pending;
-			if (pending.some((other) => other.path === target.path)) changed();
-		}
-		return { proposed, names: initial.names, access, ancestors: ancestors.scopes, resolve, assertInput };
-	}
-
 	function storeIdentity() {
 		const id = canonicalDirectoryIdentity(store);
 		const stat = optionalStat(ignore);
@@ -546,11 +414,38 @@ export function createSandboxPolicy(options: Options) {
 	}
 
 	async function authorize(op: SandboxOperation): Promise<SandboxPermit> {
-		const { proposed, names, access, ancestors, resolve, assertInput } = await preflight(op);
+		const chain = sessions().map(({ id, owner, root, grants }) => ({ id, owner, root, grants }));
+		const access: WorkspaceAccess = { sessions: chain, activeSessionIds };
+		const { identity, roots: policyRoots } = projectApprovals(cwd, chain);
+		const original = [op.kind, op.command, op.cwd];
+		// Record the protected paths first. Every later check, including the last one before spawn, must agree.
+		const base = layout(cwd, [], [], policyRoots);
+		const directory = workingDirectory(op, cwd, base.temporary);
+		const ancestors = await enclosingWorkspaces(cwd, access);
+		const { roots: owned } = await authorizedWorkspaceRoots(cwd, access);
+		function assertInput() {
+			const current = sessions();
+			ancestors.assertCurrent();
+			if (op.kind !== original[0] || op.command !== original[1] || op.cwd !== original[2] ||
+				current.length !== chain.length || current.some(({ id, owner, root, grants }, i) =>
+					id !== chain[i]!.id || owner !== chain[i]!.owner || root !== chain[i]!.root || grants !== chain[i]!.grants)) changed();
+		}
+		function resolve(roots: string[]) {
+			assertInput();
+			const project = projectApprovals(cwd, chain);
+			if (project.identity !== identity) changed();
+			const spec = layout(cwd, roots, grants(chain, project.grants), policyRoots);
+			for (const [dir, id] of base.secondary) {
+				if (!spec.secondary.has(dir) || spec.secondary.get(dir) !== id) changed();
+			}
+			if (workingDirectory(op, cwd, spec.temporary) !== directory) changed();
+			return spec;
+		}
+		for (const [dir, id] of resolve(owned).secondary) base.secondary.set(dir, id);
 		function permit(prepared?: WorkspaceRoots): SandboxPermit {
 			const roots = prepared?.roots ?? [];
 			const storeId = storeIdentity();
-			const { spec } = resolve(roots, true);
+			const spec = resolve(roots);
 			const serialized = JSON.stringify(spec.policy);
 			let consumed = false;
 			return {
@@ -561,30 +456,24 @@ export function createSandboxPolicy(options: Options) {
 					assertInput();
 					const launch = (hold?: GroupHold) => {
 						// The final read and the caller's spawn must be synchronous, after any hold lock wait.
-						if (storeIdentity() !== storeId || resolve(roots, true).spec.key !== spec.key || JSON.stringify(spec.policy) !== serialized) changed();
+						if (storeIdentity() !== storeId || resolve(roots).key !== spec.key || JSON.stringify(spec.policy) !== serialized) changed();
 						return spawn(hold);
 					};
-					return prepared || ancestors.length ? commitWorkspaceLaunch(cwd, prepared, access, launch, ancestors) : launch();
+					return prepared || ancestors.scopes.length ? commitWorkspaceLaunch(cwd, prepared, access, launch, ancestors.scopes) : launch();
 				},
 			};
 		}
-		return withLaunchRegistries(ancestors, access, async () => {
+		return withLaunchRegistries(ancestors.scopes, access, async () => {
 			// Protect the containing directory even while initializing the child's store.
 			assertInput();
-			if (!proposed.length && !names.length) {
+			if (!owned.length) {
 				// A read-only local store needs no lock or hold, even if new roots appear later.
 				if (!optionalStat(ignore)) await ensureWorkspacesClosure(cwd);
 				return permit();
 			}
-			return withRegistryLock(cwd, async () => {
-				resolve(proposed, true);
-				return permit(await authorizeWorkspaceRoots(cwd, names, access, "register"));
-			});
+			return withRegistryLock(cwd, async () => permit(await authorizedWorkspaceRoots(cwd, access)));
 		});
 	}
 
-	return {
-		async check(op: SandboxOperation): Promise<void> { await preflight(op); },
-		authorize, allow, deny, paths,
-	};
+	return { authorize, allow, deny, paths };
 }
