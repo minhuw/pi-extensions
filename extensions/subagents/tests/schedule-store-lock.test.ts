@@ -1,7 +1,7 @@
 /**
  * schedule-store-lock.test.ts — Regression tests for ScheduleStore locking:
  *   - Unique owner tokens in exclusive lockfiles
- *   - Atomic rename-verified stale-lock recovery under contention
+ *   - Stale-lock recovery under a claim: never takes a live lock, survives dead claimants
  *   - Owner-verified release (refuses to delete a replaced lock)
  *   - Concurrent cross-process mutations preserve all jobs without orphan locks
  *   - Each empty lock (created, not yet written) gets its own bounded allowance
@@ -10,9 +10,11 @@
 import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   utimesSync,
@@ -23,6 +25,12 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acquireLock, releaseLock, ScheduleStore } from "../src/schedule-store.js";
 import type { ScheduledSubagent } from "../src/types.js";
+
+// Passes through; a test hooks a call to act between two steps of the store.
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync), renameSync: vi.fn(actual.renameSync) };
+});
 
 const scheduleStoreModuleUrl = new URL("../src/schedule-store.ts", import.meta.url).href;
 
@@ -43,11 +51,11 @@ function makeJob(overrides: Partial<ScheduledSubagent> = {}): ScheduledSubagent 
   };
 }
 
-function runChildScript(script: string, args: string[]): Promise<{ code: number; stderr: string }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--experimental-strip-types", "-e", script, ...args], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+function startChildScript(script: string, args: string[]) {
+  const child = spawn(process.execPath, ["--experimental-strip-types", "-e", script, ...args], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = new Promise<{ code: number; stderr: string }>((resolve, reject) => {
     let stderr = "";
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString("utf8");
@@ -57,6 +65,64 @@ function runChildScript(script: string, args: string[]): Promise<{ code: number;
       resolve({ code: code ?? 1, stderr });
     });
   });
+  return { child, exited };
+}
+
+function runChildScript(script: string, args: string[]): Promise<{ code: number; stderr: string }> {
+  return startChildScript(script, args).exited;
+}
+
+/** A child script that adds job `id`, and stops before its first rename onto `pauseAt` until `<signal>.go` exists. */
+const addJobScript = `
+  const [filePath, id, pauseAt, signal] = process.argv.slice(1);
+  const fs = process.getBuiltinModule("node:fs");
+  const rename = fs.renameSync;
+  let paused = false;
+  fs.renameSync = (from, to) => {
+    if (!paused && (pauseAt === "any" || to === pauseAt)) {
+      paused = true;
+      fs.writeFileSync(signal, "");
+      const giveUpAt = performance.now() + 60_000;
+      while (!fs.existsSync(signal + ".go")) {
+        if (performance.now() > giveUpAt) throw new Error("never told to go on");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+      }
+    }
+    rename(from, to);
+  };
+  process.getBuiltinModule("node:module").syncBuiltinESMExports();
+  const { ScheduleStore } = await import(${JSON.stringify(scheduleStoreModuleUrl)});
+  new ScheduleStore(filePath).add({ id, name: id });
+  if (signal) fs.writeFileSync(signal + ".done", "");
+`;
+
+const { wait: realWait } = Atomics; // stays real while a test drives the lock's sleeps
+
+/** Block this thread until another process has created `path`. */
+function waitForFile(path: string): void {
+  const giveUpAt = performance.now() + 20_000;
+  while (!existsSync(path)) {
+    if (performance.now() > giveUpAt) throw new Error(`no ${path}`);
+    realWait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+  }
+}
+
+/** Run `action` once, right after the store has read a file with content `raw`. */
+function afterReading(raw: string, action: () => void): void {
+  const read = vi.mocked(readFileSync).getMockImplementation()!;
+  let done = false;
+  vi.mocked(readFileSync).mockImplementation(((...args: Parameters<typeof readFileSync>) => {
+    const content = read(...args);
+    if (!done && content === raw) {
+      done = true;
+      action();
+    }
+    return content;
+  }) as typeof readFileSync);
+}
+
+function deadPid(): number {
+  return spawnSync(process.execPath, ["-e", ""]).pid;
 }
 
 type LockState = "valid" | "empty" | "released";
@@ -99,6 +165,8 @@ describe("ScheduleStore lock hardening", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.mocked(readFileSync).mockReset();
+    vi.mocked(renameSync).mockReset();
     vi.useRealTimers();
     rmSync(tmp, { recursive: true, force: true });
   });
@@ -253,6 +321,109 @@ describe("ScheduleStore lock hardening", () => {
 
     // No orphan lock, stale-claim, or temp files remain.
     expect(readdirSync(tmp).sort()).toEqual([".gitignore", "contended.json"]);
+  });
+
+  it("loses no job when another process recovers the stale lock between our reading it and acting on it", async () => {
+    const file = join(tmp, "store", "s.json");
+    const lockPath = `${file}.lock`;
+    const signal = join(tmp, "holder");
+    const stale = JSON.stringify({ pid: deadPid(), token: "stale-token", ts: Date.now() });
+    mkdirSync(join(tmp, "store"));
+    writeFileSync(lockPath, stale, "utf8");
+    vi.useFakeTimers({ toFake: ["Date"] }); // The steps below take none of our lock timeout.
+
+    // 1. We have read the stale lock. Another process recovers it and stops before saving, holding a live lock.
+    let holder: ReturnType<typeof startChildScript> | undefined;
+    afterReading(stale, () => {
+      holder = startChildScript(addJobScript, [file, "holder", file, signal]);
+      waitForFile(signal);
+    });
+    // 2. If we move that live lock away, a third process gets the lock too and adds its job.
+    let thirdAdded = false;
+    const addThird = () => {
+      thirdAdded = true;
+      const third = spawnSync(process.execPath, ["--experimental-strip-types", "-e", addJobScript, file, "third"]);
+      expect(third.status, String(third.stderr)).toBe(0);
+    };
+    const rename = vi.mocked(renameSync).getMockImplementation()!;
+    vi.mocked(renameSync).mockImplementation((from, to) => {
+      rename(from, to);
+      if (from === lockPath && !thirdAdded) addThird();
+    });
+    // 3. Once we wait for the lock, the holder saves what it has and releases.
+    vi.spyOn(Atomics, "wait").mockImplementation((_buffer, _index, _value, ms) => {
+      vi.setSystemTime(Date.now() + (ms ?? 0));
+      writeFileSync(`${signal}.go`, "");
+      waitForFile(`${signal}.done`);
+      return "timed-out";
+    });
+
+    new ScheduleStore(file).add(makeJob({ id: "ours" }));
+    if (!thirdAdded) addThird();
+
+    const { code, stderr } = await holder!.exited;
+    expect(code, stderr).toBe(0);
+    expect(new ScheduleStore(file).list().map((j) => j.id).sort()).toEqual(["holder", "ours", "third"]);
+    expect(readdirSync(join(tmp, "store")).sort()).toEqual([".gitignore", "s.json"]);
+  });
+
+  it("waits for a live claimant whatever its age, and replaces claimants that died before finishing", async () => {
+    const file = join(tmp, "store", "s.json");
+    const lockPath = `${file}.lock`;
+    const stale = JSON.stringify({ pid: deadPid(), token: "stale-token", ts: Date.now() });
+    mkdirSync(join(tmp, "store"));
+    writeFileSync(lockPath, stale, "utf8");
+
+    // The first claims the stale lock, the second the first one's claim.
+    for (const name of ["first", "second"]) {
+      const signal = join(tmp, name);
+      const { child, exited } = startChildScript(addJobScript, [file, name, "any", signal]);
+      try {
+        waitForFile(signal);
+        expect(() => acquireLock(lockPath, { staleMs: 0, maxWaitMs: 50 })).toThrow(/Schedule store is locked/);
+        expect(readFileSync(lockPath, "utf8")).toBe(stale);
+      } finally {
+        child.kill("SIGKILL");
+        await exited;
+      }
+    }
+    expect(readdirSync(join(tmp, "store")).filter((name) => name.endsWith(".claim"))).toHaveLength(2);
+
+    new ScheduleStore(file).add(makeJob({ id: "ours" }));
+    expect(new ScheduleStore(file).list().map((j) => j.id)).toEqual(["ours"]);
+    expect(readdirSync(join(tmp, "store")).sort()).toEqual([".gitignore", "s.json"]);
+  });
+
+  it("does not release the lock of a process that took over ours, past its stale age, during the release", () => {
+    const lockPath = join(tmp, "s.json.lock");
+    const token = acquireLock(lockPath);
+    let successor = "";
+    afterReading(readFileSync(lockPath, "utf8"), () => {
+      const script = `
+        const { acquireLock } = await import(${JSON.stringify(scheduleStoreModuleUrl)});
+        acquireLock(process.argv[1], { staleMs: 0 });
+      `;
+      const child = spawnSync(process.execPath, ["--experimental-strip-types", "-e", script, lockPath]);
+      expect(child.status, String(child.stderr)).toBe(0);
+      successor = readFileSync(lockPath, "utf8");
+    });
+
+    releaseLock(lockPath, token);
+    expect(successor).not.toContain(token);
+    expect(readdirSync(tmp)).toEqual(["s.json.lock"]);
+    expect(readFileSync(lockPath, "utf8")).toBe(successor);
+  });
+
+  it.each<[format: string, content: (pid: number) => string]>([
+    ["a bare PID, as upstream writes it", (pid) => String(pid)],
+    ["PID, token and time, as the version without claims wrote it", (pid) => JSON.stringify({ pid, token: "old", ts: Date.now() })],
+  ])("recovers a dead process's lock in the format %s", (_format, content) => {
+    const file = join(tmp, "s.json");
+    writeFileSync(`${file}.lock`, content(deadPid()), "utf8");
+
+    new ScheduleStore(file).add(makeJob({ id: "ours" }));
+    expect(new ScheduleStore(file).list().map((j) => j.id)).toEqual(["ours"]);
+    expect(readdirSync(tmp).sort()).toEqual([".gitignore", "s.json"]);
   });
 
   it("preserves all jobs and updates across concurrent cross-process ScheduleStore mutations without orphan lock files", async () => {

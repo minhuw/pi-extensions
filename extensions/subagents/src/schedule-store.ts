@@ -10,10 +10,9 @@
  * from disk, applies the change, atomic-writes via temp+rename, releases.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
-  constants,
   existsSync,
   fstatSync,
   linkSync,
@@ -31,10 +30,9 @@ const DEFAULT_LOCK_STALE_MS = 30_000;
 const DEFAULT_LOCK_MAX_WAIT_MS = 1_500;
 const DEFAULT_LOCK_RETRY_DELAY_MS = 5;
 const MAX_LOCK_RETRY_DELAY_MS = 25;
-// A creator descheduled between creating and writing its lock left it empty for up to 780 ms
-// with 12 busy processes per core; the overall wait still caps this allowance.
+// Earlier versions create a lock before writing it. A creator descheduled in between left it empty for
+// up to 780 ms with 12 busy processes per core; the overall wait still caps this allowance.
 const INVALID_LOCK_MAX_WAIT_MS = 1_000;
-const MAX_STALE_RECOVERY_ATTEMPTS = 100;
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 export interface ScheduleLockOptions {
@@ -50,6 +48,12 @@ interface ParsedScheduleLock {
   pid: number;
   token?: string;
   ts?: number;
+}
+
+interface LockSnapshot {
+  raw: string;
+  ino: number;
+  mtimeMs: number;
 }
 
 const activeLockTokens = new Set<string>();
@@ -93,7 +97,7 @@ function parseLockContent(raw: string): ParsedScheduleLock | null {
   }
 }
 
-function readLockSnapshot(lockPath: string): { raw: string; ino: number; mtimeMs: number } | undefined {
+function readLockSnapshot(lockPath: string): LockSnapshot | undefined {
   let fd: number;
   try {
     fd = openSync(lockPath, "r");
@@ -132,66 +136,66 @@ function isLockStale(
   return nowMs - lockTs >= staleMs;
 }
 
-function createLockExclusive(lockPath: string, token: string): void {
-  const payload = JSON.stringify({ pid: process.pid, token, ts: Date.now() });
-  const fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR, 0o600);
+/** Create a lock or claim file together with its content, so one of ours is never seen without its PID. */
+function createLockExclusive(path: string, token: string): boolean {
+  const tmp = `${path}.${token}.tmp`;
   try {
-    writeFileSync(fd, payload, "utf8");
+    writeFileSync(tmp, JSON.stringify({ pid: process.pid, token, ts: Date.now() }), { mode: 0o600 });
+    linkSync(tmp, path);
+    return true;
   } catch (error) {
-    try { closeSync(fd); } catch { /* ignore */ }
-    try { unlinkSync(lockPath); } catch { /* ignore */ }
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
     throw error;
+  } finally {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
   }
-  closeSync(fd);
 }
 
-function tryRecoverStaleLock(lockPath: string, staleMs: number): boolean {
-  const claimPath = `${lockPath}.stale.${process.pid}.${randomUUID()}`;
-  try {
-    renameSync(lockPath, claimPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      // Another contender already claimed or released the lock.
-      return true;
-    }
-    throw error;
-  }
+/**
+ * Try to claim the lock (or claim) file with content `raw`; returns the claim's path.
+ * `token` must not be the one in `raw`: a claim is itself claimed by its content.
+ */
+function tryClaim(lockPath: string, raw: string, token: string): string | undefined {
+  const claimPath = `${lockPath}.${createHash("sha256").update(raw).digest("hex").slice(0, 32)}.claim`;
+  if (createLockExclusive(claimPath, token)) return claimPath;
+  const claim = readLockSnapshot(claimPath);
+  // No age makes a claim stale: a slow claimant may still act on it, only a dead one cannot.
+  return claim && tryReplaceStale(lockPath, claimPath, claim, Infinity, token) ? claimPath : undefined;
+}
 
-  // Verify the claimed file is actually stale before deleting it.
-  // Deleting claimPath never unlinks a fresh lock created at lockPath after our rename.
+/**
+ * Put a file with our `token` in the place of the stale one at `path`: the lock, or a dead process's claim.
+ *
+ * This cannot take away a lock that is not stale. Only the holder of the claim on a file may replace or
+ * remove it, and that includes a live owner's release. The claim is named after the file's content, which no
+ * later lock repeats because of its token. So if the file still has that content once we hold the claim, nobody
+ * else can change it before our rename, which installs our file and gives up the claim in one step.
+ *
+ * A process that dies holding a claim has left the stale file in place. Its claim is stale from then on and is
+ * replaced in the same way, under a claim of its own.
+ */
+function tryReplaceStale(
+  lockPath: string,
+  path: string,
+  stale: LockSnapshot,
+  staleMs: number,
+  token: string,
+): boolean {
+  const isStale = (file: LockSnapshot) => isLockStale(parseLockContent(file.raw), file.mtimeMs, staleMs, Date.now());
+  if (!isStale(stale)) return false;
+  const claimPath = tryClaim(lockPath, stale.raw, token);
+  if (!claimPath) return false;
+  let replaced = false;
   try {
-    const snapshot = readLockSnapshot(claimPath);
-    if (!snapshot) return true;
-    const parsed = parseLockContent(snapshot.raw);
-    if (isLockStale(parsed, snapshot.mtimeMs, staleMs, Date.now())) {
-      try {
-        unlinkSync(claimPath);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-      return true;
+    const current = readLockSnapshot(path);
+    if (current?.raw === stale.raw && isStale(current)) {
+      renameSync(claimPath, path);
+      replaced = true;
     }
-    // Claimed file turned out to be a fresh live lock that replaced lockPath right before our rename.
-    // Restore it without clobbering any newer lock created at lockPath.
-    try {
-      linkSync(claimPath, lockPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-        try {
-          renameSync(claimPath, lockPath);
-          return false;
-        } catch {
-          // Best-effort restore failed; clean up claimPath below.
-        }
-      }
-    }
-    try { unlinkSync(claimPath); } catch { /* ignore */ }
-    return false;
-  } catch (error) {
-    try { unlinkSync(claimPath); } catch { /* ignore */ }
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-    throw error;
+  } finally {
+    if (!replaced) unlinkSync(claimPath);
   }
+  return replaced;
 }
 
 export function acquireLock(lockPath: string, options?: ScheduleLockOptions): string {
@@ -202,20 +206,14 @@ export function acquireLock(lockPath: string, options?: ScheduleLockOptions): st
   const token = randomUUID();
   let invalidLock: { ino: number; mtimeMs: number; deadline: number } | undefined;
   let attempt = 0;
-  let recoveryAttempts = 0;
 
   while (true) {
-    try {
-      createLockExclusive(lockPath, token);
+    if (createLockExclusive(lockPath, token)) {
       activeLockTokens.add(token);
       return token;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-        throw error;
-      }
     }
 
-    let snapshot: ReturnType<typeof readLockSnapshot>;
+    let snapshot: LockSnapshot | undefined;
     try {
       snapshot = readLockSnapshot(lockPath);
     } catch {
@@ -226,14 +224,12 @@ export function acquireLock(lockPath: string, options?: ScheduleLockOptions): st
       continue;
     }
 
-    const parsed = parseLockContent(snapshot.raw);
-    if (isLockStale(parsed, snapshot.mtimeMs, staleMs, Date.now()) && recoveryAttempts < MAX_STALE_RECOVERY_ATTEMPTS) {
-      recoveryAttempts += 1;
-      if (tryRecoverStaleLock(lockPath, staleMs)) {
-        continue;
-      }
+    if (tryReplaceStale(lockPath, lockPath, snapshot, staleMs, token)) {
+      activeLockTokens.add(token);
+      return token;
     }
 
+    const parsed = parseLockContent(snapshot.raw);
     if (!parsed) {
       // empty/garbage content may be the brief create-write race window, not staleness.
       // A lock written, released or replaced since differs in inode or mtime, so a new one starts its own allowance.
@@ -271,8 +267,13 @@ export function releaseLock(lockPath: string, token: string): void {
     const snapshot = readLockSnapshot(lockPath);
     if (!snapshot) return;
     const parsed = parseLockContent(snapshot.raw);
-    if (parsed && parsed.token === token && parsed.pid === process.pid) {
-      unlinkSync(lockPath);
+    if (parsed?.token !== token || parsed.pid !== process.pid) return;
+    const claimPath = tryClaim(lockPath, snapshot.raw, randomUUID());
+    if (!claimPath) return; // another process found this lock past its stale age and is replacing it
+    try {
+      if (readLockSnapshot(lockPath)?.raw === snapshot.raw) unlinkSync(lockPath);
+    } finally {
+      unlinkSync(claimPath);
     }
   } catch {
     /* ignore */

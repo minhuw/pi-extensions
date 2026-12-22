@@ -80,6 +80,21 @@ describe("SubagentScheduler — end-to-end with real timers", () => {
     scheduler = new SubagentScheduler();
   });
 
+  /**
+   * Add a one-shot job that fires in 100 ms. The clock stands still until the job is armed, so a loaded
+   * machine cannot let that time pass before then. The timer is real, and so is the clock it fires by.
+   */
+  function addJobIn100Ms(job: { name: string; description: string; prompt: string }) {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      // The parser accepts only s/m/h/d for "+<n>", so use an ISO timestamp.
+      const schedule = new Date(Date.now() + 100).toISOString();
+      return scheduler.addJob({ ...job, schedule, subagent_type: "worker" });
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
   afterEach(() => {
     scheduler.stop();
     rmSync(tmp, { recursive: true, force: true });
@@ -90,16 +105,7 @@ describe("SubagentScheduler — end-to-end with real timers", () => {
     const { pi } = makePi();
     scheduler.start(pi, makeCtx(), manager, store);
 
-    // Fire ~100ms in the future. detectSchedule normalizes "+100ms" — but our
-    // parser only accepts s/m/h/d, so use a near-future ISO timestamp instead.
-    const future = new Date(Date.now() + 100).toISOString();
-    const job = scheduler.addJob({
-      name: "e2e-once",
-      description: "test",
-      schedule: future,
-      subagent_type: "worker",
-      prompt: "hello",
-    });
+    const job = addJobIn100Ms({ name: "e2e-once", description: "test", prompt: "hello" });
     expect(job.scheduleType).toBe("once");
 
     // Wait for the spawn to occur (real timer fires) and the finalize promise
@@ -119,14 +125,7 @@ describe("SubagentScheduler — end-to-end with real timers", () => {
     const { pi } = makePi();
     scheduler.start(pi, makeCtx(), manager, store);
 
-    const future = new Date(Date.now() + 100).toISOString();
-    const job = scheduler.addJob({
-      name: "e2e-fail",
-      description: "test",
-      schedule: future,
-      subagent_type: "worker",
-      prompt: "fail",
-    });
+    const job = addJobIn100Ms({ name: "e2e-fail", description: "test", prompt: "fail" });
 
     await waitFor(() => manager.spawn.mock.calls.length === 1);
     await waitFor(() => scheduler.list().find(j => j.id === job.id)?.lastStatus !== "running");
@@ -214,11 +213,7 @@ describe("SubagentScheduler — end-to-end with real timers", () => {
     const { pi } = makePi();
     scheduler.start(pi, makeCtx(), manager, store);
 
-    const future = new Date(Date.now() + 100).toISOString();
-    const job = scheduler.addJob({
-      name: "events", description: "x", schedule: future,
-      subagent_type: "worker", prompt: "x",
-    });
+    const job = addJobIn100Ms({ name: "events", description: "x", prompt: "x" });
 
     await waitFor(() => manager.spawn.mock.calls.length === 1);
 
