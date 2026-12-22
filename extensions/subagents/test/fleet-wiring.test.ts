@@ -21,7 +21,7 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
-import { ctx, flush, makePi, textOf } from "./helpers/boot-extension.js";
+import { ctx, flush, makePi, textOf, trustProject } from "./helpers/boot-extension.js";
 
 /** A UI context with the surfaces the widget + fleet touch; setWidget is spied. */
 function uiCtx() {
@@ -54,6 +54,7 @@ describe("FleetView wiring (real extension lifecycle)", () => {
     // async join → completion routes straight to sendIndividualNudge (no batch
     // debounce), so fleet.onAgentFinished fires synchronously on the result.
     writeFileSync(join(tmpDir, ".pi", "subagents.json"), JSON.stringify({ fleetView: true, schedulingEnabled: false, defaultJoinMode: "async" }));
+    trustProject(tmpDir);
     process.chdir(tmpDir);
   });
 

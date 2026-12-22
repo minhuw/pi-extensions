@@ -27,7 +27,7 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
-import { ctx as baseCtx, makePi } from "./helpers/boot-extension.js";
+import { ctx as baseCtx, makePi, trustProject } from "./helpers/boot-extension.js";
 
 const RPC_CHANNELS = ["subagents:rpc:ping", "subagents:rpc:spawn", "subagents:rpc:stop", "subagents:rpc:consume", "subagents:rpc:steer"] as const;
 
@@ -69,6 +69,7 @@ describe("issue #142: RPC handlers + subagents:ready are gated on session_start"
     prevCwd = process.cwd();
     mkdirSync(join(tmpDir, ".pi"), { recursive: true });
     writeFileSync(join(tmpDir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
+    trustProject(tmpDir);
     process.chdir(tmpDir);
   });
 

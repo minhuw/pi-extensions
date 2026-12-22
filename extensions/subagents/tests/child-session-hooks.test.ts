@@ -222,6 +222,8 @@ describe("child-session hooks (real pi, faux model)", () => {
     const cwd = tempDir("hooks-workflow-");
     mkdirSync(join(cwd, ".pi"), { recursive: true });
     writeFileSync(join(cwd, ".pi", "subagents.json"), JSON.stringify({ workflowsEnabled: true }));
+    // With something for pi to ask about, the runner's `isProjectTrusted()` is a decision.
+    writeFileSync(join(cwd, ".pi", "settings.json"), "{}");
     const script = [
       'export const meta = { name: "hooks-wf", description: "one agent" };',
       'return await agent("WF-TASK-MARKER", { label: "wf child" });',

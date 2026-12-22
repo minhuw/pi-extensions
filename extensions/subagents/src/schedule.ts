@@ -13,6 +13,8 @@
  *     a 5-minute interval can't be deferred behind 4 long-running agents.
  *   - Result delivery is implicit: spawn → background completion → existing
  *     `subagent-notification` path. No new delivery code.
+ *   - Jobs already in the store at `start` fire only in a project the user
+ *     explicitly trusts (project-trust.ts): the file may come with a repository.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -23,6 +25,7 @@ import { getAgentConfig } from "./agent-types.js";
 import { normalizeMaxTurns } from "./agent-runner.js";
 import { resolveSpawnType } from "./agent-types.js";
 import { MODEL_OVERRIDE_ERROR } from "./invocation-config.js";
+import { trustsProject } from "./project-trust.js";
 import { resolveSpawnModel } from "./spawn-model.js";
 import { modelSupportsServiceTier } from "./service-tier.js";
 import type { ScheduleStore } from "./schedule-store.js";
@@ -54,6 +57,8 @@ export interface NewJobInput {
   isolation?: IsolationMode;
 }
 
+const jobCount = (n: number) => (n === 1 ? "1 scheduled job" : `${n} scheduled jobs`);
+
 export class SubagentScheduler {
   private jobs = new Map<string, Cron>();
   private intervals = new Map<string, NodeJS.Timeout>();
@@ -61,17 +66,27 @@ export class SubagentScheduler {
   private pi: ExtensionAPI | undefined;
   private ctx: ExtensionContext | undefined;
   private manager: AgentManager | undefined;
+  /** Enabled jobs that `start` left unarmed for want of trust. They stay in the store. */
+  private held = new Set<string>();
 
-  /** Start the scheduler: bind to a session's store and arm enabled jobs. */
+  /**
+   * Start the scheduler: bind to a session's store and arm its enabled jobs, or hold
+   * them all when the user does not explicitly trust the project they are stored in.
+   */
   start(pi: ExtensionAPI, ctx: ExtensionContext, manager: AgentManager, store: ScheduleStore): void {
     this.pi = pi;
     this.ctx = ctx;
     this.manager = manager;
     this.store = store;
 
-    for (const job of store.list()) {
-      if (job.enabled) this.scheduleJob(job);
+    const jobs = store.list().filter(job => job.enabled);
+    // They may be the user's own: Pi does not ask about a project that holds nothing else.
+    const notice = `Not running the ${jobCount(jobs.length)} waiting in ${store.filePath}, even if you created ${jobs.length === 1 ? "it" : "them"} yourself`;
+    if (jobs.length > 0 && !trustsProject(ctx, ctx.cwd, notice)) {
+      this.held = new Set(jobs.map(job => job.id));
+      this.showHeld();
     }
+    for (const job of jobs) this.scheduleJob(job);
   }
 
   /** Stop all timers; drop refs. Safe to call repeatedly. */
@@ -80,6 +95,10 @@ export class SubagentScheduler {
     this.jobs.clear();
     for (const t of this.intervals.values()) clearTimeout(t);
     this.intervals.clear();
+    if (this.held.size > 0) {
+      this.held.clear();
+      this.showHeld();
+    }
     this.store = undefined;
     this.pi = undefined;
     this.ctx = undefined;
@@ -93,6 +112,18 @@ export class SubagentScheduler {
 
   list(): ScheduledSubagent[] {
     return this.store?.list() ?? [];
+  }
+
+  /** Whether a job stored before this session does not fire, because the project is not explicitly trusted. */
+  isHeld(jobId: string): boolean {
+    return this.held.has(jobId);
+  }
+
+  /** Keep held jobs in the footer: Pi draws the history of a session opened at startup below the notice. */
+  private showHeld(): void {
+    if (!this.ctx?.hasUI) return;
+    const n = this.held.size;
+    this.ctx.ui.setStatus("subagents-schedules", n > 0 ? `${jobCount(n)} paused · project not trusted (/trust)` : undefined);
   }
 
   /**
@@ -141,6 +172,7 @@ export class SubagentScheduler {
     this.unscheduleJob(id);
     const ok = store.remove(id);
     if (ok) this.emit({ type: "removed", jobId: id });
+    if (this.held.delete(id)) this.showHeld();
     return ok;
   }
 
@@ -160,7 +192,7 @@ export class SubagentScheduler {
     const cron = this.jobs.get(jobId);
     if (cron) return cron.nextRun()?.toISOString();
     const job = this.store?.get(jobId);
-    if (!job?.enabled) return undefined;
+    if (!job?.enabled || this.isHeld(jobId)) return undefined;
     if (job.scheduleType === "once") return job.schedule;
     if (job.scheduleType === "interval" && typeof job.intervalMs === "number" && Number.isFinite(job.intervalMs) && job.intervalMs > 0) {
       // Before the first fire there's no `lastRun`, so fall back to "now" —
@@ -176,7 +208,7 @@ export class SubagentScheduler {
 
   private scheduleJob(job: ScheduledSubagent): void {
     const store = this.store;
-    if (!store) return;
+    if (!store || this.isHeld(job.id)) return;
     this.unscheduleJob(job.id);
     try {
       if (job.scheduleType === "interval") {

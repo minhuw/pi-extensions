@@ -32,7 +32,7 @@ vi.mock("../src/worktree.js", async () => {
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
 import { cleanupWorktree, createWorktree } from "../src/worktree.js";
-import { ctx as baseCtx, makePi } from "./helpers/boot-extension.js";
+import { ctx as baseCtx, makePi, trustProject } from "./helpers/boot-extension.js";
 
 /** pi-subagents holds a completion notification for NUDGE_HOLD_MS (200ms). */
 const PAST_THE_HOLD_MS = 400;
@@ -77,6 +77,7 @@ describe("subagents:rpc:consume", () => {
       join(tmpDir, ".pi", "subagents.json"),
       JSON.stringify({ schedulingEnabled: false, outputTranscript: false }),
     );
+    trustProject(tmpDir);
     process.chdir(tmpDir);
   });
 

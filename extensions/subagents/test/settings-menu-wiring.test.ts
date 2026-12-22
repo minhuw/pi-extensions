@@ -28,7 +28,7 @@ vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => ({
 
 import subagentsExtension from "../src/index.js";
 import { loadSettings } from "../src/settings.js";
-import { ctx as baseCtx, makePi } from "./helpers/boot-extension.js";
+import { ctx as baseCtx, type Hermetic, hermeticDir, makePi, trustProject } from "./helpers/boot-extension.js";
 
 let cwd: string;
 let agentDir: string;
@@ -149,6 +149,7 @@ describe("/agents → Settings writes only the changed setting", () => {
     originalHome = process.env.HOME;
     process.env.PI_CODING_AGENT_DIR = agentDir;
     process.env.HOME = cwd;
+    trustProject(cwd);
   });
 
   afterEach(() => {
@@ -506,6 +507,55 @@ describe("/agents → Settings writes only the changed setting", () => {
   });
 });
 
+describe("/agents → Settings in a project the user has not trusted", () => {
+  let env: Hermetic;
+  beforeEach(() => {
+    env = hermeticDir({
+      settings: { maxConcurrent: 3, graceTurns: 2, workflowsEnabled: true },
+      globalSettings: { graceTurns: 7 },
+      trusted: false,
+    });
+    cwd = process.cwd();
+    agentDir = process.env.PI_CODING_AGENT_DIR!;
+  });
+  afterEach(() => env.restore());
+
+  it("shows the values in effect, and opens on Global", async () => {
+    const { ctx, page } = drivePage([]);
+    await boot()(ctx);
+
+    expect(page.header).toContain("Saving to: Global");
+    expect(page.screen).toMatch(/Max background concurrency +10\b/);
+    expect(page.screen).toMatch(/Grace turns +global +7\b/);
+    expect(page.screen).toMatch(/Workflows +off\b/);
+  });
+
+  it("Project stays selectable, and both the header and the toast say that the file does not load", async () => {
+    const { ctx, page, notify } = drivePage([TAB, DOWN, ...typeValue("6")]);
+    await boot()(ctx);
+
+    expect(page.header).toContain("Saving to: Project");
+    expect(page.header).toContain(".pi/subagents.json · loaded only once you trust the project with /trust");
+    // In effect for this session, and no file that counts sets it.
+    expect(page.screen).toMatch(/Max background concurrency +6\b/);
+    expect(notify).toHaveBeenCalledWith(
+      "Max background concurrency set to 6 (saved to project settings; loaded only once you trust the project with /trust)",
+      "info",
+    );
+    expect(readJson(projectFile())).toEqual({ maxConcurrent: 6, graceTurns: 2, workflowsEnabled: true });
+    expect(readJson(globalFile())).toEqual({ graceTurns: 7 });
+  });
+
+  it("Del takes back a value that only this session has, and leaves the project file alone", async () => {
+    const { ctx, page, notify } = drivePage([TAB, DOWN, ...typeValue("6"), DEL]);
+    await boot()(ctx);
+
+    expect(page.screen).toMatch(/Max background concurrency +10\b/);
+    expect(notify).toHaveBeenLastCalledWith("Max background concurrency reset to the default, 10", "info");
+    expect(readJson(projectFile())).toMatchObject({ maxConcurrent: 6 });
+  });
+});
+
 describe("/agents → Settings filter and height", () => {
   beforeEach(() => {
     originalCwd = process.cwd();
@@ -516,6 +566,7 @@ describe("/agents → Settings filter and height", () => {
     originalHome = process.env.HOME;
     process.env.PI_CODING_AGENT_DIR = agentDir;
     process.env.HOME = cwd;
+    trustProject(cwd);
   });
 
   afterEach(() => {

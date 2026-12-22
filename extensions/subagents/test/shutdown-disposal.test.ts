@@ -21,7 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GroupJoinManager } from "../src/group-join.js";
 import subagentsExtension from "../src/index.js";
 import { AgentWidget } from "../src/ui/agent-widget.js";
-import { ctx, makePi } from "./helpers/boot-extension.js";
+import { ctx, makePi, trustProject } from "./helpers/boot-extension.js";
 
 describe("session_shutdown disposes activation-owned resources (#256)", () => {
   let tmpDir: string;
@@ -43,6 +43,7 @@ describe("session_shutdown disposes activation-owned resources (#256)", () => {
     prevCwd = process.cwd();
     mkdirSync(join(tmpDir, ".pi"), { recursive: true });
     writeFileSync(join(tmpDir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
+    trustProject(tmpDir);
     process.chdir(tmpDir);
   });
 

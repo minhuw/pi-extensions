@@ -22,7 +22,7 @@ vi.mock("../src/worktree.js", async () => {
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
-import { ctx as baseCtx, makePi } from "./helpers/boot-extension.js";
+import { ctx as baseCtx, makePi, trustProject } from "./helpers/boot-extension.js";
 
 function persistedSession(file: string) {
   return {
@@ -85,6 +85,7 @@ describe("subagents:rpc:release", () => {
       join(tmpDir, ".pi", "subagents.json"),
       JSON.stringify({ schedulingEnabled: false, outputTranscript: false }),
     );
+    trustProject(tmpDir);
     process.chdir(tmpDir);
   });
 

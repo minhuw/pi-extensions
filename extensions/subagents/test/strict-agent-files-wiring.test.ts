@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerAgents } from "../src/agent-types.js";
 import subagentsExtension from "../src/index.js";
-import { ctx, makePi } from "./helpers/boot-extension.js";
+import { ctx, makePi, trustProject } from "./helpers/boot-extension.js";
 
 const BROKEN = "---\nname: broken\ndescription: Use this: that\n---\n\nBroken.\n";
 
@@ -27,6 +27,7 @@ function writeSettings(settings: Record<string, unknown>): void {
   const dir = join(cwd, ".pi");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "subagents.json"), JSON.stringify(settings));
+  trustProject(cwd);
 }
 
 function writeBrokenAgent(): string {

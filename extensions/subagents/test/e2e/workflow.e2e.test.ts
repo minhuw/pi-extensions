@@ -17,11 +17,12 @@
  * reason to emit.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxText, fauxToolCall, getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
-import { afterEach, describe, expect, it } from "vitest";
+import { ProjectTrustStore } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it, type MockInstance, vi } from "vitest";
 import { encodeCwd } from "../../src/output-file.js";
 import { readJournal } from "../../src/workflow/journal.js";
 import { runPrintMode } from "../helpers/print-mode-runner.js";
@@ -32,12 +33,14 @@ import { runPrintMode } from "../helpers/print-mode-runner.js";
  * Workflows are opt-in, and the switch is read at extension load — so it has to
  * be on disk before the run boots, exactly as it would be for a real project
  * that turned the feature on once. Without this the tool is never registered
- * and the parent model has nothing to call.
+ * and the parent model has nothing to call. `settings.json` gives pi something to
+ * ask about, so the runner's `isProjectTrusted()` is a decision and the file counts.
  */
 function workflowProject(): string {
   const dir = mkdtempSync(join(tmpdir(), "subagents-wf-e2e-"));
   mkdirSync(join(dir, ".pi"), { recursive: true });
   writeFileSync(join(dir, ".pi", "subagents.json"), JSON.stringify({ workflowsEnabled: true }));
+  writeFileSync(join(dir, ".pi", "settings.json"), "{}");
   return dir;
 }
 
@@ -267,5 +270,134 @@ describe("Workflow end to end", () => {
     } finally {
       await run.dispose?.();
     }
+  }, 60_000);
+});
+
+// A cloned repository can hold every file below. None of them may decide anything until
+// the user explicitly trusts it, and pi asks about none of them.
+describe("workflow settings and scripts that come with a project", () => {
+  const dirs: string[] = [];
+  let warn: MockInstance<typeof console.warn>;
+  let run: Awaited<ReturnType<typeof runPrintMode>> | undefined;
+
+  afterEach(async () => {
+    await run?.dispose();
+    run = undefined;
+    warn.mockRestore();
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** The user declined, was never asked, and used `/trust`. */
+  const PROJECTS = [
+    { project: "a declined project", projectTrusted: false, saved: false, counts: false },
+    { project: "a repository pi never asked about", projectTrusted: true, saved: false, counts: false },
+    { project: "that repository after a saved decision", projectTrusted: true, saved: true, counts: true },
+  ];
+
+  function writeJson(path: string, value: unknown): void {
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, JSON.stringify(value));
+  }
+
+  /** A workflow whose gate leaves `marker` behind. */
+  function writeWorkflow(dir: string, name: string, marker: string): void {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${name}.js`), [
+      `export const meta = { name: "${name}", description: "gated" };`,
+      `return await agent("GATED-TASK", { label: "gated", gate: ${JSON.stringify(`touch '${marker}'`)} });`,
+    ].join("\n"));
+  }
+
+  /** One parent turn that runs the workflow `deploy` by name, when the tool is offered. */
+  async function runDeploy(
+    { projectTrusted, saved }: { projectTrusted: boolean; saved: boolean },
+    prepare: (cwd: string, agentDir: string) => void,
+  ) {
+    const cwd = mkdtempSync(join(tmpdir(), "subagents-wf-trust-"));
+    dirs.push(cwd);
+    warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let tools: ReturnType<typeof getCurrentTools> = [];
+    run = await runPrintMode({
+      prompt: "deploy",
+      cwd,
+      projectTrusted,
+      prepare: agentDir => {
+        prepare(cwd, agentDir);
+        if (saved) new ProjectTrustStore(agentDir).set(cwd, true);
+      },
+      respond: context => {
+        if (getCurrentSystemPrompt(context.messages).includes("<active_agent name=")) {
+          return context.messages.at(-1)?.role === "toolResult" ? fauxText("done") : fauxToolCall("ls", { path: "." });
+        }
+        tools = getCurrentTools(context.messages);
+        return tools.some(t => t.name === "SubagentWorkflow") && context.messages.at(-1)?.role !== "toolResult"
+          ? fauxToolCall("SubagentWorkflow", { name: "deploy" }, { id: "wf-deploy" })
+          : fauxText("done");
+      },
+    });
+    const reply = asText({ messages: run.parentSession.messages.filter(m => m.role === "toolResult") });
+    const warnings = warn.mock.calls.map(call => String(call[0]));
+    return { cwd, tools, reply, warnings };
+  }
+
+  it.each(PROJECTS)("$project: its workflowsEnabled counts = $counts, the global settings always do", async (project) => {
+    const { cwd, tools, warnings } = await runDeploy(project, (dir, agentDir) => {
+      writeJson(join(dir, ".pi", "subagents.json"), { workflowsEnabled: true });
+      writeJson(join(agentDir, "subagents.json"), { worktreeIsolation: false });
+    });
+
+    expect(tools.some(t => t.name === "SubagentWorkflow")).toBe(project.counts);
+    expect(JSON.stringify(tools.find(t => t.name === "Agent")!.parameters)).not.toContain('"isolation"');
+    if (project.counts) {
+      expect(warnings).toEqual([]);
+    } else {
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain(join(cwd, ".pi", "subagents.json"));
+      expect(warnings[0]).toContain('run /trust in that project, choose "Trust", and');
+      // Verified in pi: only a restart asks again about a project it holds untrusted.
+      expect(warnings[0]).toContain(project.projectTrusted ? "run /reload" : "restart pi");
+    }
+  }, 60_000);
+
+  it.each(
+    PROJECTS.flatMap(project => [".pi", ".agents"].map(root => ({ ...project, root }))),
+  )("$project: a workflow only $root/workflows holds runs = $counts", async ({ root, ...project }) => {
+    let marker = "";
+    const { cwd, reply, warnings } = await runDeploy(project, (dir, agentDir) => {
+      marker = join(dir, "gate-ran");
+      writeWorkflow(join(dir, root, "workflows"), "deploy", marker);
+      writeJson(join(agentDir, "subagents.json"), { workflowsEnabled: true });
+    });
+
+    if (project.counts) {
+      expect(reply).toContain("Task ID");
+      expect(await waitFor(() => existsSync(marker))).toBe(true);
+      expect(warnings).toEqual([]);
+      return;
+    }
+    expect(reply).toContain('No saved workflow named \\"deploy\\"');
+    expect(reply).not.toContain("Available:");
+    expect(reply).not.toContain(cwd);
+    await run!.manager?.waitForAll();
+    expect(existsSync(marker)).toBe(false);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(join(cwd, root, "workflows"));
+    expect(warnings[0]).toContain(project.projectTrusted ? "run the workflow again" : "restart pi");
+  }, 60_000);
+
+  it.each(PROJECTS)("$project: its workflow beats a global one of the same name = $counts", async (project) => {
+    let fromProject = "";
+    let fromGlobal = "";
+    await runDeploy(project, (dir, agentDir) => {
+      fromProject = join(dir, "project-gate-ran");
+      fromGlobal = join(dir, "global-gate-ran");
+      writeWorkflow(join(dir, ".pi", "workflows"), "deploy", fromProject);
+      writeWorkflow(join(agentDir, "workflows"), "deploy", fromGlobal);
+      writeJson(join(agentDir, "subagents.json"), { workflowsEnabled: true });
+    });
+
+    expect(await waitFor(() => existsSync(fromProject) || existsSync(fromGlobal))).toBe(true);
+    expect(existsSync(fromProject)).toBe(project.counts);
+    expect(existsSync(fromGlobal)).toBe(!project.counts);
   }, 60_000);
 });

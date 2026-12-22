@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type ExternalAgent, externalAgents } from "../src/external-agents.js";
 import subagentsExtension from "../src/index.js";
-import { ctx, makePi } from "../test/helpers/boot-extension.js";
+import { ctx, makePi, trustProject } from "../test/helpers/boot-extension.js";
 
 function ctxWith(sessionId: string) {
   const ui = { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn(), onTerminalInput: vi.fn(() => vi.fn()), getEditorText: vi.fn(() => ""), custom: vi.fn() };
@@ -44,6 +44,7 @@ describe("external agents (real extension lifecycle)", () => {
     prevCwd = process.cwd();
     mkdirSync(join(tmpDir, ".pi"), { recursive: true });
     writeFileSync(join(tmpDir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
+    trustProject(tmpDir);
     process.chdir(tmpDir);
   });
 

@@ -14,6 +14,9 @@
  *   2. <cwd>/.agents/workflows/<name>.js
  *   3. getAgentDir()/workflows/<name>.js   (default ~/.pi/agent/workflows)
  *
+ * The first two are searched only in a project the user explicitly trusts: a
+ * script starts agents, and its `gate` commands go to a shell (project-trust.ts).
+ *
  * Precedence is expressed as first-hit-wins here, not last-write-wins as in the
  * agent loader, because a name resolves to one file — there is no map to
  * overwrite.
@@ -39,9 +42,10 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { isSymlink, isUnsafeName, safeReadFile } from "../memory.js";
 import { isPackageResourceExcluded, packageWorkflowDirs, packageWorkflowFiles } from "../package-resources.js";
+import { trustsProject } from "../project-trust.js";
 import { hasMetaDeclaration } from "./meta.js";
 import { MAX_SCRIPT_LENGTH } from "./runtime.js";
 
@@ -49,7 +53,9 @@ import { MAX_SCRIPT_LENGTH } from "./runtime.js";
 const WORKFLOW_EXTENSION = ".js";
 
 /**
- * The roots a `name` is looked up in, highest priority first.
+ * The roots a `name` is looked up in, highest priority first. Every lookup and
+ * listing starts here, so the project's own two are left out, with one warning
+ * each, unless the user explicitly trusts `ctx.cwd`.
  *
  * Directories declared by installed pi packages come last, so a project, shared
  * workspace or personal script always wins the name. That is the same tier
@@ -61,12 +67,17 @@ const WORKFLOW_EXTENSION = ".js";
  * reaches this without an options bag travelling through `resolveWorkflowScript`,
  * `resolveWorkflowSource` and `readSavedWorkflow` purely to be consulted once.
  */
-export function savedWorkflowRoots(cwd: string): string[] {
+export function savedWorkflowRoots(ctx: ExtensionContext): string[] {
+  const projectRoots = [join(ctx.cwd, ".pi", "workflows"), join(ctx.cwd, ".agents", "workflows")];
   return [
-    join(cwd, ".pi", "workflows"),
-    join(cwd, ".agents", "workflows"),
+    ...projectRoots.filter(root => trustsProject(
+      ctx,
+      ctx.cwd,
+      existsSync(root) ? `Ignoring the saved workflows in ${root}` : undefined,
+      "run the workflow again",
+    )),
     join(getAgentDir(), "workflows"),
-    ...packageWorkflowDirs(cwd),
+    ...packageWorkflowDirs(ctx.cwd),
   ];
 }
 
@@ -81,7 +92,8 @@ export type SavedWorkflow =
  * names that do exist — a model that guessed the name can correct itself from
  * the error instead of spending a turn asking.
  */
-export function readSavedWorkflow(name: string, cwd: string): SavedWorkflow {
+export function readSavedWorkflow(name: string, ctx: ExtensionContext): SavedWorkflow {
+  const { cwd } = ctx;
   const trimmed = name.trim();
   if (isUnsafeName(trimmed)) {
     return {
@@ -92,7 +104,7 @@ export function readSavedWorkflow(name: string, cwd: string): SavedWorkflow {
     };
   }
 
-  const roots = savedWorkflowRoots(cwd);
+  const roots = savedWorkflowRoots(ctx);
   for (const root of roots) {
     if (isSymlink(root)) continue; // reject a symlinked root entirely, as skill-loader does
     const path = join(root, `${trimmed}${WORKFLOW_EXTENSION}`);
@@ -133,7 +145,7 @@ export function readSavedWorkflow(name: string, cwd: string): SavedWorkflow {
     }
   }
 
-  const known = listSavedWorkflows(cwd);
+  const known = listSavedWorkflows(ctx);
   return {
     ok: false,
     message:
@@ -153,11 +165,11 @@ export function readSavedWorkflow(name: string, cwd: string): SavedWorkflow {
  */
 export function resolveWorkflowSource(
   ref: { name?: string; scriptPath?: string },
-  cwd: string,
+  ctx: ExtensionContext,
 ): SavedWorkflow {
   const path = ref.scriptPath?.trim();
   if (path !== undefined && path !== "") {
-    const resolved = isAbsolute(path) ? path : join(cwd, path);
+    const resolved = isAbsolute(path) ? path : join(ctx.cwd, path);
     try {
       return { ok: true, script: readFileSync(resolved, "utf-8"), path: resolved };
     } catch (err) {
@@ -168,14 +180,15 @@ export function resolveWorkflowSource(
     }
   }
   const name = ref.name?.trim();
-  if (name !== undefined && name !== "") return readSavedWorkflow(name, cwd);
+  if (name !== undefined && name !== "") return readSavedWorkflow(name, ctx);
   return { ok: false, message: "A workflow reference needs a `name` or a `scriptPath`." };
 }
 
 /** Every saved workflow name, de-duplicated across roots and sorted. */
-export function listSavedWorkflows(cwd: string): string[] {
+export function listSavedWorkflows(ctx: ExtensionContext): string[] {
+  const { cwd } = ctx;
   const names = new Set<string>();
-  for (const root of savedWorkflowRoots(cwd)) {
+  for (const root of savedWorkflowRoots(ctx)) {
     if (!existsSync(root) || isSymlink(root)) continue;
     let entries: string[];
     try {
@@ -227,11 +240,11 @@ function isWorkflowFile(path: string): boolean {
  */
 export function resolveWorkflowScript(
   params: { script?: string; scriptPath?: string; name?: string },
-  cwd: string,
+  ctx: ExtensionContext,
 ): { ok: true; script: string; scriptPath?: string } | { ok: false; message: string } {
   const path = params.scriptPath?.trim();
   if (path !== undefined && path !== "") {
-    const resolved = resolveWorkflowSource({ scriptPath: path }, cwd);
+    const resolved = resolveWorkflowSource({ scriptPath: path }, ctx);
     return resolved.ok ? { ok: true, script: resolved.script, scriptPath: resolved.path } : resolved;
   }
   const script = params.script;
@@ -244,11 +257,11 @@ export function resolveWorkflowScript(
   // reference means.
   const name = params.name?.trim();
   if (name !== undefined && name !== "") {
-    const saved = resolveWorkflowSource({ name }, cwd);
+    const saved = resolveWorkflowSource({ name }, ctx);
     return saved.ok ? { ok: true, script: saved.script, scriptPath: saved.path } : saved;
   }
 
-  const known = listSavedWorkflows(cwd);
+  const known = listSavedWorkflows(ctx);
   return {
     ok: false,
     message:

@@ -10,14 +10,15 @@
  *   - Concurrency-bypass option flows through to manager.spawn
  */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Cron } from "croner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NO_FALLBACK, registerAgents, setFallbackSubagent } from "../src/agent-types.js";
 import { MAX_TIMEOUT_MS, SubagentScheduler } from "../src/schedule.js";
-import { ScheduleStore } from "../src/schedule-store.js";
+import { resolveStorePath, ScheduleStore } from "../src/schedule-store.js";
+import { trustProject } from "./helpers/boot-extension.js";
 
 function makeMockManager() {
   const spawnFn = vi.fn(() => "agent-" + Math.random().toString(36).slice(2, 10));
@@ -37,6 +38,7 @@ function makeMockPi() {
 function makeMockCtx() {
   return {
     cwd: "/tmp",
+    isProjectTrusted: () => true,
     modelRegistry: { find: vi.fn(), getAll: () => [], getAvailable: () => [] },
     sessionManager: { getSessionId: () => "sess-1" },
   } as any;
@@ -151,6 +153,7 @@ describe("SubagentScheduler — lifecycle", () => {
     manager = makeMockManager();
     pi = makeMockPi();
     ctx = makeMockCtx();
+    trustProject(ctx.cwd);
     scheduler.start(pi, ctx, manager, store);
   });
 
@@ -818,5 +821,99 @@ describe("SubagentScheduler — stopped state", () => {
   it("list() returns empty array when not started", () => {
     const scheduler = new SubagentScheduler();
     expect(scheduler.list()).toEqual([]);
+  });
+});
+
+// The schedule file lies in the project, so a repository can ship one. pi does not ask
+// about it, which also means that the user's own jobs can be in an undecided project.
+describe("SubagentScheduler — jobs stored before the session", () => {
+  let project: string;
+  let scheduler: SubagentScheduler;
+  let manager: any;
+  let ui: { notify: ReturnType<typeof vi.fn>; setStatus: ReturnType<typeof vi.fn> };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    registerAgents(new Map());
+    project = mkdtempSync(join(tmpdir(), "scheduler-trust-"));
+    scheduler = new SubagentScheduler();
+    manager = makeMockManager();
+    ui = { notify: vi.fn(), setStatus: vi.fn() };
+  });
+  afterEach(() => {
+    scheduler.stop();
+    vi.useRealTimers();
+    rmSync(project, { recursive: true, force: true });
+  });
+
+  const file = () => resolveStorePath(project, "sess-1");
+  const readJobs = () => JSON.parse(readFileSync(file(), "utf-8")).jobs;
+  const input = (name: string, schedule: string) =>
+    ({ name, description: name, schedule, subagent_type: "worker", prompt: name });
+
+  function storeJob(name: string, enabled = true) {
+    const job = { ...scheduler.buildJob(input(name, "1h")), enabled };
+    new ScheduleStore(file()).add(job);
+    return JSON.parse(JSON.stringify(job));
+  }
+  const start = (projectTrusted: boolean) => scheduler.start(
+    makeMockPi(),
+    { ...makeMockCtx(), cwd: project, isProjectTrusted: () => projectTrusted, hasUI: true, ui },
+    manager,
+    new ScheduleStore(file()),
+  );
+  const spawned = () => manager.spawn.mock.calls.map((call: any[]) => call[3]);
+
+  it.each([
+    { name: "a declined project", projectTrusted: false, saved: false, fires: false },
+    { name: "a repository pi never asked about", projectTrusted: true, saved: false, fires: false },
+    { name: "that repository after a saved decision", projectTrusted: true, saved: true, fires: true },
+  ])("$name: a stored job fires = $fires, one created in the session always does", ({ projectTrusted, saved, fires }) => {
+    const stored = storeJob("stored");
+    if (saved) trustProject(project);
+    start(projectTrusted);
+    const created = scheduler.addJob(input("created", "30m"));
+
+    vi.advanceTimersByTime(61 * 60_000);
+    expect(spawned().filter((prompt: string) => prompt === "created")).toHaveLength(2);
+    expect(spawned().filter((prompt: string) => prompt === "stored")).toHaveLength(fires ? 1 : 0);
+    expect(scheduler.getNextRun(stored.id) !== undefined).toBe(fires);
+    expect(readJobs().map((job: any) => job.id)).toEqual([stored.id, created.id]);
+    if (!fires) expect(readJobs()[0]).toEqual(stored);
+    expect(ui.notify).toHaveBeenCalledTimes(fires ? 0 : 1);
+  });
+
+  it("warns once per session, with the count, the file, whose jobs they may be, and the way out", () => {
+    storeJob("first");
+    storeJob("second");
+    storeJob("switched off", false);
+    start(true);
+    scheduler.stop();
+    start(true);
+
+    expect(ui.notify).toHaveBeenCalledOnce();
+    const [message, level] = ui.notify.mock.calls[0];
+    expect(level).toBe("warning");
+    expect(message).toContain(`the 2 scheduled jobs waiting in ${file()}, even if you created them yourself`);
+    expect(message).toContain('run /trust in that project, choose "Trust", and run /reload');
+  });
+
+  it("keeps the count in the footer until the last held job is cancelled", () => {
+    const jobs = [storeJob("first"), storeJob("second")];
+    start(true);
+    for (const job of jobs) scheduler.removeJob(job.id);
+
+    expect(ui.setStatus.mock.calls.map(([, text]) => text)).toEqual([
+      "2 scheduled jobs paused · project not trusted (/trust)",
+      "1 scheduled job paused · project not trusted (/trust)",
+      undefined,
+    ]);
+  });
+
+  it("says nothing when no stored job would have fired", () => {
+    storeJob("switched off", false);
+    start(false);
+    expect(ui.notify).not.toHaveBeenCalled();
+    expect(ui.setStatus).not.toHaveBeenCalled();
   });
 });

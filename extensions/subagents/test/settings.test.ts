@@ -6,11 +6,13 @@ import {
   applyAndEmitLoaded,
   applySettings,
   changedSettings,
+  defaultSettingsScope,
   loadSettings,
   persistToastFor,
   type SettingsAppliers,
   saveAndEmitChanged,
   saveSettings,
+  setProjectSettingsApplied,
   settingSources,
 } from "../src/settings.js";
 
@@ -36,9 +38,12 @@ describe("settings persistence", () => {
     projectDir = mkdtempSync(join(tmpdir(), "pi-settings-project-"));
     originalAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = globalDir;
+    // As in a project the user trusts.
+    setProjectSettingsApplied(true);
   });
 
   afterEach(() => {
+    setProjectSettingsApplied(false);
     if (originalAgentDirEnv == null) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = originalAgentDirEnv;
     rmSync(globalDir, { recursive: true, force: true });
@@ -1038,6 +1043,45 @@ describe("settings persistence", () => {
       expect(appliers.setDefaultMaxTurns).not.toHaveBeenCalled();
       expect(appliers.setGraceTurns).not.toHaveBeenCalled();
       expect(appliers.setDefaultJoinMode).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("a project file that does not count, for want of trust", () => {
+    beforeEach(() => {
+      setProjectSettingsApplied(false);
+      writeGlobal({ graceTurns: 7 });
+      writeProject({ workflowsEnabled: true, graceTurns: 2 });
+    });
+
+    const readProject = () => JSON.parse(readFileSync(projectFile(), "utf-8"));
+    const readGlobal = () => JSON.parse(readFileSync(globalFile(), "utf-8"));
+
+    it("is as good as absent for loading, tags and the default scope", () => {
+      expect(loadSettings(projectDir)).toEqual({ graceTurns: 7 });
+      expect(settingSources(projectDir)).toEqual({ graceTurns: "global" });
+      expect(defaultSettingsScope(projectDir)).toBe("global");
+
+      setProjectSettingsApplied(true);
+      expect(loadSettings(projectDir)).toEqual({ workflowsEnabled: true, graceTurns: 2 });
+      expect(settingSources(projectDir)).toEqual({ workflowsEnabled: "project", graceTurns: "project" });
+      expect(defaultSettingsScope(projectDir)).toBe("project");
+    });
+
+    it("a change goes to the global file, which nothing overrides", () => {
+      const toast = saveAndEmitChanged({ graceTurns: 3 }, { graceTurns: 7 }, "Grace set to 3", vi.fn(), projectDir);
+      expect(toast.message).toBe("Grace set to 3 (saved to global settings)");
+      expect(readGlobal()).toEqual({ graceTurns: 3 });
+      expect(readProject()).toEqual({ workflowsEnabled: true, graceTurns: 2 });
+    });
+
+    it("takes a change made there on purpose, and the toast says that it does not load", () => {
+      const toast = saveAndEmitChanged({ maxConcurrent: 6 }, {}, "Max set to 6", vi.fn(), projectDir, "project");
+      expect(toast.message).toBe("Max set to 6 (saved to project settings; loaded only once you trust the project with /trust)");
+      expect(readProject()).toEqual({ workflowsEnabled: true, graceTurns: 2, maxConcurrent: 6 });
+
+      // Setting the same value in Global next: unchanged in memory, but no start would load it.
+      saveAndEmitChanged({ maxConcurrent: 6 }, { maxConcurrent: 6 }, "Max set to 6", vi.fn(), projectDir, "global", { maxConcurrent: 6 });
+      expect(readGlobal()).toEqual({ graceTurns: 7, maxConcurrent: 6 });
     });
   });
 

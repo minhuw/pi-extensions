@@ -154,6 +154,8 @@ describe("worktree isolation e2e (real git, real pi-mono, faux model)", () => {
     repos.push(repo);
     mkdirSync(join(repo, ".pi"), { recursive: true });
     writeFileSync(join(repo, ".pi", "subagents.json"), JSON.stringify({ worktreeIsolation: false }));
+    // With something for pi to ask about, the runner's `isProjectTrusted()` is a decision.
+    writeFileSync(join(repo, ".pi", "settings.json"), "{}");
 
     // The caller passes `isolation: "worktree"` even though the setting drops
     // the parameter from the schema — exactly what a model holding a cached tool

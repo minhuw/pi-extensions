@@ -24,7 +24,7 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
-import { ctx, flush, makePi, textOf } from "./helpers/boot-extension.js";
+import { ctx, flush, makePi, textOf, trustProject } from "./helpers/boot-extension.js";
 
 // Spawn a real background agent and drive it to status "completed" with
 // resultConsumed=false (only get_subagent_result sets that flag for background).
@@ -67,6 +67,7 @@ describe("issue #108: unread completed background agents survive session events"
     prevCwd = process.cwd();
     mkdirSync(join(tmpDir, ".pi"), { recursive: true });
     writeFileSync(join(tmpDir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
+    trustProject(tmpDir);
     process.chdir(tmpDir);
   });
 

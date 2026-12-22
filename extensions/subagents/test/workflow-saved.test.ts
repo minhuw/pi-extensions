@@ -15,13 +15,17 @@ import {
   setPackageWorkflowsGate,
   setProjectTrusted,
 } from "../src/package-resources.js";
-import {
-  listSavedWorkflows,
-  readSavedWorkflow,
-  resolveWorkflowScript,
-  resolveWorkflowSource,
-  savedWorkflowRoots,
-} from "../src/workflow/saved.js";
+import * as saved from "../src/workflow/saved.js";
+import { ctx, trustProject } from "./helpers/boot-extension.js";
+
+// The lookups as a session in `cwd` makes them.
+const savedWorkflowRoots = (cwd: string) => saved.savedWorkflowRoots(ctx({ cwd }));
+const readSavedWorkflow = (name: string, cwd: string) => saved.readSavedWorkflow(name, ctx({ cwd }));
+const listSavedWorkflows = (cwd: string) => saved.listSavedWorkflows(ctx({ cwd }));
+const resolveWorkflowSource = (ref: Parameters<typeof saved.resolveWorkflowSource>[0], cwd: string) =>
+  saved.resolveWorkflowSource(ref, ctx({ cwd }));
+const resolveWorkflowScript = (params: Parameters<typeof saved.resolveWorkflowScript>[0], cwd: string) =>
+  saved.resolveWorkflowScript(params, ctx({ cwd }));
 
 const SCRIPT = "export const meta = { name: 'demo', description: 'A demo' }\nreturn 1\n";
 
@@ -35,6 +39,7 @@ describe("saved workflows on disk", () => {
     agentDir = mkdtempSync(join(tmpdir(), "pi-wf-agentdir-"));
     prevAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = agentDir;
+    trustProject(tmpDir);
     resetPackageState();
     setPackageWorkflowsGate(true);
   });

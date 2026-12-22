@@ -14,8 +14,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getAgentConfig, getAllTypes } from "../src/agent-types.js";
 import subagentsExtension from "../src/index.js";
 import { packageNameForPath, resetPackageState } from "../src/package-resources.js";
-import { listSavedWorkflows, readSavedWorkflow } from "../src/workflow/saved.js";
+import * as saved from "../src/workflow/saved.js";
 import { type BootedPi, ctx, type Hermetic, hermeticDir, makePi } from "./helpers/boot-extension.js";
+
+const listSavedWorkflows = (cwd: string) => saved.listSavedWorkflows(ctx({ cwd }));
+const readSavedWorkflow = (name: string, cwd: string) => saved.readSavedWorkflow(name, ctx({ cwd }));
 
 const AGENT = "---\nname: pkg-researcher\ndescription: From a package\ntools: read, grep\n---\nYou research.\n";
 
@@ -113,7 +116,7 @@ describe("package-provided agents, wired through the extension", () => {
   });
 
   it("registers an agent from a package in pi's user settings", async () => {
-    env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+    env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
     writePiSettings("user", [makePackage()]);
 
     await boot(false);
@@ -125,7 +128,7 @@ describe("package-provided agents, wired through the extension", () => {
     // package root. Nothing in the loader guarantees that relationship, so it is
     // asserted end to end rather than assumed: if the loader ever canonicalized
     // or rewrote the paths it walks, the badge would lose its name silently.
-    env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+    env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
     const root = makePackage();
     writePiSettings("user", [root]);
 
@@ -137,7 +140,7 @@ describe("package-provided agents, wired through the extension", () => {
   });
 
   it("offers it to the model in the Agent tool's type list", async () => {
-    env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+    env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
     writePiSettings("user", [makePackage()]);
 
     await boot(false);
@@ -147,7 +150,7 @@ describe("package-provided agents, wired through the extension", () => {
   });
 
   it("does not register one from an untrusted project's settings", async () => {
-    env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+    env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
     writePiSettings("project", [makePackage()]);
 
     await boot(false);
@@ -155,7 +158,7 @@ describe("package-provided agents, wired through the extension", () => {
   });
 
   it("registers one from a trusted project's settings, after session_start", async () => {
-    env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+    env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
     writePiSettings("project", [makePackage()]);
 
     // Activation runs before any context exists, so the trust answer only
@@ -166,7 +169,7 @@ describe("package-provided agents, wired through the extension", () => {
   });
 
   it("honours packageAgents: false from our own settings", async () => {
-    env = hermeticDir({ settings: { packageAgents: false, packageWorkflows: true } });
+    env = hermeticDir({ globalSettings: { packageAgents: false, packageWorkflows: true } });
     writePiSettings("user", [makePackage()]);
 
     await boot(false);
@@ -174,7 +177,7 @@ describe("package-provided agents, wired through the extension", () => {
   });
 
   it("honours an allowlist that names a different package", async () => {
-    env = hermeticDir({ settings: { packageAgents: ["something-else"] } });
+    env = hermeticDir({ globalSettings: { packageAgents: ["something-else"] } });
     writePiSettings("user", [makePackage()]);
 
     await boot(false);
@@ -182,7 +185,7 @@ describe("package-provided agents, wired through the extension", () => {
   });
 
   it("honours an allowlist that names this package by its short name", async () => {
-    env = hermeticDir({ settings: { packageAgents: ["demo-subagents"] } });
+    env = hermeticDir({ globalSettings: { packageAgents: ["demo-subagents"] } });
     writePiSettings("user", [makePackage()]);
 
     await boot(false);
@@ -194,7 +197,7 @@ describe("package-provided agents, wired through the extension", () => {
   // registration that happens at activation, which is what these two pin.
   describe("the gate applies to the activation-time load, not just the first session", () => {
     it("keeps package agents out of the registry before any session starts", async () => {
-      env = hermeticDir({ settings: { packageAgents: false, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: false, packageWorkflows: true } });
       writePiSettings("user", [makePackage()]);
 
       await activate();
@@ -207,7 +210,7 @@ describe("package-provided agents, wired through the extension", () => {
       // user switched off is not theirs to fix, so it must not be read at all.
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       try {
-        env = hermeticDir({ settings: { strictAgentFiles: true, packageAgents: false } });
+        env = hermeticDir({ globalSettings: { strictAgentFiles: true, packageAgents: false } });
         const root = makePackage();
         writeFileSync(join(root, "agents", "broken.md"), "---\nname: [unclosed\n---\nBody.");
         writePiSettings("user", [root]);
@@ -225,7 +228,7 @@ describe("package-provided agents, wired through the extension", () => {
   // instance — which is what booting the real extension here checks.
   describe("workflows", () => {
     it("resolves a saved name against a package's declared directory", async () => {
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
       writePiSettings("user", [makePackage()]);
 
       await boot(false);
@@ -234,7 +237,7 @@ describe("package-provided agents, wired through the extension", () => {
     });
 
     it("stops resolving it once packageWorkflows is off", async () => {
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: false } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: false } });
       writePiSettings("user", [makePackage()]);
 
       await boot(false);
@@ -243,7 +246,7 @@ describe("package-provided agents, wired through the extension", () => {
     });
 
     it("gates workflows separately from agents", async () => {
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: false } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: false } });
       writePiSettings("user", [makePackage()]);
 
       await boot(false);
@@ -257,7 +260,7 @@ describe("package-provided agents, wired through the extension", () => {
   // not enumerated until load time, so the exclusion has to survive that far.
   describe("! manifest exclusions", () => {
     it("keeps an excluded agent out while its siblings load", async () => {
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
       writePiSettings("user", [makeExcludingPackage()]);
 
       await boot(false);
@@ -266,7 +269,7 @@ describe("package-provided agents, wired through the extension", () => {
     });
 
     it("keeps an excluded workflow from resolving by name", async () => {
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
       writePiSettings("user", [makeExcludingPackage()]);
 
       await boot(false);
@@ -278,7 +281,7 @@ describe("package-provided agents, wired through the extension", () => {
     it("does not let one package's exclusion reach another's files", async () => {
       // Exclusions are absolute paths, so they can only match inside the package
       // that wrote them — but they share one set across packages, so check it.
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
       writePiSettings("user", [makeExcludingPackage(), makePackage("other-subagents")]);
 
       await boot(false);
@@ -307,7 +310,7 @@ describe("package-provided agents, wired through the extension", () => {
     }
 
     it("resolves the declared file by name", async () => {
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
       writePiSettings("user", [makeFileDeclaringPackage()]);
 
       await boot(false);
@@ -315,7 +318,7 @@ describe("package-provided agents, wired through the extension", () => {
     });
 
     it("refuses a declared file with no meta declaration, rather than running it", async () => {
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
       const root = makeFileDeclaringPackage();
       writeFileSync(join(root, "declared.js"), "return 'not a workflow'\n");
       writePiSettings("user", [root]);
@@ -327,7 +330,7 @@ describe("package-provided agents, wired through the extension", () => {
     });
 
     it("leaves the undeclared sibling unreachable", async () => {
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
       writePiSettings("user", [makeFileDeclaringPackage()]);
 
       await boot(false);
@@ -336,7 +339,7 @@ describe("package-provided agents, wired through the extension", () => {
     });
 
     it("still loses the name to a local script", async () => {
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
       writePiSettings("user", [makeFileDeclaringPackage()]);
       mkdirSync(join(env.dir, ".pi", "workflows"), { recursive: true });
       writeFileSync(
@@ -344,13 +347,13 @@ describe("package-provided agents, wired through the extension", () => {
         "export const meta = { name: 'declared', description: 'mine' }\n",
       );
 
-      await boot(false);
+      await boot(true);
       const found = readSavedWorkflow("declared", env.dir);
       expect(found.ok && found.path).toBe(join(env.dir, ".pi", "workflows", "declared.js"));
     });
 
     it("is gated by packageWorkflows like any other package script", async () => {
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: false } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: false } });
       writePiSettings("user", [makeFileDeclaringPackage()]);
 
       await boot(false);
@@ -390,7 +393,7 @@ describe("package-provided agents, wired through the extension", () => {
     const typeList = () => String(booted.tools.get("Agent")?.description ?? "");
 
     it("advertises it when pi has already saved a trust decision", async () => {
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
       setupProjectPackage({ savedTrust: true });
 
       await boot(true);
@@ -398,7 +401,7 @@ describe("package-provided agents, wired through the extension", () => {
     });
 
     it("advertises it under defaultProjectTrust: always, with no saved decision", async () => {
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true }, trusted: false });
       setupProjectPackage({ defaultTrust: "always" });
 
       await boot(true);
@@ -406,7 +409,7 @@ describe("package-provided agents, wired through the extension", () => {
     });
 
     it("keeps it out entirely when the saved decision is distrust", async () => {
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
       setupProjectPackage({ savedTrust: false });
 
       await boot(false);
@@ -418,7 +421,7 @@ describe("package-provided agents, wired through the extension", () => {
       // `defaultProjectTrust` is only the fallback for a project with no saved
       // answer. A repo the user explicitly declined stays declined, even on a
       // machine that trusts everything else by default.
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true } });
       setupProjectPackage({ savedTrust: false, defaultTrust: "always" });
 
       await boot(false);
@@ -434,7 +437,7 @@ describe("package-provided agents, wired through the extension", () => {
       // prompt interactively, after the tool description was built. Dispatch
       // accepts the agent; the type list catches up next session. Pinned because
       // it is the one case the seed cannot reach, not because it is desirable.
-      env = hermeticDir({ settings: { packageAgents: true, packageWorkflows: true } });
+      env = hermeticDir({ globalSettings: { packageAgents: true, packageWorkflows: true }, trusted: false });
       setupProjectPackage({});
 
       await boot(true);
@@ -445,7 +448,7 @@ describe("package-provided agents, wired through the extension", () => {
 
   it("lets a project agent file take the name from the package", async () => {
     env = hermeticDir({
-      settings: { packageAgents: true, packageWorkflows: true },
+      globalSettings: { packageAgents: true, packageWorkflows: true },
       agentFiles: { "pkg-researcher": "---\nname: pkg-researcher\ndescription: Mine\n---\nLocal.\n" },
     });
     writePiSettings("user", [makePackage()]);

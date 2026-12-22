@@ -1,8 +1,9 @@
 // Persistence for pi-subagents operational settings.
 // - Global:  ~/.pi/agent/subagents.json (via getAgentDir()) — machine-wide defaults
-// - Project: <cwd>/.pi/subagents.json — per-project overrides; wins over global on load
+// - Project: <cwd>/.pi/subagents.json — per-project overrides; wins over global on load,
+//   once the user explicitly trusts the project (project-trust.ts)
 // /agents → Settings writes the scope the page is switched to (Tab). It opens
-// on the project file when the project already has one, and on the global
+// on the project file when the project already has one that counts, and on the global
 // file otherwise — a settings change must not leave a `.pi` directory in every
 // repo the user happens to be in unless they chose Project (#391). Only the
 // keys that changed are merged into the file: the global file is shared by
@@ -580,12 +581,32 @@ function readSettingsFile(path: string): SubagentsSettings {
   }
 }
 
+/**
+ * Whether the project file counts. It takes explicit trust (project-trust.ts), so the
+ * entry sets this from a saved decision while it activates and from the session's answer
+ * on `session_start`. Held here, so that every reader below agrees on it.
+ */
+let projectSettingsApplied = false;
+
+export function setProjectSettingsApplied(applied: boolean): void {
+  projectSettingsApplied = applied;
+}
+
+export function isProjectSettingsApplied(): boolean {
+  return projectSettingsApplied;
+}
+
+/** What the project file sets; nothing while it does not count. */
+function readProjectSettings(cwd: string): SubagentsSettings {
+  return projectSettingsApplied ? readSettingsFile(projectPath(cwd)) : {};
+}
+
 /** Which settings file a save wrote: `~/.pi/agent/subagents.json` or `<cwd>/.pi/subagents.json`. */
 export type SettingsScope = "global" | "project";
 
-/** The scope a save targets unless one is chosen: project if its file exists, else global (#391). */
+/** The scope a save targets unless one is chosen: project if its file exists and counts, else global (#391). */
 export function defaultSettingsScope(cwd: string = process.cwd()): SettingsScope {
-  return existsSync(projectPath(cwd)) ? "project" : "global";
+  return projectSettingsApplied && existsSync(projectPath(cwd)) ? "project" : "global";
 }
 
 /** The file a scope reads and writes. */
@@ -595,7 +616,7 @@ export function settingsFilePath(scope: SettingsScope, cwd: string = process.cwd
 
 /** Load merged settings: global provides defaults, project overrides. */
 export function loadSettings(cwd: string = process.cwd()): SubagentsSettings {
-  return { ...readSettingsFile(globalPath()), ...readSettingsFile(projectPath(cwd)) };
+  return { ...readSettingsFile(globalPath()), ...readProjectSettings(cwd) };
 }
 
 /**
@@ -606,7 +627,7 @@ export function loadSettings(cwd: string = process.cwd()): SubagentsSettings {
 export function settingSources(cwd: string = process.cwd()): Partial<Record<keyof SubagentsSettings, SettingsScope>> {
   const sources: Partial<Record<keyof SubagentsSettings, SettingsScope>> = {};
   for (const key of Object.keys(readSettingsFile(globalPath()))) sources[key as keyof SubagentsSettings] = "global";
-  for (const key of Object.keys(readSettingsFile(projectPath(cwd)))) sources[key as keyof SubagentsSettings] = "project";
+  for (const key of Object.keys(readProjectSettings(cwd))) sources[key as keyof SubagentsSettings] = "project";
   return sources;
 }
 
@@ -630,9 +651,10 @@ export function changedSettings(previous: SubagentsSettings, next: SubagentsSett
  * on the first change, the default never does (#391). The target is re-read and
  * only the given keys are set — or removed, when a key's value is `undefined`
  * — so other keys in the file, including ones another session wrote, survive.
- * `applied` is the setting the user just set. It is written too when the file
- * stores a different value for it: the value may be unchanged in memory (it
- * was set in the other scope first) while the chosen file still disagrees.
+ * `applied` is the setting the user just set. It is written too when a start
+ * would load a different value for it: the value may be unchanged in memory (it
+ * was set in the other scope first) while the chosen file still disagrees, or
+ * the other one is a project file that does not count.
  * A target that exists but is not a JSON object is left untouched.
  * Returns the scope written, or `undefined` if the write failed so the caller
  * can surface a warning — persistence isn't fatal but isn't silent.
@@ -648,9 +670,8 @@ export function saveSettings(
     const current: unknown = existsSync(path) ? JSON.parse(readFileSync(path, "utf-8")) : {};
     if (typeof current !== "object" || current === null || Array.isArray(current)) return undefined;
     const stored = current as Record<string, unknown>;
-    const stale = Object.entries(applied).filter(
-      ([key, value]) => key in stored && JSON.stringify(stored[key]) !== JSON.stringify(value),
-    );
+    const loads: Record<string, unknown> = { ...SETTING_DEFAULTS, ...loadSettings(cwd), ...stored };
+    const stale = Object.entries(applied).filter(([key, value]) => JSON.stringify(loads[key]) !== JSON.stringify(value));
     const writes = { ...Object.fromEntries(stale), ...changes };
     // Nothing to write — the file already agrees with what is in effect; don't
     // rewrite it, or create an empty one.
@@ -706,10 +727,9 @@ export function applySettings(s: SubagentsSettings, appliers: SettingsAppliers):
 export function persistToastFor(
   successMsg: string,
   scope: SettingsScope | undefined,
-  shadowed = false,
+  note = "",
 ): { message: string; level: "info" | "warning" } {
   if (!scope) return { message: `${successMsg} (session only; failed to persist)`, level: "warning" };
-  const note = shadowed ? "; project settings override it" : "";
   return { message: `${successMsg} (saved to ${scope} settings${note})`, level: "info" };
 }
 
@@ -752,7 +772,9 @@ export function saveAndEmitChanged(
   // A changed value saved to global that the project file overrides holds only
   // for this session; say so rather than let the next restart revert it
   // silently. An unchanged value is already what the next start loads.
-  const project = scope === "global" ? readSettingsFile(projectPath(cwd)) : {};
-  const shadowed = Object.keys(changes).some((key) => key in project);
-  return { ...persistToastFor(successMsg, scope, shadowed), persisted };
+  const project = scope === "global" ? readProjectSettings(cwd) : {};
+  const note = scope === "project" && !projectSettingsApplied
+    ? "; loaded only once you trust the project with /trust"
+    : Object.keys(changes).some((key) => key in project) ? "; project settings override it" : "";
+  return { ...persistToastFor(successMsg, scope, note), persisted };
 }

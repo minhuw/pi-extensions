@@ -154,6 +154,31 @@ describe("showSchedulesMenu", () => {
     });
   });
 
+  it("does not show a held job as if it would fire", async () => {
+    const held = addJob("held job");
+    scheduler.stop();
+    // A new session finds the job in a project the user has not trusted.
+    scheduler.start(
+      { events: { emit: vi.fn() } } as any,
+      { cwd: dir, isProjectTrusted: () => true } as any,
+      { spawn: vi.fn(), getRecord: vi.fn() } as any,
+      new ScheduleStore(join(dir, "jobs.json")),
+    );
+    addJob("new job");
+    const { ctx, select, confirm } = makeCtx({ pick: (labels) => labels[0] });
+
+    await showSchedulesMenu(ctx, scheduler);
+
+    const [heldRow, newRow] = select.mock.calls[0][1];
+    expect(heldRow).toContain("✗  held job");
+    expect(heldRow).toContain("not running (project not trusted)");
+    expect(heldRow).not.toContain("next");
+    expect(newRow).toContain("✓  new job");
+    expect(newRow).toContain("next in");
+    expect(confirm.mock.calls[0][1]).toContain("next run:  not running (project not trusted)");
+    expect(scheduler.list().map(j => j.id)).not.toContain(held.id);
+  });
+
   it("cancels nothing when the picker returns a label we never offered", async () => {
     addJob("alpha job");
     const { ctx, confirm } = makeCtx({ pick: () => "something else entirely" });

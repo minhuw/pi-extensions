@@ -285,7 +285,7 @@ export function resolveStorePath(cwd: string, sessionId: string): string {
 }
 
 export class ScheduleStore {
-  private filePath: string;
+  readonly filePath: string;
   private lockPath: string;
   private jobs = new Map<string, ScheduledSubagent>();
 

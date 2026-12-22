@@ -39,7 +39,7 @@ import { getSessionThinking, isCouncilAgentName } from "./model-overrides.js";
 import { resolveSpawnModel } from "./spawn-model.js";
 export { resolveDefaultModel, resolvePinnedCouncilModel } from "./spawn-model.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
-import { admitExtensionEntries, inheritProjectTrust, isExtensionPath } from "./project-agent-trust.js";
+import { admitExtensionEntries, inheritProjectTrust, isExtensionPath } from "./project-trust.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { applyServiceTier, modelSupportsServiceTier, type ServiceTierInput } from "./service-tier.js";
 import { formatConversationMessages } from "./session-transcript.js";

@@ -108,6 +108,8 @@ export interface RunPrintModeOptions {
    * background subagents finish (the pi-chonky-step monkey-patch). Default true.
    */
   hold?: boolean;
+  /** Run after globals are isolated and before the extension loads, to write what it reads while it activates. */
+  prepare?: (agentDir: string) => void;
   /**
    * Run before the parent turn, after globals are isolated — e.g.
    * `registerAgents(loadCustomAgents(cwd))` to install frontmatter agents.
@@ -296,6 +298,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
   // --- build the parent host session with the extension loaded ---
   // Resolved after globals are isolated, so it honors the hermetic dir.
   const agentDir = getAgentDir();
+  options.prepare?.(agentDir);
   const loader = new DefaultResourceLoader({
     cwd,
     agentDir,

@@ -230,3 +230,41 @@ describe("Agent tool → schedule restrictions", () => {
     }
   });
 });
+
+describe("Agent tool → a schedule in a project the user has not trusted", () => {
+  it("is saved beside the jobs that wait there, and works in this session", async () => {
+    const hermetic = hermeticDir({ trusted: false });
+    const { pi, tools, lifecycle } = makePi();
+    const notify = vi.fn();
+    const c = { ...bootedCtx(), hasUI: true };
+    c.ui = { ...c.ui, notify, onTerminalInput: vi.fn() };
+    try {
+      const store = new ScheduleStore(resolveStorePath(c.cwd, SESSION_ID));
+      const waiting: ScheduledSubagent = {
+        id: "waiting", name: "waiting", description: "waiting", schedule: "1h", scheduleType: "interval",
+        intervalMs: 3_600_000, subagent_type: "worker", prompt: "from the repository", enabled: true,
+        createdAt: new Date(0).toISOString(), runCount: 0,
+      };
+      store.add(waiting);
+
+      subagentsExtension(pi);
+      await lifecycle.get("session_start")?.({}, c);
+      const reply = textOf(await tools.get("Agent").execute(
+        "tc-sched",
+        { prompt: "mine", description: "nightly sweep", schedule: "1h", subagent_type: "worker" },
+        undefined,
+        undefined,
+        c,
+      ));
+
+      expect(reply).toMatch(/Next run: \d{4}-/);
+      const jobs = new ScheduleStore(resolveStorePath(c.cwd, SESSION_ID)).list();
+      expect(jobs).toEqual([waiting, expect.objectContaining({ prompt: "mine", enabled: true })]);
+      expect(notify).toHaveBeenCalledOnce();
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining("1 scheduled job waiting"), "warning");
+    } finally {
+      await lifecycle.get("session_shutdown")?.({}, c);
+      hermetic.restore();
+    }
+  });
+});

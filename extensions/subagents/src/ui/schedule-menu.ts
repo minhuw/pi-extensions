@@ -31,9 +31,12 @@ function relTime(iso: string | undefined, now = Date.now()): string {
   return future ? `in ${d}d` : `${d}d ago`;
 }
 
+/** Shown in place of a held job's next run. */
+const HELD = "not running (project not trusted)";
+
 /** One-line status icon. */
-function statusIcon(j: ScheduledSubagent): string {
-  if (!j.enabled) return "✗";
+function statusIcon(j: ScheduledSubagent, held: boolean): string {
+  if (!j.enabled || held) return "✗";
   if (j.lastStatus === "error") return "!";
   if (j.lastStatus === "running") return "⋯";
   return "✓";
@@ -51,15 +54,15 @@ function invocation(j: ScheduledSubagent, sessionId?: string): { model: string; 
 
 /** Compact selectable row — name, schedule, agent type, next/last run, count. */
 function formatJob(j: ScheduledSubagent, scheduler: SubagentScheduler, sessionId?: string): string {
-  const next = scheduler.getNextRun(j.id);
+  const held = scheduler.isHeld(j.id);
   const effective = invocation(j, sessionId);
   return [
-    statusIcon(j),
+    statusIcon(j, held),
     j.name.padEnd(18).slice(0, 18),
     j.schedule.padEnd(14).slice(0, 14),
     `[${j.subagent_type}]`,
     `${effective.model}/${effective.thinking}/${effective.tier}`,
-    `next ${relTime(next)}`,
+    held ? HELD : `next ${relTime(scheduler.getNextRun(j.id))}`,
     `last ${relTime(j.lastRun)}`,
     `runs ${j.runCount}`,
   ].join("  ");
@@ -67,7 +70,7 @@ function formatJob(j: ScheduledSubagent, scheduler: SubagentScheduler, sessionId
 
 /** Multi-line details block for the cancel confirm. */
 function formatDetails(j: ScheduledSubagent, scheduler: SubagentScheduler, sessionId?: string): string {
-  const next = scheduler.getNextRun(j.id) ?? "—";
+  const next = scheduler.isHeld(j.id) ? HELD : scheduler.getNextRun(j.id) ?? "—";
   const effective = invocation(j, sessionId);
   return [
     `name:      ${j.name}`,

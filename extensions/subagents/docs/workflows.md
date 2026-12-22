@@ -126,7 +126,7 @@ A script you will run more than once belongs somewhere durable. Copy it out of t
 | `<project>/.agents/workflows/<name>.js` | This project, in the tool-agnostic directory |
 | `<agent dir>/workflows/<name>.js` | You, everywhere — follows you across projects |
 
-First hit wins, in that order, so a project file shadows a same-named global one.
+First hit wins, in that order, so a project file shadows a same-named global one. The two project directories are searched only in a project you [explicitly trust](../README.md#local-defaults-and-compatibility), because a script starts agents and its gates run shell commands.
 
 The file must carry an `export const meta = { name, description }` declaration. Those are ordinary directories that may hold anything, so that declaration is what marks a file as a workflow — name something else and you are told it is not a workflow rather than getting a parse error from halfway through it. Nothing in the file is executed to decide that.
 
@@ -291,7 +291,7 @@ The child runs in the *same* worker and vm context under its own globals, so it 
 |---|---|
 | An inline script, as run | `<tmp>/pi-subagents-<uid>/<encoded-cwd>/<session>/tasks/<run id>.workflow.js` |
 | The resume journal | the same directory, `<run id>.workflow.jsonl` |
-| Saved workflows | `.pi/workflows/` → `.agents/workflows/` → `<agent dir>/workflows/` → installed pi packages, first hit wins |
+| Saved workflows | `.pi/workflows/` → `.agents/workflows/` → `<agent dir>/workflows/` → installed pi packages, first hit wins; the first two only in an explicitly trusted project |
 
 The first two are scratch: temp storage, wiped by a reboot or a temp sweep. Only the third is durable, and copying a script there is a manual step.
 

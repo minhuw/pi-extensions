@@ -20,7 +20,7 @@ For a small implementation, verify the worker's changes with tests and checks; u
 
 ## Coordinate several agents explicitly
 
-Scripted `SubagentWorkflow` execution is **disabled by default**. Enable `workflowsEnabled: true` in the supported global or project `subagents.json`, then reload with no agents running. Configuration alone does not authorize orchestration: request the workflow explicitly.
+Scripted `SubagentWorkflow` execution is **disabled by default**. Enable `workflowsEnabled: true` in the global `subagents.json`, or in the project's if you explicitly trust the project, then reload with no agents running. Configuration alone does not authorize orchestration: request the workflow explicitly.
 
 A bounded request might be:
 

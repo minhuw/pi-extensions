@@ -11,6 +11,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getAgentDir, ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 import { vi } from "vitest";
 
 export interface BootedPi {
@@ -102,6 +103,7 @@ export function ctx(overrides: Record<string, unknown> = {}) {
     hasUI: false,
     ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn(), addAutocompleteProvider: vi.fn() },
     cwd: process.cwd(),
+    isProjectTrusted: () => true,
     model: undefined,
     modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []) },
     sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => []) },
@@ -119,6 +121,14 @@ export const flush = async () => {
   await new Promise((r) => setImmediate(r));
 };
 
+/**
+ * Save the user's trust decision for `dir`, as `/trust` does. Without one, a
+ * project's settings, workflows and stored schedules do not count.
+ */
+export function trustProject(dir: string): void {
+  new ProjectTrustStore(getAgentDir()).set(dir, true);
+}
+
 export interface Hermetic {
   dir: string;
   restore: () => void;
@@ -128,10 +138,15 @@ export interface Hermetic {
  * Redirect cwd, `PI_CODING_AGENT_DIR` and `HOME` into a fresh temp dir, so the
  * developer's real settings and agent files can't reach the extension under
  * test. Call BEFORE instantiating the extension — settings are read at boot.
+ *
+ * `settings` go to the project's file, and the project is trusted, so that they
+ * count; `trusted: false` leaves the decision out. `globalSettings` count anyway.
  */
 export function hermeticDir(opts: {
   settings?: Record<string, unknown>;
+  globalSettings?: Record<string, unknown>;
   agentFiles?: Record<string, string>;
+  trusted?: boolean;
 } = {}): Hermetic {
   const dir = mkdtempSync(join(tmpdir(), "pi-boot-"));
   const agentDir = mkdtempSync(join(tmpdir(), "pi-boot-agentdir-"));
@@ -150,9 +165,14 @@ export function hermeticDir(opts: {
     }
   }
 
+  if (opts.globalSettings) {
+    writeFileSync(join(agentDir, "subagents.json"), JSON.stringify(opts.globalSettings));
+  }
+
   process.env.PI_CODING_AGENT_DIR = agentDir;
   process.env.HOME = agentDir;
   process.chdir(dir);
+  if (opts.trusted !== false) trustProject(dir);
 
   return {
     dir,

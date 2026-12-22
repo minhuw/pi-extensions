@@ -63,15 +63,17 @@ import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { awaitAgentStartup, startupWaiterFor, waitForAgent } from "./wait-for-agent.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
 import { getPackageAgentsGate, getPackageWorkflowsGate, invalidatePackageCache, seedProjectTrust, setPackageAgentsGate, setPackageWorkflowsGate, setProjectTrusted } from "./package-resources.js";
-import { projectTrustOf } from "./project-agent-trust.js";
+import { hasSavedTrust, projectTrustOf, trustsProject } from "./project-trust.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveSpawnModel } from "./spawn-model.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import {
   applyAndEmitLoaded,
   applySettings,
+  changedSettings,
   defaultSettingsScope,
   isNumericSettingKey,
+  isProjectSettingsApplied,
   loadSettings,
   SETTING_DEFAULTS,
   type SettingsAppliers,
@@ -79,6 +81,7 @@ import {
   type SubagentsSettings,
   saveAndEmitChanged,
   saveSettings,
+  setProjectSettingsApplied,
   settingSources,
   settingsFilePath,
   type ToolDescriptionMode,
@@ -461,6 +464,9 @@ export default function (pi: ExtensionAPI) {
 
   // Read directly rather than waiting for applyAndEmitLoaded below: these decide
   // the initial load, which happens hundreds of lines before settings are applied.
+  // Of the project's trust only a saved decision is known yet; `session_start` brings
+  // the session's own answer (`settleProjectSettings`).
+  setProjectSettingsApplied(hasSavedTrust(process.cwd()));
   const bootSettings = loadSettings(process.cwd());
   let strictAgentFiles = bootSettings.strictAgentFiles === true;
 
@@ -1243,13 +1249,16 @@ export default function (pi: ExtensionAPI) {
     // earliest honest answer. The activation-time load defaulted to untrusted,
     // so a trusted project's `packages[]` only becomes visible now.
     setProjectTrusted(ctx.isProjectTrusted?.() === true);
-    // Fixed now, for the extension files that project agents name (project-agent-trust.ts).
+    // Fixed now, for every project file that needs explicit trust (project-trust.ts).
     projectTrustOf(ctx);
     // Unconditional, and not folded into the call above: `/reload` and a new or
     // resumed session all land here, and any of them may follow a `pi install`
     // that added a package the cached root list predates.
     invalidatePackageCache();
-    reloadCustomAgents();
+    const settingsChanged = settleProjectSettings(ctx);
+    // Strict as at activation, for a project whose `strictAgentFiles` counts only now.
+    reloadCustomAgents(settingsChanged && strictAgentFiles);
+    if (settingsChanged) registerConfiguredTools();
     const sessionId = sessionIdOf(ctx);
     if (sessionId !== undefined) {
       if (mayClearSession(sessionId)) clearSessionModelOverrides(sessionId);
@@ -2131,10 +2140,10 @@ export default function (pi: ExtensionAPI) {
       }),
     ),
   };
-  const scheduleParam: Partial<typeof scheduleParamShape> =
+  const scheduleParam = (): Partial<typeof scheduleParamShape> =>
     isSchedulingEnabled() ? scheduleParamShape : {};
 
-  const scheduleGuideline = isSchedulingEnabled()
+  const scheduleGuideline = () => isSchedulingEnabled()
     ? `\n- Use \`schedule\` only when the user explicitly asked for scheduled / recurring / delayed execution (e.g. "every Monday", "in an hour"). Don't auto-schedule from vague intent like "monitor X" — run once now or ask.`
     : "";
 
@@ -2145,18 +2154,18 @@ export default function (pi: ExtensionAPI) {
   // `additionalProperties: false`) and then silently dropped by the resolver.
   // With no per-result note by design, the model would have every reason to go
   // on reporting a `pi-agent-*` branch that was never created.
-  const isolationGuideline = isWorktreeIsolationEnabled()
+  const isolationGuideline = () => isWorktreeIsolationEnabled()
     ? `\n- Use isolation: "worktree" to give the agent its own git worktree (safe parallel file modifications); leave it unset, or pass "off", for none. The worktree is removed when the agent finishes; if it made changes, they are committed to a branch and the branch is named in the result.`
     : "";
 
-  const isolationCompactGuideline = isWorktreeIsolationEnabled()
+  const isolationCompactGuideline = () => isWorktreeIsolationEnabled()
     ? `\n- isolation: "worktree" gives the agent its own git worktree (removed on completion); changes land on a branch named in the result.`
     : "";
 
   // Compact Agent tool description (#91, `toolDescriptionMode: "compact"`) —
   // the same load-bearing facts as the full version at ~75% fewer tokens, for
   // small/local models. Per-option details live in the param descriptions.
-  const compactAgentToolDescription = `Launch an autonomous agent for complex tasks. Agent types:
+  const compactAgentToolDescription = () => `Launch an autonomous agent for complex tasks. Agent types:
 ${buildCompactTypeListText()}
 
 Custom agents: .pi/agents/<name>.md (project) or ${getAgentDir()}/agents/<name>.md (global).
@@ -2167,9 +2176,9 @@ Notes:
 - Parallel work: multiple Agent calls in one message.
 - run_in_background: true requires an explicit request. Never fabricate pending results.
 - Results are hidden from the user; summarize them. Verify claimed code changes before reporting completion.
-- resume continues a previous agent by ID; steer_subagent messages a running one.${isolationCompactGuideline}`;
+- resume continues a previous agent by ID; steer_subagent messages a running one.${isolationCompactGuideline()}`;
 
-  const fullAgentToolDescription = `Launch a new agent to handle complex, multi-step tasks autonomously. Each agent type has specific capabilities and tools available to it.
+  const fullAgentToolDescription = () => `Launch a new agent to handle complex, multi-step tasks autonomously. Each agent type has specific capabilities and tools available to it.
 
 Available agent types and the tools they have access to:
 ${buildTypeListText()}
@@ -2197,7 +2206,7 @@ If the target is already known, use a direct tool — \`read\` for a known path,
 - If an agent's description says it should be used proactively, try to use it without the user having to ask for it first.
 - ${MODEL_SELECTION_GUIDANCE}
 - Use thinking to control extended thinking level.
-- Use inherit_context if the agent needs the parent conversation history.${isolationGuideline}${scheduleGuideline}
+- Use inherit_context if the agent needs the parent conversation history.${isolationGuideline()}${scheduleGuideline()}
 
 ## Writing the prompt
 
@@ -2221,8 +2230,8 @@ Terse command-style prompts produce shallow, generic work.
       typeList: buildTypeListText,
       compactTypeList: buildCompactTypeListText,
       agentDir: getAgentDir,
-      isolationGuideline: () => isolationGuideline,
-      scheduleGuideline: () => scheduleGuideline,
+      isolationGuideline,
+      scheduleGuideline,
     };
     // Replacement callback (not a string) — agent descriptions may contain `$&` etc.
     return template.replace(/\{\{(\w+)\}\}/g, (raw, name: string) => {
@@ -2249,26 +2258,29 @@ Terse command-style prompts produce shallow, generic work.
     return undefined;
   };
 
-  const agentToolDescription = (() => {
+  const agentToolDescription = () => {
     const mode = getToolDescriptionMode();
-    if (mode === "compact") return compactAgentToolDescription;
+    if (mode === "compact") return compactAgentToolDescription();
     if (mode === "custom") {
       const custom = loadCustomToolDescription();
       if (custom) return custom.includes(MODEL_SELECTION_GUIDANCE) ? custom : `${custom}\n\n${MODEL_SELECTION_GUIDANCE}`;
       console.warn('[pi-subagents] toolDescriptionMode is "custom" but no agent-tool-description.md found — using "full"');
     }
-    return fullAgentToolDescription;
-  })();
+    return fullAgentToolDescription();
+  };
 
   // Held rather than registered inline: the mention clone reuses this exact
   // definition, so the agent it starts is an ordinary top-level spawn instead
   // of a second implementation that has to be kept in step with this one.
+  // What the settings decide is a getter, read by `registerConfiguredTools`.
   const agentTool = defineTool({
     name: SUBAGENT_TOOL_NAMES.AGENT,
     label: "Agent",
-    description: "Individual agents run foreground unless background is explicitly requested. Scripted multi-agent workflows require explicit user opt-in.\n\n" + agentToolDescription,
+    get description() {
+      return "Individual agents run foreground unless background is explicitly requested. Scripted multi-agent workflows require explicit user opt-in.\n\n" + agentToolDescription();
+    },
     promptSnippet: "Launch autonomous sub-agents for complex multi-step tasks",
-    promptGuidelines: [
+    get promptGuidelines() { return [
       "Use Agent proactively when it speeds up work or protects the main context window: launch parallel subagents in a single message for independent questions or disjoint code changes, and offload multi-file exploration or high-volume command/test output so only a compact summary returns to the main conversation. Importantly, avoid duplicating work that subagents are already doing — if you delegate research to a subagent, do not also perform the same searches yourself.",
       // Names default roles only when they can be spawned (#330).
       // Read at registration, like the type list in the description.
@@ -2286,8 +2298,8 @@ Terse command-style prompts produce shallow, generic work.
       })(),
       "When an agent runs in the background, you will be notified on completion — do not poll or sleep waiting for it. Continue with other work instead.",
       "Trust but verify: an agent's summary describes intent, not outcome. When an agent writes or edits code, check the actual changes before reporting work as done.",
-    ],
-    parameters: Type.Object({
+    ]; },
+    get parameters() { return Type.Object({
       prompt: Type.String({
         description: "The task for the agent to perform.",
       }),
@@ -2329,8 +2341,8 @@ Terse command-style prompts produce shallow, generic work.
         }),
       ),
       ...isolationParam(isWorktreeIsolationEnabled()),
-      ...scheduleParam,
-    }),
+      ...scheduleParam(),
+    }); },
 
     // ---- Custom rendering: Claude Code style ----
 
@@ -3179,8 +3191,7 @@ Terse command-style prompts produce shallow, generic work.
 
   // The mention path is handed THIS object, not the bare `agentTool` — see the
   // mention-clone header on why the clone must call the registered tool.
-  const registeredAgentTool = withUsageReporting(agentTool);
-  pi.registerTool(registeredAgentTool);
+  let registeredAgentTool: typeof agentTool;
 
   // ---- Workflow tool ----
 
@@ -3286,7 +3297,9 @@ Terse command-style prompts produce shallow, generic work.
   const workflowTool = defineTool({
     name: SUBAGENT_TOOL_NAMES.WORKFLOW,
     label: "SubagentWorkflow",
-    description: "Use only when the user explicitly opts into a multi-agent workflow. For individual delegation use Agent in the foreground.\n\n" + renderToolDescriptionTemplate(fullWorkflowToolDescription),
+    get description() {
+      return "Use only when the user explicitly opts into a multi-agent workflow. For individual delegation use Agent in the foreground.\n\n" + renderToolDescriptionTemplate(fullWorkflowToolDescription);
+    },
     promptSnippet: "Run a deterministic script that orchestrates many subagents",
     promptGuidelines: [
       "Prefer `pipeline` over `parallel` — a barrier costs wall-clock whenever the stages are unevenly sized.",
@@ -3380,7 +3393,7 @@ Terse command-style prompts produce shallow, generic work.
           && resumeFrom !== undefined
           ? { scriptPath: resumeFrom.scriptPath }
           : params,
-        ctx.cwd,
+        ctx,
       );
       if (!resolved.ok) return textResult(resolved.message);
 
@@ -3456,7 +3469,31 @@ Terse command-style prompts produce shallow, generic work.
     },
   });
 
-  if (isWorkflowsEnabled()) pi.registerTool(workflowTool);
+  let registeredWorkflowTool: typeof workflowTool | undefined;
+
+  /**
+   * Register the tools whose spec depends on the settings. Runs again when the session's
+   * trust answer changed a setting. `session_start` precedes the session's first request,
+   * so the provider still sees one tool set, and its prompt cache holds.
+   */
+  function registerConfiguredTools(): void {
+    registeredAgentTool = withUsageReporting(agentTool);
+    pi.registerTool(registeredAgentTool);
+    if (isWorkflowsEnabled()) {
+      registeredWorkflowTool = { ...workflowTool };
+      pi.registerTool(registeredWorkflowTool);
+    } else if (registeredWorkflowTool) {
+      withdrawWorkflowTool();
+    }
+  }
+  registerConfiguredTools();
+
+  function withdrawWorkflowTool(): void {
+    const active = pi.getActiveTools();
+    if (active.includes(SUBAGENT_TOOL_NAMES.WORKFLOW)) {
+      pi.setActiveTools(active.filter(name => name !== SUBAGENT_TOOL_NAMES.WORKFLOW));
+    }
+  }
 
   /**
    * Act on {@link decideWorkflowCollision} — the half that needs the host.
@@ -3492,13 +3529,13 @@ Terse command-style prompts produce shallow, generic work.
     };
 
     try {
-      if (!isWorkflowsEnabled()) return;
+      if (!isWorkflowsEnabled() || !registeredWorkflowTool) return;
 
       const verdict = decideWorkflowCollision({
         tools: pi.getAllTools(),
         // Identifies our own registration: this extension does not know its
         // install path, and the description is the one field certainly ours.
-        ownDescription: workflowTool.description,
+        ownDescription: registeredWorkflowTool.description,
         pinned: isWorkflowsPinned(),
       });
       if (verdict.kind === "none") return;
@@ -3512,11 +3549,7 @@ Terse command-style prompts produce shallow, generic work.
       fleet.update();
       warn(verdict.message);
 
-      if (!verdict.withdraw) return;
-      const active = pi.getActiveTools();
-      if (active.includes(SUBAGENT_TOOL_NAMES.WORKFLOW)) {
-        pi.setActiveTools(active.filter(name => name !== SUBAGENT_TOOL_NAMES.WORKFLOW));
-      }
+      if (verdict.withdraw) withdrawWorkflowTool();
     } catch {
       // getAllTools/setActiveTools are unavailable in some hosts (print mode,
       // RPC). Not being able to check is not a reason to fail the session.
@@ -3551,7 +3584,7 @@ Terse command-style prompts produce shallow, generic work.
     if (!isWorkflowsEnabled()) {
       report(
         `--${WORKFLOW_FILE_FLAG} ignored: workflows are off. Turn them on in /agents → Settings → Workflows, ` +
-          'or set `"workflowsEnabled": true` in .pi/subagents.json.',
+          'or set `"workflowsEnabled": true` in subagents.json.',
         "warning",
       );
       return;
@@ -4118,6 +4151,27 @@ Terse command-style prompts produce shallow, generic work.
   }
 
   /**
+   * Make the project's settings file count, or stop counting, now that the session can say
+   * whether the user trusts the project. The activation had only a saved decision to go by:
+   * that misses one just given at pi's prompt or for this session only, and `--no-approve`.
+   * Returns whether a setting changed.
+   */
+  function settleProjectSettings(ctx: ExtensionContext): boolean {
+    const file = settingsFilePath("project");
+    const applied = trustsProject(ctx, process.cwd(), existsSync(file) ? `Ignoring the settings in ${file}` : undefined);
+    if (applied === isProjectSettingsApplied()) return false;
+    const before = loadSettings();
+    setProjectSettingsApplied(applied);
+    const settings = loadSettings();
+    const changed = Object.keys(changedSettings(before, settings)) as (keyof SubagentsSettings)[];
+    if (changed.length === 0) return false;
+    for (const key of changed) resetSetting(key, settings[key] ?? SETTING_DEFAULTS[key]);
+    savedSnapshot = snapshotSettings();
+    pi.events.emit("subagents:settings_loaded", { settings });
+    return true;
+  }
+
+  /**
    * `scope` is the file changes are written to. It starts at the default rule
    * and Tab switches it; the list always shows the effective (merged) values.
    */
@@ -4493,7 +4547,7 @@ Terse command-style prompts produce shallow, generic work.
         // An allowlist cannot be expressed by an on/off row, so say plainly that
         // it is gone rather than letting a toggle quietly widen the gate.
         const replaced = Array.isArray(previous) && previous.length > 0
-          ? ` Replaced the allowlist (${previous.join(", ")}) — re-add it in .pi/subagents.json to narrow it again.`
+          ? ` Replaced the allowlist (${previous.join(", ")}) — re-add it in subagents.json to narrow it again.`
           : "";
         // Same caveat every row that changes the advertised agent set carries:
         // the `Agent` tool's description and schema are built at registration,
@@ -4558,11 +4612,13 @@ Terse command-style prompts produce shallow, generic work.
       const label = row()?.label ?? id;
       const cwd = process.cwd();
       const source = settingSources(cwd)[key];
-      if (!source) {
+      // Without a source, a value other than the default was set for this session only:
+      // its write failed, or went to a project file that does not count.
+      if (!source && JSON.stringify(snapshotSettings()[key]) === JSON.stringify(SETTING_DEFAULTS[key])) {
         ctx.ui.notify(`${label} is already at its default`, "info");
         return;
       }
-      if (!saveSettings({ [key]: undefined } as SubagentsSettings, cwd, source)) {
+      if (source && !saveSettings({ [key]: undefined } as SubagentsSettings, cwd, source)) {
         ctx.ui.notify(`${label}: failed to remove it from ${source} settings`, "warning");
         return;
       }
@@ -4576,7 +4632,7 @@ Terse command-style prompts produce shallow, generic work.
       ctx.ui.notify(
         still
           ? `${label} is now ${value} from ${still} settings (removed from ${source} settings)`
-          : `${label} reset to the default, ${value} (removed from ${source} settings)`,
+          : `${label} reset to the default, ${value}${source ? ` (removed from ${source} settings)` : ""}`,
         "info",
       );
     };
@@ -4593,7 +4649,8 @@ Terse command-style prompts produce shallow, generic work.
         const path = settingsFilePath(scope, process.cwd());
         const shown = scope === "project" ? ".pi/subagents.json" : path.replace(homedir(), "~");
         const created = scope === "project" && !existsSync(path) ? " · created on first change" : "";
-        return { scope, file: `${shown}${created}` };
+        const unused = scope === "project" && !isProjectSettingsApplied() ? " · loaded only once you trust the project with /trust" : "";
+        return { scope, file: `${shown}${created}${unused}` };
       },
       toggleScope: () => {
         scope = scope === "global" ? "project" : "global";

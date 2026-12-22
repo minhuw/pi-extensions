@@ -458,7 +458,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
      * comes back is a workflow; this only finds it.
      */
     loadWorkflow(ref) {
-      return resolveWorkflowSource(ref, ctx.cwd);
+      return resolveWorkflowSource(ref, ctx);
     },
 
     // Reached only for a gate the spawn did not already run — a child with no

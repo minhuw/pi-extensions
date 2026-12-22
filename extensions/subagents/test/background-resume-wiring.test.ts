@@ -29,7 +29,7 @@ vi.mock("../src/output-file.js", async () => {
 import { resumeAgent, runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
 import { ensureOutputFile, streamToOutputFile, writeInitialEntry } from "../src/output-file.js";
-import { ctx, makePi } from "./helpers/boot-extension.js";
+import { ctx, makePi, trustProject } from "./helpers/boot-extension.js";
 
 function makeCtx(cwd: string) {
   return ctx({
@@ -72,6 +72,7 @@ describe("Agent tool — background resume wiring", () => {
     mkdirSync(join(cwd, ".pi"), { recursive: true });
     writeFileSync(join(cwd, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
     mkdirSync(join(agentDir, "agents"), { recursive: true });
+    trustProject(cwd);
     process.chdir(cwd);
 
     session = {

@@ -12,7 +12,7 @@ import { setDefaultsDisabled } from "../src/agent-types.js";
 import subagentsExtension from "../src/index.js";
 import { setWorktreeIsolationEnabled } from "../src/worktree.js";
 import { DEFAULT_AGENT_NAMES } from "../src/types.js";
-import { makePi } from "./helpers/boot-extension.js";
+import { ctx, type Hermetic, hermeticDir, makePi, trustProject } from "./helpers/boot-extension.js";
 
 const EXAMPLE_TEMPLATE = fileURLToPath(new URL("../examples/agent-tool-description.md", import.meta.url));
 
@@ -39,6 +39,7 @@ describe("toolDescriptionMode", () => {
       writeFileSync(join(tmpDir, ".pi", "subagents.json"), JSON.stringify(settings));
     }
     beforeInstantiate?.();
+    trustProject(tmpDir);
     process.chdir(tmpDir);
 
     const { pi, tools, lifecycle } = makePi();
@@ -432,5 +433,110 @@ describe("toolDescriptionMode", () => {
       const desc: string = tools.get("Agent").description;
       expect(desc).toContain("- narrow: narrow agent. (Tools: read, grep)");
     });
+  });
+});
+
+// The extension activates before pi asks about trust, so the registered tools have to
+// follow the answer that `session_start` brings, whichever way it goes.
+describe("tools follow a project's settings only when the user trusts it", () => {
+  const SETTINGS = { workflowsEnabled: true, schedulingEnabled: false, toolDescriptionMode: "compact" };
+  let env: Hermetic;
+  let booted: ReturnType<typeof makePi>;
+  let notify: ReturnType<typeof vi.fn>;
+
+  function activate(opts: Parameters<typeof hermeticDir>[0]): void {
+    env = hermeticDir(opts);
+    booted = makePi();
+    notify = vi.fn();
+  }
+
+  const start = (projectTrusted: boolean) => booted.lifecycle.get("session_start")({}, ctx({
+    hasUI: true,
+    isProjectTrusted: () => projectTrusted,
+    ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify, addAutocompleteProvider: vi.fn(), onTerminalInput: vi.fn() },
+  }));
+
+  /** What the model is offered. */
+  const offered = () => {
+    const agent = booted.tools.get("Agent");
+    return {
+      workflows: booted.pi.getActiveTools().includes("SubagentWorkflow"),
+      schedule: "schedule" in agent.parameters.properties,
+      compact: !agent.description.includes("## Usage notes"),
+    };
+  };
+  const DEFAULTS = { workflows: false, schedule: true, compact: false };
+  const APPLIED = { workflows: true, schedule: false, compact: true };
+
+  afterEach(async () => {
+    await booted.lifecycle.get("session_shutdown")?.({}, ctx());
+    env.restore();
+  });
+
+  it("a saved decision counts from activation on, and the session registers nothing again", async () => {
+    activate({ settings: SETTINGS });
+    subagentsExtension(booted.pi);
+    expect(offered()).toEqual(APPLIED);
+    const registered = booted.pi.registerTool.mock.calls.length;
+
+    await start(true);
+    expect(offered()).toEqual(APPLIED);
+    expect(booted.pi.registerTool).toHaveBeenCalledTimes(registered);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("trust given at pi's prompt counts from session_start on", async () => {
+    activate({ settings: SETTINGS, trusted: false });
+    writeFileSync(join(env.dir, ".pi", "settings.json"), "{}"); // what pi asks about
+    subagentsExtension(booted.pi);
+    expect(offered()).toEqual(DEFAULTS);
+
+    await start(true);
+    expect(offered()).toEqual(APPLIED);
+    expect(booted.emitted.filter(e => e.event === "subagents:settings_loaded").at(-1)?.payload.settings).toEqual(SETTINGS);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("a run that does not trust the project (--no-approve) takes the saved decision's effect back", async () => {
+    activate({ settings: SETTINGS, globalSettings: { toolDescriptionMode: "compact" } });
+    subagentsExtension(booted.pi);
+
+    await start(false);
+    expect(offered()).toEqual({ ...DEFAULTS, compact: true });
+    expect(notify).toHaveBeenCalledOnce();
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining(join(process.cwd(), ".pi", "subagents.json")), "warning");
+  });
+
+  it("a repository pi never asked about keeps the global settings", async () => {
+    activate({ settings: SETTINGS, globalSettings: { toolDescriptionMode: "compact" }, trusted: false });
+    subagentsExtension(booted.pi);
+
+    await start(true);
+    expect(offered()).toEqual({ ...DEFAULTS, compact: true });
+    expect(notify).toHaveBeenCalledOnce();
+  });
+
+  it("says nothing when the project has no settings file", async () => {
+    activate({ trusted: false });
+    subagentsExtension(booted.pi);
+
+    await start(false);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("strictAgentFiles that counts only from session_start on still fails loudly", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      activate({
+        settings: { strictAgentFiles: true },
+        agentFiles: { broken: "---\ndescription: Use this: that\n---\nBroken.\n" },
+        trusted: false,
+      });
+      writeFileSync(join(env.dir, ".pi", "settings.json"), "{}");
+      subagentsExtension(booted.pi);
+      await expect(start(true)).rejects.toThrow("broken.md");
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

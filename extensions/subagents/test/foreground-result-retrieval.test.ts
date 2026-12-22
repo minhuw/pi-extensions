@@ -33,7 +33,7 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
-import { ctx, makePi, textOf } from "./helpers/boot-extension.js";
+import { ctx, makePi, textOf, trustProject } from "./helpers/boot-extension.js";
 
 /**
  * Run a FOREGROUND agent that wraps up at the turn limit — the exact #174
@@ -89,6 +89,7 @@ describe("issue #174: foreground agent that hits max_turns", () => {
     prevCwd = process.cwd();
     mkdirSync(join(tmpDir, ".pi"), { recursive: true });
     writeFileSync(join(tmpDir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
+    trustProject(tmpDir);
     process.chdir(tmpDir);
   });
 

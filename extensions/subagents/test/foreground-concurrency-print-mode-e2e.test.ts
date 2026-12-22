@@ -53,6 +53,8 @@ describe("maxConcurrentForeground e2e (real pi agent loop)", () => {
       join(dir, ".pi", "subagents.json"),
       JSON.stringify({ outputTranscript: false, ...settings }),
     );
+    // With something for pi to ask about, the runner's `isProjectTrusted()` is a decision.
+    writeFileSync(join(dir, ".pi", "settings.json"), "{}");
     return dir;
   }
 
