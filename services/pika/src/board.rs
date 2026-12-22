@@ -189,7 +189,8 @@ pub struct Board {
 }
 
 impl Board {
-    /// `{ sessionId, device, updatedAt, receivedAt, cards }`; the caller adds `deviceName` and the session's labels.
+    /// `{ sessionId, device, updatedAt, receivedAt, cards }`; the caller adds `handle`, `deviceName`, and the session's
+    /// labels.
     pub fn to_json(&self) -> Map<String, Value> {
         let mut object = Map::new();
         object.insert("sessionId".into(), self.session_id.as_str().into());

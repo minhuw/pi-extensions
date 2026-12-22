@@ -27,7 +27,9 @@ use crate::ratelimit::SlidingWindow;
 use crate::store::Store;
 use crate::util::{base64url_encode, cut_bytes, cut_chars, format_iso_ms, now_ms, random_bytes};
 
+mod handles;
 mod persist;
+use handles::{HandleRow, Handles};
 use persist::{MailboxRow, PersistCmd, PersistOp, RoomRow};
 pub use persist::{Recorded, recorded, recorded_batch, recorded_ids, recorded_in};
 
@@ -59,6 +61,23 @@ fn name_of<'a>(names: &'a Names, id: &'a str) -> &'a str {
     names.get(id).map_or(id, String::as_str)
 }
 
+/// What a serialized object shows beside the ids it carries: device names and session handles. Neither is stored with
+/// a message, so a message older than its sender's handle shows that handle too.
+#[derive(Debug, Default)]
+pub struct Labels {
+    names: Names,
+    handles: Handles,
+}
+
+impl Labels {
+    /// Adds the `handle` of `session` to `object`, if it has one.
+    fn put_handle(&self, object: &mut Map<String, Value>, session: &str) {
+        if let Some(handle) = self.handles.of(session) {
+            object.insert("handle".into(), handle.into());
+        }
+    }
+}
+
 const MAX_ID_CHARS: usize = 128;
 const MAX_CLIENT_ID_CHARS: usize = 64;
 const MAX_MESSAGE_ID_CHARS: usize = 64;
@@ -67,6 +86,8 @@ const MAX_ROOMS: usize = 200;
 const MAX_ROOM_MESSAGES: usize = 200;
 pub const MAX_ROOM_MEMBERS: usize = 200;
 const MAX_MENTIONS: usize = 64;
+/// Shortest session id prefix that a mention may give instead of the whole id.
+const MIN_PREFIX_CHARS: usize = 8;
 
 /// A pi session id: 1-128 characters of `[A-Za-z0-9._-]`.
 pub fn valid_session_id(id: &str) -> bool {
@@ -93,38 +114,27 @@ pub fn room_name(raw: &str) -> Option<&str> {
     Some(normalize_room_name(raw)).filter(|name| valid_room_name(name))
 }
 
-/// Extracts `@mention` tokens from message text: `@` at the start or after whitespace/punctuation, followed by 1-128
-/// characters of `[A-Za-z0-9._-]`.
+/// The `@token`s in message text, each once. An `@` starts one unless an ASCII letter or digit or one of `._-+/@=` or a
+/// backtick is before it; the token is the longest run of at most 128 characters of `[A-Za-z0-9._-]` after it, without
+/// its trailing `.`, `_`, and `-`. The web UI highlights by the same rule (`web/src/lib/mentions.ts`).
 fn extract_mentions(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut found = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'@' {
-            let boundary = i == 0 || {
-                let prev = bytes[i - 1];
-                prev.is_ascii_whitespace() || matches!(prev, b'(' | b'[' | b'{' | b',' | b':' | b';' | b'"' | b'\'')
-            };
-            if boundary {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'.' | b'_' | b'-'))
-                {
-                    end += 1;
-                }
-                let len = end - start;
-                if (1..=MAX_ID_CHARS).contains(&len) {
-                    let token = &text[start..end];
-                    if !found.iter().any(|existing: &String| existing.eq_ignore_ascii_case(token)) {
-                        found.push(token.to_owned());
-                    }
-                }
-                i = end;
-                continue;
-            }
+    let in_token = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    let mut found: Vec<String> = Vec::new();
+    for (at, _) in text.match_indices('@') {
+        let before = at.checked_sub(1).map(|i| text.as_bytes()[i]);
+        if before.is_some_and(|b| in_token(b) || matches!(b, b'+' | b'/' | b'@' | b'=' | b'`')) {
+            continue;
         }
-        i += 1;
+        let rest = &text[at + 1..];
+        let run = rest
+            .bytes()
+            .take(MAX_ID_CHARS)
+            .take_while(|b| in_token(*b))
+            .count();
+        let token = rest[..run].trim_end_matches(['.', '_', '-']);
+        if !token.is_empty() && !found.iter().any(|t| t.eq_ignore_ascii_case(token)) {
+            found.push(token.to_owned());
+        }
     }
     found
 }
@@ -302,7 +312,8 @@ pub fn client_id(frame: &Map<String, Value>) -> Option<String> {
 /// A message someone wants to send, before the relay checks it.
 #[derive(Clone, Debug)]
 pub struct Draft {
-    /// `to` as given, cut to 128 characters, or empty when it was not a string or when `room` is set.
+    /// `to` as given, cut to 128 characters, or empty when it was not a string or when `room` is set. A session id, or
+    /// a handle until the caller resolves it (`Relay::session_by_handle`).
     pub to: String,
     /// Normalized room name when sending to a chatroom (`None` for a 1:1 session message).
     pub room: Option<String>,
@@ -430,15 +441,16 @@ pub enum Sender {
 }
 
 impl Sender {
-    pub fn to_json(&self, names: &Names) -> Value {
+    pub fn to_json(&self, labels: &Labels) -> Value {
         match self {
             Sender::Web => json!({ "kind": "web" }),
             Sender::Session { session_id, device, name, title, project } => {
                 let mut object = Map::new();
                 object.insert("kind".into(), "session".into());
                 object.insert("sessionId".into(), session_id.as_str().into());
+                labels.put_handle(&mut object, session_id);
                 object.insert("device".into(), device.as_str().into());
-                object.insert("deviceName".into(), name_of(names, device).into());
+                object.insert("deviceName".into(), name_of(&labels.names, device).into());
                 put(&mut object, "name", name);
                 put(&mut object, "title", title);
                 object.insert("project".into(), project.as_str().into());
@@ -494,11 +506,12 @@ impl Target {
         }
     }
 
-    pub fn to_json(&self, names: &Names) -> Value {
+    pub fn to_json(&self, labels: &Labels) -> Value {
         let mut object = Map::new();
         object.insert("sessionId".into(), self.session_id.as_str().into());
+        labels.put_handle(&mut object, &self.session_id);
         put(&mut object, "device", &self.device);
-        put(&mut object, "deviceName", &self.device.as_deref().map(|d| name_of(names, d).to_owned()));
+        put(&mut object, "deviceName", &self.device.as_deref().map(|d| name_of(&labels.names, d).to_owned()));
         put(&mut object, "name", &self.name);
         put(&mut object, "title", &self.title);
         put(&mut object, "project", &self.project);
@@ -563,9 +576,30 @@ pub enum Outcome {
     /// `delivered` when the target acknowledged within the ack wait, otherwise `queued`.
     Accepted { id: String, delivered: bool, target: Target },
     /// A message posted to a chatroom (`room`); `notified` lists the `@`-mentioned members who received a live push,
-    /// `unmatched` the mention tokens that named no member.
-    RoomAccepted { id: String, room: String, target: Target, notified: Vec<Target>, unmatched: Vec<String> },
+    /// `unmatched` the mention tokens that named nobody, `ambiguous` those of them that match several members.
+    RoomAccepted {
+        id: String,
+        room: String,
+        target: Target,
+        notified: Vec<Target>,
+        unmatched: Vec<String>,
+        ambiguous: Vec<Ambiguous>,
+    },
     Rejected(Reason),
+}
+
+/// A mention token that is the start of several members' session ids, so that it named none of them.
+#[derive(Debug)]
+pub struct Ambiguous {
+    token: String,
+    members: Vec<Target>,
+}
+
+impl Ambiguous {
+    fn to_json(&self, labels: &Labels) -> Value {
+        let members: Vec<Value> = self.members.iter().map(|t| t.to_json(labels)).collect();
+        json!({ "token": self.token, "members": members })
+    }
 }
 
 /// A member of a chatroom, enriched with live online state when serialized.
@@ -634,30 +668,28 @@ impl RoomMember {
         }
     }
 
-    fn matches_mention(&self, token: &str, online: Option<&Online>) -> bool {
-        let lower = token.to_ascii_lowercase();
-        if self.session_id.eq_ignore_ascii_case(token)
-            || (lower.len() >= 8 && self.session_id.to_ascii_lowercase().starts_with(&lower))
-        {
-            return true;
-        }
-        let slug = |s: &str| {
-            s.trim()
-                .chars()
-                .map(|c| if c.is_whitespace() { '-' } else { c.to_ascii_lowercase() })
-                .collect::<String>()
+    /// Whether `token` is the member's project, ignoring case and with its spaces as `-` or `_`.
+    fn in_project(&self, token: &str, online: Option<&Online>) -> bool {
+        let Some(project) = online.map(|o| &o.info.project).or(self.project.as_ref()) else {
+            return false;
         };
-        let check_field = |val: Option<&String>| -> bool {
-            let Some(v) = val else { return false };
-            v.eq_ignore_ascii_case(token) || slug(v) == lower || v.replace(' ', "_") == token
-        };
-        let name = online.and_then(|o| o.info.name.as_ref()).or(self.name.as_ref());
-        let title = online.and_then(|o| o.info.title.as_ref()).or(self.title.as_ref());
-        let project = online.map(|o| &o.info.project).or(self.project.as_ref());
-        check_field(name) || check_field(title) || check_field(project)
+        let slug: String = project
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_whitespace() {
+                    '-'
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        project.eq_ignore_ascii_case(token)
+            || slug == token.to_ascii_lowercase()
+            || project.replace(' ', "_") == token
     }
 
-    fn to_json(&self, online: Option<&Online>, names: &Names) -> Value {
+    fn to_json(&self, online: Option<&Online>, labels: &Labels) -> Value {
         let mut object = Map::new();
         let device = online.map(|o| o.device.as_str()).or(self.device.as_deref());
         let name = online.and_then(|o| o.info.name.as_ref()).or(self.name.as_ref()).cloned();
@@ -665,9 +697,10 @@ impl RoomMember {
         let project = online.map(|o| o.info.project.clone()).or_else(|| self.project.clone());
         let model = online.and_then(|o| o.info.model.as_ref()).or(self.model.as_ref()).cloned();
         object.insert("sessionId".into(), self.session_id.as_str().into());
+        labels.put_handle(&mut object, &self.session_id);
         if let Some(d) = device {
             object.insert("device".into(), d.into());
-            object.insert("deviceName".into(), name_of(names, d).into());
+            object.insert("deviceName".into(), name_of(&labels.names, d).into());
         }
         put(&mut object, "name", &name);
         put(&mut object, "title", &title);
@@ -697,15 +730,15 @@ struct RoomMessage {
 }
 
 impl RoomMessage {
-    fn to_json(&self, names: &Names) -> Value {
+    fn to_json(&self, labels: &Labels) -> Value {
         let mut object = Map::new();
         object.insert("id".into(), self.id.as_str().into());
         object.insert("seq".into(), self.seq.into());
         object.insert("room".into(), self.room.as_str().into());
-        object.insert("from".into(), self.from.to_json(names));
+        object.insert("from".into(), self.from.to_json(labels));
         object.insert("text".into(), self.text.as_str().into());
         object.insert("mentions".into(), json!(self.mentions));
-        let notified: Vec<Value> = self.notified.iter().map(|t| t.to_json(names)).collect();
+        let notified: Vec<Value> = self.notified.iter().map(|t| t.to_json(labels)).collect();
         object.insert("notified".into(), Value::Array(notified));
         object.insert("urgent".into(), self.urgent.into());
         put(&mut object, "replyTo", &self.reply_to);
@@ -724,6 +757,15 @@ pub enum RoomAction {
     Represent,
     /// Stops representing the room; no change unless the session is its representative.
     Unrepresent,
+}
+
+/// What a mention token names among a room's members.
+enum Mention<'a> {
+    Everyone,
+    Member(&'a RoomMember),
+    /// A session id prefix that several members share.
+    Ambiguous(Vec<&'a RoomMember>),
+    Nobody,
 }
 
 /// An explicit multi-agent chatroom.
@@ -753,12 +795,52 @@ impl Room {
         }
     }
 
-    fn summary_json(&self, online: &HashMap<String, Online>, names: &Names) -> Value {
+    /// What `token` names, by the first rule that matches: everyone, a handle, a session id, a project, or the start of
+    /// a session id. A project names only its member that joined last, of several at once the one with the last id.
+    fn mention(
+        &self,
+        token: &str,
+        online: &HashMap<String, Online>,
+        handles: &Handles,
+    ) -> Mention<'_> {
+        if token == "*"
+            || token.eq_ignore_ascii_case("all")
+            || token.eq_ignore_ascii_case("everyone")
+        {
+            return Mention::Everyone;
+        }
+        let members = || self.members.values();
+        let by_handle = handles.session(token).and_then(|session| self.members.get(session));
+        let by_id = || members().find(|m| m.session_id.eq_ignore_ascii_case(token));
+        let by_project = || {
+            let project = members().filter(|m| m.in_project(token, online.get(&m.session_id)));
+            project.max_by_key(|m| (m.joined_at, &m.session_id))
+        };
+        if let Some(member) = by_handle.or_else(by_id).or_else(by_project) {
+            return Mention::Member(member);
+        }
+        if token.len() < MIN_PREFIX_CHARS {
+            return Mention::Nobody;
+        }
+        let starts = |m: &&RoomMember| {
+            m.session_id
+                .get(..token.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(token))
+        };
+        let members: Vec<&RoomMember> = members().filter(starts).collect();
+        match members[..] {
+            [] => Mention::Nobody,
+            [member] => Mention::Member(member),
+            _ => Mention::Ambiguous(members),
+        }
+    }
+
+    fn summary_json(&self, online: &HashMap<String, Online>, labels: &Labels) -> Value {
         let mut members: Vec<&RoomMember> = self.members.values().collect();
         members.sort_by(|a, b| a.joined_at.cmp(&b.joined_at).then_with(|| a.session_id.cmp(&b.session_id)));
         let members_json: Vec<Value> = members
             .into_iter()
-            .map(|m| m.to_json(online.get(&m.session_id), names))
+            .map(|m| m.to_json(online.get(&m.session_id), labels))
             .collect();
         let mut object = Map::new();
         object.insert("name".into(), self.name.as_str().into());
@@ -769,17 +851,17 @@ impl Room {
         object.insert("members".into(), Value::Array(members_json));
         put(&mut object, "representative", &self.representative);
         if let Some(last) = self.messages.back() {
-            object.insert("lastMessage".into(), last.to_json(names));
+            object.insert("lastMessage".into(), last.to_json(labels));
         }
         Value::Object(object)
     }
 
-    fn detail_json(&self, online: &HashMap<String, Online>, names: &Names, limit: usize, after: u64) -> Value {
+    fn detail_json(&self, online: &HashMap<String, Online>, labels: &Labels, limit: usize, after: u64) -> Value {
         let filtered: Vec<&RoomMessage> = self.messages.iter().filter(|m| m.seq > after).collect();
         let start = filtered.len().saturating_sub(limit);
-        let messages: Vec<Value> = filtered[start..].iter().map(|m| m.to_json(names)).collect();
+        let messages: Vec<Value> = filtered[start..].iter().map(|m| m.to_json(labels)).collect();
         json!({
-            "room": self.summary_json(online, names),
+            "room": self.summary_json(online, labels),
             "messages": messages,
         })
     }
@@ -848,12 +930,12 @@ struct Event {
 }
 
 impl Event {
-    fn to_json(&self, names: &Names) -> Value {
+    fn to_json(&self, labels: &Labels) -> Value {
         let mut object = Map::new();
         object.insert("id".into(), self.id.as_str().into());
         object.insert("at".into(), format_iso_ms(self.at).into());
-        object.insert("from".into(), self.from.to_json(names));
-        object.insert("to".into(), self.to.to_json(names));
+        object.insert("from".into(), self.from.to_json(labels));
+        object.insert("to".into(), self.to.to_json(labels));
         put(&mut object, "room", &self.room);
         if !self.mentions.is_empty() {
             object.insert("mentions".into(), json!(self.mentions));
@@ -891,42 +973,49 @@ struct Message {
 }
 
 impl Message {
-    fn frame(&self, names: &Names) -> String {
+    fn frame(&self, labels: &Labels) -> String {
         let draft = (self.text.as_str(), self.urgent, &self.reply_to, self.hops);
-        message_frame_with_room(&self.id, &self.from, draft, self.room.as_deref(), &self.mentions, self.sent_at, names)
+        let room = self
+            .room
+            .as_deref()
+            .map(|room| (room, self.mentions.as_slice()));
+        let to_handle = labels.handles.of(&self.to.session_id);
+        message_frame(
+            &self.id,
+            &self.from,
+            draft,
+            room,
+            to_handle,
+            self.sent_at,
+            labels,
+        )
     }
 }
 
-/// The `message` frame that pushes a message to its target; `draft` is its text, urgent flag, `replyTo`, and hops.
+/// The `message` frame that pushes a message to its target; `draft` is its text, urgent flag, `replyTo`, and hops,
+/// `room` the chatroom it was posted to and the members it mentions, and `to_handle` the target's own handle.
 fn message_frame(
     id: &str,
     from: &Sender,
     (text, urgent, reply_to, hops): (&str, bool, &Option<String>, u64),
+    room: Option<(&str, &[String])>,
+    to_handle: Option<&str>,
     sent_at: i64,
-    names: &Names,
-) -> String {
-    message_frame_with_room(id, from, (text, urgent, reply_to, hops), None, &[], sent_at, names)
-}
-
-fn message_frame_with_room(
-    id: &str,
-    from: &Sender,
-    (text, urgent, reply_to, hops): (&str, bool, &Option<String>, u64),
-    room: Option<&str>,
-    mentions: &[String],
-    sent_at: i64,
-    names: &Names,
+    labels: &Labels,
 ) -> String {
     let mut object = Map::new();
     object.insert("type".into(), "message".into());
     object.insert("id".into(), id.into());
-    if let Some(room) = room {
+    if let Some((room, mentions)) = room {
         object.insert("room".into(), room.into());
+        if !mentions.is_empty() {
+            object.insert("mentions".into(), json!(mentions));
+        }
     }
-    if !mentions.is_empty() {
-        object.insert("mentions".into(), json!(mentions));
+    if let Some(handle) = to_handle {
+        object.insert("toHandle".into(), handle.into());
     }
-    object.insert("from".into(), from.to_json(names));
+    object.insert("from".into(), from.to_json(labels));
     object.insert("text".into(), text.into());
     object.insert("urgent".into(), urgent.into());
     put(&mut object, "replyTo", reply_to);
@@ -1013,6 +1102,7 @@ impl Online {
 pub struct OnlineSession {
     pub device: String,
     pub device_name: String,
+    pub handle: Option<String>,
     pub info: SessionInfo,
     pub connected_at: i64,
     pub state_since: i64,
@@ -1023,6 +1113,7 @@ impl OnlineSession {
     pub fn to_json(&self, recorded: bool) -> Value {
         let mut object = Map::new();
         object.insert("id".into(), self.info.id.as_str().into());
+        put(&mut object, "handle", &self.handle);
         object.insert("device".into(), self.device.as_str().into());
         object.insert("deviceName".into(), self.device_name.as_str().into());
         object.insert("host".into(), self.info.host.as_str().into());
@@ -1063,7 +1154,7 @@ struct Inner {
     rates: SlidingWindow,
     device_rates: SlidingWindow,
     events: VecDeque<Event>,
-    names: Names,
+    labels: Labels,
     /// Counts in-process renames, so that a snapshot of the store read before one does not undo it.
     names_generation: u64,
     /// Ordered persistence queue to the background SQLite writer thread (`None` in memory-only mode).
@@ -1093,6 +1184,49 @@ impl Inner {
                 }
             }
         }
+    }
+
+    /// Gives each of `sessions` that has no handle one, in order. A handle is not the name of a device or of a project
+    /// that a room member or an online session is in; so that this covers their own projects, the sessions are in their
+    /// rooms already. Their members are persisted after this, so no stored member lacks its handle.
+    fn assign_handles<'a>(&mut self, sessions: impl IntoIterator<Item = &'a str>) {
+        let mut avoid = None;
+        let mut rows = Vec::new();
+        for session in sessions {
+            if self.labels.handles.of(session).is_some() {
+                continue;
+            }
+            let avoid = avoid.get_or_insert_with(|| self.known_names());
+            let handle = self.labels.handles.pick(avoid);
+            self.labels
+                .handles
+                .insert(session.to_owned(), handle.clone());
+            rows.push(HandleRow {
+                session_id: session.to_owned(),
+                handle,
+                assigned_at: now_ms(),
+            });
+        }
+        if !rows.is_empty() {
+            self.persist(PersistOp::InsertHandles(rows));
+        }
+    }
+
+    /// The names of all devices and of the projects of room members and online sessions, in lower case.
+    fn known_names(&self) -> HashSet<String> {
+        let members = self
+            .rooms
+            .values()
+            .flat_map(|r| r.members.values())
+            .filter_map(|m| m.project.as_ref());
+        let online = self.online.values().map(|o| &o.info.project);
+        self.labels
+            .names
+            .values()
+            .chain(members)
+            .chain(online)
+            .map(|name| name.to_ascii_lowercase())
+            .collect()
     }
 
     /// Queues a frame for connection `conn`; one whose queue would grow past its maximum is closed with 1008.
@@ -1254,17 +1388,28 @@ impl Inner {
                 let frame = match outcome {
                     Outcome::Accepted { id, delivered, target } => json!({
                         "type": "sent", "clientId": client_id, "id": id,
-                        "status": if delivered { "delivered" } else { "queued" }, "to": target.to_json(&self.names),
+                        "status": if delivered { "delivered" } else { "queued" }, "to": target.to_json(&self.labels),
                     }),
-                    Outcome::RoomAccepted { id, room, target, notified, unmatched } => {
-                        let notified_json: Vec<Value> = notified.iter().map(|t| t.to_json(&self.names)).collect();
+                    Outcome::RoomAccepted {
+                        id,
+                        room,
+                        target,
+                        notified,
+                        unmatched,
+                        ambiguous,
+                    } => {
+                        let notified_json: Vec<Value> = notified.iter().map(|t| t.to_json(&self.labels)).collect();
                         let mut frame = json!({
                             "type": "sent", "clientId": client_id, "id": id,
                             "status": "delivered", "room": room, "notified": notified_json,
-                            "to": target.to_json(&self.names),
+                            "to": target.to_json(&self.labels),
                         });
                         if !unmatched.is_empty() {
                             frame["unmatched"] = json!(unmatched);
+                        }
+                        if !ambiguous.is_empty() {
+                            frame["ambiguous"] =
+                                ambiguous.iter().map(|a| a.to_json(&self.labels)).collect();
                         }
                         frame
                     }
@@ -1301,7 +1446,7 @@ impl Inner {
     fn status(&mut self, message: &Message, status: Status, at: i64) {
         let Some(conn) = message.from.session_id().and_then(|s| self.conn_of(s)) else { return };
         let frame = json!({
-            "type": "status", "id": message.id, "status": status.as_str(), "to": message.to.to_json(&self.names),
+            "type": "status", "id": message.id, "status": status.as_str(), "to": message.to.to_json(&self.labels),
             "at": format_iso_ms(at),
         });
         self.push(conn, frame.to_string());
@@ -1384,7 +1529,7 @@ impl Relay {
                 rates: SlidingWindow::new(config.sends_per_minute, minute),
                 device_rates: SlidingWindow::new(config.sends_per_minute_per_device, minute),
                 events: VecDeque::new(),
-                names: Names::new(),
+                labels: Labels::default(),
                 names_generation: 0,
                 persist: None,
             }),
@@ -1409,7 +1554,7 @@ impl Relay {
         let mut live_expiries = Vec::with_capacity(hydrated.live_messages.len());
         {
             let inner = relay.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-            inner.names = hydrated.names;
+            inner.labels = hydrated.labels;
             inner.rooms = hydrated.rooms;
             for (message, remaining) in hydrated.live_messages {
                 let id = message.id.clone();
@@ -1428,6 +1573,13 @@ impl Relay {
             }
             inner.events = events;
             inner.persist = Some(persist_tx);
+            // Members from before handles existed get theirs now, in the order in which they joined.
+            let mut members: Vec<(i64, String)> =
+                (inner.rooms.values().flat_map(|r| r.members.values()))
+                    .map(|m| (m.joined_at, m.session_id.clone()))
+                    .collect();
+            members.sort();
+            inner.assign_handles(members.iter().map(|(_, session)| session.as_str()));
         }
         relay.persist_worker = Some(worker);
         let relay = Arc::new(relay);
@@ -1519,20 +1671,34 @@ impl Relay {
     pub fn set_names(&self, names: Names, generation: u64) {
         let mut inner = self.lock();
         if inner.names_generation == generation {
-            inner.names = names;
+            inner.labels.names = names;
         }
     }
 
     /// Names device `id` `name` from now on.
     pub fn rename(&self, id: &str, name: &str) {
         let mut inner = self.lock();
-        inner.names.insert(id.to_owned(), name.to_owned());
+        inner.labels.names.insert(id.to_owned(), name.to_owned());
         inner.names_generation += 1;
     }
 
     /// The current display name of device `id`, its id when it has none.
     pub fn device_name(&self, id: &str) -> String {
-        name_of(&self.lock().names, id).to_owned()
+        name_of(&self.lock().labels.names, id).to_owned()
+    }
+
+    /// The handle of `session`, if it has one.
+    pub fn handle(&self, session: &str) -> Option<String> {
+        self.lock().labels.handles.of(session).map(str::to_owned)
+    }
+
+    /// The session whose handle is `to`, ignoring case; `None` when `to` is the id of an online session.
+    pub fn session_by_handle(&self, to: &str) -> Option<String> {
+        let inner = self.lock();
+        if inner.online.contains_key(to) {
+            return None;
+        }
+        inner.labels.handles.session(to).map(str::to_owned)
     }
 
     /// The owner of `session` ("Ownership" in `docs/RELAY.md`), given the device pika's sessions table records for it.
@@ -1540,15 +1706,21 @@ impl Relay {
         self.lock().owner(session, recorded_device).map(str::to_owned)
     }
 
-    /// A target as JSON, with its device's current name.
+    /// A target as JSON, with its handle and its device's current name.
     pub fn target_json(&self, target: &Target) -> Value {
-        target.to_json(&self.lock().names)
+        target.to_json(&self.lock().labels)
     }
 
-    /// Multiple targets as JSON, with their devices' current names.
+    /// Multiple targets as JSON, with their handles and their devices' current names.
     pub fn targets_json(&self, targets: &[Target]) -> Vec<Value> {
-        let names = &self.lock().names;
-        targets.iter().map(|t| t.to_json(names)).collect()
+        let labels = &self.lock().labels;
+        targets.iter().map(|t| t.to_json(labels)).collect()
+    }
+
+    /// Ambiguous mentions as JSON, their members as `targets_json`.
+    pub fn ambiguous_json(&self, ambiguous: &[Ambiguous]) -> Vec<Value> {
+        let labels = &self.lock().labels;
+        ambiguous.iter().map(|a| a.to_json(labels)).collect()
     }
 
     /// Registers a new connection of `device`, made with the token whose SHA-256 is `token_hash`, or `None` when the
@@ -1637,7 +1809,7 @@ impl Relay {
         let welcome = json!({
             "type": "welcome",
             "device": device,
-            "deviceName": name_of(&inner.names, &device),
+            "deviceName": name_of(&inner.labels.names, &device),
             "serverVersion": env!("CARGO_PKG_VERSION"),
             "limits": {
                 "ttlSeconds": self.config.ttl.as_secs(),
@@ -1653,7 +1825,7 @@ impl Relay {
             .flatten()
             .filter_map(|m| inner.messages.get(m))
             .filter(|m| m.owner == device)
-            .map(|m| m.frame(&inner.names))
+            .map(|m| m.frame(&inner.labels))
             .collect();
         for frame in queued {
             inner.push(conn, frame);
@@ -1717,12 +1889,14 @@ impl Relay {
             .or_else(|| inner.online.get(&draft.to).map(|o| o.device.clone()));
         let config = &self.config;
         let id = self.new_id();
+        let to_handle = inner.labels.handles.of(&draft.to);
         // Text within its limit can still make a `message` frame over the frame limit: JSON escapes each control
         // character as six bytes.
         let too_large = || {
             let parts = (draft.text.as_str(), draft.urgent, &draft.reply_to, draft.hops);
             draft.text.len() > config.max_text_bytes
-                || message_frame(&id, &sender, parts, now, &inner.names).len() > config.max_frame_bytes
+                || message_frame(&id, &sender, parts, None, to_handle, now, &inner.labels).len()
+                    > config.max_frame_bytes
         };
         let rejection = if !draft.valid {
             Some(Reason::Invalid)
@@ -1779,7 +1953,7 @@ impl Relay {
         };
         match inner.online.get(&draft.to).filter(|o| o.device == message.owner).map(|o| o.conn) {
             Some(conn) => {
-                let frame = message.frame(&inner.names);
+                let frame = message.frame(&inner.labels);
                 inner.push(conn, frame);
                 message.reply = Some(reply);
                 let waiting = id.clone();
@@ -1837,8 +2011,16 @@ impl Relay {
         let too_large = || {
             let parts = (draft.text.as_str(), draft.urgent, &draft.reply_to, draft.hops);
             draft.text.len() > config.max_text_bytes
-                || message_frame_with_room(&id, &sender, parts, Some(&room_name), &draft.mentions, now, &inner.names)
-                    .len()
+                || message_frame(
+                    &id,
+                    &sender,
+                    parts,
+                    Some((&room_name, &draft.mentions)),
+                    None,
+                    now,
+                    &inner.labels,
+                )
+                .len()
                     > config.max_frame_bytes
         };
         let rejection = if !draft.valid || !valid_room_name(&room_name) {
@@ -1866,52 +2048,80 @@ impl Relay {
                 tokens.push(token);
             }
         }
-        let everyone = |t: &str| t.eq_ignore_ascii_case("all") || t.eq_ignore_ascii_case("everyone") || t == "*";
-        let mention_all = tokens.iter().any(|t| everyone(t));
 
         // Resolve mentions among the room's members; the sender may be named but is never notified.
-        let sender_sid = sender.session_id().map(str::to_owned);
         let mut notified_targets: Vec<(Target, String)> = Vec::new();
         let mut resolved_ids: Vec<String> = Vec::new();
-        let mut named = vec![false; tokens.len()];
+        let mut unmatched: Vec<String> = Vec::new();
+        let mut ambiguous: Vec<Ambiguous> = Vec::new();
         {
-            let Inner { rooms, online, remembered, queues, .. } = &*inner;
+            let Inner {
+                rooms,
+                online,
+                remembered,
+                queues,
+                labels,
+                ..
+            } = &*inner;
             let now_inst = Instant::now();
-            if let Some(room) = rooms.get(&room_name) {
-                for member in room.members.values() {
-                    let online = online.get(&member.session_id);
-                    let mut matched = mention_all;
-                    for (token, named) in tokens.iter().zip(named.iter_mut()) {
-                        if !everyone(token) && member.matches_mention(token, online) {
-                            *named = true;
-                            matched = true;
-                        }
+            let room = &rooms[&room_name];
+            let mut mention_all = false;
+            let mut named: HashSet<&str> = HashSet::new();
+            for token in tokens {
+                match room.mention(&token, online, &labels.handles) {
+                    Mention::Everyone => mention_all = true,
+                    Mention::Member(member) => {
+                        named.insert(&member.session_id);
                     }
-                    if sender_sid.as_deref() == Some(member.session_id.as_str()) {
-                        continue;
+                    Mention::Ambiguous(members) => {
+                        let members = members
+                            .iter()
+                            .map(|m| m.target(online.get(&m.session_id)))
+                            .collect();
+                        ambiguous.push(Ambiguous {
+                            token: token.clone(),
+                            members,
+                        });
+                        unmatched.push(token);
                     }
-                    if matched {
-                        let owner = online
-                            .map(|o| o.device.clone())
-                            .or_else(|| {
-                                remembered_owner_in(remembered, queues, &member.session_id, now_inst).map(str::to_owned)
-                            })
-                            .or_else(|| member.device.clone());
-                        resolved_ids.push(member.session_id.clone());
-                        let target = member.target(online);
-                        if let Some(owner) = owner {
-                            notified_targets.push((target, owner));
-                        } else {
-                            notified_targets.push((target, String::new()));
-                        }
-                    }
+                    Mention::Nobody => unmatched.push(token),
                 }
+            }
+            for member in room.members.values() {
+                let session = member.session_id.as_str();
+                if sender.session_id() == Some(session) || !(mention_all || named.contains(session))
+                {
+                    continue;
+                }
+                let online = online.get(session);
+                let owner = online
+                    .map(|o| o.device.clone())
+                    .or_else(|| {
+                        remembered_owner_in(remembered, queues, session, now_inst)
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| member.device.clone());
+                resolved_ids.push(session.to_owned());
+                notified_targets.push((member.target(online), owner.unwrap_or_default()));
             }
         }
 
-        // Recheck the final frame size after expanding mentions (e.g. `@all` or aliases) into full session IDs.
+        // Recheck the final frame size after expanding mentions (e.g. `@all` or aliases) into full session IDs, for the
+        // member whose own handle makes its frame the longest.
         let parts = (draft.text.as_str(), draft.urgent, &draft.reply_to, draft.hops);
-        if message_frame_with_room(&id, &sender, parts, Some(&room_name), &resolved_ids, now, &inner.names).len()
+        let to_handle = (notified_targets.iter())
+            .filter_map(|(target, _)| inner.labels.handles.of(&target.session_id))
+            .max_by_key(|handle| handle.len());
+        if message_frame(
+            &id,
+            &sender,
+            parts,
+            Some((&room_name, &resolved_ids)),
+            to_handle,
+            now,
+            &inner.labels,
+        )
+        .len()
             > config.max_frame_bytes
         {
             self.reject_room_send(&mut inner, (id, now), sender, draft, reply, Reason::TooLarge);
@@ -1919,11 +2129,6 @@ impl Relay {
         }
 
         let room_target = Target::for_room(&room_name);
-
-        let unmatched: Vec<String> = (tokens.into_iter().zip(named))
-            .filter(|(token, named)| !named && !everyone(token))
-            .map(|(token, _)| token)
-            .collect();
         let notified: Vec<Target> = notified_targets.iter().map(|(t, _)| t.clone()).collect();
         let mut refreshed_members: Vec<RoomMember> = Vec::new();
         let mut room_persistence = None;
@@ -2013,7 +2218,7 @@ impl Relay {
                 ack_wait: None,
             };
             if let Some(conn) = inner.online.get(&target.session_id).filter(|o| o.device == message.owner).map(|o| o.conn) {
-                let frame = message.frame(&inner.names);
+                let frame = message.frame(&inner.labels);
                 inner.push(conn, frame);
             }
             let expiring = notif_id.clone();
@@ -2023,7 +2228,17 @@ impl Relay {
             inner.messages.insert(notif_id, message);
         }
 
-        inner.answer(reply, Outcome::RoomAccepted { id, room: room_name, target: room_target, notified, unmatched });
+        inner.answer(
+            reply,
+            Outcome::RoomAccepted {
+                id,
+                room: room_name,
+                target: room_target,
+                notified,
+                unmatched,
+                ambiguous,
+            },
+        );
     }
 
     /// Lists all active chatrooms, most recently active first.
@@ -2031,7 +2246,7 @@ impl Relay {
         let inner = self.lock();
         let mut list: Vec<&Room> = inner.rooms.values().collect();
         list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.name.cmp(&b.name)));
-        list.into_iter().map(|r| r.summary_json(&inner.online, &inner.names)).collect()
+        list.into_iter().map(|r| r.summary_json(&inner.online, &inner.labels)).collect()
     }
 
     /// Reads one chatroom's summary and message history (`seq > after`, up to `limit` newest messages).
@@ -2039,7 +2254,7 @@ impl Relay {
         let name = normalize_room_name(raw_name);
         let inner = self.lock();
         let room = inner.rooms.get(name)?;
-        Some(room.detail_json(&inner.online, &inner.names, limit.clamp(1, MAX_ROOM_MESSAGES), after))
+        Some(room.detail_json(&inner.online, &inner.labels, limit.clamp(1, MAX_ROOM_MESSAGES), after))
     }
 
     /// Creates or updates a chatroom and adds `members` (each with its optional `Recorded` fallback).
@@ -2112,11 +2327,12 @@ impl Relay {
             }
             RoomRow::from_room(room)
         };
+        inner.assign_handles(members.iter().map(|(session, _)| session.as_str()));
         inner.persist(PersistOp::UpsertRoom(room_row));
         for member in upserted_members {
             inner.persist(PersistOp::UpsertRoomMember { room: name.to_owned(), member });
         }
-        Ok(inner.rooms[name].detail_json(&inner.online, &inner.names, MAX_ROOM_MESSAGES, 0))
+        Ok(inner.rooms[name].detail_json(&inner.online, &inner.labels, MAX_ROOM_MESSAGES, 0))
     }
 
     /// Joins, leaves, represents, or stops representing a chatroom for `session_id`. Joining and representing create
@@ -2187,6 +2403,7 @@ impl Relay {
                 }
                 (RoomRow::from_room(room), member)
             };
+            inner.assign_handles([session_id]);
             inner.persist(PersistOp::UpsertRoom(room_row));
             inner.persist(PersistOp::UpsertRoomMember { room: name.to_owned(), member });
         } else {
@@ -2223,7 +2440,7 @@ impl Relay {
             sessions.extend(previous);
             inner.announce_representative(name, current.as_deref(), sessions);
         }
-        Ok(inner.rooms[name].detail_json(&inner.online, &inner.names, MAX_ROOM_MESSAGES, 0))
+        Ok(inner.rooms[name].detail_json(&inner.online, &inner.labels, MAX_ROOM_MESSAGES, 0))
     }
 
     /// Whether `session` is a member of the room `name` and `device` owns it there (see `Inner::check_member`), given the
@@ -2366,7 +2583,8 @@ impl Relay {
             .values()
             .map(|o| OnlineSession {
                 device: o.device.clone(),
-                device_name: name_of(&inner.names, &o.device).to_owned(),
+                device_name: name_of(&inner.labels.names, &o.device).to_owned(),
+                handle: inner.labels.handles.of(&o.info.id).map(str::to_owned),
                 info: o.info.clone(),
                 connected_at: o.connected_at,
                 state_since: o.state_since,
@@ -2384,7 +2602,7 @@ impl Relay {
     /// The newest `limit` events, newest first.
     pub fn events(&self, limit: usize) -> Vec<Value> {
         let inner = self.lock();
-        inner.events.iter().rev().take(limit).map(|e| e.to_json(&inner.names)).collect()
+        inner.events.iter().rev().take(limit).map(|e| e.to_json(&inner.labels)).collect()
     }
 
     /// How many messages wait in the mailbox.
@@ -2441,10 +2659,10 @@ mod tests {
         let stale = Names::from([("laptop".to_owned(), "old".to_owned())]);
         relay.rename("laptop", "new");
         relay.set_names(stale, generation);
-        assert_eq!(relay.lock().names["laptop"], "new");
+        assert_eq!(relay.lock().labels.names["laptop"], "new");
         let fresh = Names::from([("laptop".to_owned(), "newer".to_owned())]);
         relay.set_names(fresh, relay.names_generation());
-        assert_eq!(relay.lock().names["laptop"], "newer");
+        assert_eq!(relay.lock().labels.names["laptop"], "newer");
     }
 
     #[test]
@@ -2456,6 +2674,102 @@ mod tests {
         assert!(!valid_session_id(&"x".repeat(129)));
         assert!(!valid_session_id("a/b"));
         assert!(!valid_session_id("é"));
+    }
+
+    #[test]
+    fn mentions_in_text() {
+        for (text, tokens) in [
+            ("@Milo", vec!["Milo"]),
+            ("请@Milo看一下", vec!["Milo"]),
+            ("，@Milo", vec!["Milo"]),
+            ("**@Milo** and _@Nora_", vec!["Milo"]),
+            (
+                "(@Milo) >@Nora \"@Otto\" #@Vera",
+                vec!["Milo", "Nora", "Otto", "Vera"],
+            ),
+            ("line\n@Milo\t@Nora", vec!["Milo", "Nora"]),
+            ("thanks @Milo.", vec!["Milo"]),
+            (
+                "@Milo-2, @web_app... @v1.2-",
+                vec!["Milo-2", "web_app", "v1.2"],
+            ),
+            ("@Milo @milo @MILO", vec!["Milo"]),
+            ("me@milo.dev", vec![]),
+            ("https://x.dev/@milo", vec![]),
+            ("`@Milo` but '@Nora'", vec!["Nora"]),
+            ("a.@b a_@b a-@b a+@b a=@b 1@b", vec![]),
+            ("@@Milo @Nora@Otto", vec!["Nora"]),
+            ("@ @. @-_- @", vec![]),
+            ("@é @*", vec![]),
+        ] {
+            assert_eq!(extract_mentions(text), tokens, "{text}");
+        }
+        let long = "x".repeat(MAX_ID_CHARS);
+        assert_eq!(extract_mentions(&format!("@{long}yz")), [long.as_str()]);
+    }
+
+    #[test]
+    fn a_mention_token_names_by_the_first_rule_that_matches() {
+        let member = |id: &str, project: &str, joined_at: i64| {
+            let recorded = Recorded {
+                device: "laptop".into(),
+                name: Some("worker".into()),
+                title: None,
+                project: Some(project.into()),
+            };
+            RoomMember::from_recorded(id, Some(&recorded), joined_at)
+        };
+        let mut room = Room::new("team".into(), None, 0);
+        for member in [
+            member("01a29ef4-7a5c", "My App", 3),
+            member("01a29ef4-8f8a", "my app", 2),
+            member("01a29ef4-9b59", "Milo", 1),
+            member("0b000000-0001", "01a29ef4-8f8a", 9),
+            member("0b000000-0002", "same-time", 5),
+            member("0b000000-0003", "same-time", 5),
+            member("nora", "docs", 1),
+        ] {
+            room.members.insert(member.session_id.clone(), member);
+        }
+        let mut handles = Handles::default();
+        handles.insert("0b000000-0001".into(), "Milo".into());
+        handles.insert("0b000000-0002".into(), "Nora".into());
+        handles.insert("outsider".into(), "Docs".into());
+        for (token, expected) in [
+            ("all", vec!["everyone"]),
+            ("Everyone", vec!["everyone"]),
+            ("*", vec!["everyone"]),
+            // A handle comes before a session id and a project, but only a member's.
+            ("mILO", vec!["0b000000-0001"]),
+            ("Nora", vec!["0b000000-0002"]),
+            ("docs", vec!["nora"]),
+            // A whole session id comes before a project.
+            ("01A29EF4-8F8A", vec!["01a29ef4-8f8a"]),
+            // Of a project, the member that joined last, and of several at once the one with the last id.
+            ("my-app", vec!["01a29ef4-7a5c"]),
+            ("MY APP", vec!["01a29ef4-7a5c"]),
+            ("my_app", vec!["01a29ef4-8f8a"]),
+            ("same-time", vec!["0b000000-0003"]),
+            ("01a29ef4-7", vec!["01a29ef4-7a5c"]),
+            (
+                "01A29EF4",
+                vec!["01a29ef4-7a5c", "01a29ef4-8f8a", "01a29ef4-9b59"],
+            ),
+            ("01a29ef", vec![]),
+            ("01a29ef4-7a5c-longer", vec![]),
+            ("worker", vec![]),
+            ("é*", vec![]),
+        ] {
+            let named: Vec<&str> = match room.mention(token, &HashMap::new(), &handles) {
+                Mention::Everyone => vec!["everyone"],
+                Mention::Member(member) => vec![&member.session_id],
+                Mention::Ambiguous(members) => {
+                    members.iter().map(|m| m.session_id.as_str()).collect()
+                }
+                Mention::Nobody => vec![],
+            };
+            assert_eq!(named, expected, "{token}");
+        }
     }
 
     #[test]
@@ -2532,7 +2846,15 @@ mod tests {
         assert_eq!(serde_json::from_str::<Sender>(r#"{"kind":"web"}"#).unwrap(), Sender::Web);
 
         let names = Names::from([("dev-1".into(), "MacBook".into()), ("dev-2".into(), "Workstation".into())]);
-        assert_eq!(sender.to_json(&names)["deviceName"], "MacBook");
-        assert_eq!(target.to_json(&names)["deviceName"], "Workstation");
+        let mut labels = Labels { names, handles: Handles::default() };
+        assert_eq!(sender.to_json(&labels)["deviceName"], "MacBook");
+        assert_eq!(target.to_json(&labels)["deviceName"], "Workstation");
+        assert!(sender.to_json(&labels).get("handle").is_none());
+
+        // A handle given after the message was stored shows too.
+        labels.handles.insert("s1".into(), "Milo".into());
+        labels.handles.insert("s2".into(), "Nora".into());
+        assert_eq!(sender.to_json(&labels)["handle"], "Milo");
+        assert_eq!(target.to_json(&labels)["handle"], "Nora");
     }
 }

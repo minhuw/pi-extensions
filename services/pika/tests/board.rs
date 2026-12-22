@@ -221,6 +221,32 @@ async fn a_room_lists_the_boards_of_its_members() {
     assert_eq!(sessions, [(COORDINATOR, "coordinator", DEVICE, false), ("coord-2", "second", OTHER, false)]);
     assert_eq!(items[0]["cards"][0]["title"], "task c1");
 
+    // Each board has its session's handle, in the room and on its own; a session in no room has none.
+    let room = browser_get(&a.app, "relay/rooms/swarm", &cookie)
+        .await
+        .json();
+    for board in items {
+        let member = room["room"]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["sessionId"] == board["sessionId"]);
+        assert!(board["handle"].is_string(), "{board}");
+        assert_eq!(board["handle"], member.unwrap()["handle"]);
+        let path = format!("relay/boards/{}", board["sessionId"].as_str().unwrap());
+        assert_eq!(
+            browser_get(&a.app, &path, &cookie).await.json()["handle"],
+            board["handle"]
+        );
+    }
+    assert!(
+        browser_get(&a.app, "relay/boards/outsider", &cookie)
+            .await
+            .json()
+            .get("handle")
+            .is_none()
+    );
+
     let r = browser_get(&a.app, "relay/rooms/nowhere/boards", &cookie).await;
     assert_eq!((r.status, r.json()), (StatusCode::NOT_FOUND, json!({ "error": "not_found" })));
 }

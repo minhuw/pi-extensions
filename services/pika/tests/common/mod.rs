@@ -22,7 +22,7 @@ pub const SESSION_ID: &str = "7f3c2a10-5b1e-4c3d-9a8e-1f2e3d4c5b6a";
 pub const RUN_ID: &str = "20261021-100000-abcd";
 pub const WAIT: Duration = Duration::from_secs(5);
 /// Current schema `PRAGMA user_version`, kept in sync with `UNDO_STEPS`.
-pub const SCHEMA_VERSION: i64 = 26;
+pub const SCHEMA_VERSION: i64 = 27;
 /// Per-version SQL that undoes schema version `v` back to `v - 1`, in ascending version order.
 /// Dropping v7's `search_fts` needs `pika::tokenizer::register`, which `rewind` calls before that step.
 pub const UNDO_STEPS: &[(usize, &str)] = &[
@@ -104,6 +104,7 @@ pub const UNDO_STEPS: &[(usize, &str)] = &[
          ALTER TABLE memory_revisions DROP COLUMN tier;
          ALTER TABLE memory_notes DROP COLUMN tier;",
     ),
+    (27, "DROP TABLE relay_handles;"),
 ];
 
 /// Rewinds `conn` from its current `PRAGMA user_version` down to `target_version`, running each intermediate undo step

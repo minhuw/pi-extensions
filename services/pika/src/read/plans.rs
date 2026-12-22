@@ -448,7 +448,8 @@ fn unused_sessions_root_indexes_are_dropped() {
     let conn = Connection::open(dir.path().join("pika.db")).unwrap();
     crate::tokenizer::register(&conn).unwrap();
     conn.execute_batch(
-        "DROP TABLE IF EXISTS memory_notes_fts;
+        "DROP TABLE relay_handles;
+         DROP TABLE IF EXISTS memory_notes_fts;
          ALTER TABLE memory_revisions DROP COLUMN tier;
          ALTER TABLE memory_notes DROP COLUMN tier;
          DROP INDEX IF EXISTS session_links_dream;
@@ -474,7 +475,7 @@ fn unused_sessions_root_indexes_are_dropped() {
     store
         .read(|conn| {
             let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            assert_eq!(version, 26);
+            assert_eq!(version, 27);
             assert_eq!(present(conn), Vec::<String>::new());
             Ok::<_, rusqlite::Error>(())
         })

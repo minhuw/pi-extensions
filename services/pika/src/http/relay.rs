@@ -87,13 +87,27 @@ async fn events(State(state): State<AppState>, Query(query): Query<BTreeMap<Stri
     Json(json!({ "items": state.relay.events(limit) })).into_response()
 }
 
-/// What pika records about a valid target id.
-async fn recorded(state: &AppState, draft: &Draft) -> anyhow::Result<Option<relay::Recorded>> {
+/// What pika records about a valid target. A handle in `draft.to` is first replaced by its session's id, unless `to` is
+/// itself the id of a recorded or online session.
+async fn resolve_target(
+    state: &AppState,
+    draft: &mut Draft,
+) -> anyhow::Result<Option<relay::Recorded>> {
     if !draft.valid || draft.room.is_some() {
         return Ok(None);
     }
-    let (store, to) = (state.store.clone(), draft.to.clone());
-    blocking(move || relay::recorded(&store, &to)).await
+    let recorded = async |id: String| {
+        let store = state.store.clone();
+        blocking(move || relay::recorded(&store, &id)).await
+    };
+    if let Some(found) = recorded(draft.to.clone()).await? {
+        return Ok(Some(found));
+    }
+    let Some(session) = state.relay.session_by_handle(&draft.to) else {
+        return Ok(None);
+    };
+    draft.to = session;
+    recorded(draft.to.clone()).await
 }
 
 fn reason_response(reason: Reason) -> Response {
@@ -113,9 +127,9 @@ async fn post_message(State(state): State<AppState>, body: Result<Json<Value>, J
         Ok(body) => body,
         Err(response) => return response,
     };
-    let draft = Draft::parse(&body, true);
+    let mut draft = Draft::parse(&body, true);
     refresh_names(&state).await;
-    let recorded = match recorded(&state, &draft).await {
+    let recorded = match resolve_target(&state, &mut draft).await {
         Ok(recorded) => recorded,
         Err(e) => return internal_error(e),
     };
@@ -126,7 +140,7 @@ async fn post_message(State(state): State<AppState>, body: Result<Json<Value>, J
             "id": id, "status": if delivered { "delivered" } else { "queued" }, "to": state.relay.target_json(&target),
         }))
         .into_response(),
-        Ok(Outcome::RoomAccepted { id, room, target, notified, unmatched }) => {
+        Ok(Outcome::RoomAccepted { id, room, target, notified, unmatched, ambiguous }) => {
             let mut body = json!({
                 "id": id, "status": "delivered", "room": room,
                 "notified": state.relay.targets_json(&notified),
@@ -134,6 +148,9 @@ async fn post_message(State(state): State<AppState>, body: Result<Json<Value>, J
             });
             if !unmatched.is_empty() {
                 body["unmatched"] = json!(unmatched);
+            }
+            if !ambiguous.is_empty() {
+                body["ambiguous"] = json!(state.relay.ambiguous_json(&ambiguous));
             }
             Json(body).into_response()
         }
@@ -402,6 +419,19 @@ async fn device_put_board(
     }
 }
 
+/// A stored board as JSON, with its session's handle and its device's current name.
+fn board_json(state: &AppState, found: &board::Board) -> serde_json::Map<String, Value> {
+    let mut object = found.to_json();
+    if let Some(handle) = state.relay.handle(&found.session_id) {
+        object.insert("handle".into(), handle.into());
+    }
+    object.insert(
+        "deviceName".into(),
+        state.relay.device_name(&found.device).into(),
+    );
+    object
+}
+
 /// Copies the session labels `name`, `title`, and `project` from `from` into a board's JSON, where present.
 fn label(board: &mut serde_json::Map<String, Value>, from: &serde_json::Map<String, Value>) {
     for key in ["name", "title", "project"] {
@@ -426,8 +456,7 @@ async fn board(State(state): State<AppState>, Path(session_id): Path<String>) ->
         Err(e) => return internal_error(e),
     };
     let Some(found) = boards.pop() else { return error(StatusCode::NOT_FOUND, "not_found") };
-    let mut object = found.to_json();
-    object.insert("deviceName".into(), state.relay.device_name(&found.device).into());
+    let mut object = board_json(&state, &found);
     if let Some(rec) = rec {
         label(&mut object, json!({ "name": rec.name, "title": rec.title, "project": rec.project }).as_object().unwrap());
     }
@@ -458,8 +487,7 @@ async fn room_boards(State(state): State<AppState>, Path(name): Path<String>) ->
     let items: Vec<Value> = boards
         .iter()
         .map(|found| {
-            let mut object = found.to_json();
-            object.insert("deviceName".into(), state.relay.device_name(&found.device).into());
+            let mut object = board_json(&state, found);
             if let Some(member) = members.iter().find(|m| m.get("sessionId") == Some(&json!(found.session_id))) {
                 label(&mut object, member);
                 object.insert("online".into(), member.get("online").cloned().unwrap_or(json!(false)));
@@ -680,9 +708,9 @@ async fn handle(
         ("state", true) => relay.state(conn, StateUpdate::parse(&frame).map_err(|_| BAD)?),
         ("send", true) => {
             let client_id = relay::client_id(&frame).ok_or(BAD)?;
-            let draft = Draft::parse(&Value::Object(frame), false);
+            let mut draft = Draft::parse(&Value::Object(frame), false);
             refresh_names(state).await;
-            let recorded = match recorded(state, &draft).await {
+            let recorded = match resolve_target(state, &mut draft).await {
                 Ok(recorded) => recorded,
                 Err(e) => {
                     tracing::error!("relay: looking up a session: {e:#}");

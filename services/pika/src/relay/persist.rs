@@ -14,7 +14,10 @@ use tokio::sync::oneshot;
 use crate::store::Store;
 use crate::util::now_ms;
 
-use super::{Event, MAX_ROOM_MESSAGES, Message, Names, Reason, Room, RoomMember, RoomMessage, Sender, Status, Target};
+use super::{
+    Event, HandleRow, Handles, Labels, MAX_ROOM_MESSAGES, Message, Reason, Room, RoomMember,
+    RoomMessage, Sender, Status, Target,
+};
 
 const PERSIST_CHANNEL_CAPACITY: usize = 4096;
 
@@ -142,6 +145,7 @@ impl MailboxRow {
 pub(super) enum PersistOp {
     UpsertRoom(RoomRow),
     UpsertRoomMember { room: String, member: RoomMember },
+    InsertHandles(Vec<HandleRow>),
     DeleteRoomMember { room: String, session_id: String },
     DeleteRoom { name: String },
     InsertRoomMessage { message: RoomMessage, max_messages: usize },
@@ -186,6 +190,14 @@ fn apply_persist_ops(tx: &Transaction, ops: &[PersistOp]) -> Result<()> {
                          joined_at = excluded.joined_at",
                 )?
                 .execute(params![room, m.session_id, m.device, m.name, m.title, m.project, m.model, m.joined_at])?;
+            }
+            PersistOp::InsertHandles(rows) => {
+                for row in rows {
+                    tx.prepare_cached(
+                        "INSERT INTO relay_handles (handle, session_id, assigned_at) VALUES (?1, ?2, ?3)",
+                    )?
+                    .execute(params![row.handle, row.session_id, row.assigned_at])?;
+                }
             }
             PersistOp::DeleteRoomMember { room, session_id } => {
                 tx.prepare_cached("DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2")?
@@ -345,20 +357,28 @@ pub(super) fn spawn_worker(
 
 /// Relay state hydrated from SQLite on startup.
 pub(super) struct Hydrated {
-    pub(super) names: Names,
+    pub(super) labels: Labels,
     pub(super) rooms: BTreeMap<String, Room>,
     pub(super) events: VecDeque<Event>,
     pub(super) live_messages: Vec<(Message, Duration)>,
 }
 
-/// Reads persisted relay rooms, events, and unexpired mailbox entries from `store`, expiring stale mailbox entries
-/// and orphan queued events in SQLite before returning.
+/// Reads persisted relay rooms, handles, events, and unexpired mailbox entries from `store`, expiring stale mailbox
+/// entries and orphan queued events in SQLite before returning.
 pub(super) fn hydrate(store: &Store, ttl: Duration, event_ring: usize) -> Result<Hydrated> {
     let now = now_ms();
     let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
-    let (names, rooms, events, live_messages, expired_mailbox_ids, has_orphan_queued) =
+    let (labels, rooms, events, live_messages, expired_mailbox_ids, has_orphan_queued) =
         store.read(|conn| -> Result<_> {
-            let names = crate::auth::device_names(conn)?;
+            let mut handles = Handles::default();
+            {
+                let mut stmt = conn.prepare("SELECT session_id, handle FROM relay_handles")?;
+                for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                    let (session_id, handle) = row?;
+                    handles.insert(session_id, handle);
+                }
+            }
+            let labels = Labels { names: crate::auth::device_names(conn)?, handles };
 
             let mut rooms = BTreeMap::new();
             {
@@ -641,7 +661,7 @@ pub(super) fn hydrate(store: &Store, ttl: Duration, event_ring: usize) -> Result
                 |r| r.get(0),
             )?;
 
-            Ok((names, rooms, events, live_messages, expired_mailbox_ids, has_orphan_queued))
+            Ok((labels, rooms, events, live_messages, expired_mailbox_ids, has_orphan_queued))
         })?;
 
     if !expired_mailbox_ids.is_empty() || has_orphan_queued {
@@ -659,5 +679,5 @@ pub(super) fn hydrate(store: &Store, ttl: Duration, event_ring: usize) -> Result
         })?;
     }
 
-    Ok(Hydrated { names, rooms, events, live_messages })
+    Ok(Hydrated { labels, rooms, events, live_messages })
 }
