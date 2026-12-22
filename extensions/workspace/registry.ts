@@ -6,6 +6,7 @@ import { lstat, mkdir, readdir, readFile, readlink, realpath } from "node:fs/pro
 import * as path from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { createLockFile, readLockFile, replaceLockFile, type LockFile } from "../lock-file.ts";
 import { assertNoMovedHold, holdRetention, pruneStaleHolds, validHolds, validPid, type WorkspaceHold } from "./holds.ts";
 import { assertNoLinuxMounts, inspectManagedInventory, parsePorcelainV1Z, type GitStatusEntry, type ManagedInventory } from "./inventory.ts";
 import {
@@ -146,7 +147,6 @@ const DEFAULT_REGISTRY_LOCK_STALE_MS = 30_000;
 const DEFAULT_REGISTRY_LOCK_TIMEOUT_MS = 10_000;
 const DEFAULT_REGISTRY_LOCK_RETRY_MS = 5;
 const MAX_REGISTRY_LOCK_RETRY_MS = 50;
-const MAX_STALE_RECOVERY_ATTEMPTS = 100;
 
 interface RegistryLockPayload {
 	pid: number;
@@ -175,24 +175,6 @@ function parseRegistryLockContent(raw: string): RegistryLockPayload | null {
 	}
 }
 
-function readLockFileSnapshot(lockPath: string): { raw: string; mtimeMs: number } | undefined {
-	let fd: number;
-	try {
-		fd = fs.openSync(lockPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw error;
-	}
-	try {
-		const st = fs.fstatSync(fd);
-		if (!st.isFile()) throw new Error("expected a regular lock file");
-		const raw = fs.readFileSync(fd, "utf8");
-		return { raw, mtimeMs: st.mtimeMs };
-	} finally {
-		fs.closeSync(fd);
-	}
-}
-
 function isRegistryLockStale(
 	parsed: RegistryLockPayload | null,
 	mtimeMs: number,
@@ -206,104 +188,21 @@ function isRegistryLockStale(
 	return !isPidAlive(parsed.pid);
 }
 
-function createLockFileExclusive(lockPath: string, token: string): void {
-	const payload = JSON.stringify({ pid: process.pid, token, ts: Date.now() });
-	const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR, 0o600);
-	try {
-		fs.writeFileSync(fd, payload, "utf8");
-	} catch (error) {
-		try {
-			fs.closeSync(fd);
-		} catch {
-			// Ignore close error.
-		}
-		try {
-			fs.unlinkSync(lockPath);
-		} catch {
-			// Ignore cleanup error.
-		}
-		throw error;
-	}
-	fs.closeSync(fd);
-}
-
-function tryRecoverStaleRegistryLock(lockPath: string, staleMs: number): boolean {
-	const claimPath = `${lockPath}.stale.${process.pid}.${randomUUID()}`;
-	try {
-		fs.renameSync(lockPath, claimPath);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-			return true;
-		}
-		throw error;
-	}
-
-	// Verify the claimed lock is still stale before deleting it; removing claimPath
-	// never unlinks a fresh lock created at lockPath after our rename.
-	try {
-		const snapshot = readLockFileSnapshot(claimPath);
-		if (!snapshot) return true;
-		const parsed = parseRegistryLockContent(snapshot.raw);
-		if (isRegistryLockStale(parsed, snapshot.mtimeMs, staleMs, Date.now())) {
-			try {
-				fs.unlinkSync(claimPath);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-			}
-			return true;
-		}
-		// A live contender replaced lockPath right before our rename — restore without overwriting a newer lock.
-		try {
-			fs.linkSync(claimPath, lockPath);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-				try {
-					fs.renameSync(claimPath, lockPath);
-					return false;
-				} catch {
-					// Best-effort restore failed; fall through to remove claimPath.
-				}
-			}
-		}
-		try {
-			fs.unlinkSync(claimPath);
-		} catch {
-			// Ignore cleanup error.
-		}
-		return false;
-	} catch (error) {
-		try {
-			fs.unlinkSync(claimPath);
-		} catch {
-			// Ignore cleanup error.
-		}
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-		throw error;
-	}
-}
-
 async function acquireRegistryLockFile(lockPath: string, options?: RegistryLockOptions): Promise<string> {
 	const staleMs = options?.staleMs ?? DEFAULT_REGISTRY_LOCK_STALE_MS;
 	const timeoutMs = options?.timeoutMs ?? DEFAULT_REGISTRY_LOCK_TIMEOUT_MS;
 	const baseDelayMs = Math.max(1, options?.retryDelayMs ?? DEFAULT_REGISTRY_LOCK_RETRY_MS);
 	const deadline = Date.now() + timeoutMs;
 	const token = randomUUID();
+	const payload = JSON.stringify({ pid: process.pid, token, ts: Date.now() });
 	let attempt = 0;
-	let recoveryAttempts = 0;
 
 	while (true) {
-		try {
-			createLockFileExclusive(lockPath, token);
-			return token;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-				throw error;
-			}
-		}
+		if (createLockFile(lockPath, payload)) return token;
 
-		let snapshot: { raw: string; mtimeMs: number } | undefined;
+		let snapshot: LockFile | undefined;
 		try {
-			snapshot = readLockFileSnapshot(lockPath);
+			snapshot = readLockFile(lockPath);
 		} catch (error) {
 			throw new Error(`Workspace registry lock is unreadable: ${lockPath}`, { cause: error });
 		}
@@ -312,11 +211,8 @@ async function acquireRegistryLockFile(lockPath: string, options?: RegistryLockO
 		}
 
 		const parsed = parseRegistryLockContent(snapshot.raw);
-		if (isRegistryLockStale(parsed, snapshot.mtimeMs, staleMs, Date.now()) && recoveryAttempts < MAX_STALE_RECOVERY_ATTEMPTS) {
-			recoveryAttempts += 1;
-			if (tryRecoverStaleRegistryLock(lockPath, staleMs)) {
-				continue;
-			}
+		if (isRegistryLockStale(parsed, snapshot.mtimeMs, staleMs, Date.now()) && replaceLockFile(lockPath, snapshot, payload)) {
+			return token;
 		}
 
 		const remainingMs = deadline - Date.now();
@@ -333,9 +229,10 @@ async function acquireRegistryLockFile(lockPath: string, options?: RegistryLockO
 	}
 }
 
+/** Needs no claim: a valid lock is stale only once its process is gone, so nobody else changes ours meanwhile. */
 function releaseRegistryLock(lockPath: string, token: string): void {
 	try {
-		const snapshot = readLockFileSnapshot(lockPath);
+		const snapshot = readLockFile(lockPath);
 		if (!snapshot) return;
 		const parsed = parseRegistryLockContent(snapshot.raw);
 		if (parsed && parsed.token === token && parsed.pid === process.pid) {
