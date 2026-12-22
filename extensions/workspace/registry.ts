@@ -1079,7 +1079,8 @@ export async function inspectWorkspaceSafety(
 				if (!managed) reviewReasons.add(kind === "ignored" ? "gitignored files present" : "uncommitted or untracked changes");
 				else if (kind === "tracked" || kind === "conflict") reviewReasons.add("tracked changes or conflicts");
 			}
-			const stash = await runGit(root, ["stash", "list"]);
+			// All worktrees share the repository's stash, which outlives them. Only a clone takes its own along.
+			const stash = isWorktree ? "" : await runGit(root, ["stash", "list"]);
 			if (stash.trim()) reviewReasons.add("git stash entries present");
 			snapshot.update(JSON.stringify([head, branch, raw, stash]));
 

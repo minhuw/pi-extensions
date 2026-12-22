@@ -179,7 +179,7 @@ Workspace inspection classifies each `<cwd>/.pi/workspaces/<name>` directory int
 | `PINNED` | Pinned via `/workspace pin <name>`, the `workspace` tool, interactive GC review, or recovery. | Always kept. |
 | `ACTIVE` | Owned by a live session or Pi process, held by a running process group, or still within its retention window. | Always kept. |
 | `SAFE` | Empty directory, clean clone with all commits pushed, clean linked worktree with commits reachable from other refs, or a workspace eligible for [managed cleanup](#managed-cleanup-and-recovery). | Removed automatically after saving any files marked for recovery. |
-| `REVIEW` | Tracked changes, conflicts, stashes, a clone without a remote, unpushed or unmerged commits, other local files outside managed cleanup, or a blocked safety check. | Kept by default. For known content risks, interactive GC offers `Keep for now`, `Pin permanently`, or `Remove anyway`. |
+| `REVIEW` | Tracked changes, conflicts, stashes in a clone, a clone without a remote, unpushed or unmerged commits, other local files outside managed cleanup, or a blocked safety check. | Kept by default. For known content risks, interactive GC offers `Keep for now`, `Pin permanently`, or `Remove anyway`. |
 
 GC rechecks ownership, pins, retention, directory identity, contents, and Git state before removal. A Git worktree lock, a corrupt registry, an incomplete inspection, or a change during review or copying stops removal. Neither `Remove anyway` nor `--yes` overrides these checks. The registry lock cannot prevent external programs from writing.
 

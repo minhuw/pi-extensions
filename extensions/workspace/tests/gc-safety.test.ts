@@ -56,16 +56,31 @@ function git(...args: string[]): string {
 	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" });
 }
 
+function seed(): void {
+	if (fs.existsSync(path.join(cwd, ".git"))) return;
+	git("init");
+	fs.writeFileSync(path.join(cwd, "tracked"), "committed\n");
+	git("add", "tracked");
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "seed");
+}
+
 function worktree(name: string): string {
-	if (!fs.existsSync(path.join(cwd, ".git"))) {
-		git("init");
-		fs.writeFileSync(path.join(cwd, "tracked"), "committed\n");
-		git("add", "tracked");
-		git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "seed");
-	}
+	seed();
 	const dir = path.join(root, name);
 	git("worktree", "add", "--detach", dir, "HEAD");
 	return dir;
+}
+
+function clone(name: string): string {
+	seed();
+	const dir = path.join(root, name);
+	git("clone", cwd, dir);
+	return dir;
+}
+
+function stash(dir: string, message: string): void {
+	fs.writeFileSync(path.join(dir, "tracked"), `${message}\n`);
+	git("-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "stash", "push", "-m", message);
 }
 
 /** Fail just the requested git subcommand. All other calls run real Git on the fixture. */
@@ -159,8 +174,38 @@ describe("Git worktree removal", () => {
 		expect(git("worktree", "list", "--porcelain", "-z")).toContain(dir);
 	});
 
-	it.each(["worktree list", "status", "stash list", "for-each-ref", "rev-list"])("blocks manual deletion if git %s fails", async (command) => {
+	it("collects a clean worktree despite stashes and leaves them in the repository", async () => {
 		const dir = worktree("wt");
+		stash(cwd, "from main");
+		stash(dir, "from worktree");
+		const preview = await runWorkspaceGc({ cwd, agentDir, dryRun: true });
+		expect(preview.removed).toMatchObject([{ entry: { path: dir }, status: "SAFE", isWorktree: true }]);
+		const result = await runWorkspaceGc({ cwd, agentDir });
+		expect(result.removed).toMatchObject([{ entry: { path: dir }, status: "SAFE" }]);
+		expect(fs.existsSync(dir)).toBe(false);
+		expect(git("stash", "list")).toMatch(/from worktree\n.*from main\n$/);
+	});
+
+	it("does not count a stash made in the main checkout during review as a worktree change", async () => {
+		const dir = worktree("wt");
+		await writeFile(path.join(dir, "draft"), "draft");
+		const result = await runWorkspaceGc({ cwd, agentDir, confirmReview: async () => {
+			stash(cwd, "from main");
+			return "remove";
+		} });
+		expect(result.removed).toMatchObject([{ entry: { path: dir }, status: "REVIEW" }]);
+		expect(fs.existsSync(dir)).toBe(false);
+		expect(git("stash", "list")).toContain("from main");
+	});
+
+	it.each([
+		["worktree list", worktree],
+		["status", worktree],
+		["stash list", clone],
+		["for-each-ref", worktree],
+		["rev-list", worktree],
+	])("blocks manual deletion if git %s fails", async (command, create) => {
+		const dir = create("wt");
 		failGit(command);
 		const confirmReview = vi.fn(confirmRemove);
 		const result = await runWorkspaceGc({ cwd, agentDir, confirmReview });
