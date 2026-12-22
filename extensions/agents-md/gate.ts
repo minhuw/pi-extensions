@@ -1,8 +1,7 @@
 // agents-md's review gate: a built-in `edit` or `write` of an agent context file (AGENTS.md, CLAUDE.md, ...) in a
 // top-level interactive session waits until the user has seen its diff and the lint findings it adds, and applies only
-// on their Apply. Children (subagents, Herder steps, dreams) and sessions without a UI pass; while the user is away
-// (a selfdrive standing approval or active selfdrive session exists) the change is refused so it waits for their
-// review. `bash` is not gated.
+// on their Apply. Children (subagents, Herder steps, dreams) and sessions without a UI pass.
+// `bash` is not gated.
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -12,10 +11,6 @@ import { CONTEXT_FILE_NAMES, formatFinding, lintContextFile, newFindings, reposi
 import { CHOICES, DEFAULT_CONTEXT, diffPatch, hunkHeader, MAX_FINDINGS, NO_NEWLINE_MARKER, normalizeLineEndings, promptReviewDialog, REVIEW_CHOICES, reviewAction } from "./review-ui.ts";
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
-/** selfdrive publishes its grants here while the user is away; read it, never import selfdrive. */
-export const STANDING_APPROVAL_KEY = Symbol.for("pi-extensions.standing-approval");
-/** selfdrive publishes its active session mode here while the user is away; read it, never import selfdrive. */
-export const SESSION_MODES_KEY = Symbol.for("pi-extensions.session-modes");
 
 /** The diff lines (hunk headers and body) the dialog shows at most. */
 export const MAX_DIFF_LINES = 40;
@@ -26,8 +21,6 @@ export const reasons = {
 		const trimmed = note?.trim().replace(/[\s.]+$/, "");
 		return `The user rejected this change to ${path}${trimmed ? `: ${trimmed}` : ""}. Do not retry it unchanged.`;
 	},
-	away: (path: string) =>
-		`The user is away (self-driving mode), and changes to ${path} wait for their review. Do not make this change now; describe it in your report instead.`,
 	inexact: (path: string, index: number) =>
 		`edits[${index}].oldText matches ${path} only after ignoring trailing whitespace or Unicode quotes, dashes, or spaces, and the user reviews the exact result of every change to it. Read the file and retry with its exact text.`,
 };
@@ -44,20 +37,7 @@ export function isChildSession(ctx: Pick<ExtensionContext, "mode" | "sessionMana
 	return entries.some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);
 }
 
-/** Whether the user is away: some session of this process holds a selfdrive standing approval or active selfdrive mode. */
-export function userAway(): boolean {
-	const shared = globalThis as Record<symbol, unknown>;
-	const registry = shared[STANDING_APPROVAL_KEY] as { grants?: unknown } | undefined;
-	if (registry?.grants instanceof Map && registry.grants.size > 0) return true;
-	const modesRegistry = shared[SESSION_MODES_KEY] as { modes?: unknown } | undefined;
-	if (!(modesRegistry?.modes instanceof Map)) return false;
-	for (const modes of modesRegistry.modes.values()) {
-		if (modes instanceof Set && modes.has("selfdrive")) return true;
-	}
-	return false;
-}
-
-// ---- Paths (as selfdrive's guard resolves them; extensions do not import each other) ----
+// ---- Paths ----
 
 /** The deepest existing ancestor's real path followed by the missing rest, following a dangling symlink. */
 function canonical(path: string, seen = new Set<string>()): string {
@@ -273,7 +253,6 @@ export async function reviewToolCall(toolName: string, input: unknown, ctx: Exte
 
 	const root = rootFor(file);
 	const path = displayPath(root, file);
-	if (userAway()) return { block: true, reason: reasons.away(path) };
 
 	const proposal = propose(toolName, args, file, path);
 	if (proposal.kind === "allow") return undefined;

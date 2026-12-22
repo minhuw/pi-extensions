@@ -13,7 +13,6 @@ import {
  SettingsManager,
  type AgentSession,
  type ExtensionFactory,
- type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import goalExtension from "../../index.ts";
 
@@ -24,7 +23,6 @@ export interface GoalSessionOptions {
  defaultTools?: string[];
  extraExtensions?: ExtensionFactory[];
  bind?: boolean;
- uiContext?: ExtensionUIContext;
  errors?: unknown[];
 }
 
@@ -39,7 +37,6 @@ export interface GoalSessionHandle {
 export interface GoalTestEnv {
  readonly directory: string;
  readonly modelRuntime: ModelRuntime;
- readonly sessionCount: number;
  createSession(options?: GoalSessionOptions): Promise<GoalSessionHandle>;
  dispose(): Promise<void>;
 }
@@ -63,9 +60,6 @@ export async function createGoalTestEnv(prefix = "pi-goal-"): Promise<GoalTestEn
  return {
   directory,
   modelRuntime,
-  get sessionCount() {
-   return createdCount;
-  },
   async createSession(options: GoalSessionOptions = {}): Promise<GoalSessionHandle> {
    const api = options.api ?? `goal-test-${createdCount}`;
    const faux = options.faux ?? fauxProvider({ api, provider: api, models: [{ id: "test" }] });
@@ -105,7 +99,6 @@ export async function createGoalTestEnv(prefix = "pi-goal-"): Promise<GoalTestEn
    const bind = async () => {
     await session.bindExtensions({
      mode: "rpc",
-     ...(options.uiContext ? { uiContext: options.uiContext } : {}),
      onError: error => { errors.push(error); },
     });
    };

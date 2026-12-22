@@ -48,7 +48,7 @@ export const DEFAULT_AGENTS: Map<string, AgentConfig> = new Map([
         'Fast read-only codebase reconnaissance. Use proactively whenever exploring unfamiliar code, answering "where is X / who calls Y / how does Z work", or gathering context that would read 5+ files — launch multiple recon agents in parallel in a single message for independent areas, and return compressed context another agent can use without re-reading files. Specify breadth: "quick", "medium" (default), or "thorough". Do NOT use for implementation or when the exact target path/symbol is already known.',
       builtinToolNames: READ_ONLY_TOOLS,
       extSelectors: ["ext:fff"],
-      extensions: ["fff", "selfdrive"],
+      extensions: ["fff"],
       skills: true,
       model: "magpie/codex/gpt-6-luna",
       serviceTier: "fast",
@@ -196,7 +196,7 @@ Concrete questions or missing decisions.`,
         "Read-only deep analysis and codebase audit agent that inherits the parent model. Use ONLY when an explicit audit/review command or skill invokes it (such as /herder-improve, /herder-simplify, /review, /simplify, or /deslop) or when the user explicitly asks for a deep read-only audit, critique, or second opinion. Do NOT spawn proactively after normal coding work — verify changes with tests and checks instead. Do NOT use for quick file lookup (use recon) or implementation (use worker).",
       builtinToolNames: READ_ONLY_TOOLS,
       extSelectors: ["ext:fff"],
-      extensions: ["fff", "selfdrive"],
+      extensions: ["fff"],
       skills: true,
       systemPrompt: `# READ-ONLY ANALYST
 

@@ -2,7 +2,7 @@
 // interactive ReviewDialog navigation/scrolling, and the TUI custom-dialog path in reviewToolCall.
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionContext, Theme, ThemeBg, ThemeColor, ThemeStyle } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
@@ -17,7 +17,7 @@ import {
 	visibleWidth,
 	VStack,
 } from "@earendil-works/pi-tui";
-import { reasons, reviewToolCall, STANDING_APPROVAL_KEY } from "../gate.ts";
+import { reasons, reviewToolCall } from "../gate.ts";
 import {
 	CHOICES,
 	diffStats,
@@ -707,10 +707,6 @@ describe("promptReviewDialog and reviewToolCall TUI custom UI", () => {
 
 	beforeEach(() => {
 		writeFileSync(join(repo, "AGENTS.md"), RULES);
-	});
-
-	afterEach(() => {
-		delete (globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY];
 	});
 
 	it("resolves undefined immediately when signal is already aborted and closes with undefined when aborted mid-review", async () => {

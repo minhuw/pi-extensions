@@ -124,7 +124,7 @@ describe("/herder", () => {
 		for (const path of [run.paths.goal, run.paths.plan, run.paths.notes]) expect(prompt).toContain(path);
 		expect(prompt).toContain(`at most ${MAX_CLARIFYING_QUESTIONS} clarifying questions`);
 		expect(prompt).toContain("recommended answer");
-		expect(prompt).toContain('herder_run { action: "approve_goal" }');
+		expect(prompt).toContain('herder_run { action: "approve_goal" }. The user confirms the goal');
 		expect(prompt).toContain("# Herder");
 		expect(prompt).not.toMatch(/^name: herder$/m);
 		expect(h.statuses.get(STATUS_KEY)).toBe("herder: drafting goal");

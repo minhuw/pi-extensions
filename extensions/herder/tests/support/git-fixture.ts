@@ -76,8 +76,6 @@ export interface GitFixtureLifecycle {
 }
 
 export interface GitFixtureLifecycleOptions {
-	/** Runs before registered cleanups in `afterEach`. */
-	beforeCleanup?: () => Promise<void> | void;
 	/** Runs after fixtures are removed in `afterEach`. */
 	afterCleanup?: () => Promise<void> | void;
 }
@@ -91,7 +89,6 @@ export function useGitFixtures(options?: GitFixtureLifecycleOptions): GitFixture
 	const cleanups: Array<() => Promise<void> | void> = [];
 	afterEach(async () => {
 		try {
-			await options?.beforeCleanup?.();
 			for (const fn of cleanups.splice(0)) await fn();
 		} finally {
 			for (const fixture of created.splice(0)) fixture.cleanup();

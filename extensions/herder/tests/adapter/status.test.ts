@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isBlocked, isFinished, isParked, statusText } from "../../src/adapter/status.ts";
+import { isFinished, isParked, statusText } from "../../src/adapter/status.ts";
 import { readLock } from "../../src/run/lock.ts";
 import { createRun, listRuns, unfinishedRuns } from "../../src/run/store.ts";
 import { useGitFixtures } from "../support/git-fixture.ts";
@@ -44,7 +44,7 @@ describe("run status", () => {
 		expect(listRuns(fixture.commonDir)).toEqual([draft.runId, approved.runId]);
 	});
 
-	it.each(["met", "blocked"] as const)("abandoning a verified %s run clears its parked or blocked classification", (verdict) => {
+	it.each(["met", "blocked"] as const)("only a run verified met is parked, until it is abandoned (%s)", (verdict) => {
 		const fixture = fixtures.create();
 		const head = fixture.head();
 		const run = createRun(fixture.commonDir, { title: "feature", base: head, repo: fixture.dir });
@@ -52,12 +52,10 @@ describe("run status", () => {
 		run.journal.append({ t: "verify.completed", head, verdict, checks: [], criteria: [], verifierRan: true });
 		const verified = run.state();
 		expect(isParked(verified)).toBe(verdict === "met");
-		expect(isBlocked(verified)).toBe(verdict === "blocked");
 		expect(unfinishedRuns(fixture.commonDir)).toHaveLength(1);
 		run.journal.append({ t: "run.finished", status: "abandoned", reason: "user" });
 		const state = run.state();
 		expect(isParked(state)).toBe(false);
-		expect(isBlocked(state)).toBe(false);
 		expect(unfinishedRuns(fixture.commonDir)).toEqual([]);
 	});
 });

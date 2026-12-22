@@ -11,7 +11,7 @@ import {
 
 it("scopes extensions on recon, analyst, and worker while retaining built-in search tools across the default fleet", () => {
   for (const name of ["recon", "analyst"]) {
-    expect(DEFAULT_AGENTS.get(name)?.extensions).toEqual(["fff", "selfdrive"]);
+    expect(DEFAULT_AGENTS.get(name)?.extensions).toEqual(["fff"]);
     expect(DEFAULT_AGENTS.get(name)?.extSelectors).toEqual(["ext:fff"]);
     expect(DEFAULT_AGENTS.get(name)?.excludeExtensions).toBeUndefined();
   }

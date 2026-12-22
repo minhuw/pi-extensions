@@ -82,7 +82,7 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
     prevAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = agentDir;
     delete (globalThis as Record<string, unknown>).__startedExts;
-    delete (globalThis as Record<string, unknown>).__selfdriveCalls;
+    delete (globalThis as Record<string, unknown>).__toolAuditCalls;
     delete (globalThis as Record<symbol, unknown>)[HOOKS_KEY];
     setDefaultsDisabled(false);
     registerAgents(new Map());
@@ -99,7 +99,7 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
     }
     faux.unregister();
     delete (globalThis as Record<string, unknown>).__startedExts;
-    delete (globalThis as Record<string, unknown>).__selfdriveCalls;
+    delete (globalThis as Record<string, unknown>).__toolAuditCalls;
     delete (globalThis as Record<symbol, unknown>)[HOOKS_KEY];
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
@@ -125,7 +125,7 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
   }
 
   it.skipIf(process.platform === "win32")(
-    "runs default recon cleanly without fff/selfdrive, emits zero extension-error activities, and does not start builtin:mcp",
+    "runs default recon cleanly without fff, emits zero extension-error activities, and does not start builtin:mcp",
     async () => {
       const mcpMarker = writeMcpConfig(cwd);
       writeFileSync(join(cwd, "sample.txt"), "hello\n");
@@ -162,16 +162,8 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
     },
   );
 
-  it("loads fff + selfdrive in recon, skips top-level extensions and pi-fff, and runs child-session hooks without exposing hook tools", async () => {
+  it("loads fff in recon, skips top-level extensions and pi-fff, and runs child-session hooks without exposing hook tools", async () => {
     writeToolExtension(cwd, "fff", ["fffind", "ffgrep"], "fff");
-    writeExtension(
-      cwd,
-      "selfdrive/index.js",
-      `export default (pi) => {
-        pi.on("session_start", () => { (globalThis.__startedExts ??= []).push("selfdrive"); });
-        pi.on("tool_call", (event) => { (globalThis.__selfdriveCalls ??= []).push(event.toolName); });
-      };`,
-    );
     writeToolExtension(cwd, "herder", ["herder_run"], "herder");
     writeToolExtension(cwd, "pika", ["recall_search", "memory_read"], "pika");
     writeToolExtension(cwd, "pi-fff.js", ["legacy_fff"], "pi-fff");
@@ -239,8 +231,7 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
     expect(registeredTools).not.toContain("legacy_fff");
 
     const startedExts = ((globalThis as Record<string, unknown>).__startedExts as string[] | undefined) ?? [];
-    expect(startedExts.sort()).toEqual(["fff", "selfdrive"]);
-    expect((globalThis as Record<string, unknown>).__selfdriveCalls).toEqual(["fffind"]);
+    expect(startedExts).toEqual(["fff"]);
     expect(hookSessionStarts).toBe(1);
     expect(hookToolCalls).toEqual(["fffind"]);
     expect(blockedWorkspaceCall).toMatchObject({ block: true });
@@ -257,10 +248,10 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
       writeToolExtension(cwd, "agents-md", ["agents_md_lint"], "agents-md");
       writeExtension(
         cwd,
-        "selfdrive/index.js",
+        "tool-audit/index.js",
         `export default (pi) => {
-          pi.on("session_start", () => { (globalThis.__startedExts ??= []).push("selfdrive"); });
-          pi.on("tool_call", (event) => { (globalThis.__selfdriveCalls ??= []).push(event.toolName); });
+          pi.on("session_start", () => { (globalThis.__startedExts ??= []).push("tool-audit"); });
+          pi.on("tool_call", (event) => { (globalThis.__toolAuditCalls ??= []).push(event.toolName); });
         };`,
       );
 
@@ -341,8 +332,8 @@ describe("default recon and worker extension/MCP scoping (real pi runtime)", () 
         expect(registeredTools).not.toContain(toolName);
       }
       const startedExts = ((globalThis as Record<string, unknown>).__startedExts as string[] | undefined) ?? [];
-      expect(startedExts.sort()).toEqual(["agents-md", "fff", "selfdrive"]);
-      expect((globalThis as Record<string, unknown>).__selfdriveCalls).toEqual(["agents_md_lint"]);
+      expect(startedExts.sort()).toEqual(["agents-md", "fff", "tool-audit"]);
+      expect((globalThis as Record<string, unknown>).__toolAuditCalls).toEqual(["agents_md_lint"]);
       expect(pikaChildHookStarts).toBe(1);
       expect(activities.filter((a) => a.toolName.startsWith("extension-error:"))).toEqual([]);
     },

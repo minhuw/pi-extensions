@@ -307,7 +307,7 @@ describe("statusline footer visual language", () => {
 		const palette = statusPalette(theme);
 		expect(statusHue(theme, "language")).toBe(palette[6 % palette.length]);
 		expect(statusHue(theme, "spokesman")).toBe(palette[7 % palette.length]);
-		const slots = { autoresearch: 0, herder: 1, goal: 2, [PROCESS_STATUS_KEY]: 3, subagents: 4, language: 6, spokesman: 7, swarm: 8, selfdrive: 10, representative: 11, "magpie-quota": 12 };
+		const slots = { autoresearch: 0, herder: 1, goal: 2, [PROCESS_STATUS_KEY]: 3, subagents: 4, language: 6, spokesman: 7, swarm: 8, representative: 11, "magpie-quota": 12 };
 		for (const [key, slot] of Object.entries(slots)) {
 			expect(statusHue(theme, key)).toBe(palette[slot % palette.length]);
 		}
@@ -1553,10 +1553,10 @@ describe("statusline footer rendering", () => {
 		}
 	});
 
-	it.each(["full", "compact"])("keeps modes in the %s bar and representative in the optional collaboration summary", async (mode) => {
+	it.each(["full", "compact"])("keeps swarm in the %s bar and representative in the optional collaboration summary", async (mode) => {
 		const harness = createHarness(`modes-bar-${mode}`, "tui", {
 			extensionStatuses: [],
-			keyedExtensionStatuses: { representative: "📣 rep #auth", selfdrive: "🚗 selfdrive 2h13m", swarm: "🐝 swarm", language: "English" },
+			keyedExtensionStatuses: { representative: "📣 rep #auth", swarm: "🐝 swarm", language: "English" },
 		});
 		statuslineFooter(harness.pi);
 		await harness.emit("session_start", { reason: "startup" });
@@ -1566,16 +1566,16 @@ describe("statusline footer rendering", () => {
 			const bar = lines[0]!;
 			// Routine representative folds into the desk workspace row (3 rows total).
 			expect(lines).toHaveLength(mode === "full" ? 3 : 1);
-			const order = ["English", "\u{F024B} swarm", "\u{F046E} selfdrive 2h13m", "42.5%"].map(text => bar.indexOf(text));
+			const order = ["English", "\u{F024B} swarm", "42.5%"].map(text => bar.indexOf(text));
 			expect(order.every(index => index >= 0)).toBe(true);
 			expect(order).toEqual([...order].sort((a, b) => a - b));
-			expect(bar).not.toMatch(/[🐝🚗📣]/u);
+			expect(bar).not.toMatch(/[🐝📣]/u);
 			const collabRow = mode === "full" ? lines.at(-1)! : lines[0]!;
 			expect(collabRow).toContain("\u{F01A1} rep #auth");
 			expect(collabRow).not.toContain("📣");
 			if (mode === "full") expect(bar).not.toContain("rep #auth");
-			for (const line of lines.slice(1)) expect(line).not.toMatch(/swarm|selfdrive/);
-			for (const key of ["swarm", "selfdrive", "representative"]) {
+			for (const line of lines.slice(1)) expect(line).not.toContain("swarm");
+			for (const key of ["swarm", "representative"]) {
 				harness.setStatus(key);
 				expect(harness.getFooter()!.render(240).join("\n")).not.toContain(key === "representative" ? "rep #auth" : key);
 			}
@@ -1585,7 +1585,7 @@ describe("statusline footer rendering", () => {
 		}
 	});
 
-	it("keeps the other statuses on their row beside the modes in full mode", async () => {
+	it("keeps the other statuses on their row beside swarm in full mode", async () => {
 		const harness = createHarness("modes-beside-row", "tui", { keyedExtensionStatuses: { swarm: "🐝 swarm", other: "SYNC" } });
 		statuslineFooter(harness.pi);
 		await harness.emit("session_start", { reason: "startup" });
@@ -1601,7 +1601,7 @@ describe("statusline footer rendering", () => {
 		}
 	});
 
-	it.each(["full", "compact"])("keeps the modes in the %s bar longer than the provider and the language, and drops them whole", async (mode) => {
+	it.each(["full", "compact"])("keeps swarm in the %s bar longer than the provider and the language, and drops it whole", async (mode) => {
 		// Full mode draws the bar only above the phone tier, so a longer model name crowds it there.
 		const model = mode === "full" ? { id: "k3-preview-with-a-much-longer-model-name-2026", provider: "moonshot", reasoning: true } : undefined;
 		const narrowest = mode === "full" ? FOOTER_TIERS.phoneMax + 1 : 24;
@@ -1612,25 +1612,25 @@ describe("statusline footer rendering", () => {
 			await harness.runCommand("footer", mode);
 			return harness;
 		};
-		const harness = await start(`modes-order-${mode}`, { swarm: "🐝 swarm", selfdrive: "🚗 selfdrive", language: "English" });
+		const harness = await start(`modes-order-${mode}`, { swarm: "🐝 swarm 2/5 · 1 doing", language: "English" });
 		const baseline = await start(`modes-order-baseline-${mode}`, { language: "English" });
 		try {
-			const seen = { modesWithoutLanguage: false, dropped: false };
+			const seen = { swarmWithoutLanguage: false, dropped: false };
 			for (let width = 160; width >= narrowest; width--) {
 				const line = harness.getFooter()!.render(width)[0]!;
 				const swarm = line.includes("\u{F024B} swarm");
-				expect(line.includes("\u{F046E} selfdrive"), `${width}`).toBe(swarm);
+				expect(line.includes("2/5 · 1 doing"), `${width}`).toBe(swarm);
 				if (!swarm) {
 					seen.dropped = true;
 					expect(line, `${width}`).toBe(baseline.getFooter()!.render(width)[0]);
 					continue;
 				}
-				if (!line.includes("English")) seen.modesWithoutLanguage = true;
+				if (!line.includes("English")) seen.swarmWithoutLanguage = true;
 				// Whatever gave way already, the model and the context percentage stay.
 				expect(line, `${width}`).toMatch(/\d+\.\d%/);
 				if (line.includes("(moonshot)")) expect(line, `${width}`).toContain("English");
 			}
-			expect(seen).toEqual({ modesWithoutLanguage: true, dropped: true });
+			expect(seen).toEqual({ swarmWithoutLanguage: true, dropped: true });
 		} finally {
 			harness.disposeFooter();
 			baseline.disposeFooter();
@@ -1903,8 +1903,7 @@ describe("statusline footer powerline style", () => {
 				{ id: "fast-on", type: "custom", customType: "magpie-fast", data: { enabled: true } },
 			],
 			keyedExtensionStatuses: {
-				language: "English", spokesman: "auto · Kimi", swarm: "🐝 swarm",
-				selfdrive: "🚗 selfdrive 2h13m",
+				language: "English", spokesman: "auto · Kimi", swarm: "🐝 swarm 12/25 · 10 blocked",
 			},
 		});
 		statuslineFooter(harness.pi);
@@ -1915,9 +1914,8 @@ describe("statusline footer powerline style", () => {
 				const lines = harness.getFooter()!.render(width);
 				for (const line of lines) expect(visibleWidth(line), `${width}`).toBeLessThanOrEqual(width);
 				const identity = lines[0]!.replace(/\x1b\[[0-9;]*m/g, "");
-				const swarmLabel = nerdFonts === "1" ? "\u{F024B} swarm" : "swarm";
-				const selfdriveLabel = nerdFonts === "1" ? "\u{F046E} selfdrive 2h13m" : "selfdrive 2h13m";
-				for (const value of ["gpt-6.1-terra", " ON  ", "XHIGH", "English", "auto · Kimi", swarmLabel, selfdriveLabel, "2×", "42.5%"]) {
+				const swarmLabel = nerdFonts === "1" ? "\u{F024B} swarm 12/25 · 10 blocked" : "swarm 12/25 · 10 blocked";
+				for (const value of ["gpt-6.1-terra", " ON  ", "XHIGH", "English", "auto · Kimi", swarmLabel, "2×", "42.5%"]) {
 					expect(identity, `${width}`).toContain(value);
 				}
 				if (width <= 125) expect(identity, `${width}`).toContain("queued");
@@ -2740,7 +2738,7 @@ describe("statusline footer powerline style", () => {
 					autoresearch: "research 2/5", herder: "herder: T2 integrate · 3/5 tasks", goal: "↻ build · next 4m",
 					subagents: "subagents: on", other: "SYNC",
 					language: "English", spokesman: "gpt-4o-mini", swarm: "🐝 swarm",
-					selfdrive: "🚗 selfdrive", representative: "📣 rep #dev", "relay-rooms": "#dev #dev-old #ops",
+					representative: "📣 rep #dev", "relay-rooms": "#dev #dev-old #ops",
 				},
 			});
 			statuslineFooter(harness.pi);
@@ -3791,7 +3789,7 @@ describe("statusline footer session isolation", () => {
 		const catalog = [model];
 		const harness = createHarness(`magpie-fast-${mode}`, "tui", {
 			model, registryModels: catalog, branch, extensionStatuses: [], hasPendingMessages: true,
-			keyedExtensionStatuses: { language: "简体中文", swarm: "🐝 swarm", selfdrive: "🚗 selfdrive" },
+			keyedExtensionStatuses: { language: "简体中文", swarm: "🐝 swarm" },
 		});
 		statuslineFooter(harness.pi);
 		await harness.emit("session_start", { type: "session_start", reason: "startup" });
@@ -3800,7 +3798,7 @@ describe("statusline footer session isolation", () => {
 		try {
 			vi.stubEnv("STATUSLINE_NERD_FONTS", "0");
 			expect(line()).toContain(`${model.id}  ϟ OFF  ∴ HIGH`);
-			expect(line()).toMatch(/ {3,}简体中文  swarm  selfdrive  ━/);
+			expect(line()).toMatch(/ {3,}简体中文  swarm  ━/);
 			expect(line()).not.toContain("0×");
 			branch.push({ id: "on", type: "custom", customType: "magpie-fast", data: { enabled: true } });
 			expect(line()).toContain(`${model.id}  ϟ ON  ∴ HIGH`);

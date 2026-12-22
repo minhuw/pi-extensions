@@ -19,7 +19,6 @@ import herderExtension from "../../index.ts";
 import { HERDER_MENTION_RE, SKILL_LOCATIONS_MESSAGE } from "../../src/adapter/activation.ts";
 import { SKILL_PATH, SKILLS_DIR } from "../../src/adapter/prompts.ts";
 import { createGitFixture } from "../support/git-fixture.ts";
-import { standingRegistry } from "../../src/adapter/standing.ts";
 
 const extensionRoot = fileURLToPath(new URL("../../", import.meta.url));
 const skillsRoot = join(extensionRoot, "skills");
@@ -88,7 +87,6 @@ function expectHerderActive(tools: readonly string[], names: readonly string[]) 
 
 const sessionDirs: string[] = [];
 afterEach(async () => {
-	standingRegistry().grants.clear();
 	for (const directory of sessionDirs.splice(0)) await rm(directory, { recursive: true, force: true });
 });
 
@@ -208,24 +206,24 @@ describe("Herder explicit-mention activation", () => {
 		} finally { await h.dispose(); }
 	});
 
-	it("activates herder_* on a selfdrive custom message and records skill locations once", async () => {
-		const directory = await mkdtemp(join(tmpdir(), "herder-selfdrive-"));
+	it("activates herder_* on another extension's message that mentions Herder and records skill locations once", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "herder-custom-message-"));
 		sessionDirs.push(directory);
 		const h = await sessionAt(directory);
 		try {
 			expectHerderInactive(h.session.getActiveToolNames(), h.toolNames);
-			h.faux.setResponses([h.inspect(fauxAssistantMessage("Selfdrive continuing."))]);
+			h.faux.setResponses([h.inspect(fauxAssistantMessage("Continuing."))]);
 			const done = new Promise<void>((resolve) => {
 				const unsubscribe = h.session.subscribe((event) => { if (event.type === "agent_settled") { unsubscribe(); resolve(); } });
 			});
 			await h.session.extensionRunner.emitBeforeAgentStart({
 				messageType: "custom",
-				message: { role: "custom", customType: "selfdrive", content: "Self-driving mode is on. Run herder-improve and herder-simplify audits, then use Herder runs.", display: false },
+				message: { role: "custom", customType: "other-extension", content: "Run herder-improve and herder-simplify audits, then use Herder runs.", display: false },
 			} as never, { selectedTools: h.api.getActiveTools() } as never);
 			h.api.sendMessage(
 				{
-					customType: "selfdrive",
-					content: "Self-driving mode is on. Run herder-improve and herder-simplify audits, then use Herder runs.",
+					customType: "other-extension",
+					content: "Run herder-improve and herder-simplify audits, then use Herder runs.",
 					display: false,
 					details: { kind: "start" },
 				},

@@ -16,7 +16,6 @@ import { confirmDelivery } from "./confirm.ts";
 import { StepAgents } from "./external-agents.ts";
 import type { RunState } from "../journal/fold.ts";
 import type { DeliveryOutcome, DeliveryRequest, HerderRuntime, LaunchRequest, LiveOperation, RuntimeFactory, StatusReport, StepActivity } from "./runtime.ts";
-import { hasStandingGrants, standingGrant, type StandingApproval } from "./standing.ts";
 import { isFinished, planTasks, severalRunsText, statusPart, statusText, type RunEntry } from "./status.ts";
 
 export const FOLLOW_UP_TYPE = "herder:launch";
@@ -203,12 +202,6 @@ export class Herder {
 		if (runs.length === 1) return runs[0]!.runId;
 		if (unreadable.length) throw unreadable.at(-1)!;
 		return undefined;
-	}
-
-	/** The user's standing authorization (self-driving mode) covering the session's repository, if any. */
-	standing(s: Session): StandingApproval | undefined {
-		if (!hasStandingGrants()) return undefined;
-		try { return standingGrant(this.vcs(s).commonDir()); } catch { return undefined; }
 	}
 
 	/** A run to describe, without locking: `runId`, else the held run, else the active or latest run. */
@@ -468,7 +461,7 @@ export class Herder {
 	 * Stops the run's launch, journals `run.finished abandoned` through the runtime, and releases the lock. Returns the
 	 * run id and a warning when the run's refs or worktrees could not be removed.
 	 */
-	async abort(s: Session, runId?: string, reason = "aborted by the user"): Promise<{ runId: string; warning?: string }> {
+	async abort(s: Session, runId?: string): Promise<{ runId: string; warning?: string }> {
 		const commonDir = this.vcs(s).commonDir();
 		const id = runId ?? this.implied(s);
 		if (!id) throw new Error("No unfinished Herder run to abort.");
@@ -486,7 +479,7 @@ export class Herder {
 			throw new Error(`A Herder tool call of run ${id} is still stopping; run /herder abort again in a moment.`);
 		}
 		try {
-			const warning = await this.runtime(s, held).abandon(reason);
+			const warning = await this.runtime(s, held).abandon("aborted by the user");
 			return warning ? { runId: id, warning } : { runId: id };
 		} finally {
 			this.board.clearRun(held.runId);

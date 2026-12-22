@@ -71,7 +71,6 @@ it("keeps the audit's key instructions in order", async () => {
 		/Make every change with `edit`, never with `bash` or a script, so each change goes through the user's review dialog/,
 		/Do not retry a rejected change unchanged/,
 		/If an edit is rejected or blocked, keep the memory note/,
-		/blocked because the user is away, list it in the report as waiting for review/,
 		/Run `agents_md_lint` again after your edits/,
 		/End with a short report/,
 		/which changes the user rejected/,

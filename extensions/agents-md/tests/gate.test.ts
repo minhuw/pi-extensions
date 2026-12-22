@@ -26,7 +26,7 @@ vi.mock("../lint.ts", async (importOriginal) => {
 
 import agentsMdExtension from "../index.ts";
 import {
-	applyEdits, isChildSession, isGatedContextFile, MAX_DIFF_LINES, reasons, reviewToolCall, SESSION_MODES_KEY, STANDING_APPROVAL_KEY, truncateDiff, unifiedDiff, userAway,
+	applyEdits, isChildSession, isGatedContextFile, MAX_DIFF_LINES, reasons, reviewToolCall, truncateDiff, unifiedDiff,
 } from "../gate.ts";
 import { CHOICES } from "../review-ui.ts";
 import { initGitRepo, makeTempDir } from "./support/git.ts";
@@ -59,8 +59,6 @@ beforeEach(() => {
 
 afterEach(() => {
 	hooks.throwLint = false;
-	delete (globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY];
-	delete (globalThis as Record<symbol, unknown>)[SESSION_MODES_KEY];
 	rmSync(join(repo, "extensions"), { recursive: true, force: true });
 });
 
@@ -126,7 +124,7 @@ describe("unifiedDiff", () => {
 	});
 });
 
-describe("sessions and the away state", () => {
+describe("sessions", () => {
 	const entries = (...list: unknown[]) => ({ getEntries: () => list }) as unknown as ExtensionContext["sessionManager"];
 
 	it("treats sessions without a TUI or RPC mode, and sessions with a session link, as children", () => {
@@ -134,34 +132,6 @@ describe("sessions and the away state", () => {
 		expect(isChildSession({ mode: "rpc", sessionManager: entries({ type: "custom", customType: "other" }) })).toBe(false);
 		expect(isChildSession({ mode: "print", sessionManager: entries() })).toBe(true);
 		expect(isChildSession({ mode: "tui", sessionManager: entries({ type: "custom", customType: "pi-extensions.session-link", data: { parentSessionId: "p" } }) })).toBe(true);
-	});
-
-	it("reads selfdrive's standing approvals without creating the registry", () => {
-		const global = globalThis as Record<symbol, unknown>;
-		expect(userAway()).toBe(false);
-		expect(STANDING_APPROVAL_KEY in global).toBe(false);
-		expect(SESSION_MODES_KEY in global).toBe(false);
-		global[STANDING_APPROVAL_KEY] = { grants: new Map() };
-		expect(userAway()).toBe(false);
-		global[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
-		expect(userAway()).toBe(true);
-	});
-
-	it("reports userAway() as true when selfdrive is active in session-modes without a standing grant", () => {
-		const global = globalThis as Record<symbol, unknown>;
-		expect(userAway()).toBe(false);
-		expect(STANDING_APPROVAL_KEY in global).toBe(false);
-		expect(SESSION_MODES_KEY in global).toBe(false);
-
-		const modes = new Map<string, Set<string>>([["s1", new Set(["swarm"])]]);
-		global[SESSION_MODES_KEY] = { modes, listeners: new Set() };
-		expect(userAway()).toBe(false);
-
-		modes.set("s2", new Set(["selfdrive"]));
-		expect(userAway()).toBe(true);
-
-		modes.delete("s2");
-		expect(userAway()).toBe(false);
 	});
 });
 
@@ -206,32 +176,6 @@ describe("reviewToolCall", () => {
 	])("allows %s without asking", async (_name, options) => {
 		const { ctx, ui } = context({ answer: CHOICES.reject, ...options });
 		expect(await reviewToolCall("edit", edit("Run the tests.", "Run the tests twice."), ctx)).toBeUndefined();
-		expect(ui.select).not.toHaveBeenCalled();
-	});
-
-	it("refuses the change without asking while the user is away", async () => {
-		(globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
-		const { ctx, ui } = context({ answer: CHOICES.apply });
-		expect(await reviewToolCall("write", { path: "AGENTS.md", content: "x\n" }, ctx)).toEqual({
-			block: true,
-			reason: "The user is away (self-driving mode), and changes to AGENTS.md wait for their review. Do not make this change now; describe it in your report instead.",
-		});
-		expect(ui.select).not.toHaveBeenCalled();
-	});
-
-	it("refuses the change without asking when non-git selfdrive is active via session-modes only", async () => {
-		const global = globalThis as Record<symbol, unknown>;
-		expect(STANDING_APPROVAL_KEY in global).toBe(false);
-		global[SESSION_MODES_KEY] = { modes: new Map([["non-git-session", new Set(["selfdrive"])]]), listeners: new Set() };
-		const { ctx, ui } = context({ answer: CHOICES.apply });
-		expect(await reviewToolCall("write", { path: "AGENTS.md", content: "x\n" }, ctx)).toEqual({
-			block: true,
-			reason: reasons.away("AGENTS.md"),
-		});
-		expect(await reviewToolCall("edit", edit("Run the tests.", "Skip the tests."), ctx)).toEqual({
-			block: true,
-			reason: reasons.away("AGENTS.md"),
-		});
 		expect(ui.select).not.toHaveBeenCalled();
 	});
 
@@ -370,7 +314,7 @@ describe("reviewToolCall", () => {
 		"claude.md",
 		"agents.override.md",
 		"Agents.Override.MD",
-	])("gates mixed-case %s for both write and edit in interactive review and while away", async (name) => {
+	])("gates mixed-case %s for both write and edit", async (name) => {
 		const dir = join("extensions", `case-${name.replaceAll(".", "-")}`);
 		const rel = join(dir, name);
 		mkdirSync(join(repo, dir), { recursive: true });
@@ -400,22 +344,9 @@ describe("reviewToolCall", () => {
 		const applyEdit = context({ answer: CHOICES.apply });
 		expect(await reviewToolCall("edit", edit("- Rule 1.", "- Rule 2.", rel), applyEdit.ctx)).toBeUndefined();
 		expect(applyEdit.ui.select).toHaveBeenCalledTimes(1);
-
-		// Standing approval / away mode blocks both write and edit without prompting.
-		(globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
-		const away = context({ answer: CHOICES.apply });
-		expect(await reviewToolCall("write", { path: rel, content: "- Away write.\n" }, away.ctx)).toEqual({
-			block: true,
-			reason: reasons.away(rel),
-		});
-		expect(await reviewToolCall("edit", edit("- Rule 1.", "- Away edit.", rel), away.ctx)).toEqual({
-			block: true,
-			reason: reasons.away(rel),
-		});
-		expect(away.ui.select).not.toHaveBeenCalled();
 	});
 
-	it("gates mixed-case symlinks in both interactive review and away mode", async () => {
+	it("gates mixed-case symlinks", async () => {
 		const byName = join(repo, "extensions", "case-link-name");
 		const byTarget = join(repo, "extensions", "case-link-target");
 		mkdirSync(byName, { recursive: true });
@@ -434,21 +365,9 @@ describe("reviewToolCall", () => {
 			reason: reasons.rejected(join("extensions", "case-link-target", "agents.md")),
 		});
 		expect(interactive.ui.select).toHaveBeenCalledTimes(2);
-
-		(globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
-		const away = context({ answer: CHOICES.apply });
-		expect(await reviewToolCall("write", { path: "extensions/case-link-name/Agents.Md", content: "x\n" }, away.ctx)).toEqual({
-			block: true,
-			reason: reasons.away(join("docs", "guide.md")),
-		});
-		expect(await reviewToolCall("edit", edit("- Target.", "- Changed.", "extensions/case-link-target/NOTES.md"), away.ctx)).toEqual({
-			block: true,
-			reason: reasons.away(join("extensions", "case-link-target", "agents.md")),
-		});
-		expect(away.ui.select).not.toHaveBeenCalled();
 	});
 
-	it("leaves non-context lookalike files unaffected in interactive review and while away", async () => {
+	it("leaves non-context lookalike files unaffected", async () => {
 		const dir = join("extensions", "non-context");
 		mkdirSync(join(repo, dir, "agents.md"), { recursive: true });
 		const paths = [
@@ -467,14 +386,6 @@ describe("reviewToolCall", () => {
 			expect(await reviewToolCall("edit", edit("before", "after", rel), interactive.ctx), `edit ${rel}`).toBeUndefined();
 		}
 		expect(interactive.ui.select).not.toHaveBeenCalled();
-
-		(globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
-		const away = context({ answer: CHOICES.reject });
-		for (const rel of paths) {
-			expect(await reviewToolCall("write", { path: rel, content: "after\n" }, away.ctx), `away write ${rel}`).toBeUndefined();
-			expect(await reviewToolCall("edit", edit("before", "after", rel), away.ctx), `away edit ${rel}`).toBeUndefined();
-		}
-		expect(away.ui.select).not.toHaveBeenCalled();
 	});
 });
 

@@ -43,7 +43,7 @@ it("creates the session modes registry on first read and reads what swarm mode p
 	expect(hasMode(ME, "swarm")).toBe(true);
 	expect(hasMode(LEAD, "swarm")).toBe(false);
 	expect(hasMode(undefined, "swarm")).toBe(false);
-	expect(hasMode(ME, "selfdrive")).toBe(false);
+	expect(hasMode(ME, "other")).toBe(false);
 	published.modes.get(ME)!.delete("swarm");
 	expect(hasMode(ME, "swarm")).toBe(false);
 });

@@ -10,9 +10,6 @@ export { isFinished };
 /** Verified `met` at its current integration head, with no delivery started: waiting for the user to deliver it. */
 export const isParked = (state: RunState) => state.goal !== undefined && !isFinished(state) && !state.deliveryStarted && !state.delivery
 	&& state.verification?.verdict === "met" && state.verification.head === state.integrationHead;
-/** Verified `blocked` at its current integration head, with no delivery started. */
-export const isBlocked = (state: RunState) => state.goal !== undefined && !isFinished(state) && !state.deliveryStarted && !state.delivery
-	&& state.verification?.verdict === "blocked" && state.verification.head === state.integrationHead;
 const short = (sha: string | undefined) => (sha ? sha.slice(0, 12) : "—");
 const clip = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1)}…`);
 /** Terminal-safe, single-line, bounded text, including values supplied by workflow scripts. */

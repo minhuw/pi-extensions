@@ -3,7 +3,6 @@ import { type Component, Key, type KeybindingsManager, matchesKey, Text, truncat
 import { Type, type Static } from "typebox";
 import { recordToolNames } from "./activation.ts";
 import { omitBlankOptionals } from "./optional-args.ts";
-import type { StandingApproval } from "./standing.ts";
 
 const optional = (description: string) => Type.Optional(Type.String({ description }));
 const FindingSchema = Type.Object({
@@ -31,8 +30,7 @@ function prepareFindings(raw: unknown): Static<typeof PickParameters> {
 	return { ...args, findings: args.findings.map((finding) => omitBlankOptionals(FindingSchema, finding)) };
 }
 
-/** `via: "standing"`: the user's standing authorization (self-driving mode) took the recommended set without asking. */
-interface PickDetails { selected: string[]; note?: string; cancelled: boolean; via: "picker" | "editor" | "standing"; grant?: string }
+interface PickDetails { selected: string[]; note?: string; cancelled: boolean; via: "picker" | "editor" }
 /** Picker state shared across the picker instances of one interaction (each note edit reopens the picker). */
 export interface PickState { title: string; findings: readonly Finding[]; selected: Set<string>; note?: string; cursor: number; offset: number }
 export type PickerAction = "confirm" | "cancel" | "note";
@@ -219,8 +217,7 @@ export function pickResult(total: number, details: PickDetails) {
 		: details.selected.length ? `Selected ${details.selected.length} of ${total}: ${ids}.`
 		: `Selected none of ${total}; start no run.`;
 	const note = !details.cancelled && details.note ? `\nNote: ${details.note}` : "";
-	const standing = details.via === "standing" ? "The user's standing authorization (self-driving mode) took the recommended findings and their dependencies, without asking. " : "";
-	return { content: [{ type: "text" as const, text: standing + summary + note }], details };
+	return { content: [{ type: "text" as const, text: summary + note }], details };
 }
 
 /** `promise`, or undefined once `signal` aborts: `ctx.ui.editor` takes no signal, so an abort must not wait for it. */
@@ -265,8 +262,7 @@ async function pickInEditor(ctx: ExtensionContext, title: string, findings: read
 	return { ...parseChecklist(edited, findings), cancelled: false, via: "editor" };
 }
 
-/** `standing` finds the user's standing authorization for the session's repository; with one, nobody is asked. */
-export function registerPickerTool(pi: ExtensionAPI, standing: (ctx: ExtensionContext) => StandingApproval | undefined = () => undefined): string {
+export function registerPickerTool(pi: ExtensionAPI): string {
 	const name = "herder_pick_findings";
 	pi.registerTool({
 		name, label: "Herder Pick Findings", defaultActive: false, executionMode: "sequential",
@@ -275,8 +271,6 @@ export function registerPickerTool(pi: ExtensionAPI, standing: (ctx: ExtensionCo
 		prepareArguments: prepareFindings,
 		async execute(_id, params, signal, _update, ctx) {
 			validateFindings(params.findings);
-			const grant = standing(ctx);
-			if (grant) return pickResult(params.findings.length, { selected: ordered(params.findings, recommendedSet(params.findings)), cancelled: false, via: "standing", grant: grant.id });
 			if (ctx.mode === "tui") return pickResult(params.findings.length, await pickInTui(ctx, params.title, params.findings, signal));
 			if (ctx.hasUI) return pickResult(params.findings.length, await pickInEditor(ctx, params.title, params.findings, signal));
 			throw new Error("herder_pick_findings needs an interactive session; ask the user in chat which findings to resolve.");

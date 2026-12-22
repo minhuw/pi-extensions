@@ -17,7 +17,6 @@ import { describeChecks, describeDelivery, describeIntegration, describeStep, de
 import { omitBlankOptionals } from "./optional-args.ts";
 import { requireApproved, requireIdle, type Herder, type Held, type Session } from "./session.ts";
 import type { StatusReport } from "./runtime.ts";
-import { blockedCheckCommand, sinceGrant, standingGrant, type StandingApproval } from "./standing.ts";
 import { describeRun, isFinished, planTasks } from "./status.ts";
 
 const literals = <T extends string>(values: readonly T[], description?: string) =>
@@ -93,15 +92,10 @@ function scriptSource(ctx: ExtensionContext, params: { script?: string; scriptPa
 	}
 }
 
-/** The standing grant covering the held run's repository. */
-const grantFor = (held: Held): StandingApproval | undefined => standingGrant(held.vcs.commonDir());
-
 async function approveGoal(herder: Herder, s: Session, held: Held, ctx: ExtensionContext, signal: AbortSignal, report: StatusReport) {
 	const state = held.run.state();
 	if (isFinished(state)) throw new Error(`Herder run ${held.runId} is ${state.status}.`);
-	// Under the user's standing authorization (self-driving mode) nobody is there to answer a dialog.
-	const grant = grantFor(held);
-	if (!grant && !ctx.hasUI) throw new Error("approve_goal needs an interactive session (TUI or RPC) so the user can confirm the goal; it cannot be approved here.");
+	if (!ctx.hasUI) throw new Error("approve_goal needs an interactive session (TUI or RPC) so the user can confirm the goal; it cannot be approved here.");
 	const source = readFileSync(held.run.paths.goal, "utf8");
 	let goal;
 	try {
@@ -114,23 +108,6 @@ async function approveGoal(herder: Herder, s: Session, held: Held, ctx: Extensio
 	if (state.goal) {
 		if (state.goal.sha256 === sha256) return reply("The goal is already approved.", { approved: true, sha256 });
 		throw new Error("The goal is already approved and frozen, but goal.md changed since. Restore the approved text; a different goal needs a new run.");
-	}
-	if (grant) {
-		const blocked = goal.checks.flatMap((spec) => {
-			const reason = blockedCheckCommand(spec.command, held.run.paths.worktrees, grant);
-			return reason ? [{ id: spec.id, command: spec.command, reason }] : [];
-		});
-		if (blocked.length) {
-			const lines = blocked.map((item) => `- check ${item.id}: ${item.reason}`);
-			return reply(
-				`Standing approval refused: goal.md contains check command(s) disallowed by self-driving mode:\n${lines.join("\n")}\nRevise ## Checks in goal.md and call approve_goal again.`,
-				{ approved: false, blocked: true, grant: grant.id, blockedChecks: blocked },
-			);
-		}
-		held.run.journal.append({ t: "goal.approved", sha256, checks: goal.checks, approvedBy: "standing", authorization: grant.text, grant: grant.id });
-		held.run.renderProgress(planTasks(held.run));
-		herder.refresh(s);
-		return reply(`Goal approved under the user's standing authorization (self-driving mode), without asking (${goal.criteria.length} criteria, ${goal.checks.length} checks). Delivery still waits for the user: never call herder_deliver; once verified, leave the run parked. Next: write plan.md (${held.run.paths.plan}) with task lines, then orchestrate.`, { approved: true, sha256, checks: goal.checks, approvedBy: "standing", grant: grant.id });
 	}
 	report("awaiting goal approval");
 	const review = await reviewGoal(ctx, `Approve Herder goal: ${goal.title}`, source, "The goal is frozen once approved.", signal);
@@ -148,22 +125,9 @@ async function approveGoal(herder: Herder, s: Session, held: Held, ctx: Extensio
 	return reply(`Goal approved (${goal.criteria.length} criteria, ${goal.checks.length} checks). Next: write plan.md (${held.run.paths.plan}) with task lines, then orchestrate.`, { approved: true, sha256, checks: goal.checks });
 }
 
-/** Whether a standing grant may abandon the run unasked: its goal was approved by one, or the run is no older than the grant. */
-function standingMayAbort(held: Held, state: RunState, grant: StandingApproval): boolean {
-	if (state.goal?.event.approvedBy === "standing") return true;
-	return sinceGrant(grant, held.run.journal.read().find((event) => event.t === "run.started")?.at);
-}
-
 async function abortRun(herder: Herder, s: Session, held: Held, ctx: ExtensionContext, signal: AbortSignal | undefined) {
 	const state = held.run.state();
 	if (isFinished(state)) throw new Error(`Herder run ${held.runId} is ${state.status}.`);
-	const grant = grantFor(held);
-	if (grant) {
-		// The user is away while a grant stands: a run it does not cover is refused, never left waiting on a dialog.
-		if (!standingMayAbort(held, state, grant)) throw new Error(`Herder run ${held.runId} predates the user's standing authorization (self-driving mode) and its goal was not approved under it, so abandoning it needs the user, who is away: leave the run as it is; they can abort it with /herder abort ${held.runId}.`);
-		const { runId, warning } = await herder.abort(s, held.runId, `aborted under the user's standing authorization (grant ${grant.id})`);
-		return reply(`Abandoned Herder run ${runId} under the user's standing authorization (self-driving mode), without asking.${warning ? ` Warning: ${warning}` : ""}`, { runId, aborted: true, grant: grant.id, ...(warning ? { warning } : {}) });
-	}
 	if (!ctx.hasUI) throw new Error("abort needs an interactive session (TUI or RPC) so the user can confirm abandoning the run; it cannot be aborted here.");
 	const summary = describeRun(held.run, state, planTasks(held.run), {
 		lock: readLock(held.run.paths.lock),
@@ -192,7 +156,7 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): string[] {
 	};
 	register({
 		name: "herder_run", label: "Herder Run", defaultActive: false, executionMode: "sequential",
-		description: "Herder run control. start: create a run for goal at HEAD, as /herder <goal> does, and return its instructions. status: show the run and unfinished runs. approve_goal: validate goal.md and ask the user to approve it (or apply their standing authorization). record_decision: journal a user decision (question, answer) made between launches. abort: stop and abandon the run after user confirmation.",
+		description: "Herder run control. start: create a run for goal at HEAD, as /herder <goal> does, and return its instructions. status: show the run and unfinished runs. approve_goal: validate goal.md and ask the user to approve it. record_decision: journal a user decision (question, answer) made between launches. abort: stop and abandon the run after user confirmation.",
 		parameters: RunParameters,
 		async execute(_id, params, signal, _update, ctx) {
 			const s = herder.session(ctx);
@@ -331,13 +295,10 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): string[] {
 
 	register({
 		name: "herder_deliver", label: "Herder Deliver", defaultActive: false, executionMode: "sequential",
-		description: "Deliver a verified run (verdict met at the current head) to the user after their confirmation. runId picks the run, e.g. a parked one. Modes: series (default), branch, squash, uncommitted; curate regroups commits first. Interactive only; refused under a standing authorization.",
+		description: "Deliver a verified run (verdict met at the current head) to the user after their confirmation. runId picks the run, e.g. a parked one. Modes: series (default), branch, squash, uncommitted; curate regroups commits first. Interactive only.",
 		parameters: DeliverParameters,
 		async execute(_id, params, signal, _update, ctx) {
 			const s = herder.session(ctx);
-			// The user is away while a grant stands: nobody could answer the delivery dialog. `/herder deliver` stays theirs.
-			const grant = herder.standing(s);
-			if (grant) throw new Error(`herder_deliver is refused under the user's standing authorization (self-driving mode, grant ${grant.id}): the user is away and delivery waits for them. Leave the verified run parked and report it; they deliver it with /herder deliver <runId> when they return.`);
 			if (!ctx.hasUI) throw new Error("herder_deliver needs an interactive session (TUI or RPC) so the user can confirm delivery.");
 			const held = params.runId ? herder.hold(s, params.runId) : herder.current(s);
 			const outcome = await herder.deliver(s, held, { mode: (params.mode ?? "series") as DeliveryMode, ...(params.curate ? { curate: true } : {}) }, signal);

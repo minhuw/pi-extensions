@@ -30,7 +30,7 @@ To change the global default, put `{"enabled":true}` or `{"enabled":false}` in `
 
 Protection covers the agent's `bash` and `process_start` tools, restarts via `process_restart` or `/ps`, and their ordinary descendants. This includes other tools that call `bash` and foreground Bash in subagents and Herder steps. Running commands retain their launch permissions after a switch or revocation. Restart them to apply changes. With Workspace alone, protected Bash is blocked until you load Processes or explicitly turn protection off.
 
-Manual shell commands (including Pi's `!`) and programs launched directly by extensions run outside this sandbox. Examples include Herder checks and Git delivery, Subagents workflow gates, and Selfdrive's host commands. `write`, `edit`, `agent_browser`, and `agent_desktop` have separate [argument checks](#tool-argument-checks).
+Manual shell commands (including Pi's `!`) and programs launched directly by extensions run outside this sandbox. Examples include Herder checks and Git delivery, and Subagents workflow gates. `write`, `edit`, `agent_browser`, and `agent_desktop` have separate [argument checks](#tool-argument-checks).
 
 ### Where protected commands can write
 

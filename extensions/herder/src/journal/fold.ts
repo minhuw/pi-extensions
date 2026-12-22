@@ -1,6 +1,6 @@
 import { TERMINAL_RUN_STATUSES } from "../types.ts";
 import type {
-	CheckCompletedEvent, CheckSpec, DecisionRecordedEvent, DeliveryCompletedEvent, DeliveryStartedEvent, GoalApprovedEvent, IntegrateCompletedEvent,
+	CheckCompletedEvent, CheckSpec, DecisionRecordedEvent, DeliveryCompletedEvent, DeliveryStartedEvent, IntegrateCompletedEvent,
 	IntegrateFailedEvent, JournalEvent, RunFinishedEvent, RunStatus, ScriptLaunchedEvent, ScriptSettledEvent, StepCompletedEvent,
 	StepFailedEvent, StepStartedEvent, VerifyCompletedEvent,
 } from "../types.ts";
@@ -26,7 +26,7 @@ export type HistoryEvent =
 export interface RunState {
 	runId?: string; title?: string; base?: string; repo?: string;
 	status: RunOverallStatus;
-	goal?: { sha256: string; checks: CheckSpec[]; event: GoalApprovedEvent };
+	goal?: { sha256: string; checks: CheckSpec[] };
 	planSha256?: string;
 	launches: Map<number, LaunchRecord>;
 	steps: Map<string, StepRecord>;
@@ -100,7 +100,7 @@ export function fold(events: readonly JournalEvent[]): RunState {
 					Object.assign(state, { runId: event.runId, title: event.title, base: event.base, repo: event.repo });
 				}
 				break;
-			case "goal.approved": state.goal = { sha256: event.sha256, checks: event.checks, event }; break;
+			case "goal.approved": state.goal = { sha256: event.sha256, checks: event.checks }; break;
 			case "plan.updated": state.planSha256 = event.sha256; break;
 			case "script.launched": state.launches.set(event.launch, { launch: event.launch, launched: event }); break;
 			case "script.settled": {

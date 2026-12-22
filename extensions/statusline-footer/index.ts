@@ -613,7 +613,6 @@ const STATUS_DESCRIPTORS: Record<string, StatusDescriptor> = {
 	language: { placement: "language", colorSlot: 6, icon: "\u{F05CA}" },
 	spokesman: { placement: "spokesman", colorSlot: 7, icon: "\u{F05CB}" },
 	swarm: { placement: "mode", colorSlot: 8, icon: "\u{F024B}" },
-	selfdrive: { placement: "mode", colorSlot: 10, icon: "\u{F046E}" },
 	representative: { placement: "representative", colorSlot: 11, icon: "\u{F01A1}" },
 	"relay-rooms": { placement: "rooms" },
 };
@@ -705,8 +704,8 @@ export function statusHue(theme: Theme, key: string): ThemeToken {
 	return palette[slot % palette.length]!;
 }
 
-const STRIP_LEADING_EMOJI_KEYS = new Set(["swarm", "selfdrive", "representative"]);
-const LEADING_COLOR_EMOJI = /^(?:🐝|🚗|📣)\s+/u;
+const STRIP_LEADING_EMOJI_KEYS = new Set(["swarm", "representative"]);
+const LEADING_COLOR_EMOJI = /^(?:🐝|📣)\s+/u;
 
 function normalizeStatusText(key: string, text: string): string {
 	if (text.includes("\x1b[") || !STRIP_LEADING_EMOJI_KEYS.has(key)) return text;

@@ -4,21 +4,20 @@ import { createEventBus } from "@earendil-works/pi-coding-agent";
 import goalExtension from "../index.ts";
 import { CompletionOutbox } from "../../subagents/src/completion-outbox.ts";
 
-let sequence = 0;
 function fixture(branch: any[] = [], mode = "rpc") {
- const sessionId = `goal-test-${++sequence}`; let aborted = 0;
+ let aborted = 0;
  const handlers: Record<string, Function> = {}; const commands: Record<string, any> = {}; const tools: Record<string, any> = {};
  const notifications: string[] = []; const statuses: (string | undefined)[] = []; const sent: any[] = [];
  let pending = false; let idle = true;
  const events = createEventBus(); let subscriptions = 0;
  const on = (channel: string, handler: (data: unknown) => void) => { const off = events.on(channel, handler); subscriptions++; return () => { subscriptions--; off(); }; };
- const ctx: any = { mode, sessionManager: { getBranch: () => branch, getSessionId: () => sessionId }, isIdle: () => idle, hasPendingMessages: () => pending, abort: () => { aborted++; }, ui: { notify: (s: string) => notifications.push(s), setStatus: (_: string, s: string | undefined) => statuses.push(s) } };
+ const ctx: any = { mode, sessionManager: { getBranch: () => branch }, isIdle: () => idle, hasPendingMessages: () => pending, abort: () => { aborted++; }, ui: { notify: (s: string) => notifications.push(s), setStatus: (_: string, s: string | undefined) => statuses.push(s) } };
  const pi: any = { on: (name: string, fn: Function) => { handlers[name] = fn; }, registerCommand: (name: string, value: any) => { commands[name] = value; }, registerTool: (value: any) => { tools[value.name] = value; }, appendEntry: (customType: string, data: any) => branch.push({ type: "custom", customType, data }), sendMessage: (message: any) => sent.push(message), events: { ...events, on } };
  goalExtension(pi); handlers.session_start({ reason: "startup" }, ctx);
  const command = (s: string) => commands.goal.handler(s, ctx);
  const start = () => handlers.before_agent_start({ messageType: "custom", message: sent.at(-1) }, ctx);
  const boundary = (overrides: any = {}) => handlers.agent_before_settle({ outcome: "completed", entries: [], continue: false, context: { pendingMessages: [], canContinue: true }, ...overrides }, ctx);
- return { handlers, tools, ctx, command, start, boundary, branch, sent, events, subscriptions: () => subscriptions, notifications, statuses, sessionId, aborted: () => aborted, setPending: (v: boolean) => { pending = v; }, setIdle: (v: boolean) => { idle = v; } };
+ return { handlers, tools, ctx, command, start, boundary, branch, sent, events, subscriptions: () => subscriptions, notifications, statuses, aborted: () => aborted, setPending: (v: boolean) => { pending = v; }, setIdle: (v: boolean) => { idle = v; } };
 }
 
 describe("goal lifecycle", () => {
@@ -118,13 +117,6 @@ describe("goal coordination", () => {
   expect(h.branch.at(-1).data.usage).toBe(0); expect(h.sent).toHaveLength(1);
   h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(2); expect(h.statuses.at(-1)).toContain("active");
   await h.command("pause"); expect(h.aborted()).toBe(0);
- });
- it("respects session Selfdrive activation and requires explicit resume", async () => {
-  const h = fixture(); const registry = (globalThis as any)[Symbol.for("pi-extensions.session-modes")];
-  registry.modes.set(h.sessionId, new Set(["selfdrive"])); await h.command("objective"); expect(h.sent).toHaveLength(0);
-  registry.modes.delete(h.sessionId); await h.command("objective"); h.start(); registry.modes.set(h.sessionId, new Set(["selfdrive"])); for (const listener of registry.listeners) listener(h.sessionId);
-  expect(h.aborted()).toBe(1); expect(h.statuses.at(-1)).toContain("paused"); h.handlers.agent_settled({ aborted: true }, h.ctx); await h.command("resume"); expect(h.notifications.at(-1)).toContain("Selfdrive");
-  registry.modes.delete(h.sessionId); for (const listener of registry.listeners) listener(h.sessionId); expect(h.sent).toHaveLength(1); await h.command("resume"); expect(h.sent).toHaveLength(2);
  });
 });
 
@@ -301,20 +293,15 @@ describe("exact Subagents waits", () => {
   h.handlers.agent_settled({ aborted: false }, h.ctx);
   expect(h.sent).toHaveLength(2); expect(h.statuses.at(-1)).toContain("active");
  });
- it.each(["budget", "selfdrive"])("rechecks %s before consuming a pending execution", async guard => {
+ it("rechecks the budget before consuming a pending execution", async () => {
   const h = fixture(); await h.command("--budget 10 objective"); h.start();
   const pair = { id: "a", executionId: "one" };
   await update(h, [pair]);
   h.handlers.message_start({ message: message(pair) }, h.ctx);
-  const registry = (globalThis as any)[Symbol.for("pi-extensions.session-modes")];
-  if (guard === "budget") h.handlers.message_end({ message: { role: "assistant", content: [], usage: { input: 10 } } }, h.ctx);
-  else registry.modes.set(h.sessionId, new Set(["selfdrive"]));
-  try {
-   h.handlers.agent_settled({ aborted: false }, h.ctx);
-   expect(h.sent).toHaveLength(1); expect(h.statuses.at(-1)).toContain(guard === "budget" ? "budget" : "paused");
-  } finally { registry.modes.delete(h.sessionId); }
-  if (guard === "budget") await h.command("budget 20");
-  await h.command("resume"); h.start();
+  h.handlers.message_end({ message: { role: "assistant", content: [], usage: { input: 10 } } }, h.ctx);
+  h.handlers.agent_settled({ aborted: false }, h.ctx);
+  expect(h.sent).toHaveLength(1); expect(h.statuses.at(-1)).toContain("budget");
+  await h.command("budget 20"); await h.command("resume"); h.start();
   expect((await update(h, [pair])).content[0].text).toContain("already arrived");
  });
  it("ignores an earlier unconsumed execution and wakes only for the requested pair", async () => {
@@ -443,16 +430,12 @@ describe("managed process waits", () => {
   if (guard === "dialog") h.handlers.ui_prompt_end({}, h.ctx); else h.handlers.agent_settled({ aborted: false }, h.ctx);
   expect(h.sent).toHaveLength(2); expect(h.statuses.at(-1)).toContain("active");
  });
- it.each(["budget", "selfdrive"])("does not wake on a quiet exit against %s", async guard => {
+ it("does not wake on a quiet exit against the budget", async () => {
   const h = await waiting("--budget 10 objective");
-  if (guard === "budget") h.handlers.message_end({ message: { role: "assistant", content: [], usage: { input: 10 } } }, h.ctx);
+  h.handlers.message_end({ message: { role: "assistant", content: [], usage: { input: 10 } } }, h.ctx);
   h.handlers.agent_settled({ aborted: false }, h.ctx);
-  const { modes } = (globalThis as any)[Symbol.for("pi-extensions.session-modes")];
-  if (guard === "selfdrive") modes.set(h.sessionId, new Set(["selfdrive"]));
-  try {
-   quiet(h, { events: [exit("p_1")] });
-   expect(h.sent).toHaveLength(1); expect(h.statuses.at(-1)).toContain(guard === "budget" ? "budget" : "paused");
-  } finally { modes.delete(h.sessionId); }
+  quiet(h, { events: [exit("p_1")] });
+  expect(h.sent).toHaveLength(1); expect(h.statuses.at(-1)).toContain("budget");
  });
  it("drops a held-back wake on resume but keeps its exit for the next wait", async () => {
   const h = await waiting(); h.handlers.agent_settled({ aborted: false }, h.ctx);
@@ -497,10 +480,7 @@ describe("paused completion retention", () => {
   if (action === "stop") { await h.command("stop"); await h.command("replacement"); }
   else {
    if (action === "branch") h.handlers.session_tree({}, h.ctx);
-   else {
-    h.ctx.sessionManager.getSessionId = () => `${h.sessionId}-new`;
-    h.handlers.session_start({ reason: "switch" }, h.ctx);
-   }
+   else h.handlers.session_start({ reason: "switch" }, h.ctx);
    await h.command("resume");
   }
   h.start(); await wait(h, "a", "one"); expect(h.statuses.at(-1)).toContain("waiting");
@@ -510,9 +490,8 @@ describe("paused completion retention", () => {
 describe("goal_update tool gating", () => {
  function activeFixture(branch: any[] = [], mode = "rpc") {
   let active = ["bash"];
-  const sessionId = `goal-active-test-${++sequence}`;
   const handlers: Record<string, Function> = {}, commands: Record<string, any> = {}, tools: Record<string, any> = {}, statuses: (string | undefined)[] = [], sent: any[] = [];
-  const ctx: any = { mode, sessionManager: { getBranch: () => branch, getSessionId: () => sessionId }, isIdle: () => true, hasPendingMessages: () => false, abort: () => {}, ui: { notify: () => {}, setStatus: (_: string, s: string | undefined) => statuses.push(s) } };
+  const ctx: any = { mode, sessionManager: { getBranch: () => branch }, isIdle: () => true, hasPendingMessages: () => false, abort: () => {}, ui: { notify: () => {}, setStatus: (_: string, s: string | undefined) => statuses.push(s) } };
   goalExtension({ on: (n: string, f: Function) => { handlers[n] = f; }, registerCommand: (n: string, v: any) => { commands[n] = v; }, registerTool: (v: any) => { tools[v.name] = v; }, appendEntry: (customType: string, data: any) => branch.push({ type: "custom", customType, data }), sendMessage: (m: any) => sent.push(m), events: createEventBus(), getActiveTools: () => [...active], setActiveTools: (next: string[]) => { active = [...next]; } } as any);
   handlers.session_start({ reason: "startup" }, ctx);
   return { handlers, commands, tools, ctx, statuses, sent, active: () => active, resetActive: () => { active = ["bash"]; } };

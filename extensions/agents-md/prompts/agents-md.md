@@ -16,7 +16,7 @@ These instructions apply only to this invocation, not as permanent session rules
 - Move a project memory note that states a standing rule for this repository into AGENTS.md. After the edit is applied, `memory_forget` the note. `memory_forget` a note that AGENTS.md already says. Leave other notes alone.
 - Keep each file under 200 lines, with one line per rule. Do not add explanatory prose.
 - Make every change with `edit`, never with `bash` or a script, so each change goes through the user's review dialog. Use `write` only to create a missing root `AGENTS.md` for a rule moved from memory.
-- Do not retry a rejected change unchanged. If the user's note asks for a different change, make that one instead. If an edit is rejected or blocked, keep the memory note it would replace. If an edit is blocked because the user is away, list it in the report as waiting for review.
+- Do not retry a rejected change unchanged. If the user's note asks for a different change, make that one instead. If an edit is rejected or blocked, keep the memory note it would replace.
 - Run `agents_md_lint` again after your edits and fix the new findings.
 
 ## Report
@@ -24,7 +24,6 @@ End with a short report:
 - what changed in each file
 - which notes were moved or forgotten
 - which changes the user rejected, with their notes
-- which changes wait for review
 - questions you could not settle
 
 Focus:

@@ -12,7 +12,7 @@ import { activateHerderTools } from "./activation.ts";
 import { describeDelivery } from "./format.ts";
 import { auditPrompt, auditSkillDir, PROMPT_TYPE, resumePrompt, skillText, startPrompt, type AuditInvocation, type AuditKind } from "./prompts.ts";
 import { busy, message, unreadableRunError, type Herder, type Held, type Session } from "./session.ts";
-import { describeRun, isBlocked, isFinished, isParked, otherUnfinishedLines, parkedLines, planTasks, runDetails, type RunEntry } from "./status.ts";
+import { describeRun, isFinished, isParked, otherUnfinishedLines, parkedLines, planTasks, runDetails, type RunEntry } from "./status.ts";
 
 const SUBCOMMANDS = ["status", "resume", "deliver", "abort", "clean", "help"] as const;
 
@@ -90,7 +90,7 @@ function titleOf(goal: string): string {
 
 /**
  * The repository's head and common directory, refusing without a commit, while this session holds an unparked
- * unfinished run (unless it is blocked under a standing authorization), or while a run's journal cannot be read.
+ * unfinished run, or while a run's journal cannot be read.
  */
 function startable(herder: Herder, s: Session): { head: string; commonDir: string } {
 	const vcs = herder.vcs(s);
@@ -105,7 +105,7 @@ function startable(herder: Herder, s: Session): { head: string; commonDir: strin
 	if (s.held) {
 		let state: RunState;
 		try { state = s.held.run.state(); } catch (error) { throw unreadableRunError(s.held.runId, error); }
-		if (!isFinished(state) && !isParked(state) && !(herder.standing(s) !== undefined && isBlocked(state))) {
+		if (!isFinished(state) && !isParked(state)) {
 			throw new Error(`Herder run ${s.held.runId} is unfinished in this session. Continue it with /herder resume ${s.held.runId}, abandon it with /herder abort ${s.held.runId}, or start another run in a separate session.`);
 		}
 	}
@@ -131,7 +131,7 @@ export function startRun(herder: Herder, s: Session, goal: string, fromTool = fa
 		if (held) herder.release(s);
 		throw error;
 	}
-	return { runId: run.runId, prompt: startPrompt(run, goal, skill, fromTool, herder.standing(s) !== undefined) };
+	return { runId: run.runId, prompt: startPrompt(run, goal, skill, fromTool) };
 }
 
 function start(herder: Herder, s: Session, goal: string): string {
@@ -172,7 +172,7 @@ function audit(herder: Herder, s: Session, kind: AuditKind, args: string): strin
 	const invocation = parseAudit(args);
 	const repo = herder.vcs(s).topLevel();
 	activateHerderTools(herder.pi);
-	herder.pi.sendMessage({ customType: PROMPT_TYPE, display: true, content: auditPrompt(kind, invocation, repo, herder.standing(s) !== undefined), details: { action: kind, invocation, skillDir: auditSkillDir(kind) } }, { triggerTurn: true, deliverAs: "followUp" });
+	herder.pi.sendMessage({ customType: PROMPT_TYPE, display: true, content: auditPrompt(kind, invocation, repo), details: { action: kind, invocation, skillDir: auditSkillDir(kind) } }, { triggerTurn: true, deliverAs: "followUp" });
 	return `Started the read-only /herder-${kind} audit.`;
 }
 
@@ -189,7 +189,7 @@ function resume(herder: Herder, s: Session, runId: string | undefined): string {
 	const tasks = planTasks(held.run);
 	held.run.renderProgress(tasks);
 	activateHerderTools(herder.pi);
-	herder.pi.sendMessage({ customType: PROMPT_TYPE, display: true, content: resumePrompt(held.run, held.run.state(), tasks, skill, herder.standing(s) !== undefined), details: { runId: id, action: "resume" } }, { triggerTurn: true, deliverAs: "followUp" });
+	herder.pi.sendMessage({ customType: PROMPT_TYPE, display: true, content: resumePrompt(held.run, held.run.state(), tasks, skill), details: { runId: id, action: "resume" } }, { triggerTurn: true, deliverAs: "followUp" });
 	return `Resumed Herder run ${id}.`;
 }
 

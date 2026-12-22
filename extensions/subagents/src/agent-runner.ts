@@ -1214,8 +1214,8 @@ export async function runAgent(
       }
     }
   }
-  // Built-in defaults may also target optional ambient extensions (`fff`, `selfdrive`)
-  // that are absent in standalone or minimal environments.
+  // Built-in defaults may also target an optional ambient extension (`fff`)
+  // that is absent in standalone or minimal environments.
   if ((keepNames.size > 0 || extNames.size > 0) && agentConfig?.isDefault !== true) {
     const survivingNames = new Set([
       ...loader

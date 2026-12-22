@@ -142,6 +142,24 @@ describe("fold", () => {
 		expect(text).not.toContain("session");
 	});
 
+	it("folds and renders a goal approved under the removed standing approval", () => {
+		const lines = [
+			'{"v":1,"t":"run.started","at":"2026-01-01T00:00:00.000Z","runId":"20260101-000000-abcd","title":"old","base":"b0","runtime":"0.1.0","repo":"/repo"}',
+			'{"v":1,"t":"goal.approved","at":"2026-01-01T00:00:01.000Z","sha256":"g1","checks":[{"id":"unit","command":"true","timeoutMs":1000,"integrate":true}],"approvedBy":"standing","authorization":"The user approved this work.","grant":"selfdrive-1"}',
+			'{"v":1,"t":"verify.completed","at":"2026-01-01T00:00:02.000Z","head":"b0","checks":[],"verdict":"met","criteria":[],"verifierRan":false}',
+		];
+		const events = lines.map((line) => JSON.parse(line) as JournalEvent);
+		expect(events.every(isKnownEvent)).toBe(true);
+		const approved = fold(events);
+		expect(approved).toMatchObject({ status: "approved", verification: { verdict: "met" } });
+		expect(approved.goal).toEqual({ sha256: "g1", checks: [{ id: "unit", command: "true", timeoutMs: 1000, integrate: true }] });
+		expect(renderProgress(approved)).toContain("- Status: approved\n- Verdict: met at b0\n");
+		const aborted = JSON.parse('{"v":1,"t":"run.finished","at":"2026-01-01T00:00:03.000Z","status":"abandoned","reason":"aborted under the user\'s standing authorization (grant selfdrive-1)"}') as JournalEvent;
+		const text = renderProgress(fold([...events, aborted]));
+		expect(text).toContain("- Status: abandoned\n");
+		expect(text).toContain("run abandoned: aborted under the user's standing authorization (grant selfdrive-1)\n");
+	});
+
 	it("ignores unknown event types and fields and is deterministic", () => {
 		const events = [...sampleJournal(), { v: 1, t: "future.thing", at: "x", key: "impl1-0" } as unknown as JournalEvent];
 		(events[5] as unknown as Record<string, unknown>).futureField = 42;

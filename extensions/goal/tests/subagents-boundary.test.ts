@@ -51,7 +51,7 @@ it("wakes once per execution across real grouped and resumed subagent notificati
 
   const handlers: Record<string, Function> = {}, commands: Record<string, any> = {}, tools: Record<string, any> = {};
   const branch: any[] = [], sent: any[] = [], statuses: string[] = [];
-  const goalCtx: any = { mode: "rpc", sessionManager: { getBranch: () => branch, getSessionId: () => "boundary" }, isIdle: () => true, hasPendingMessages: () => false, abort: () => {}, ui: { notify: () => {}, setStatus: (_: string, s: string) => statuses.push(s) } };
+  const goalCtx: any = { mode: "rpc", sessionManager: { getBranch: () => branch }, isIdle: () => true, hasPendingMessages: () => false, abort: () => {}, ui: { notify: () => {}, setStatus: (_: string, s: string) => statuses.push(s) } };
   goal({ on: (n: string, f: Function) => { handlers[n] = f; }, registerCommand: (n: string, c: any) => { commands[n] = c; }, registerTool: (t: any) => { tools[t.name] = t; }, appendEntry: (customType: string, data: any) => branch.push({ type: "custom", customType, data }), sendMessage: (m: any) => sent.push(m), events: createEventBus() } as any);
   handlers.session_start({ reason: "startup" }, goalCtx);
   await commands.goal.handler("objective", goalCtx);

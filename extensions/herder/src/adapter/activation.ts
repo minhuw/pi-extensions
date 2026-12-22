@@ -2,7 +2,6 @@ import { join } from "node:path";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { auditSkillDir, PROMPT_TYPE, SKILL_PATH, SKILLS_DIR } from "./prompts.ts";
 import { FOLLOW_UP_TYPE } from "./session.ts";
-import { hasStandingGrants } from "./standing.ts";
 
 const REGISTERED_TOOL_NAMES = new WeakMap<object, string[]>();
 
@@ -75,13 +74,13 @@ function hasSkillLocationsSinceCompaction(branch: readonly SessionEntry[] | unde
 	);
 }
 
-/** Activates `herder_*` tools on Herder branches, standing grants, or explicit `herder` mentions. Zero git or FS calls. */
+/** Activates `herder_*` tools on Herder branches or explicit `herder` mentions. Zero git or FS calls. */
 export function registerActivation(pi: ExtensionAPI, toolNames?: readonly string[]): void {
 	if (typeof pi.on !== "function") return;
 	const activate = () => activateHerderTools(pi, toolNames);
 
 	const restoreFromBranch = (_event: unknown, ctx: { sessionManager?: { getBranch?: () => SessionEntry[] } }) => {
-		if (hasStandingGrants() || hasHerderBranchState(ctx.sessionManager?.getBranch?.())) {
+		if (hasHerderBranchState(ctx.sessionManager?.getBranch?.())) {
 			activate();
 		}
 	};
@@ -95,7 +94,7 @@ export function registerActivation(pi: ExtensionAPI, toolNames?: readonly string
 				activate();
 				return undefined;
 			}
-			if (hasStandingGrants() || (typeof event.message.content === "string" && HERDER_MENTION_RE.test(event.message.content))) {
+			if (typeof event.message.content === "string" && HERDER_MENTION_RE.test(event.message.content)) {
 				activate();
 				if (hasSkillLocationsSinceCompaction(ctx.sessionManager?.getBranch?.())) return undefined;
 				return {

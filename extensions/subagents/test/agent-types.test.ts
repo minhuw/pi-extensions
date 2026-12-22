@@ -102,14 +102,14 @@ describe("agent type registry", () => {
       expect(cfg?.serviceTier).toBe("fast");
     });
 
-    it("analyst is read-only, scoped to fff/selfdrive, inherits parent model, and never delegates", () => {
+    it("analyst is read-only, scoped to fff, inherits parent model, and never delegates", () => {
       const cfg = getAgentConfig("analyst");
       expect(cfg).toMatchObject({
         name: "analyst",
         displayName: "Analyst",
         builtinToolNames: ["read", "bash", "grep", "find", "ls"],
         extSelectors: ["ext:fff"],
-        extensions: ["fff", "selfdrive"],
+        extensions: ["fff"],
         skills: true,
         promptMode: "replace",
         requireToolUse: true,
@@ -638,7 +638,7 @@ describe("local fleet runtime tool selection", () => {
       expect(getConfig(name).excludeExtensions).toBeUndefined();
     }
     for (const name of ["recon", "analyst"]) {
-      expect(getConfig(name).extensions).toEqual(["fff", "selfdrive"]);
+      expect(getConfig(name).extensions).toEqual(["fff"]);
       expect(getAgentConfig(name)?.extSelectors).toEqual(["ext:fff"]);
     }
     for (const name of COUNCIL_AGENT_NAMES) {
