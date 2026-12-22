@@ -301,7 +301,11 @@ export interface AgentRecord {
    * are unaffected. Set at spawn; carried through resumes.
    */
   notifyParent?: boolean;
-  /** Exempt from the 10-minute completed-agent cleanup (not from session boundaries or disposal). */
+  /**
+   * Exempt from the 10-minute completed-agent cleanup and from the sweep on
+   * `session_before_switch`, since that switch can still be cancelled. Not from
+   * disposal: the `session_shutdown` after a real switch removes the record.
+   */
   retain?: boolean;
   /** Tool calls of the current (or last settled) run only; `toolUses` is cumulative. */
   runToolUses?: number;
