@@ -1426,6 +1426,19 @@ function tierLabel(ctx: ExtensionContext, stats: Stats, observedTier?: string): 
 	return observed ? { text: observed, active: true } : undefined;
 }
 
+/** Short names for the wire API a model is asked on; an unlisted API shows its own id. */
+const API_LABELS: Record<string, string> = {
+	"openai-completions": "chat",
+	"openai-responses": "responses",
+	"azure-openai-responses": "responses",
+	"openai-codex-responses": "responses",
+	"anthropic-messages": "messages",
+	"google-generative-ai": "gemini",
+	"google-vertex": "gemini",
+	"bedrock-converse-stream": "converse",
+	"mistral-conversations": "conversations",
+};
+
 function renderModelLabel(
 	ctx: ExtensionContext,
 	theme: Theme,
@@ -1832,7 +1845,8 @@ function renderIdentityRow(
 	const minimumContext = usage?.percent != null ? visibleWidth(`${usage.percent.toFixed(1)}%`) : 0;
 	const identityRoom = width - minimumContext - chrome;
 	const tier = tierLabel(ctx, s, state.serviceTier);
-	const provider = !compactMode && ctx.model?.provider && theme.fg("dim", `(${ctx.model.provider})`);
+	const provider = !compactMode && ctx.model?.provider;
+	const api = ctx.model?.api && (API_LABELS[ctx.model.api] ?? ctx.model.api);
 	const threshold = compactionThreshold(pi, ctx);
 	const contextOptions: RenderContextOptions = {
 		thresholdPct: threshold?.pct,
@@ -1853,7 +1867,7 @@ function renderIdentityRow(
 		if (thinking && visibleWidth(identity()) > identityRoom) thinking = undefined;
 		return identity();
 	};
-	const buildLayout = (suppressLiveBadge: boolean, withProvider: boolean) => {
+	const buildLayout = (suppressLiveBadge: boolean, route?: string) => {
 		const compactIdentity = buildIdentity(suppressLiveBadge);
 		const tail = compactMode ? [
 			renderPrice(ctx, s, theme, set),
@@ -1875,14 +1889,14 @@ function renderIdentityRow(
 		const rightStatuses = cluster([language, modes], "  ");
 		const context = renderContext(theme, usage, barWidth, s.compactions, set.compact, Infinity, contextOptions);
 		const right = cluster([rightStatuses, context, ...tail], "  ");
-		const left = cluster([compactIdentity, withProvider && provider, leftStatuses], "  ");
+		const left = cluster([compactIdentity, route && theme.fg("dim", `(${route})`), leftStatuses], "  ");
 		return { compactIdentity, leftStatuses, rightStatuses, tail, left, right };
 	};
 	const phase = renderLivePhase(ctx, theme, state);
 	const minPillGap = visibleWidth(phase.text) + (chrome > 3 ? (hasNerdFonts() ? 6 : 4) : 2);
-	// The provider gives way before the center state pill.
-	for (const withProvider of [true, false]) {
-		const clean = buildLayout(true, withProvider);
+	// The API, then the provider, gives way before the center state pill.
+	for (const route of [...(provider ? [...(api ? [`${provider} · ${api}`] : []), provider] : []), undefined]) {
+		const clean = buildLayout(true, route);
 		const availableGap = width - visibleWidth(clean.left) - visibleWidth(clean.right) - (chrome - 1);
 		if (visibleWidth(clean.left) + visibleWidth(clean.right) + chrome <= width && availableGap >= minPillGap) {
 			return skin.bar(clean.left, clean.right, width, { text: phase.text, pill: true, tint: phase.tint });
@@ -1890,7 +1904,7 @@ function renderIdentityRow(
 	}
 
 	// Too narrow for the center state pill: keep live/queued indicators on the left and omit the pill.
-	const fallback = buildLayout(false, false);
+	const fallback = buildLayout(false);
 	if (visibleWidth(fallback.left) + visibleWidth(fallback.right) + chrome <= width) {
 		return skin.bar(fallback.left, fallback.right, width);
 	}

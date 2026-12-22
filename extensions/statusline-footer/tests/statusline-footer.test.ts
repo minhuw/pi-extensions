@@ -1990,6 +1990,36 @@ describe("statusline footer powerline style", () => {
 	});
 
 	it.each([
+		["openai-completions", "chat"],
+		["openai-responses", "responses"],
+		["anthropic-messages", "messages"],
+		["custom-wire", "custom-wire"],
+	])("names the %s API beside the provider and sheds it before the provider", async (api, label) => {
+		const harness = createHarness(`api-${api}`, "tui", {
+			model: { id: "claude-opus-5-5", provider: "magpie", api, reasoning: true, magpiePricing: "estimate" }, extensionStatuses: [],
+		});
+		statuslineFooter(harness.pi);
+		await harness.emit("session_start", { reason: "startup" });
+		try {
+			const bar = (width: number) => harness.getFooter()!.render(width)[0]!.replace(/\x1b\[[0-9;]*m/g, "");
+			const full = `(magpie · ${label})`;
+			expect(bar(193)).toContain(full);
+			let width = 193;
+			while (bar(width).includes(full)) width--;
+			expect(bar(width)).toContain("(magpie)");
+			while (bar(width).includes("(magpie)")) width--;
+			expect(bar(width)).not.toContain(label);
+			expect(bar(width)).toContain("ready");
+			await harness.runCommand("footer", "compact");
+			expect(bar(193)).not.toContain(label);
+			await harness.runCommand("footer", "full");
+			expect(bar(60)).not.toContain(label);
+		} finally {
+			harness.disposeFooter();
+		}
+	});
+
+	it.each([
 		["flat", "0", 87],
 		["flat", "1", 87],
 		["powerline", "0", 93],
