@@ -54,6 +54,7 @@ POST http://127.0.0.1:3425/v1/responses
 `input` holds the conversation as an ordinary request would send it, without the system prompt and tool declarations:
 
 - **Blocked images:** while Pi's `images.blockImages` is on, each image is replaced with Pi's own text, `Image reading is disabled.`
+- **Models without image input:** unless images are blocked, each image is replaced here and in the replayed history, but not in the checkpoint, with Pi's `(image omitted: model does not support images)`, or `(tool image omitted: model does not support images)` in a tool result.
 - **Changes by other extensions:** Pi has no way to run other extensions' `context` handlers for a compaction. The integration instead emits `pi-extensions.compaction-context.v1` on `pi.events` with `{ messages, entries }`, and a listener answers synchronously by replacing `messages`. Spokesman does this, so the model compacts the rewritten replies without Spokesman's internal marker, including the last reply before `/compact`. The changes of an extension that has only a `context` or `context_with_system` handler are missing from the compaction request.
 
 The request accepts SSE (`text/event-stream`) and JSON. For SSE, only the terminal `response.completed` response is validated and stored; partial output items, failed/incomplete/error events, and streams ending without completion cannot create a checkpoint. JSON responses remain supported.

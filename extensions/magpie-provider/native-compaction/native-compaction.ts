@@ -19,6 +19,9 @@ const REMOTE_COMPACTION_V2_RETAINED_TOKEN_BUDGET = 64_000;
 const REMOTE_COMPACTION_V2_MAX_AGENT_MESSAGE_TOKENS = 10_000;
 /** What Pi sends in place of an image while `images.blockImages` is on. */
 const BLOCKED_IMAGE_TEXT = "Image reading is disabled.";
+/** What Pi sends in place of an image to a model without image input, in a user message and in a tool result. */
+const OMITTED_IMAGE_TEXT = "(image omitted: model does not support images)";
+const OMITTED_TOOL_IMAGE_TEXT = "(tool image omitted: model does not support images)";
 const MAX_REMOTE_RETRIES = 2;
 export const MAX_RETRY_DELAY_MS = 30_000;
 export const DEFAULT_REMOTE_COMPACTION_TIMEOUT_MS = 120_000;
@@ -285,22 +288,27 @@ function requireReplayable(
 	return lookup.checkpoint;
 }
 
-/** Leave images out of a message or Responses item as Pi does: one text in place of adjacent images. */
-function withoutImages<T extends object>(message: T): T {
-	const { content } = message as { content?: unknown };
+/**
+ * Leave blocked images, and images for a model without image input, out of a message or Responses item as Pi does: one
+ * text in place of adjacent images. Pi replaces blocked images before it looks at the model, so their text wins.
+ */
+function withoutImages<T extends object>(message: T, model: Model<any>, blockImages: boolean): T {
+	if (!blockImages && model.input.includes("image")) return message;
+	const { role, content } = message as { role?: unknown; content?: unknown };
 	const isImage = (part: unknown) => isJsonObject(part) && (part.type === "image" || part.type === "input_image");
 	if (!Array.isArray(content) || !content.some(isImage)) return message;
-	const parts = content.map((part) =>
-		isImage(part) ? { type: part.type === "image" ? "text" : "input_text", text: BLOCKED_IMAGE_TEXT } : part,
-	);
-	const isBlocked = (part: unknown) => isJsonObject(part) && part.text === BLOCKED_IMAGE_TEXT;
-	return { ...message, content: parts.filter((part, index) => !isBlocked(part) || !isBlocked(parts[index - 1])) };
+	const text = blockImages ? BLOCKED_IMAGE_TEXT : role === "toolResult" ? OMITTED_TOOL_IMAGE_TEXT : OMITTED_IMAGE_TEXT;
+	const parts = content.map((part) => isImage(part) ? { type: part.type === "image" ? "text" : "input_text", text } : part);
+	const isReplacement = (part: unknown) => isJsonObject(part) && part.text === text;
+	// Only while images are blocked does Pi also drop a repeated text that was in the message itself.
+	const isRepeated = (part: unknown, index: number) =>
+		isReplacement(part) && isReplacement(parts[index - 1]) && (blockImages || isImage(content[index]));
+	return { ...message, content: parts.filter((part, index) => !isRepeated(part, index)) };
 }
 
-/** The stored history as it is sent; the checkpoint keeps its images for when they are no longer blocked. */
-function replayedHistory(checkpoint: NativeCheckpoint, blockImages: boolean): ResponseItem[] {
-	const items = checkpoint.details.replacementHistory.map(normalizeResponseInputItem);
-	return blockImages ? items.map(withoutImages) : items;
+/** The stored history as it is sent; the checkpoint keeps its images for when they can be sent again. */
+function replayedHistory(checkpoint: NativeCheckpoint, model: Model<any>, blockImages: boolean): ResponseItem[] {
+	return checkpoint.details.replacementHistory.map((item) => withoutImages(normalizeResponseInputItem(item), model, blockImages));
 }
 
 function placeholderText(checkpoint: NativeCheckpoint): string {
@@ -360,7 +368,7 @@ export function replayCheckpoint(
 	if (index < 0) throw new Error("The request does not show where the native compaction checkpoint belongs.");
 	return [
 		...items.slice(0, index).filter((item) => item.role === "developer" || item.role === "system"),
-		...replayedHistory(checkpoint, blockImages),
+		...replayedHistory(checkpoint, model, blockImages),
 		...items.slice(index + 1),
 	];
 }
@@ -408,15 +416,13 @@ function contentToUserParts(content: unknown): unknown[] {
 	return parts;
 }
 
-function toolResultOutput(message: JsonObject, model: Model<any>): unknown {
+function toolResultOutput(message: JsonObject): unknown {
 	const content = Array.isArray(message.content) ? message.content : [];
 	const text = content
 		.flatMap((part) => (isJsonObject(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : []))
 		.join("\n");
 	const images = content.filter((part) => isJsonObject(part) && part.type === "image");
-	if (images.length === 0 || !model.input.includes("image")) {
-		return text || (images.length > 0 ? "(see attached image)" : "(no tool output)");
-	}
+	if (images.length === 0) return text || "(no tool output)";
 	return [
 		...(text ? [{ type: "input_text", text }] : []),
 		...images.flatMap((part) =>
@@ -438,7 +444,7 @@ function responseTool(tool: ToolInfo, deferLoading = false): JsonObject {
 	};
 }
 
-function messagesToResponseItems(model: Model<any>, messages: Message[], tools: ToolInfo[]): ResponseItem[] {
+function messagesToResponseItems(messages: Message[], tools: ToolInfo[]): ResponseItem[] {
 	const items: ResponseItem[] = [];
 	const toolsByName = new Map(tools.map((tool) => [tool.name, tool]));
 	const pendingToolCalls = new Map<string, string>();
@@ -505,7 +511,7 @@ function messagesToResponseItems(model: Model<any>, messages: Message[], tools: 
 		} else if (message.role === "toolResult" && typeof message.toolCallId === "string") {
 			const [callId] = message.toolCallId.split("|");
 			pendingToolCalls.delete(message.toolCallId);
-			items.push({ type: "function_call_output", call_id: callId, output: toolResultOutput(message, model) });
+			items.push({ type: "function_call_output", call_id: callId, output: toolResultOutput(message) });
 
 			const addedTools = Array.isArray(message.addedToolNames)
 				? message.addedToolNames.flatMap((name) =>
@@ -561,17 +567,18 @@ export function effectiveInputForBranch(params: {
 		}
 	}
 
+	const blockImages = params.blockImages === true;
 	const itemsFor = (entries: SessionEntry[]): ResponseItem[] => {
 		const { messages } = buildSessionContext(entries);
 		const llmMessages = convertToLlm(params.applyContext ? params.applyContext(messages, entries) : messages);
-		return messagesToResponseItems(params.model, params.blockImages ? llmMessages.map(withoutImages) : llmMessages, params.tools);
+		return messagesToResponseItems(llmMessages.map((message) => withoutImages(message, params.model, blockImages)), params.tools);
 	};
 
 	const lookup = findNativeCheckpoint(branch);
 	if (lookup.status === "none") return itemsFor(branch);
 	const checkpoint = requireReplayable(lookup, params.model);
 	return [
-		...replayedHistory(checkpoint, params.blockImages === true),
+		...replayedHistory(checkpoint, params.model, blockImages),
 		// Project only the tail: Pi stops at its missing checkpoint parent and applies context edits.
 		...itemsFor(branch.slice(checkpoint.entryIndex + 1)),
 	];

@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Model } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { piInput } from "../../tests/helpers/replay.ts";
 import {
 	isEligibleModel,
 	type MagpieCompactionConfig,
@@ -244,6 +245,40 @@ describe.each(["compaction", "custom"] as const)("%s checkpoint context edits", 
 			...replacementHistory,
 			{ role: "user", content: [{ type: "input_text", text: "latest replacement" }] },
 		]);
+	});
+});
+
+describe("images for a model without image input", () => {
+	const image = { type: "image" as const, data: "aW1hZ2U=", mimeType: "image/png" };
+	const text = (value: string) => ({ type: "text" as const, text: value });
+	const omitted = text("(image omitted: model does not support images)");
+	const toolOmitted = text("(tool image omitted: model does not support images)");
+
+	it.each([
+		["one image", [image]],
+		["adjacent images", [text("look"), image, image, text("done")]],
+		["separated images", [image, text("between"), image]],
+		["images after a quoted placeholder", [omitted, toolOmitted, image, omitted, image]],
+		["a placeholder quoted twice", [image, omitted, omitted, toolOmitted, toolOmitted]],
+	])("sends %s as Pi's own converter does, also from a checkpoint", async (_case, content) => {
+		const session = SessionManager.inMemory();
+		const firstId = session.appendMessage({ role: "user", content, timestamp: 0 });
+		session.appendMessage({ role: "toolResult", toolCallId: "call_1", toolName: "screenshot", content, isError: false, timestamp: 1 });
+		const expected = await piInput({ sessionManager: session, model } as unknown as ExtensionContext, []);
+		expect(expected.map((item) => item.type ?? item.role)).toEqual(["user", "function_call_output"]);
+		expect(effectiveInputForBranch({ branch: session.getBranch(), model, tools: [] })).toEqual(expected);
+
+		const withImages = { ...model, input: ["text", "image"] } as Model<any>;
+		const [stored] = effectiveInputForBranch({ branch: session.getBranch(), model: withImages, tools: [] });
+		expect(JSON.stringify(stored)).toContain(image.data);
+		const opaque = { type: "compaction", encrypted_content: "opaque" };
+		session.appendCompaction("native marker", firstId, 100, {
+			kind: NATIVE_COMPACTION_KIND, version: NATIVE_COMPACTION_VERSION, endpoint: "responses",
+			modelKey: modelKey(model), replacementHistory: [stored, opaque],
+		});
+		const branch = session.getBranch();
+		expect(effectiveInputForBranch({ branch, model, tools: [] })).toEqual([expected[0], opaque]);
+		expect(effectiveInputForBranch({ branch, model: withImages, tools: [] })).toEqual([stored, opaque]);
 	});
 });
 

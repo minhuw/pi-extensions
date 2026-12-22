@@ -341,11 +341,11 @@ type ResponsesBody = { input: Record<string, any>[]; [key: string]: unknown };
  */
 function piGateway(outputs: Record<string, unknown>[]) {
 	const origin = "http://127.0.0.1:3425";
-	const catalog = { data: [
-		{ id: "codex/gpt-fixture", native_endpoints: ["/v1/responses"], reasoning_levels: ["low", "high"], context_window: 200000,
-			modalities: { input: ["text", "image"] } },
-		{ id: COMMUNICATOR, native_endpoints: ["/v1/responses"] },
-	] };
+	const fixture = { id: "codex/gpt-fixture", native_endpoints: ["/v1/responses"], reasoning_levels: ["low", "high"], context_window: 200000,
+		modalities: { input: ["text", "image"] } };
+	const catalog = { data: [fixture, { id: COMMUNICATOR, native_endpoints: ["/v1/responses"] }] };
+	/** What the gateway says the fixture model accepts, for the sessions opened afterwards. */
+	const advertise = (...input: string[]) => { fixture.modalities.input = input; };
 	let rewrites = 0;
 	const requests: ResponsesBody[] = [];
 	const compactions: ResponsesBody[] = [];
@@ -384,7 +384,7 @@ function piGateway(outputs: Record<string, unknown>[]) {
 		// Spokesman rewrites only in sessions with a user interface.
 		bindExtensions: { mode: options.factories ? "rpc" : "print", onError: error => { throw new Error(error.error); } },
 	})).session;
-	return { requests, compactions, sessionManager, open };
+	return { requests, compactions, sessionManager, advertise, open };
 }
 const answer = (id: string, text: string) => ({ type: "message", id, role: "assistant", status: "completed",
 	content: [{ type: "output_text", text, annotations: [] }] });
@@ -547,6 +547,7 @@ describe("images in a real Pi session", () => {
 	const image = { type: "image" as const, data, mimeType: "image/png" };
 	const sentImage = { type: "input_image", detail: "auto", image_url: `data:image/png;base64,${data}` };
 	const blocked = { type: "input_text", text: "Image reading is disabled." };
+	const omitted = { type: "input_text", text: "(image omitted: model does not support images)" };
 	const question = (...parts: object[]) => ({ role: "user", content: [{ type: "input_text", text: "What is this?" }, ...parts] });
 	const gateway = () => piGateway([
 		{ type: "function_call", id: "fc_1", call_id: "call_1", name: "screenshot", arguments: "{}", status: "completed" },
@@ -602,6 +603,63 @@ describe("images in a real Pi session", () => {
 			expect(JSON.stringify(compactions[1])).not.toContain(data);
 		} finally {
 			session.dispose();
+		}
+	}, 15_000);
+
+	it.each([
+		["", false, omitted.text, "(tool image omitted: model does not support images)"],
+		[" while Pi blocks them", true, blocked.text, blocked.text],
+	])("are Pi's text in the compaction request and history of a model without image input%s", async (_when, blockImages, text, toolText) => {
+		const { requests, compactions, sessionManager, advertise, open } = gateway();
+		advertise("text");
+		const session = await open(screenshot, { blockImages });
+		try {
+			await session.prompt("What is this?", { images: [image, image] });
+			await session.compact();
+			const sent = requests[1]!.input.slice(1);
+			expect(sent).toEqual([question({ type: "input_text", text }), expect.objectContaining({ type: "function_call" }),
+				{ type: "function_call_output", call_id: "call_1", output: `captured\n${toolText}` }]);
+			expect(compactions[0]?.input).toEqual([...sent, expect.objectContaining({ role: "assistant" }), { type: "compaction_trigger" }]);
+			expect(sessionManager.getBranch().findLast(entry => entry.type === "compaction")?.details)
+				.toMatchObject({ replacementHistory: [sent[0], { type: "compaction", encrypted_content: "sealed-1" }] });
+		} finally {
+			session.dispose();
+		}
+	}, 15_000);
+
+	it("are Pi's text when a model without image input replays a checkpoint that holds them", async () => {
+		const { requests, compactions, sessionManager, advertise, open } = gateway();
+		const sessions: AgentSession[] = [];
+		try {
+			let session = await open(screenshot);
+			sessions.push(session);
+			await session.prompt("What is this?", { images: [image, image] });
+			await session.compact();
+			const checkpoint = () => sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+			const stored = structuredClone(checkpoint());
+			const opaque = { type: "compaction", encrypted_content: "sealed-1" };
+			expect(stored?.details).toMatchObject({ replacementHistory: [question(sentImage, sentImage), opaque] });
+
+			session.dispose();
+			advertise("text");
+			session = await open(screenshot);
+			sessions.push(session);
+			// Pi converts the repeated question itself, after the checkpoint.
+			await session.prompt("What is this?", { images: [image, image] });
+			const asked = requests[2]!.input.at(-1);
+			expect(asked).toEqual(question(omitted));
+			expect(requests[2]?.input.slice(1)).toEqual([asked, opaque, asked]);
+			expect(checkpoint()).toEqual(stored);
+
+			session.settingsManager.setBlockImages(true);
+			await session.prompt("Third question.");
+			expect(requests[3]?.input.slice(1, 4)).toEqual([question(blocked), opaque, question(blocked)]);
+			session.settingsManager.setBlockImages(false);
+			await session.compact();
+			expect(compactions[1]?.input.slice(0, 3)).toEqual([asked, opaque, asked]);
+			expect(JSON.stringify(compactions[1])).not.toContain(data);
+		} finally {
+			for (const session of sessions) session.dispose();
 		}
 	}, 15_000);
 });
