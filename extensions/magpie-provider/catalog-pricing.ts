@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, open, rename, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ModelCost } from "@earendil-works/pi-ai";
 import { magpieModelName, magpiePricingNames } from "./model-identity.ts";
@@ -159,7 +159,31 @@ async function persist(path: string, value: Snapshot, signal?: AbortSignal): Pro
 	} finally { await unlink(temporary).catch(() => {}); }
 }
 
-/** Optional unauthenticated lookup; caller cancellation is distinct from pricing source failure. */
+/** Fetch and validate the public catalog, then save its prices for later loads. */
+async function fetchPrices(path: string, signal?: AbortSignal): Promise<Prices> {
+	const bounded = AbortSignal.any([AbortSignal.timeout(PRICING_TIMEOUT_MS), ...(signal ? [signal] : [])]);
+	const response = await abortable(fetch(MODELS_DEV_URL, { signal: bounded, redirect: "error", credentials: "omit" }), bounded);
+	if (!response.ok) throw new Error("Price source unavailable");
+	const prices = modelsDevPrices(await readBounded(response, bounded));
+	if (!Object.keys(prices).length) throw new Error("Empty price catalog");
+	bounded.throwIfAborted();
+	const fresh: Snapshot = { version: 2, fetchedAt: Date.now(), prices };
+	try { await mkdir(dirname(path), { recursive: true }); await persist(path, fresh, signal); } catch { /* Persistence is best effort. */ }
+	return prices;
+}
+
+// Pi loads extensions with separate module caches, so running refreshes are shared on the process.
+const refreshesKey = Symbol.for("pi-extensions.magpie.price-refreshes.v1");
+const shared = globalThis as typeof globalThis & { [refreshesKey]?: Map<string, Promise<void>> };
+/** Running background refreshes by cache path. They never reject. */
+export const pricingRefreshes = shared[refreshesKey] ??= new Map<string, Promise<void>>();
+function refreshPrices(path: string): void {
+	if (pricingRefreshes.has(path)) return;
+	// A failed refresh leaves the stale cache in place, so the next load retries.
+	pricingRefreshes.set(path, fetchPrices(path).then(() => {}, () => {}).finally(() => pricingRefreshes.delete(path)));
+}
+
+/** Optional unauthenticated lookup; caller cancellation is distinct from pricing source failure. A stale cache never waits for the network. */
 export async function loadModelsDevPricing(signal?: AbortSignal, agentDir = getAgentDir()): Promise<CatalogPricingResolver | undefined> {
 	signal?.throwIfAborted();
 	const path = join(agentDir, "magpie-prices.json");
@@ -172,20 +196,16 @@ export async function loadModelsDevPricing(signal?: AbortSignal, agentDir = getA
 		} finally { await file.close(); }
 	} catch { /* Missing or corrupt cache is optional. */ }
 	signal?.throwIfAborted();
-	if (cached && Date.now() - cached.fetchedAt < PRICING_TTL_MS) return resolver(cached.prices);
-	const bounded = AbortSignal.any([AbortSignal.timeout(PRICING_TIMEOUT_MS), ...(signal ? [signal] : [])]);
+	if (cached) {
+		if (Date.now() - cached.fetchedAt >= PRICING_TTL_MS) refreshPrices(path);
+		return resolver(cached.prices);
+	}
 	try {
-		const response = await abortable(fetch(MODELS_DEV_URL, { signal: bounded, redirect: "error", credentials: "omit" }), bounded);
-		if (!response.ok) throw new Error("Price source unavailable");
-		const prices = modelsDevPrices(await readBounded(response, bounded));
-		if (!Object.keys(prices).length) throw new Error("Empty price catalog");
-		bounded.throwIfAborted();
-		const fresh: Snapshot = { version: 2, fetchedAt: Date.now(), prices };
-		try { await mkdir(agentDir, { recursive: true }); await persist(path, fresh, signal); } catch { /* Persistence is best effort. */ }
+		const prices = await fetchPrices(path, signal);
 		signal?.throwIfAborted();
 		return resolver(prices);
 	} catch {
 		signal?.throwIfAborted();
-		return cached ? resolver(cached.prices) : undefined;
+		return undefined;
 	}
 }
