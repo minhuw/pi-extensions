@@ -42,8 +42,12 @@ interface Note { id: string; revision: number; title: string; hook: string; scop
 /** The room-memory messages of a request, oldest first. */
 const toldIn = (messages: Message[]) => messages.filter((message) => message.role === "user").map((message) => textOf(message.content)).filter(isRoomMemory);
 
-/** Whether a user message is a prompt, not the room memory that follows one. */
-export const isPrompt = (message: Message) => message.role === "user" && !isRoomMemory(textOf(message.content));
+/** Whether a user message is a prompt, not the room memory or the session's own handle that follow one. */
+export const isPrompt = (message: Message) => message.role === "user" && !isRoomMemory(textOf(message.content)) && !textOf(message.content).startsWith("You are ");
+
+/** The messages of every request the session sent so far; its system prompt names its cwd. */
+export const requestsOf = (provider: MockProvider, pi: RpcPi) => provider.bodies.map((raw) => (JSON.parse(raw) as { messages: Message[] }).messages)
+	.filter((messages) => messages.some((message) => message.role !== "user" && textOf(message.content).includes(`${pi.options.cwd}\n</cwd>`)));
 
 /** The scripted model's reply to a prompt of this check; it knows a note's id only from the room memory it was told. */
 export function roomMemoryReply(prompt: string, messages: Message[], step: number): ScriptedReply | undefined {
@@ -84,14 +88,11 @@ export async function saveUserNote(t: RelayTargets): Promise<void> {
 /** `startOutsider` starts a third pi on A's device, in a project of its own. */
 export async function checkRoomMemory(t: RelayTargets, provider: MockProvider, a: RpcPi, b: RpcPi, startOutsider: () => Promise<RpcPi>): Promise<void> {
 	const tokenA = t.machines.a.token;
-	/** The messages of every request the session sent so far; its system prompt names its cwd. */
-	const requestsOf = (pi: RpcPi) => provider.bodies.map((raw) => (JSON.parse(raw) as { messages: Message[] }).messages)
-		.filter((messages) => messages.some((message) => message.role !== "user" && textOf(message.content).includes(`${pi.options.cwd}\n</cwd>`)));
 	/** Prompts the session; returns the first request of the run. */
 	const run = async (pi: RpcPi, prompt: string) => {
-		const before = requestsOf(pi).length;
+		const before = requestsOf(provider, pi).length;
 		await pi.prompt(prompt);
-		const first = requestsOf(pi)[before];
+		const first = requestsOf(provider, pi)[before];
 		check(first, `${pi.options.label} sent no request for ${JSON.stringify(prompt)}`);
 		return first;
 	};
@@ -107,7 +108,7 @@ export async function checkRoomMemory(t: RelayTargets, provider: MockProvider, a
 	};
 	const join = async (pi: RpcPi) => {
 		const notes = await pi.prompt(`/relay join ${ROOM}`);
-		checkEqual(notes.at(-1)?.message, `Joined room #${ROOM}.`, `/relay join in ${pi.options.label}`);
+		check(/^Joined room #e2e-memory as [A-Z][a-z]+\.$/.test(notes.at(-1)?.message ?? ""), `/relay join in ${pi.options.label} showed ${JSON.stringify(notes)}`);
 	};
 	const roomsOf = async (token: string, pi: RpcPi) =>
 		(await agent<{ rooms: { scope: { key: string }; index: string; notes: Note[] }[] }>(t.url, token, `memory/rooms?${new URLSearchParams({ sessionId: pi.sessionId })}`)).rooms;
@@ -119,9 +120,9 @@ export async function checkRoomMemory(t: RelayTargets, provider: MockProvider, a
 	const deleteRoom = async () => checkEqual(await t.api.change("DELETE", `relay/rooms/${ROOM}`), 204, `DELETE relay/rooms/${ROOM}`);
 
 	// a. Each session's first request after joining ends with the room guidance and the empty index.
-	const before = { a: requestsOf(a).length, b: requestsOf(b).length };
+	const before = { a: requestsOf(provider, a).length, b: requestsOf(provider, b).length };
 	check(before.a > 0 && before.b > 0, "both sessions sent requests before the room");
-	for (const pi of [a, b]) checkEqual(toldIn(requestsOf(pi).at(-1)!), [], `room memory in ${pi.options.label} before it joined`);
+	for (const pi of [a, b]) checkEqual(toldIn(requestsOf(provider, pi).at(-1)!), [], `room memory in ${pi.options.label} before it joined`);
 	await join(a);
 	await join(b);
 	const guidance: string[] = [];
@@ -193,7 +194,7 @@ export async function checkRoomMemory(t: RelayTargets, provider: MockProvider, a
 
 	// d. No request of either session changed the pinned memory section, which holds the user note and no room's.
 	for (const [pi, count] of [[a, before.a], [b, before.b]] as const) {
-		const sections = requestsOf(pi).map((messages, index) => memorySection(messages, `${pi.options.label}'s request ${index}`));
+		const sections = requestsOf(provider, pi).map((messages, index) => memorySection(messages, `${pi.options.label}'s request ${index}`));
 		check(sections.length > count, `${pi.options.label} sent no request in the room`);
 		checkEqual([...new Set(sections)], [sections[0]], `${pi.options.label}'s memory section across ${sections.length} requests`);
 		check(sections[0]!.includes(USER_TITLE), `${pi.options.label}'s memory section lacks the user note: ${sections[0]}`);
