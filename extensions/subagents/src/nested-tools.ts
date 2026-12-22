@@ -98,6 +98,8 @@ export interface NestedAgentManager extends StartupWaiter {
     onSpawned?: (id: string) => void,
   ): Promise<{ id: string; record: AgentRecord }>;
   getRecord(id: string): AgentRecord | undefined;
+  /** Whether the run has yet to settle, which outlasts its running status. */
+  isInFlight(id: string): boolean;
   resume(
     id: string,
     prompt: string,
@@ -194,6 +196,11 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
     }
   };
 
+  // Terminal but still unwinding or cleaning up its worktree: the result lacks
+  // the worktree note and the session is still in use.
+  const isSettling = (record: AgentRecord): boolean =>
+    record.status !== "queued" && record.status !== "running" && context.manager.isInFlight(record.id);
+
   const agentTool = defineTool({
     name: NESTED_TOOL_NAMES[0],
     label: "Agent",
@@ -244,9 +251,15 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
           resumeOptions.onAssistantUsage = forwardAssistantUsage;
         }
         const resumed = await context.manager.resume(params.resume, params.prompt, signal, resumeOptions);
-        return resumed
-          ? textResult(formatRecord(resumed, "inline"), resumed.status === "error")
-          : textResult(`Failed to resume nested agent "${params.resume}".`, true);
+        if (resumed) return textResult(formatRecord(resumed, "inline"), resumed.status === "error");
+        if (isSettling(existing)) {
+          return textResult(
+            `Nested agent "${params.resume}" is still finishing its last run (status: ${existing.status}) — it can only be resumed once that run settles.\n` +
+            `Use get_subagent_result with wait: true to wait for it.`,
+            true,
+          );
+        }
+        return textResult(`Failed to resume nested agent "${params.resume}".`, true);
       }
 
       if (context.depth >= context.maxSubagentDepth) {
@@ -414,25 +427,31 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       if (!ownsRecord(record, context.parentAgentId)) {
         return textResult(`Nested agent not found or not owned by this parent: "${params.agent_id}".`, true);
       }
-      // Wait for completion if requested. Cancellation (e.g. the parent's tool
-      // call is aborted) stops only this wait; the nested child keeps running and
-      // stays unconsumed. An unresolved startup failure is reported as an error.
+      // Wait for completion if requested, or for a terminal run to settle.
+      // Cancellation (e.g. the parent's tool call is aborted) stops only this
+      // wait; the nested child keeps running and stays unconsumed. An unresolved
+      // startup failure is reported as an error.
       let startupError: string | undefined;
-      if (params.wait && (record.status === "queued" || record.status === "running")) {
+      if (params.wait && (record.status === "queued" || record.status === "running" || isSettling(record))) {
         ({ startupError } = await waitForAgent(record, context.manager, signal));
       }
       const unresolvedStartupFailure =
         startupError !== undefined && (record.status === "running" || record.status === "queued");
+      // Withheld, not handed over early: nothing notifies the parent of the
+      // worktree note later, so it has to know to read this child again.
+      const settling = isSettling(record);
       let output = unresolvedStartupFailure
         ? `Agent failed: ${startupError}${partialOutputSuffix(record)}`
-        : formatRecord(record, "fetched");
+        : settling
+          ? `Agent ${record.id} is still finishing its run; its final result is not ready. Use wait: true or check back later.`
+          : formatRecord(record, "fetched");
       if (params.verbose) {
         const conversation = getRecordConversation(record);
         if (conversation) {
           output += `\n\n--- Agent Conversation ---\n${conversation}`;
         }
       }
-      return textResult(output, record.status === "error" || unresolvedStartupFailure);
+      return textResult(output, (record.status === "error" && !settling) || unresolvedStartupFailure);
     },
   });
 

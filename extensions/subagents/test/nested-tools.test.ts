@@ -2,11 +2,26 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../src/agent-runner.js", async () => {
+  const actual = await vi.importActual<typeof import("../src/agent-runner.js")>("../src/agent-runner.js");
+  return { ...actual, runAgent: vi.fn(), resumeAgent: vi.fn() };
+});
+
+vi.mock("../src/worktree.js", async () => {
+  const actual = await vi.importActual<typeof import("../src/worktree.js")>("../src/worktree.js");
+  return { ...actual, createWorktree: vi.fn(), cleanupWorktree: vi.fn() };
+});
+
+import { AgentManager } from "../src/agent-manager.js";
+import { resumeAgent, runAgent } from "../src/agent-runner.js";
 import { getAvailableTypes, registerAgents, setFallbackSubagent } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
 import { setScopeModelsEnabled } from "../src/model-scope.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager, setMaxSubagentDepth } from "../src/nested-tools.js";
 import { encodeCwd } from "../src/output-file.js";
+import { cleanupWorktree, createWorktree, type WorktreeCleanupResult } from "../src/worktree.js";
+import { flush } from "./helpers/boot-extension.js";
 
 let cwd: string;
 let manager: NestedAgentManager;
@@ -80,6 +95,7 @@ beforeEach(() => {
     spawnAndWait,
     awaitStartup: vi.fn(async () => {}),
     getRecord: (id: string) => records.get(id),
+    isInFlight: (id: string) => records.get(id)?.status === "running",
     resume: vi.fn(),
   } as any;
 });
@@ -599,6 +615,122 @@ describe("child-safe nested Agent tools", () => {
     } as any, undefined, undefined, executionCtx);
 
     expect(spawnAndWait.mock.calls[0][1]).toBe(executionCtx);
+  });
+});
+
+// The status turns terminal before the run is over: worktree cleanup, which
+// appends the branch or preservation note, comes after it. Real manager, so the
+// window is the one a parent agent hits; the cleanup is held by a deferred promise.
+describe("a nested child still cleaning up its worktree", () => {
+  const FINISHING = "still finishing its run";
+  let real: AgentManager;
+
+  beforeEach(() => {
+    vi.mocked(runAgent).mockReset();
+    vi.mocked(resumeAgent).mockReset();
+    vi.mocked(createWorktree).mockReset();
+    vi.mocked(cleanupWorktree).mockReset();
+    vi.mocked(runAgent).mockResolvedValue({ responseText: "EDITED", session: { dispose: vi.fn() } as any, aborted: false, steered: false });
+    real = new AgentManager();
+    manager = real;
+  });
+
+  afterEach(() => real.dispose());
+
+  /** A child whose run is over, held inside its cleanup until `finish`. */
+  async function spawnCleaningUp(result: WorktreeCleanupResult = { hasChanges: true, branch: "pi-agent-a" }) {
+    let release!: (value: WorktreeCleanupResult) => void;
+    vi.mocked(createWorktree).mockResolvedValue({ path: "/wt/a", workPath: "/wt/a", branch: "pi-agent-a", baseSha: "abc" });
+    vi.mocked(cleanupWorktree).mockReturnValue(new Promise(resolve => { release = resolve; }));
+    const id = real.spawn({} as any, ctx(), "scout", "go", {
+      description: "edit files", isBackground: true, isolation: "worktree", parentAgentId: "parent-1", depth: 2,
+    });
+    await flush();
+    expect(cleanupWorktree).toHaveBeenCalledTimes(1);
+    const record = real.getRecord(id)!;
+    return { id, record, finish: async () => { release(result); await record.promise; } };
+  }
+
+  it("without wait, reports it as finishing and leaves it uncollected", async () => {
+    const { id, record, finish } = await spawnCleaningUp();
+    const [, getResult] = tools();
+    expect(record.status).toBe("completed");
+
+    const early = await execute(getResult, { agent_id: id });
+    expect(early.isError).toBe(false);
+    expect(early.content[0].text).toContain(FINISHING);
+    expect(early.content[0].text).not.toContain("EDITED");
+    expect(record.resultConsumed).toBeFalsy();
+
+    await finish();
+    const late = await execute(getResult, { agent_id: id });
+    expect(late.content[0].text).toContain("EDITED");
+    expect(late.content[0].text).toContain("Changes saved to branch `pi-agent-a`");
+  });
+
+  it("with wait, returns only after cleanup, with the branch note", async () => {
+    const { id, finish } = await spawnCleaningUp();
+    const [, getResult] = tools();
+
+    const returned = vi.fn();
+    const waiting = execute(getResult, { agent_id: id, wait: true });
+    void waiting.then(returned);
+    await flush();
+    expect(returned).not.toHaveBeenCalled();
+
+    await finish();
+    const result = await waiting;
+    expect(result.isError).toBe(false);
+    expect(result.content[0].text).toContain("EDITED");
+    expect(result.content[0].text).toContain("Changes saved to branch `pi-agent-a`");
+  });
+
+  it("reports a failed child as failed only once the preservation note is in", async () => {
+    vi.mocked(runAgent).mockRejectedValue(new Error("provider exploded"));
+    const { id, record, finish } = await spawnCleaningUp({ hasChanges: true, path: "/wt/a", error: "commit failed" });
+    const [, getResult] = tools();
+    expect(record.status).toBe("error");
+
+    const early = await execute(getResult, { agent_id: id });
+    expect(early.isError).toBe(false);
+    expect(early.content[0].text).toContain(FINISHING);
+
+    const waiting = execute(getResult, { agent_id: id, wait: true });
+    await finish();
+    const result = await waiting;
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("provider exploded");
+    expect(result.content[0].text).toContain("Worktree preservation failed: commit failed");
+  });
+
+  it("refuses a resume as still finishing, then resumes once it settles", async () => {
+    vi.mocked(resumeAgent).mockResolvedValue({ text: "resumed answer", aborted: false, steered: false });
+    const { id, finish } = await spawnCleaningUp();
+    const [agent] = tools();
+    const resume = { resume: id, subagent_type: "scout", description: "continue", prompt: "go on" };
+
+    const refused = await execute(agent, resume);
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0].text).toContain(`"${id}" is still finishing its last run (status: completed)`);
+    expect(refused.content[0].text).toContain("get_subagent_result with wait: true");
+    expect(resumeAgent).not.toHaveBeenCalled();
+
+    await finish();
+    const resumed = await execute(agent, resume);
+    expect(resumed.isError).toBe(false);
+    expect(resumed.content[0].text).toBe("resumed answer");
+  });
+
+  it("does not call a child that is still running finishing", async () => {
+    vi.mocked(runAgent).mockReturnValue(new Promise(() => {}));
+    const id = real.spawn({} as any, ctx(), "scout", "go", {
+      description: "look around", isBackground: true, parentAgentId: "parent-1", depth: 2,
+    });
+    const [agent, getResult] = tools();
+
+    expect((await execute(getResult, { agent_id: id })).content[0].text).toBe(`Agent ${id} is running.`);
+    const refused = await execute(agent, { resume: id, subagent_type: "scout", description: "continue", prompt: "go on" });
+    expect(refused.content[0].text).toBe(`Failed to resume nested agent "${id}".`);
   });
 });
 
