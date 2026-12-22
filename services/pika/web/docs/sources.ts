@@ -90,7 +90,7 @@ const commandEntries: [string, string, string, string?][] = [
 	["handoff", "molt", "Have the model write a handover and continue in a fresh session."],
 	["language", "language", "Choose the model's response language."],
 	["soul", "soul", "Toggle core development principles for this session or set the default."],
-	["deps", "deps", "Check CLI versions or use /deps install to ask the agent to install missing tools."],
+	["deps", "deps", "Check CLI versions or use /deps install to install missing tools."],
 	["vcs", "vcs", "Show this session's mode, disable Jujutsu guidance with /vcs off, or re-enable it with /vcs jj."],
 	["spokesman", "spokesman", "Configure the secondary communicator model, rewrite mode, or main-model filter."],
 	["workspace", "workspace", "Inspect project workspaces, manage external write rules, and run workspace garbage collection."],

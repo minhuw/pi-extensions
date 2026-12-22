@@ -233,7 +233,7 @@ it("refreshes versions on demand, reports missing tools and errors, and records 
 	expect(requests.map(userText)).toEqual([["work"]]);
 });
 
-it("reports bwrap on Linux and gives its install command to the user, never to the agent", async () => {
+it("reports bwrap on Linux and installs it itself, without involving the agent", async () => {
 	await add(...catalog.COMMON);
 	const { requests, prompt, exec, notify, hidden } = await start();
 	const bwrap = vi.mocked(catalog.bwrapInstalled);
@@ -242,22 +242,35 @@ it("reports bwrap on Linux and gives its install command to the user, never to t
 
 	bwrap.mockReturnValue(false);
 	await prompt("/deps");
-	expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/\nbwrap: missing\. .*sudo apt install bubblewrap/), "info");
+	expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/\nbwrap: missing\. .*\/deps install bwrap/), "info");
 	expect(exec).toHaveBeenCalledTimes(3);
-	for (const command of ["/deps install", "/deps install bwrap"]) {
-		notify.mockClear();
-		await prompt(command);
-		expect(notify).toHaveBeenCalledWith(catalog.BWRAP_SETUP, "warning");
-	}
+
+	const command = vi.spyOn(catalog, "bwrapInstallCommand").mockReturnValue(undefined);
+	await prompt("/deps install bwrap");
+	expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/without apt.*sudo apt install bubblewrap/), "warning");
+	expect(exec).toHaveBeenCalledTimes(3);
+
+	command.mockReturnValue(["/usr/bin/sudo", "-n", "install-bwrap"]);
+	exec.mockResolvedValueOnce({ ...success, code: 1, stderr: "sudo: a password is required\n" });
+	await prompt("/deps install bwrap");
+	expect(exec).toHaveBeenLastCalledWith("/usr/bin/sudo", ["-n", "install-bwrap"]);
+	expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/password is required.*sudo apt install bubblewrap/), "error");
+
+	exec.mockImplementation(async (file) => {
+		bwrap.mockReturnValue(true);
+		return { ...success, stdout: file === "/usr/bin/bwrap" ? "bubblewrap 0.6.1\n" : "" };
+	});
+	await prompt("/deps install");
+	expect(notify).toHaveBeenCalledWith(expect.stringMatching(/^Installed bubblewrap 0\.6\.1\./), "info");
+	await prompt("/deps");
+	expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/\nbwrap: bubblewrap 0\.6\.1$/), "info");
+	exec.mockClear();
+	await prompt("/deps install bwrap");
+	expect(exec).not.toHaveBeenCalled();
+
 	await prompt("work");
 	expect(requests.map(userText)).toEqual([["work"]]);
 	expect(hidden()).toEqual([]);
-
-	bwrap.mockReturnValue(true);
-	exec.mockResolvedValue({ ...success, stdout: "bubblewrap 0.6.1\n" });
-	await prompt("/deps");
-	expect(exec).toHaveBeenLastCalledWith("/usr/bin/bwrap", ["--version"], expect.any(Object));
-	expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/\nbwrap: bubblewrap 0\.6\.1$/), "info");
 });
 
 it("refreshes status without widening pending setup or rearming it after use", async () => {

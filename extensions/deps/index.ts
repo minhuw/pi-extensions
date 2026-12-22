@@ -1,6 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { findExecutable } from "../cli-path.ts";
-import { BWRAP, BWRAP_SETUP, bwrapInstalled, COMMON, type Dependency, missingDependencies, setupInstructions } from "./dependencies.ts";
+import {
+	BWRAP, BWRAP_MANUAL, bwrapInstallCommand, bwrapInstalled, COMMON, type Dependency, missingDependencies, setupInstructions,
+} from "./dependencies.ts";
 
 const ONCE = "One-time setup for this request only; do not repeat on later turns.";
 const RESTRICTED = /\b(?:read[- ]?only|no[- ]installs?|without installing|(?:do not|don['’]t|never) install)\b/i;
@@ -21,6 +23,24 @@ async function version(pi: ExtensionAPI, path: string): Promise<string> {
 	} catch (error) {
 		return `error (${error instanceof Error ? error.message : error})`;
 	}
+}
+
+async function installBwrap(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+	const [command, ...args] = bwrapInstallCommand() ?? [];
+	if (!command) return ctx.ui.notify(`Cannot install bwrap here without apt. ${BWRAP_MANUAL}`, "warning");
+	ctx.ui.notify(`Running ${[command, ...args].join(" ")}`, "info");
+	let reason: string;
+	try {
+		// No timeout: killing apt halfway can leave dpkg broken.
+		const { code, stderr } = await pi.exec(command, args);
+		if (code === 0 && bwrapInstalled()) {
+			return ctx.ui.notify(`Installed ${await version(pi, BWRAP)}. Check the sandbox with /sandbox status.`, "info");
+		}
+		reason = stderr.trim().split("\n").at(-1) || `exit ${code}`;
+	} catch (error) {
+		reason = error instanceof Error ? error.message : String(error);
+	}
+	ctx.ui.notify(`Could not install bwrap (${reason}). ${BWRAP_MANUAL}`, "error");
 }
 
 export default function depsExtension(pi: ExtensionAPI): void {
@@ -46,7 +66,7 @@ export default function depsExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("deps", {
-		description: "Check CLI versions or ask the agent to install missing tools with /deps install [jj|rg|fd|bwrap]",
+		description: "Check CLI versions or install missing tools with /deps install [jj|rg|fd|bwrap]",
 		async handler(args, ctx) {
 			if (isChild(ctx)) return ctx.ui.notify("Use /deps in the parent session.", "warning");
 			pi.appendEntry("pi-extensions.command", { command: "deps", kind: "extension", extension: "deps" });
@@ -56,7 +76,7 @@ export default function depsExtension(pi: ExtensionAPI): void {
 				if (pending.length) pending = tools.filter(({ name, path }) => !path && pending.includes(name)).map(({ name }) => name);
 				const lines = await Promise.all(tools.map(async ({ name, path }) => `${name}: ${path ? await version(pi, path) : "missing"}`));
 				const bwrap = bwrapInstalled();
-				if (bwrap !== undefined) lines.push(`bwrap: ${bwrap ? await version(pi, BWRAP) : `missing. ${BWRAP_SETUP}`}`);
+				if (bwrap !== undefined) lines.push(`bwrap: ${bwrap ? await version(pi, BWRAP) : "missing. The command sandbox needs it. Run /deps install bwrap."}`);
 				return ctx.ui.notify(lines.join("\n"), "info");
 			}
 			if (action !== "install" || extra || (name && name !== "bwrap" && !COMMON.some((tool) => tool === name))) {
@@ -64,7 +84,7 @@ export default function depsExtension(pi: ExtensionAPI): void {
 			}
 			const bwrap = !name || name === "bwrap" ? bwrapInstalled() : undefined;
 			if (name === "bwrap" && bwrap === undefined) return ctx.ui.notify("Only the Linux command sandbox needs bwrap.", "info");
-			if (bwrap === false) ctx.ui.notify(BWRAP_SETUP, "warning");
+			if (bwrap === false) await installBwrap(pi, ctx);
 			if (name === "bwrap") return bwrap ? ctx.ui.notify(`bwrap already at ${BWRAP}.`, "info") : undefined;
 			// A named request supersedes automatic setup, even when that tool is already present.
 			pending = [];

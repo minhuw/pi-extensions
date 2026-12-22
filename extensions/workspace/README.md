@@ -51,7 +51,7 @@ For checkout-wide writes, start Pi at the checkout root or approve that exact di
 
 ### Linux Bubblewrap
 
-Install Bubblewrap from your distribution, for example with `sudo apt install bubblewrap`, and run `/sandbox status` to test it. Pi requires a regular executable at `/usr/bin/bwrap` without setuid or setgid. The probe fails if the host or container blocks unprivileged user namespaces, PID namespaces or bind mounts. Pi then blocks commands until you fix the host or turn protection off. It never raises privileges or changes host settings.
+Install Bubblewrap with [`/deps install bwrap`](../deps/README.md#bubblewrap-on-linux) or from your distribution, and run `/sandbox status` to test it. Pi requires a regular executable at `/usr/bin/bwrap` without setuid or setgid. The probe fails if the host or container blocks unprivileged user namespaces, PID namespaces or bind mounts. Pi then blocks commands until you fix the host or turn protection off. It never raises privileges or changes host settings.
 
 Bubblewrap mounts the host filesystem read-only and reopens writable paths at launch. Commands see the host's `/dev`, so GPUs work, and can open every device your account can, including the shared `/dev/shm`. Setuid programs such as `sudo` do not work inside. Each launch has its own PID namespace but shares the host network. See [process signals and shutdown](../processes/README.md#lifecycle).
 

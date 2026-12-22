@@ -12,12 +12,22 @@ const PACKAGES = {
 
 /** The Linux command sandbox accepts only this path. */
 export const BWRAP = "/usr/bin/bwrap";
-// The agent cannot install it: that needs root, and the sandbox blocks every command until it exists.
-export const BWRAP_SETUP = 'The Linux command sandbox needs /usr/bin/bwrap. Install the bubblewrap package in your own terminal, for example with "sudo apt install bubblewrap", then run /sandbox status.';
+export const BWRAP_MANUAL = 'Install the bubblewrap package in your own terminal, for example with "sudo apt install bubblewrap".';
 
 /** Undefined on systems whose sandbox does not use Bubblewrap. */
 export function bwrapInstalled(): boolean | undefined {
 	return process.platform === "linux" ? existsSync(BWRAP) : undefined;
+}
+
+/**
+ * The only system-wide install, run by /deps itself: the sandbox blocks the agent's commands until bwrap exists.
+ * It never asks for a password, and needrestart must not restart services on a machine others may use.
+ */
+export function bwrapInstallCommand(): string[] | undefined {
+	if (!existsSync("/usr/bin/apt-get")) return undefined;
+	const install = ["/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_SUSPEND=1",
+		"/usr/bin/apt-get", "install", "-y", "--no-install-recommends", "bubblewrap"];
+	return process.getuid?.() === 0 ? install : ["/usr/bin/sudo", "-n", ...install];
 }
 
 export function missingDependencies(): Dependency[] {

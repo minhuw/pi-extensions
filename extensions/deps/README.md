@@ -5,9 +5,9 @@ The [Deps catalog](dependencies.ts) covers Jujutsu (`jj`), ripgrep (`rg`), and `
 | Command | Effect |
 | --- | --- |
 | `/deps` or `/deps status` | Run a fresh `--version` check for each available tool and list any missing tools. |
-| `/deps install` | Ask the agent to install all missing tools. |
+| `/deps install` | Install Bubblewrap if it is missing on Linux, and ask the agent to install the other missing tools. |
 | `/deps install jj`, `/deps install rg`, or `/deps install fd` | Ask the agent to install just that tool if missing. |
-| `/deps install bwrap` | On Linux, show the command that installs Bubblewrap. |
+| `/deps install bwrap` | On Linux, install Bubblewrap with `apt`. |
 
 ## How Deps finds tools
 
@@ -25,10 +25,12 @@ Deps keeps state only for the current activation, with no machine-wide cache. In
 
 The agent can use Homebrew on macOS, Scoop on Windows, or Cargo Binstall if already installed. Without a package manager, it can download a prebuilt archive from the official releases of [jj-vcs/jj](https://api.github.com/repos/jj-vcs/jj/releases/latest), [BurntSushi/ripgrep](https://api.github.com/repos/BurntSushi/ripgrep/releases/latest), or [sharkdp/fd](https://api.github.com/repos/sharkdp/fd/releases/latest). Before extraction, the agent must match the archive to the OS and CPU architecture and verify its SHA-256 against the official release asset digest. A source build with `cargo install --locked` is the last option if Cargo is available.
 
-The agent may install only the intended executable in an existing writable directory owned by the user on Pi’s Bash `PATH`. Pi’s `bin` directory qualifies if it meets those conditions, even when it’s absent from the process `PATH`. Setup must never overwrite another tool, escalate privileges, use `sudo`, install system-wide, edit `PATH` or configuration, or initialize a repository.
+The agent may install only the intended executable in an existing writable directory owned by the user on Pi’s Bash `PATH`. Pi’s `bin` directory qualifies if it meets those conditions, even when it’s absent from the process `PATH`. The agent must never overwrite another tool, escalate privileges, use `sudo`, install system-wide, edit `PATH` or configuration, or initialize a repository.
 
 ## Bubblewrap on Linux
 
-The [command sandbox](../workspace/README.md#linux-bubblewrap) needs `/usr/bin/bwrap`. **You install it yourself**, for example with `sudo apt install bubblewrap`: it needs root, and the sandbox blocks the agent's commands until it exists. `/deps` and `/deps install` show this command when it is missing. Automatic setup leaves it out.
+The [command sandbox](../workspace/README.md#linux-bubblewrap) needs `/usr/bin/bwrap`. The agent cannot install it, because the sandbox blocks its commands until it exists. So `/deps install bwrap` and `/deps install` run `apt-get install bubblewrap` themselves, outside the sandbox and with `sudo` unless Pi runs as root. This is the only exception to the rule against `sudo` and system-wide installs, and it happens only when you enter one of these commands. It suspends `needrestart`, so no services restart.
+
+`sudo` cannot ask for a password here. If it needs one, or the system has no `apt`, the command says so and you install the `bubblewrap` package in your own terminal. Automatic setup never installs Bubblewrap.
 
 Set up `agent-browser` and Chromium on demand through [Agent Browser](../agent-browser/README.md#prerequisites).

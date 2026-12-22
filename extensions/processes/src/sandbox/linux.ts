@@ -18,7 +18,7 @@ function executable(): string {
 		if (!entry.isFile() || (entry.mode & 0o6000n)) throw new Error("Expected a regular, non-setid executable.");
 		return identity(entry);
 	} catch (error) {
-		throw new Error(`Linux Bubblewrap requires an executable ${BWRAP} without setuid or setgid. If it is missing, install the bubblewrap package in your own terminal, for example with "sudo apt install bubblewrap".`, { cause: error });
+		throw new Error(`Linux Bubblewrap requires an executable ${BWRAP} without setuid or setgid. If it is missing, the user can run /deps install bwrap or install the system's bubblewrap package.`, { cause: error });
 	}
 }
 
