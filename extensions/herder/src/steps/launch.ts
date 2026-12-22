@@ -15,7 +15,11 @@ export interface LaunchDeps extends StepDeps {
 	onPhase?: (title: string) => void;
 }
 export interface LaunchRequest { source: string; args?: unknown; resume?: number }
-export interface LaunchOutcome { launch: number; status: LaunchStatus; value?: unknown; error?: string; reused: number; changed: number; new: number; resultRef?: string }
+export interface LaunchOutcome {
+	launch: number; status: LaunchStatus; value?: unknown; error?: string; reused: number; changed: number; new: number; resultRef?: string;
+	/** Warnings of the launch's steps, reused ones included; absent when there are none. */
+	warnings?: { key: string; warning: string }[];
+}
 export interface LaunchHandle { readonly launch: number; readonly done: Promise<LaunchOutcome>; stop(reason?: string): void }
 
 interface Prepared { base: string; phase: string | undefined }
@@ -57,6 +61,7 @@ export function launchScript(deps: LaunchDeps, request: LaunchRequest): LaunchHa
 
 	const controller = new AbortController();
 	const stats: LaunchStats = { reused: 0, changed: 0, new: 0 };
+	const warnings: NonNullable<LaunchOutcome["warnings"]> = [];
 	const occurrences = new Occurrences();
 	const executor = createStepExecutor(deps);
 	const pending = new Set<Promise<unknown>>();
@@ -73,7 +78,10 @@ export function launchScript(deps: LaunchDeps, request: LaunchRequest): LaunchHa
 		prepare: (): Prepared => ({ base: logicalHead, phase }),
 		agent(prompt, opts, prepared) {
 			const at = (prepared as Prepared | undefined) ?? { base: logicalHead, phase };
-			return track(executor.run(prompt, opts, { launch, occurrences, base: () => at.base, phase: () => at.phase, stats, signal: controller.signal }));
+			return track(executor.run(prompt, opts, { launch, occurrences, base: () => at.base, phase: () => at.phase, stats, signal: controller.signal }).then((result) => {
+				if (result.warning) warnings.push({ key: result.key, warning: result.warning });
+				return result;
+			}));
 		},
 		async integrate(source, opts) {
 			const result = await track(deps.integrator.integrate(source, opts, { from: logicalHead, signal: controller.signal }));
@@ -113,6 +121,7 @@ export function launchScript(deps: LaunchDeps, request: LaunchRequest): LaunchHa
 			if (outcome.value !== undefined) result.value = outcome.value;
 			if (resultRef !== undefined) result.resultRef = resultRef;
 			if (outcome.error !== undefined) result.error = outcome.error;
+			if (warnings.length > 0) result.warnings = warnings;
 			return result;
 		} finally {
 			deps.signal?.removeEventListener("abort", onAbort);

@@ -51,6 +51,19 @@ describe("launchScript", () => {
 		h.assertClean();
 	}));
 
+	it("carries the warnings of new and reused steps, also when the script fails", () => withRun(async (h) => {
+		h.runner.add({ match: "review", files: { "oops.txt": "x" } }, { match: "look", text: "fine" });
+		const source = `await agent("review", { id: "r", role: "reviewer" }); await agent("look", { id: "l", role: "explorer" }); throw new Error("boom");`;
+		const warnings = [{ key: "r-0", warning: expect.stringMatching(/discarded/) }];
+		const first = await launchScript(h.launchDeps(), { source }).done;
+		expect(first).toMatchObject({ status: "failed", new: 2, warnings });
+		const second = await launchScript(h.launchDeps({ store: h.reopen() }), { source, resume: 1 }).done;
+		expect(second).toMatchObject({ status: "failed", reused: 2, new: 0, warnings });
+		const clean = await launchScript(h.launchDeps(), { source: `await agent("look", { id: "l", role: "explorer" });` }).done;
+		expect(clean).toEqual({ launch: 3, status: "completed", reused: 1, changed: 0, new: 0 });
+		h.assertClean();
+	}));
+
 	it("gives queued pipeline steps the head at call time, so a resume reuses them", () => withRun(async (h) => {
 		// The delay lets the script's integrate() reach the host while the next queued agent runs, as with a real agent.
 		h.runner.add({ match: /^write/, delayMs: 50, files: (request) => ({ [`${request.prompt.slice(6, 7)}.txt`]: "x\n" }) });

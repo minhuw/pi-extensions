@@ -10,7 +10,7 @@ import { openRun } from "../../src/run/store.ts";
 import type { Vcs } from "../../src/types.ts";
 import { FakeRunner } from "../support/fake-runner.ts";
 import { type GitFixture, useGitFixtures } from "../support/git-fixture.ts";
-import { activeRun, builtinRoles } from "../support/helpers.ts";
+import { activeRun, builtinRoles, until } from "../support/helpers.ts";
 import { harness } from "./harness.ts";
 
 const GOAL = `# Goal: Create done.txt
@@ -129,6 +129,41 @@ describe("real runtime through the adapter", () => {
 		expect(fixture.git("show", `${refPrefix(runId)}/integration:done.txt`)).toBe("done");
 		expect(h.statuses.get("herder")).toBe("herder: ready · 1/1 tasks");
 		expect(fixture.status()).toBe("");
+	});
+
+	it("reports step warnings the script did not return, also when a relaunch reuses the step", async () => {
+		const { h, runner, runId, run } = await approvedRun();
+		runner.add({ match: "inspect", files: { "oops.txt": "x\n" } }, { match: "look", text: "fine" });
+		const followUps = () => h.sent.filter((message) => message.customType === FOLLOW_UP_TYPE);
+		const script = 'await agent("inspect", { id: "inspect", role: "explorer" });\nawait agent("look", { id: "look", role: "explorer" });';
+		const text = (launch: number, steps: string) => [
+			`Herder launch ${launch} of run ${runId} completed.`,
+			`Steps: ${steps}.`,
+			"Warning (step inspect-0): The read-only step changed files; the changes were discarded.",
+			"The script returned no value.",
+			"Check the step results above, then continue: herder_check or herder_verify, or relaunch with a revised script.",
+		].join("\n");
+		await h.tool("herder_workflow", { mode: "run", script });
+		await until(() => followUps().length === 1, "the first follow-up");
+		expect(followUps()[0].content).toBe(text(1, "0 reused, 0 changed, 2 new"));
+		await h.tool("herder_workflow", { mode: "run", scriptPath: join(run.paths.scripts, "1.js"), resume: 1 });
+		await until(() => followUps().length === 2, "the second follow-up");
+		expect(followUps()[1].content).toBe(text(2, "2 reused, 0 changed, 0 new"));
+		expect(runner.calls).toHaveLength(2);
+	});
+
+	it("prints no warning line for a launch without warnings", async () => {
+		const { h, runner, runId } = await approvedRun();
+		runner.add({ match: "look", text: "fine" });
+		await h.tool("herder_workflow", { mode: "run", script: 'await agent("look", { role: "explorer" });' });
+		const followUp = () => h.sent.find((message) => message.customType === FOLLOW_UP_TYPE);
+		await until(() => followUp() !== undefined, "the follow-up");
+		expect(followUp().content).toBe([
+			`Herder launch 1 of run ${runId} completed.`,
+			"Steps: 0 reused, 0 changed, 1 new.",
+			"The script returned no value.",
+			"Check the step results above, then continue: herder_check or herder_verify, or relaunch with a revised script.",
+		].join("\n"));
 	});
 
 	it("abort journals the run abandoned and removes its refs", async () => {

@@ -18,6 +18,7 @@ export function followUpText(outcome: LaunchOutcome, run: { runId: string; dir: 
 		`Steps: ${outcome.reused} reused, ${outcome.changed} changed, ${outcome.new} new.`,
 	];
 	if (outcome.error) lines.push(`Error: ${outcome.error}`);
+	for (const { key, warning } of outcome.warnings ?? []) lines.push(`Warning (step ${key}): ${warning}`);
 	if (outcome.value !== undefined) {
 		const text = serialize(outcome.value);
 		const where = outcome.resultRef ? ` (full value: ${join(run.dir, outcome.resultRef)})` : "";
