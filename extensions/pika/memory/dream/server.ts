@@ -1,5 +1,5 @@
 import { agentFetch, type AgentServer, formatTransportError, formatUnexpectedHttpError, mapAuthHttpError } from "../../agent-client.ts";
-import { MemoryServerError, timing } from "../client.ts";
+import { MemoryServerError, NoAnswer, timing } from "../client.ts";
 
 /**
  * The pika server and token a dream was granted its lease by. A dream sends every lease request (renew, commit,
@@ -7,9 +7,6 @@ import { MemoryServerError, timing } from "../client.ts";
  * always uses the current credentials.
  */
 export type LeaseServer = AgentServer;
-
-/** No answer came: the server could not be reached, did not answer in time, or sent an unreadable 200. */
-class NoAnswer extends Error {}
 
 /**
  * Sends `{url}/api/agent/v1/<path>` to `server` and returns the 200 answer's JSON. Any other status throws a

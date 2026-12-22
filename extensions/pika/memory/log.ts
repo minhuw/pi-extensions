@@ -110,7 +110,7 @@ function argument(value: unknown): string | undefined {
 /** Each kind's arguments in the order its page lists them; a save's body goes under them, in full. */
 const ARGUMENTS: Record<MemoryTool, [key: string, name: string][]> = {
 	memory_read: [["ids", "Ids"], ["query", "Query"], ["category", "Category"], ["scope", "Scope"], ["tier", "Tier"]],
-	memory_save: [["scope", "Scope"], ["category", "Category"], ["tier", "Tier"], ["title", "Title"], ["hook", "Hook"], ["reason", "Reason"], ["id", "Id"], ["expectedRevision", "Expected revision"]],
+	memory_save: [["scope", "Scope"], ["room", "Room"], ["category", "Category"], ["tier", "Tier"], ["title", "Title"], ["hook", "Hook"], ["reason", "Reason"], ["id", "Id"], ["expectedRevision", "Expected revision"]],
 	memory_forget: [["id", "Id"], ["expectedRevision", "Expected revision"], ["reason", "Reason"]],
 };
 

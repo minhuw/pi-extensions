@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { expect } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
-import type { ExtensionContext, ExtensionFactory, ExtensionUIContext, SessionManager } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionFactory, ExtensionUIContext, SessionManager } from "@earendil-works/pi-coding-agent";
 import { timing } from "../../../memory/client.ts";
 import memoryExtension from "../../../memory/index.ts";
 import type { Note } from "../../../memory/format.ts";
+import type { Relay } from "../../../relay/index.ts";
 import {
 	callTool, recordSystem, setCredentials, startSession as startBaseSession, Workspace as BaseWorkspace, type Harness as BaseHarness, type WorkspaceOptions,
 } from "../../support/runtime.ts";
@@ -45,6 +46,10 @@ export interface Harness extends BaseHarness {
 /** A real pi session runtime with memory and the faux provider. */
 export async function startSession(options: {
 	workspace: Workspace; cwd?: string; mode?: ExtensionContext["mode"]; sessionManager?: SessionManager; extensions?: ExtensionFactory[]; bindAsChild?: boolean; memory?: boolean;
+	/** What relay knows of the session's rooms; default none, so memory asks for no room memory. */
+	relay?: Relay;
+	/** How many recent tokens `session.compact()` keeps; 1 compacts away everything before the last turn. */
+	keepRecentTokens?: number;
 	/** The UI context the session binds with; default none. */
 	ui?: ExtensionUIContext;
 	/** The faux provider's model ids; default `test`. */
@@ -53,7 +58,7 @@ export async function startSession(options: {
 	const base = await startBaseSession({
 		...options,
 		provider: "memory-test",
-		extensions: [...(options.memory === false ? [] : [memoryExtension]), ...(options.extensions ?? [])],
+		extensions: [...(options.memory === false ? [] : [(pi: ExtensionAPI) => memoryExtension(pi, options.relay ?? { inRoom: () => false })]), ...(options.extensions ?? [])],
 	});
 	const systems: string[] = [];
 	return {

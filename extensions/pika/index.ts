@@ -66,9 +66,9 @@ export default function pikaExtension(pi: ExtensionAPI): void {
 	boardExtension(pi, { captured: (id) => shared().captures.has(id), noteError: (message) => currentUploader()?.noteError(message) });
 	const capture = captureExtension(pi);
 	projectExtension(pi, capture.refresh);
-	relayExtension(pi);
+	const relay = relayExtension(pi);
 	recallExtension(pi);
-	memoryExtension(pi);
+	memoryExtension(pi, relay);
 	usageExtension(pi);
 }
 

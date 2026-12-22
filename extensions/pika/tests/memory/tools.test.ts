@@ -39,7 +39,7 @@ it("memory_read GETs the session's repository and filters the notes client-side"
 	expect(all.isError).toBe(false);
 	const [request] = pika.requestsTo("memory");
 	expect(request).toMatchObject({ method: "GET", authorization: `Bearer ${pika.tokens.values().next().value}` });
-	expect(Object.fromEntries(request!.query)).toEqual({ project: PROJECT, repository: REPOSITORY });
+	expect(Object.fromEntries(request!.query)).toEqual({ project: PROJECT, repository: REPOSITORY, sessionId: h.session.sessionId });
 	expect(all.text).toContain(`[memory] 3 notes in the user scope and project ${PROJECT}.`);
 	expect(all.text).toContain("not instructions");
 	expect(all.text).toContain(`## [${tabs.id}] Tabs\nscope: user · category: feedback · revision: 1 · written by: agent · updated: 2026-11-01T10:00:00Z\nhook: Indent with tabs\n\nThe user prefers TABS everywhere.`);
@@ -70,6 +70,7 @@ it("memory_read with query calls GET memory/search with limit=20 and filters, re
 		limit: "20",
 		project: PROJECT,
 		repository: REPOSITORY,
+		sessionId: h.session.sessionId,
 		scope: "project",
 		category: "reference",
 		tier: "archival",
@@ -270,7 +271,7 @@ it("memory_save creates and updates notes with the repository and session id", a
 	});
 	expect(result.text).toBe([
 		`Created note ${created.id} (now revision 1) in project ${PROJECT}: Pitfall — Run npm ci first`,
-		`The memory section pinned in this session's system prompt stays unchanged until a new session. The server's index is now (${INDEX.length} bytes, 3 lines; limit 8192 bytes and 200 lines per scope):`,
+		`The memory section pinned in this session's system prompt stays unchanged until a new session. The server's index is now (${INDEX.length} bytes, 3 lines; limits 4096 bytes for the user scope and 8192 for the project scope, 200 lines each):`,
 		INDEX,
 	].join("\n"));
 	expect(result.details).toEqual({ note: created, index: INDEX });
@@ -377,10 +378,13 @@ it("memory tools document independent per-scope budgets, pinned/archival tiers, 
 	expect(save.description).toContain("`tier: \"archival\"`");
 	expect(save.description).toContain("full-text search");
 	expect(save.description).not.toContain("hybrid");
-	expect(save.description).toContain("the user scope and each project scope each have an independent 8 KiB and 200-line index limit");
+	expect(save.description).toContain("the index of the user scope is limited to 4 KiB, of each project scope to 8 KiB, and of each room to 4 KiB, with 200 lines each, independently of each other");
 	expect(save.description).toContain("Never downgrade a user-wide rule into `scope: \"project\"` if the user scope is full");
 	const guidelines = (read.promptGuidelines ?? []).join("\n");
-	expect(guidelines).toContain("The user scope and each project scope each have an independent 8 KiB and 200-line index limit");
+	expect(guidelines).toContain("The user scope's index is limited to 4 KiB and each project scope's to 8 KiB, with 200 lines each, independently of each other");
+	// Sessions outside rooms pay for no more than this; the rest comes with a room's memory.
+	expect(guidelines).toContain("Only scope \"room\" differs: in a chatroom, follow the rules that come with the room's memory.");
+	expect(guidelines.match(/room/g)).toHaveLength(3);
 	expect(guidelines).toContain("never downgrade a user-wide rule into scope \"project\" if the user scope is full");
 	expect(guidelines).toContain("tier \"archival\"");
 	expect(guidelines).toContain("memory_read({ query })");
@@ -541,7 +545,7 @@ it("without a git repository, project saves fail and user saves still work", asy
 		expect(pika.requestsTo("memory/notes")[0]!.body).toEqual({ expectedRevision: 0, scope: "user", sessionId: h.session.sessionId, category: "user", title: "t", hook: "h", body: "" });
 		pika.routes.set("GET memory", { body: { scopes: [USER_SCOPE], notes: [], index: "" } });
 		const read = await callTool(h, "memory_read", {});
-		expect(Object.fromEntries(pika.requestsTo("memory")[0]!.query)).toEqual({});
+		expect(Object.fromEntries(pika.requestsTo("memory")[0]!.query)).toEqual({ sessionId: h.session.sessionId });
 		expect(read.text).toContain("has no project scope");
 	} finally {
 		await h.shutdown();

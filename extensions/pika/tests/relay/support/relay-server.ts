@@ -68,6 +68,8 @@ export class FakeRelay {
 	onHello?: (hello: HelloSession, connection: Connection) => number | undefined;
 	/** Answers a `send` instead of the default routing; undefined routes it as usual, "none" never answers. */
 	onSend?: (frame: Frame, connection: Connection) => SentAnswer | "none" | undefined;
+	/** Answers an agent API request, by its path and query under `/api/agent/v1/`; undefined, or without this, is 404 as from an older pika server. */
+	onAgent?: (path: string, query: URLSearchParams) => unknown;
 	/** How long a routed message waits for its `ack` before `sent` says queued; 2 s as in the contract. */
 	ackWaitMs = 2_000;
 	limits = { ttlSeconds: 300, heartbeatSeconds: 20, maxTextBytes: 32 * 1024 };
@@ -107,6 +109,11 @@ export class FakeRelay {
 		if (route === "/api/ingest/v1/batch" && request.method === "POST") {
 			request.resume();
 			return this.authorized(request) ? json(response, 200, { streams: {}, missingBlobs: [] }) : json(response, 401, { error: "unauthorized" });
+		}
+		if (route.startsWith("/api/agent/v1/") && this.onAgent) {
+			if (!this.authorized(request)) return json(response, 401, { error: "unauthorized" });
+			const body = this.onAgent(route.slice("/api/agent/v1/".length), new URL(request.url ?? "", "http://localhost").searchParams);
+			return body === undefined ? json(response, 404, { error: "not_found" }) : json(response, 200, body);
 		}
 		if (route === "/api/relay/v1/sessions") {
 			this.sessionRequests.push({ authorization: request.headers.authorization });

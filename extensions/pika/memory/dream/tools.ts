@@ -4,9 +4,9 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { recallReadTool, recallSearchTool } from "../../recall/index.ts";
 import { MemoryServerError } from "../client.ts";
-import { BODY_LIMIT, bodyTooLong, type Category, type FullAnswer, formatFull, formatNote, type Note, type ScopeKind, type Tier } from "../format.ts";
+import { BODY_LIMIT, bodyTooLong, type Category, type FullAnswer, formatFull, formatNote, LIMIT_LINES, limitSize, type Note, type Tier } from "../format.ts";
 import { failure, FORGET_NOTE_FIELDS, memoryReadTool, noteId, renderForgetCall, renderSaveCall, renderTextResult, SAVE_NOTE_FIELDS } from "../tools.ts";
-import { type Change, type CommitAnswer, type CommitBody, type DreamRun, MAX_CHANGES, MAX_SOURCES, type Source } from "./run.ts";
+import { type Change, type CommitAnswer, type CommitBody, type DreamRun, type DreamScope, MAX_CHANGES, MAX_SOURCES, type Source } from "./run.ts";
 import { outcomeUnknown, send } from "./server.ts";
 
 interface StageDetails { position?: number; staged: number; error?: string }
@@ -25,9 +25,9 @@ const SOURCES = (minItems: number) => Type.Array(SOURCE, { minItems, maxItems: M
 
 const UNSAVED = "Nothing is written until dream_commit; a commit the server refuses discards its staged changes, and so does the end of the dream.";
 
-/** The tools of a dream child: reading past sessions and notes, and staging and committing changes for `run`. A dream's reads never count as use. */
+/** The tools of a dream child: reading past sessions and notes, and staging and committing changes for `run`. */
 export function dreamTools(run: DreamRun, options: { supportsTiers?: boolean } = {}): ToolDefinition[] {
-	return [recallSearchTool(), recallReadTool(), memoryReadTool({ recordUse: false }), dreamSaveTool(run, options), dreamForgetTool(run), dreamCommitTool(run)];
+	return [recallSearchTool(), recallReadTool(), memoryReadTool({ dream: true }), dreamSaveTool(run, options), dreamForgetTool(run), dreamCommitTool(run)];
 }
 
 /** Why a change cannot be staged now, if it cannot. */
@@ -45,7 +45,7 @@ function dreamSaveTool(run: DreamRun, options: { supportsTiers?: boolean } = {})
 			+ "`scope: \"user\"` applies to every project and needs no project's context to understand, `scope: \"project\"` to the dream's project. "
 			+ "`tier: \"pinned\"` (default on create) puts the note in every session's `<memory>` index and counts toward its scope's index budget; `tier: \"archival\"` excludes it from `<memory>` and uses no index budget, remaining searchable via `memory_read({ query })` full-text search (omitting `tier` on update preserves the note's existing tier). "
 			+ `Every note needs \`sources\`: 1 to ${MAX_SOURCES} session entries ({ sessionId, seq }) that support it. `
-			+ `Limits: title up to 120 characters, hook one line up to 150, body up to ${BODY_LIMIT} characters; the user scope and the project scope each have an independent 8 KiB and 200-line index limit. `
+			+ `Limits: title up to 120 characters, hook one line up to 150, body up to ${BODY_LIMIT} characters; the user scope's index is limited to ${limitSize("user")} and the project scope's to ${limitSize("project")}, with ${LIMIT_LINES} lines each, independently of each other. `
 			+ "Never downgrade a user-wide rule into `scope: \"project\"` if the user scope is full. " + UNSAVED,
 		parameters: Type.Object({ ...SAVE_NOTE_FIELDS, sources: SOURCES(1) }),
 		async execute(_id, params): Promise<AgentToolResult<StageDetails>> {
@@ -59,7 +59,7 @@ function dreamSaveTool(run: DreamRun, options: { supportsTiers?: boolean } = {})
 			if (long) return failure(long, { staged: run.staged.length });
 			const id = params.id ? noteId(params.id) : "";
 			const change: Change = {
-				op: "save", ...(id ? { id } : {}), expectedRevision: params.expectedRevision, scope: params.scope as ScopeKind, category: params.category as Category,
+				op: "save", ...(id ? { id } : {}), expectedRevision: params.expectedRevision, scope: params.scope as DreamScope, category: params.category as Category,
 				...(params.tier ? { tier: params.tier as Tier } : {}),
 				title: params.title, hook: params.hook, body: params.body, ...(params.reason ? { reason: params.reason } : {}), sources: params.sources as Source[],
 			};

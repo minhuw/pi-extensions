@@ -14,8 +14,14 @@ import { join, leave, shared, syncHook } from "./shared.ts";
 import { blocked, createRelayState, cwdOf, describe, guard, offlineReason, supportedMode } from "./state.ts";
 import { createTools } from "./tools.ts";
 
+/** What the rest of pika asks of relay. */
+export interface Relay {
+	/** Whether the session is in a chatroom, as the server last listed them; undefined until relay has a list. */
+	inRoom(): boolean | undefined;
+}
+
 /** relay: send text messages between running pi sessions through the pika server. */
-export default function relayExtension(pi: ExtensionAPI): void {
+export default function relayExtension(pi: ExtensionAPI): Relay {
 	const state = createRelayState();
 	const rooms = createRoomManager(state);
 	const messaging = createMessaging(pi, state, { refreshRooms: rooms.refreshRooms, evaluate });
@@ -281,4 +287,5 @@ export default function relayExtension(pi: ExtensionAPI): void {
 
 	registerRenderers(pi);
 	registerRelayCommand(pi, state, { rooms, scheduler: messaging.scheduler, send: messaging.send, stay, evaluate });
+	return { inRoom: () => state.rooms && state.rooms.size > 0 };
 }

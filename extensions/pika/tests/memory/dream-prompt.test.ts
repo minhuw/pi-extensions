@@ -137,7 +137,7 @@ describe("the system prompt", () => {
 		expect(DREAM_PROMPT).toContain("The body takes at most 600 characters");
 		expect(DREAM_PROMPT).toContain("do not retell how the rule came up");
 		expect(DREAM_PROMPT).toContain("it does not append the new case to the old ones");
-		expect(DREAM_PROMPT).toContain("the user scope and each project scope each have an independent index limit of 8192 bytes and 200 lines");
+		expect(DREAM_PROMPT).toContain("the user scope's index is limited to 4096 bytes and the project scope's to 8192 bytes, with 200 lines each, independently of each other");
 		expect(DREAM_PROMPT).toContain("Never downgrade a user-wide rule into the project scope if the user scope is full");
 		expect(DREAM_PROMPT).toContain("use `tier: \"pinned\"` (default) for standing behavioral rules (`feedback` / `user`), active pitfalls, and constraints that must fire proactively");
 		expect(DREAM_PROMPT).toContain("never demote these to `archival`");

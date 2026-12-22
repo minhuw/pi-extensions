@@ -24,8 +24,10 @@ interface DreamSession { id: string; title: string | null; project: string | nul
 export interface Grant { lease: Lease; sessions: DreamSession[] }
 
 export interface Source { sessionId: string; seq: number }
+/** The scopes a dream may change; it never touches a room's notes. */
+export type DreamScope = Exclude<ScopeKind, "room">;
 export type Change =
-	| { op: "save"; id?: string; expectedRevision: number; scope: ScopeKind; category: Category; tier?: Tier; title: string; hook: string; body: string; reason?: string; sources: Source[] }
+	| { op: "save"; id?: string; expectedRevision: number; scope: DreamScope; category: Category; tier?: Tier; title: string; hook: string; body: string; reason?: string; sources: Source[] }
 	| { op: "forget"; id: string; expectedRevision: number; reason?: string; sources?: Source[] };
 interface Batch {
 	id: string; leaseId: string; scope: Scope; mode: DreamMode; at: string; deviceId: string; sessionId: string | null; dreamSessionId: string | null;

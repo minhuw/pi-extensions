@@ -207,6 +207,10 @@ describe("the memory log view", () => {
 			"Result:",
 			"None: the call was aborted, or is still running.",
 		]);
+		// A room save names its room.
+		const room = viewer(memoryLogItems([assistant({ id: "c8", name: "memory_save", arguments: { ...SAVE_ARGS, scope: "room", room: "#auth" } })]));
+		room.press(LOG_KEYS.enter);
+		expect(page(room.text()).slice(0, 5)).toEqual(["memory_save Pitfall · room · new", expect.stringMatching(/^Time: /), "Scope: room", "Room: #auth", "Category: project"]);
 		// Arguments the tool does not define are shown too.
 		const odd = viewer(memoryLogItems([assistant({ id: "c9", name: "memory_read", arguments: { ids: ["a", "b"], limit: 5, nested: { deep: true } } })]));
 		odd.press(LOG_KEYS.enter);

@@ -3,7 +3,7 @@ import {
 } from "../agent-client.ts";
 import { credentialsRegistry, type PikaCredentials } from "../credentials.ts";
 
-/** Timeouts; tests shorten them. `indexTimeoutMs` bounds the index fetch at a session's first run. */
+/** Timeouts; tests shorten them. `indexTimeoutMs` bounds what a run waits for: the index at a session's first, and its rooms' memory at each. */
 export const timing = { httpTimeoutMs: 15_000, indexTimeoutMs: 1_500 };
 
 /** A server answer other than 200 that the tools explain from its status and body. */
@@ -11,15 +11,18 @@ export class MemoryServerError extends Error {
 	constructor(message: string, readonly status: number, readonly body: Record<string, unknown>) { super(message); }
 }
 
+/** No answer came: the server could not be reached, did not answer in time, or sent an unreadable 200. */
+export class NoAnswer extends Error {}
+
 /** The credentials to use for a session in `cwd`; throws the text the tool's error shows. */
 function current(cwd: string): PikaCredentials {
 	return requireCredentials(cwd, "memory");
 }
 
 /**
- * Sends `{url}/api/agent/v1/<path>` with `body` as JSON and returns the 200 answer's JSON. Failures
- * to reach the server, 401, and 403 throw with the text the tool's error shows; other statuses throw
- * a `MemoryServerError` carrying the answer's body. No text repeats credentials of the server URL.
+ * Sends `{url}/api/agent/v1/<path>` with `body` as JSON and returns the 200 answer's JSON. No
+ * answer throws a `NoAnswer`, and 401 and 403 throw, with the text the tool's error shows; other statuses
+ * throw a `MemoryServerError` carrying the answer's body. No text repeats credentials of the server URL.
  */
 export async function request<T>(cwd: string, method: "GET" | "POST", path: string, options: { body?: unknown; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<T> {
 	const credentials = current(cwd);
@@ -28,7 +31,7 @@ export async function request<T>(cwd: string, method: "GET" | "POST", path: stri
 		timeoutMs: options.timeoutMs ?? timing.httpTimeoutMs,
 	});
 	if (result.ok) return result.data;
-	if (result.kind !== "http") throw new Error(formatTransportError(result, "memory"));
+	if (result.kind !== "http") throw new NoAnswer(formatTransportError(result, "memory"));
 	const authError = mapAuthHttpError(result, { readAction: "use agent memory on" });
 	if (authError) throw new Error(authError);
 	throw new MemoryServerError(formatUnexpectedHttpError(result), result.status, result.body);
