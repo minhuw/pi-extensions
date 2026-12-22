@@ -51,7 +51,7 @@ describe.runIf(process.platform !== "win32")("Linux Bubblewrap policy", () => {
 			writableDirectories: [owned, slot, common, project, store, project], writableFiles: [exact],
 			readOnly: [pointer, store, herder], fixed: [slot, owned, store, pointer, run, pi, peer, root],
 		}, shell);
-		const rules = launch.args.slice(9, launch.args.indexOf("--"));
+		const rules = launch.args.slice(launch.args.indexOf("/proc") + 1, launch.args.indexOf("--"));
 		const modes = new Map<string, string>();
 		for (let i = 0; i < rules.length; i += 3) {
 			expect(rules[i + 1]).toBe(rules[i + 2]);
@@ -78,7 +78,7 @@ describe.runIf(process.platform !== "win32")("Linux Bubblewrap policy", () => {
 		expect(fs.accessSync).toHaveBeenCalledWith(bwrap, fs.constants.X_OK);
 		expect(launch.file).toBe(bwrap);
 		expect(launch.args).toEqual([
-			"--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+			"--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc",
 			"--bind", strange, strange, "--", shell.file, ...shell.args,
 		]);
 		expect(launch.env).toEqual({ ...env, PI_SANDBOX: "bubblewrap" });

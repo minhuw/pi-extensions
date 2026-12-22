@@ -16,7 +16,7 @@ it.runIf(process.platform === "linux" && process.env.PI_SANDBOX !== "bubblewrap"
 			return skip("No regular non-setid /usr/bin/bwrap on this host.");
 		}
 		const control = spawnSync(binary, [
-			"--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true",
+			"--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--", "/bin/true",
 		], { cwd: "/tmp", env, encoding: "utf8", timeout: 5000 });
 		if ((control.error as NodeJS.ErrnoException | undefined)?.code === "EACCES" ||
 			(control.status === 1 && /namespace|operation not permitted|permission denied|unknown option/i.test(control.stderr))) {

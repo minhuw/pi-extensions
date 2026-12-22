@@ -18,7 +18,7 @@ function executable(): string {
 		if (!entry.isFile() || (entry.mode & 0o6000n)) throw new Error("Expected a regular, non-setid executable.");
 		return identity(entry);
 	} catch (error) {
-		throw new Error(`Linux Bubblewrap requires an executable ${BWRAP} without setuid or setgid.`, { cause: error });
+		throw new Error(`Linux Bubblewrap requires an executable ${BWRAP} without setuid or setgid. If it is missing, install the bubblewrap package in your own terminal, for example with "sudo apt install bubblewrap".`, { cause: error });
 	}
 }
 
@@ -46,7 +46,8 @@ export function prepare(policy: SandboxPolicy, launch: ShellLaunch) {
 		}
 	}
 	// Share the network and the manager's process group. --die-with-parent would cut short TERM cleanup.
-	const args = ["--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"];
+	// The host's /dev keeps GPUs and other devices usable. The user's own permissions still decide which ones open.
+	const args = ["--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc"];
 	const directories = new Set(policy.writableDirectories);
 	const files = new Set(policy.writableFiles);
 	const readOnly = new Set(policy.readOnly);
