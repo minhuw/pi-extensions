@@ -8,6 +8,7 @@ import {
 	getCurrentTools,
 	InMemoryCredentialStore,
 	type AssistantMessage,
+	validateToolArguments,
 } from "@earendil-works/pi-ai";
 import {
 	fauxAssistantMessage,
@@ -464,6 +465,16 @@ function bootCouncilHarness(opts: HarnessOptions = {}) {
 			return [...activeTools];
 		},
 	};
+}
+
+/** The steps of a model's call: Pi prepares the raw arguments, validates the result, then runs the tool. */
+async function callCouncil(harness: ReturnType<typeof bootCouncilHarness>, args: Record<string, unknown>) {
+	const { tool, ctx } = harness;
+	const raw = structuredClone(args);
+	const prepared = tool.prepareArguments ? tool.prepareArguments(args) : args;
+	expect(args).toEqual(raw);
+	const params = validateToolArguments(tool, { type: "toolCall", id: "call", name: tool.name, arguments: prepared });
+	return tool.execute("call", params, undefined, undefined, ctx);
 }
 
 describe("council agent definitions in extensions/council/agents/", () => {
@@ -973,6 +984,39 @@ describe("council tool execution and RPC deliberation", () => {
 				oldProtocolHarness.ctx,
 			),
 		).rejects.toThrow(/RPC protocol >= 3/i);
+	});
+
+	it.each([
+		{ paths: [""], rounds: 0, members: [""] },
+		{ paths: "", rounds: "", members: "" },
+		{ paths: [], members: [] },
+		{ paths: [" ", ""], members: ["", " "] },
+	])("starts the default council when the optional arguments are blank: %j", async (blanks) => {
+		const harness = bootCouncilHarness({ round1Handler: () => "hang" });
+		const receipt = await callCouncil(harness, { topic: "Blank optional arguments", ...blanks });
+		expect(receipt.details).toMatchObject({ status: "running", rounds: 2, members: ["caspar", "melchior", "balthasar"] });
+		expect(receipt.details.paths).toBeUndefined();
+		expect(harness.spawns).toHaveLength(3);
+	});
+
+	it("keeps the real entries of a list with blanks and still rejects invalid arguments", async () => {
+		const harness = bootCouncilHarness({ round1Handler: () => "hang" });
+		const topic = "Valid topic";
+		for (const args of [
+			{ topic, rounds: 3 },
+			{ topic, members: ["caspar", "nobody"] },
+			{ topic, members: ["caspar"] },
+			{ topic, members: ["caspar", ""] },
+			{ topic: "" },
+		]) {
+			await expect(callCouncil(harness, args)).rejects.toThrow('Validation failed for tool "council"');
+		}
+		await expect(callCouncil(harness, { topic: "   " })).rejects.toThrow("Council topic must not be empty.");
+		await expect(callCouncil(harness, { topic, model: "openai/gpt-5" })).rejects.toThrow("Model overrides are not permitted on council");
+		expect(harness.spawns).toHaveLength(0);
+
+		const receipt = await callCouncil(harness, { topic, paths: ["", "src/a.ts"], members: ["caspar", "", "balthasar"], rounds: 1 });
+		expect(receipt.details).toMatchObject({ paths: ["src/a.ts"], members: ["caspar", "balthasar"], rounds: 1 });
 	});
 
 	it("fails fast before spawning any subagent when any selected pinned model is unavailable, and allows an available 2-member subset", async () => {

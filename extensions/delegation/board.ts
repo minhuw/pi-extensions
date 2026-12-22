@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { Type, type Static, type TObject } from "typebox";
 import { sessionModes, unsubscribeModeListener, type SessionModesRegistry } from "../session-modes.ts";
 
 export { sessionModes, type SessionModesRegistry };
@@ -365,11 +365,7 @@ async function coordinatorAction(pi: ExtensionAPI, sessionId: string, params: Bo
 			const board = mutate(sessionId, (cards, now) => {
 				const card = findCard(cards, id);
 				if (agentId) linkAgent(cards, card, agentId, status !== undefined);
-				if (params.action === "update" && params.title !== undefined) {
-					const title = formatTitle(params.title);
-					if (!title) throw new Error("A card's title cannot be empty.");
-					card.title = title;
-				}
+				if (params.action === "update" && params.title !== undefined) card.title = formatTitle(params.title);
 				if (status) card.status = status;
 				if (params.note !== undefined) {
 					const note = formatNote(params.note);
@@ -452,35 +448,51 @@ async function execute(pi: ExtensionAPI | undefined, isOn: ((ctx: ExtensionConte
 
 const optionalText = (description: string) => Type.Optional(Type.String({ description }));
 
+/**
+ * A copy of a call's raw arguments without the blank optional ones, except a note, which a blank clears. It runs as
+ * prepareArguments, since validation would reject a blank status.
+ */
+function omitBlank<T extends TObject>(schema: T, raw: unknown): Static<T> {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw as Static<T>;
+	const kept: readonly string[] = [...schema.required, "note"];
+	return Object.fromEntries(Object.entries(raw).filter(([name, value]) => kept.includes(name) || typeof value !== "string" || value.trim())) as Static<T>;
+}
+
+const coordinatorParameters = Type.Object({
+	action: Type.Union([Type.Literal("list"), Type.Literal("add"), Type.Literal("update"), Type.Literal("drop"), Type.Literal("prune")]),
+	id: optionalText("Card id, as c3, for update and drop."),
+	title: optionalText("Card title."),
+	status: Type.Optional(Type.Union(STATUSES.map((status) => Type.Literal(status)))),
+	note: optionalText("Short progress or blocker note; empty clears it."),
+	agentId: optionalText("Agent id to link the card to."),
+	includeSettled: Type.Optional(Type.Boolean({ description: "For list: include done, failed, and dropped cards." })),
+});
+
 const coordinatorTool = (pi: ExtensionAPI, isOn: (ctx: ExtensionContext) => boolean) => ({
 	name: TOOL,
 	label: "Swarm Board",
 	description: "Kanban board you and your subagents share; agents you launch get cards automatically. list shows open cards and a settled summary (pass includeSettled: true for all); add a card (status defaults to todo); update id with title, status, note, or agentId (links a card to a launched agent); drop id cancels the card and stops any running linked agent; prune removes settled cards.",
-	parameters: Type.Object({
-		action: Type.Union([Type.Literal("list"), Type.Literal("add"), Type.Literal("update"), Type.Literal("drop"), Type.Literal("prune")]),
-		id: optionalText("Card id, as c3, for update and drop."),
-		title: optionalText("Card title."),
-		status: Type.Optional(Type.Union(STATUSES.map((status) => Type.Literal(status)))),
-		note: optionalText("Short progress or blocker note; empty clears it."),
-		agentId: optionalText("Agent id to link the card to."),
-		includeSettled: Type.Optional(Type.Boolean({ description: "For list: include done, failed, and dropped cards." })),
-	}),
+	parameters: coordinatorParameters,
+	prepareArguments: (raw: unknown) => omitBlank(coordinatorParameters, raw),
 	async execute(_id: string, params: BoardParams, _signal: AbortSignal | undefined, _update: unknown, ctx: ExtensionContext) {
 		return execute(pi, isOn, params, ctx);
 	},
+});
+
+const childParameters = Type.Object({
+	action: Type.Union([Type.Literal("list"), Type.Literal("note"), Type.Literal("add")]),
+	note: optionalText("For note: progress or the blocker. For add: optional detail."),
+	status: Type.Optional(Type.Union([Type.Literal("doing"), Type.Literal("blocked")])),
+	title: optionalText("For add: the follow-up's title."),
+	includeSettled: Type.Optional(Type.Boolean({ description: "For list: include done, failed, and dropped cards." })),
 });
 
 const childTool = {
 	name: TOOL,
 	label: "Swarm Board",
 	description: "Kanban board shared with your coordinator and the other agents. list shows open cards and a settled summary (pass includeSettled: true for all); note posts progress on your own card (status doing, or blocked with the reason when you need the coordinator); add creates a todo card for follow-up work.",
-	parameters: Type.Object({
-		action: Type.Union([Type.Literal("list"), Type.Literal("note"), Type.Literal("add")]),
-		note: optionalText("For note: progress or the blocker. For add: optional detail."),
-		status: Type.Optional(Type.Union([Type.Literal("doing"), Type.Literal("blocked")])),
-		title: optionalText("For add: the follow-up's title."),
-		includeSettled: Type.Optional(Type.Boolean({ description: "For list: include done, failed, and dropped cards." })),
-	}),
+	parameters: childParameters,
+	prepareArguments: (raw: unknown) => omitBlank(childParameters, raw),
 	async execute(_id: string, params: BoardParams, _signal: AbortSignal | undefined, _update: unknown, ctx: ExtensionContext) {
 		return execute(undefined, undefined, params, ctx);
 	},

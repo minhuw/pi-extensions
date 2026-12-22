@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { Type, type TLiteral } from "typebox";
+import { Type, type Static, type TLiteral } from "typebox";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 const COUNCIL_MEMBER_IDS = ["caspar", "melchior", "balthasar"] as const;
@@ -122,6 +122,28 @@ const CouncilParameters = Type.Object({
 		),
 	),
 });
+
+/**
+ * A copy of a call's raw arguments without the optional ones filled in only to leave them out: blank strings, lists of
+ * nothing else, and `rounds: 0`. It runs as prepareArguments, since validation would reject them.
+ */
+function prepareCouncilArguments(raw: unknown): Static<typeof CouncilParameters> {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw as Static<typeof CouncilParameters>;
+	const isBlank = (value: unknown) => typeof value === "string" && !value.trim();
+	const required: readonly string[] = CouncilParameters.required;
+	const args: Record<string, unknown> = { ...raw };
+	for (const [name, value] of Object.entries(args)) {
+		if (required.includes(name)) continue;
+		if (Array.isArray(value)) {
+			const kept = value.filter((item) => !isBlank(item));
+			if (kept.length > 0) args[name] = kept;
+			else delete args[name];
+		} else if (isBlank(value) || (name === "rounds" && value === 0)) {
+			delete args[name];
+		}
+	}
+	return args as Static<typeof CouncilParameters>;
+}
 
 export interface CouncilModelRegistry {
 	find(provider: string, modelId: string): { provider: string; id: string } | undefined;
@@ -647,6 +669,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 			"`council` runs asynchronously in the background and returns a launch receipt immediately. End your turn and wait for the `council-report` follow-up message — never poll, sleep, or call `council` again to wait for an in-flight deliberation.",
 		],
 		parameters: CouncilParameters,
+		prepareArguments: prepareCouncilArguments,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			if ((params as Record<string, unknown>).model !== undefined) {
 				throw new Error(

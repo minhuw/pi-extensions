@@ -187,6 +187,25 @@ describe("coordinator", () => {
 		expect(await h.call({ action: "add", title: "Clash noted", agentId: "a1" })).toEqual({ text: "Agent a1 is already on card c1.", isError: true });
 	});
 
+	it("treats blank optional arguments as omitted, except a note, and still rejects an unknown status", async () => {
+		const h = await start();
+		expect((await h.call({ action: "add", id: "", title: "Parser", status: "", note: "", agentId: "" })).text).toContain("Added c1.");
+		await h.call({ action: "update", id: "c1", status: "blocked", agentId: "a1" });
+		const before = cards(h)!;
+		expect(before).toEqual(strip([{ id: "c1", title: "Parser", status: "blocked", agentId: "a1", createdBy: "coordinator", updatedBy: "coordinator" }]));
+
+		expect((await h.call({ action: "update", id: "c1", title: "", status: "", note: "needs API", agentId: "" })).isError).toBe(false);
+		expect(cards(h)).toEqual([{ ...before[0], note: "needs API" }]);
+		expect((await h.call({ action: "update", id: "c1", title: " ", status: " ", note: " " })).isError).toBe(false);
+		expect(cards(h)).toEqual(before);
+
+		const unknown = await h.call({ action: "update", id: "c1", status: "paused" });
+		expect(unknown.isError).toBe(true);
+		expect(unknown.text).toContain('Validation failed for tool "swarm_board"');
+		expect(await h.call({ action: "add", title: " ", status: "" })).toEqual({ text: "add needs a title.", isError: true });
+		expect(cards(h)).toEqual(before);
+	});
+
 	it("formats compactly by default and prunes settled cards without spurious mutations", async () => {
 		const h = await start();
 		expect(formatBoardCompact(undefined)).toBe("The swarm board has no cards.");
@@ -492,6 +511,25 @@ describe("children", () => {
 		expect(child.requests[0]!.system).toContain(CHILD_SECTION);
 		await coordinator.call({ action: "drop", id: "c1" });
 		expect(await child.call({ action: "note", note: "more" })).toEqual({ text: "The coordinator dropped your card c1; stop and report back.", isError: true });
+	});
+
+	it("treats a child's blank optional arguments as omitted, except a note", async () => {
+		const coordinator = await start();
+		coordinator.telemetry({ phase: "started", agentId: "a1", description: "Fix parser" });
+		const child = await startChild(coordinator, { agentId: "a1" });
+		await child.call({ action: "note", status: "blocked", note: "need the schema" });
+		expect((await child.call({ action: "note", status: "", title: "", note: "asked again" })).isError).toBe(false);
+		expect((await child.call({ action: "add", status: "", title: "Follow-up", note: "" })).isError).toBe(false);
+		const expected = strip([
+			{ id: "c1", title: "Fix parser", status: "blocked", agentId: "a1", agent: "worker", note: "asked again", createdBy: "coordinator", updatedBy: "a1" },
+			{ id: "c2", title: "Follow-up", status: "todo", createdBy: "a1", updatedBy: "a1" },
+		]);
+		expect(cards(coordinator)).toEqual(expected);
+
+		expect(await child.call({ action: "note", status: "", note: "" })).toEqual({ text: "note needs a note.", isError: true });
+		expect(await child.call({ action: "add", status: "", title: "" })).toEqual({ text: "add needs a title.", isError: true });
+		expect((await child.call({ action: "note", status: "paused", note: "x" })).text).toContain('Validation failed for tool "swarm_board"');
+		expect(cards(coordinator)).toEqual(expected);
 	});
 
 	it("resolves a nested child to the root coordinator's board", async () => {
