@@ -4,13 +4,23 @@
  *   - Atomic rename-verified stale-lock recovery under contention
  *   - Owner-verified release (refuses to delete a replaced lock)
  *   - Concurrent cross-process mutations preserve all jobs without orphan locks
+ *   - Each empty lock (created, not yet written) gets its own bounded allowance
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acquireLock, releaseLock, ScheduleStore } from "../src/schedule-store.js";
 import type { ScheduledSubagent } from "../src/types.js";
 
@@ -49,6 +59,37 @@ function runChildScript(script: string, args: string[]): Promise<{ code: number;
   });
 }
 
+type LockState = "valid" | "empty" | "released";
+
+/**
+ * Drive the lock file on a virtual clock while acquireLock blocks this thread: its sleeps advance
+ * the clock, and each `[atMs, state]` step swaps in a new lock file once that time is reached.
+ * Keep steps more than 30 ms (the longest sleep) apart so acquireLock sees each one.
+ */
+function scriptLock(lockPath: string, steps: [atMs: number, state: LockState][]): { elapsedMs: () => number } {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const startedAt = Date.now();
+  const elapsedMs = () => Date.now() - startedAt;
+  const pending = [...steps];
+  const applyDueSteps = () => {
+    while (pending[0] && pending[0][0] <= elapsedMs()) {
+      const [, state] = pending.shift()!;
+      rmSync(lockPath, { force: true });
+      if (state === "released") continue;
+      const holder = { pid: process.ppid, token: "foreign-token", ts: Date.now() };
+      writeFileSync(lockPath, state === "valid" ? JSON.stringify(holder) : "", "utf8");
+      utimesSync(lockPath, new Date(), new Date());
+    }
+  };
+  vi.spyOn(Atomics, "wait").mockImplementation((_buffer, _index, _value, ms) => {
+    vi.setSystemTime(Date.now() + (ms ?? 0));
+    applyDueSteps();
+    return "timed-out";
+  });
+  applyDueSteps();
+  return { elapsedMs };
+}
+
 describe("ScheduleStore lock hardening", () => {
   let tmp: string;
 
@@ -57,6 +98,8 @@ describe("ScheduleStore lock hardening", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
     rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -262,4 +305,33 @@ describe("ScheduleStore lock hardening", () => {
 
     expect(readdirSync(tmp).sort()).toEqual([".gitignore", "concurrent.json"]);
   });
+
+  it.each<[name: string, steps: [atMs: number, state: LockState][]]>([
+    ["seen after a long wait on a valid lock", [[0, "valid"], [1_100, "empty"], [1_135, "released"]]],
+    ["replacing another empty lock", [[0, "empty"], [600, "empty"], [1_300, "released"]]],
+    ["following an empty lock that became valid", [[0, "empty"], [600, "valid"], [700, "empty"], [1_300, "released"]]],
+  ])("gives the whole allowance to an empty lock %s", (_name, steps) => {
+    const lockPath = join(tmp, "s.json.lock");
+    const { elapsedMs } = scriptLock(lockPath, steps);
+
+    const token = acquireLock(lockPath);
+    expect(elapsedMs()).toBeGreaterThanOrEqual(steps.at(-1)![0]);
+    expect(JSON.parse(readFileSync(lockPath, "utf8"))).toMatchObject({ pid: process.pid, token });
+    releaseLock(lockPath, token);
+    expect(readdirSync(tmp)).toEqual([]);
+  });
+
+  it.each([200, 1_400])(
+    "throws within the overall timeout on a lock that stays empty after a valid lock held for %i ms, without stealing it",
+    (heldMs) => {
+      const lockPath = join(tmp, "s.json.lock");
+      const { elapsedMs } = scriptLock(lockPath, [[0, "valid"], [heldMs, "empty"]]);
+
+      expect(() => acquireLock(lockPath)).toThrow(`Schedule store lock has no valid PID: ${lockPath}`);
+      expect(elapsedMs()).toBeGreaterThan(heldMs);
+      expect(elapsedMs()).toBeLessThanOrEqual(1_500);
+      expect(statSync(lockPath).size).toBe(0);
+      expect(readdirSync(tmp)).toEqual(["s.json.lock"]);
+    },
+  );
 });

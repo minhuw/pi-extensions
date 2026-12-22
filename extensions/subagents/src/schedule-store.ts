@@ -31,7 +31,9 @@ const DEFAULT_LOCK_STALE_MS = 30_000;
 const DEFAULT_LOCK_MAX_WAIT_MS = 1_500;
 const DEFAULT_LOCK_RETRY_DELAY_MS = 5;
 const MAX_LOCK_RETRY_DELAY_MS = 25;
-const INVALID_LOCK_MAX_WAIT_MS = 50;
+// A creator descheduled between creating and writing its lock left it empty for up to 780 ms
+// with 12 busy processes per core; the overall wait still caps this allowance.
+const INVALID_LOCK_MAX_WAIT_MS = 1_000;
 const MAX_STALE_RECOVERY_ATTEMPTS = 100;
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
@@ -91,7 +93,7 @@ function parseLockContent(raw: string): ParsedScheduleLock | null {
   }
 }
 
-function readLockSnapshot(lockPath: string): { raw: string; mtimeMs: number } | undefined {
+function readLockSnapshot(lockPath: string): { raw: string; ino: number; mtimeMs: number } | undefined {
   let fd: number;
   try {
     fd = openSync(lockPath, "r");
@@ -102,7 +104,7 @@ function readLockSnapshot(lockPath: string): { raw: string; mtimeMs: number } | 
   try {
     const st = fstatSync(fd);
     const raw = readFileSync(fd, "utf8");
-    return { raw, mtimeMs: st.mtimeMs };
+    return { raw, ino: st.ino, mtimeMs: st.mtimeMs };
   } finally {
     closeSync(fd);
   }
@@ -196,10 +198,9 @@ export function acquireLock(lockPath: string, options?: ScheduleLockOptions): st
   const staleMs = options?.staleMs ?? DEFAULT_LOCK_STALE_MS;
   const maxWaitMs = options?.maxWaitMs ?? DEFAULT_LOCK_MAX_WAIT_MS;
   const baseDelayMs = Math.max(1, options?.retryDelayMs ?? DEFAULT_LOCK_RETRY_DELAY_MS);
-  const startedAt = Date.now();
-  const deadline = startedAt + maxWaitMs;
-  const invalidDeadline = startedAt + Math.min(maxWaitMs, INVALID_LOCK_MAX_WAIT_MS);
+  const deadline = Date.now() + maxWaitMs;
   const token = randomUUID();
+  let invalidLock: { ino: number; mtimeMs: number; deadline: number } | undefined;
   let attempt = 0;
   let recoveryAttempts = 0;
 
@@ -214,7 +215,7 @@ export function acquireLock(lockPath: string, options?: ScheduleLockOptions): st
       }
     }
 
-    let snapshot: { raw: string; mtimeMs: number } | undefined;
+    let snapshot: ReturnType<typeof readLockSnapshot>;
     try {
       snapshot = readLockSnapshot(lockPath);
     } catch {
@@ -234,8 +235,16 @@ export function acquireLock(lockPath: string, options?: ScheduleLockOptions): st
     }
 
     if (!parsed) {
-      // empty/garbage content may be the brief create-write race window, not staleness
-      const invalidRemaining = invalidDeadline - Date.now();
+      // empty/garbage content may be the brief create-write race window, not staleness.
+      // A lock written, released or replaced since differs in inode or mtime, so a new one starts its own allowance.
+      if (invalidLock?.ino !== snapshot.ino || invalidLock.mtimeMs !== snapshot.mtimeMs) {
+        invalidLock = {
+          ino: snapshot.ino,
+          mtimeMs: snapshot.mtimeMs,
+          deadline: Math.min(deadline, Date.now() + INVALID_LOCK_MAX_WAIT_MS),
+        };
+      }
+      const invalidRemaining = invalidLock.deadline - Date.now();
       if (invalidRemaining <= 0) {
         throw new Error(`Schedule store lock has no valid PID: ${lockPath}`);
       }
