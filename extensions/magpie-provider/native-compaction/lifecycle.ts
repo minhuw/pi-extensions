@@ -12,8 +12,10 @@ import {
 	NATIVE_COMPACTION_KIND,
 	NATIVE_COMPACTION_VERSION,
 	RemoteCompactionError,
+	replayCheckpoint,
 	resolveCompactUrl,
 	shouldFallbackToBuiltinCompaction,
+	withCheckpointPlaceholder,
 	type CheckpointLookup,
 	type NativeCompactionDetails,
 	type ResponseItem,
@@ -66,9 +68,13 @@ function notify(ctx: ExtensionContext, message: string, type: "info" | "warning"
 	if (ctx.hasUI) ctx.ui.notify(message, type);
 }
 
+function isPayloadObject(payload: unknown): payload is Record<string, unknown> {
+	return typeof payload === "object" && payload !== null && !Array.isArray(payload);
+}
+
 function withReplayInput(payload: unknown, input: ResponseItem[]): Record<string, unknown> | undefined {
-	if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
-	const next: Record<string, unknown> = { ...(payload as Record<string, unknown>), input };
+	if (!isPayloadObject(payload)) return undefined;
+	const next: Record<string, unknown> = { ...payload, input };
 	delete next.messages;
 	delete next.previous_response_id;
 	return next;
@@ -120,27 +126,22 @@ export function registerNativeCompaction(
 	};
 
 	pi.on("context", (event, ctx) => {
-		const checkpoint = findNativeCheckpoint(ctx.sessionManager.getBranch());
-		if (checkpoint.status === "none") return undefined;
-		if (!inScope(ctx, checkpoint)) return undefined;
-		return {
-			messages: event.messages.filter((message) => message.role !== "compactionSummary"),
-		};
+		const branch = ctx.sessionManager.getBranch();
+		const lookup = findNativeCheckpoint(branch);
+		if (lookup.status !== "valid" || !inScope(ctx, lookup)) return undefined;
+		return { messages: withCheckpointPlaceholder(event.messages, branch, lookup.checkpoint) };
 	});
 
 	pi.on("before_provider_request", (event, ctx) => {
-		const branch = ctx.sessionManager.getBranch();
-		const checkpoint = findNativeCheckpoint(branch);
+		const checkpoint = findNativeCheckpoint(ctx.sessionManager.getBranch());
 		if (checkpoint.status === "none") return undefined;
 
 		const model = activeModel(ctx);
 		try {
 			if (!inScope(ctx, checkpoint)) return undefined;
 			if (!model) throw new Error("No active model is selected.");
-			const input = effectiveInputForBranch({ branch, model, tools: pi.getAllTools() });
-			const payload = withReplayInput(event.payload, input);
-			if (!payload) throw new Error("The provider request payload is not an object.");
-			return payload;
+			if (!isPayloadObject(event.payload)) throw new Error("The provider request payload is not an object.");
+			return withReplayInput(event.payload, replayCheckpoint(event.payload.input, checkpoint, model));
 		} catch (error) {
 			ctx.abort();
 			notify(ctx, `${MAGPIE_COMPACTION_LABEL} native-compaction request blocked: ${errorMessage(error)}`, "error");

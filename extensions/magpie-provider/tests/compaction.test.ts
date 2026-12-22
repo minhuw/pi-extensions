@@ -6,9 +6,11 @@ import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../catalog-pricing.ts", async importOriginal => ({ ...await importOriginal<object>(), loadModelsDevPricing: async () => undefined }));
-import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type AgentSession, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { COMPACTION_CONFIG_FILE, loadMagpieCompactionConfig, registerMagpieCompaction } from "../compaction.ts";
-import { parseModels } from "../index.ts";
+import magpie, { parseModels } from "../index.ts";
+import { piInput } from "./helpers/replay.ts";
+import { createMagpieTestSession } from "./helpers/session.ts";
 
 let root: string;
 let agentDir: string;
@@ -186,11 +188,11 @@ function harness(selectedModel = model, catalog = [selectedModel]) {
 		branchEntries: session.getBranch(), preparation: { firstKeptEntryId: firstId, tokensBefore: 100 },
 		signal: new AbortController().signal, reason: "manual",
 	});
-	return { handlers, commands, session, ctx, event };
+	return { handlers, commands, session, ctx, event, input: () => piInput(ctx, [handlers.get("context")!]) };
 }
 
 it("compacts and replays through the Magpie-only registration, including after disabling new compactions", async () => {
-	const { handlers, commands, session, ctx, event } = harness();
+	const { handlers, commands, session, ctx, event, input } = harness();
 	const fetch = vi.fn().mockResolvedValue(Response.json({ output: [{ type: "compaction", encrypted_content: "sealed" }] }));
 	vi.stubGlobal("fetch", fetch);
 	expect(commands.has("magpie-native-compaction")).toBe(true);
@@ -203,7 +205,7 @@ it("compacts and replays through the Magpie-only registration, including after d
 	session.appendCompaction(compacted.summary, compacted.firstKeptEntryId, compacted.tokensBefore, JSON.parse(JSON.stringify(compacted.details)));
 	session.appendMessage({ role: "user", content: "continue", timestamp: 1 });
 	saveConfig({ enabled: false, models: [] });
-	const payload = await handlers.get("before_provider_request")!({ payload: { input: [], previous_response_id: "obsolete" } }, ctx);
+	const payload = await handlers.get("before_provider_request")!({ payload: { input: await input(), previous_response_id: "obsolete" } }, ctx);
 	expect(payload.input).toContainEqual({ type: "compaction", encrypted_content: "sealed" });
 	expect(payload.input.at(-1)).toEqual({ role: "user", content: [{ type: "input_text", text: "continue" }] });
 	expect(payload).not.toHaveProperty("previous_response_id");
@@ -213,7 +215,7 @@ it("compacts and replays through the Magpie-only registration, including after d
 
 it.each(["gpt-6-astra", "custom-relay/gpt-6-astra"])("compacts and replays %s while retaining exact checkpoint identity", async id => {
 	const [bare] = parseModels({ data: [{ id, native_endpoints: ["/v1/responses"] }] }, "http://127.0.0.1:3425");
-	const { handlers, session, ctx, event } = harness(bare);
+	const { handlers, session, ctx, event, input } = harness(bare);
 	const fetch = vi.fn().mockResolvedValue(Response.json({ output: [{ type: "compaction", encrypted_content: "sealed-bare" }] }));
 	vi.stubGlobal("fetch", fetch);
 	const { compaction } = await handlers.get("session_before_compact")!(event(), ctx);
@@ -221,7 +223,7 @@ it.each(["gpt-6-astra", "custom-relay/gpt-6-astra"])("compacts and replays %s wh
 	expect(compaction.details.modelKey).toBe(`magpie:openai-responses:${bare.id}`);
 	session.appendCompaction(compaction.summary, compaction.firstKeptEntryId, compaction.tokensBefore, compaction.details);
 	session.appendMessage({ role: "user", content: "continue", timestamp: 1 });
-	const payload = await handlers.get("before_provider_request")!({ payload: { model: bare.id, input: [] } }, ctx);
+	const payload = await handlers.get("before_provider_request")!({ payload: { model: bare.id, input: await input() } }, ctx);
 	expect(payload.model).toBe(bare.id);
 	expect(payload.input).toContainEqual({ type: "compaction", encrypted_content: "sealed-bare" });
 	ctx.model = { ...bare, id: "codex/gpt-6-astra" };
@@ -235,7 +237,7 @@ it("binds a local Claude alias's compaction and replay to its physical source", 
 	const source = catalog[0];
 	const alias = catalog.find(model => model.magpieAliasTarget)!;
 	saveConfig({ models: [alias.id], fallbackToBuiltin: false });
-	const { handlers, session, ctx, event } = harness(alias, catalog);
+	const { handlers, session, ctx, event, input } = harness(alias, catalog);
 	const fetch = vi.fn().mockResolvedValue(Response.json({ output: [{ type: "compaction", encrypted_content: "claude-sealed" }] }));
 	vi.stubGlobal("fetch", fetch);
 	const { compaction } = await handlers.get("session_before_compact")!(event(), ctx);
@@ -243,7 +245,7 @@ it("binds a local Claude alias's compaction and replay to its physical source", 
 	expect(compaction.details.modelKey).toBe(`magpie:openai-responses:${source.id}`);
 	session.appendCompaction(compaction.summary, compaction.firstKeptEntryId, compaction.tokensBefore, compaction.details);
 	session.appendMessage({ role: "user", content: "continue", timestamp: 1 });
-	const replay = () => handlers.get("before_provider_request")!({ payload: { model: source.id, input: [] } }, ctx);
+	const replay = async () => handlers.get("before_provider_request")!({ payload: { model: source.id, input: await input() } }, ctx);
 	expect((await replay()).input).toContainEqual({ type: "compaction", encrypted_content: "claude-sealed" });
 	ctx.model = source;
 	expect((await replay()).input).toContainEqual({ type: "compaction", encrypted_content: "claude-sealed" });
@@ -284,7 +286,7 @@ it.each([{ enabled: false }, { models: [] }])("uses built-in compaction for expl
 });
 
 it("defaults to fallback only before a checkpoint and cancels failures after it", async () => {
-	const { handlers, session, ctx, event } = harness();
+	const { handlers, session, ctx, event, input } = harness();
 	const fetch = vi.fn().mockImplementation(async () => new Response("native compaction unsupported", { status: 400 }));
 	vi.stubGlobal("fetch", fetch);
 	expect(await handlers.get("session_before_compact")!(event(), ctx)).toBeUndefined();
@@ -296,7 +298,7 @@ it("defaults to fallback only before a checkpoint and cancels failures after it"
 	session.appendMessage({ role: "user", content: "continue", timestamp: 1 });
 	expect(await handlers.get("session_before_compact")!(event(), ctx)).toEqual({ cancel: true });
 	expect(fetch).toHaveBeenCalledTimes(3);
-	const payload = await handlers.get("before_provider_request")!({ payload: { input: [] } }, ctx);
+	const payload = await handlers.get("before_provider_request")!({ payload: { input: await input() } }, ctx);
 	expect(payload.input).toContainEqual({ type: "compaction", encrypted_content: "sealed" });
 });
 
@@ -326,6 +328,131 @@ it("uses ordinary compaction for a non-eligible model and cancels on bad configu
 	expect(await handlers.get("session_before_compact")!(event(), ctx)).toEqual({ cancel: true });
 	expect(fetch).not.toHaveBeenCalled();
 });
+
+type ResponsesBody = { input: Record<string, any>[]; [key: string]: unknown };
+
+/** Real Pi sessions on one session log, with a gateway that answers from `outputs` and seals every compaction. */
+function piGateway(outputs: Record<string, unknown>[]) {
+	const origin = "http://127.0.0.1:3425";
+	const catalog = { data: [{ id: "codex/gpt-fixture", native_endpoints: ["/v1/responses"], reasoning_levels: ["low", "high"], context_window: 200000 }] };
+	const requests: ResponsesBody[] = [];
+	const compactions: ResponsesBody[] = [];
+	vi.stubEnv("PI_OFFLINE", undefined);
+	vi.stubEnv("MAGPIE_BASE_URL", origin);
+	vi.stubEnv("MAGPIE_API_KEY", "fixture-key");
+	vi.stubGlobal("fetch", vi.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === `${origin}/v1/models`) return Response.json(catalog);
+		if (request.url !== `${origin}/v1/responses`) throw new Error("Unexpected network request");
+		const body = await request.json() as ResponsesBody;
+		if (body.input.at(-1)?.type === "compaction_trigger") {
+			compactions.push(body);
+			return Response.json({ output: [{ type: "compaction", encrypted_content: `sealed-${compactions.length}` }] });
+		}
+		requests.push(body);
+		const item = outputs.shift();
+		if (!item) throw new Error("Unexpected model request");
+		const events = [
+			{ type: "response.output_item.added", output_index: 0, item },
+			{ type: "response.output_item.done", output_index: 0, item },
+			{ type: "response.completed", response: { id: "resp", status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 } } },
+		];
+		return new Response(events.map(data => `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`).join(""),
+			{ headers: { "content-type": "text/event-stream" } });
+	}));
+	const sessionManager = SessionManager.inMemory(project);
+	const open = async (extension: (pi: ExtensionAPI) => void = () => {}) => (await createMagpieTestSession({
+		cwd: project, agentDir, modelsStorePath: join(agentDir, "models-cache.json"), sessionManager,
+		model: parseModels(catalog, origin)[0], thinkingLevel: "high", noTools: "builtin",
+		settings: { defaultTools: [], compaction: { enabled: false, keepRecentTokens: 1 }, retry: { enabled: false } },
+		extensionFactories: [magpie, extension],
+	})).session;
+	return { requests, compactions, sessionManager, open };
+}
+const answer = (id: string, text: string) => ({ type: "message", id, role: "assistant", status: "completed",
+	content: [{ type: "output_text", text, annotations: [] }] });
+const userItem = (text: string) => ({ role: "user", content: [{ type: "input_text", text }] });
+
+it("sends a real Pi session's prompt, checkpoint and later turns after native compaction", async () => {
+	const { requests, compactions, sessionManager, open } = piGateway([
+		answer("msg_1", "First answer."), answer("msg_2", "Kept answer."),
+		{ type: "function_call", id: "fc_1", call_id: "call_1", name: "lookup", arguments: '{"key":"a"}', status: "completed" },
+		answer("msg_3", "[internal] Tool answer."), answer("msg_4", "Resumed answer."), answer("msg_5", "Last answer."),
+	]);
+	const extension = (pi: ExtensionAPI) => {
+		pi.registerTool({ name: "lookup", label: "Lookup", description: "Look up a key.",
+			parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] } as any,
+			execute: async () => ({ content: [{ type: "text", text: "value of a" }], details: undefined }) });
+		// Like Spokesman: the session keeps an internal marker that only the context handler removes.
+		pi.on("context", event => ({ messages: event.messages.map(message => message.role !== "assistant" ? message : {
+			...message, content: message.content.map(part => part.type === "text" ? { ...part, text: part.text.replace("[internal] ", "") } : part),
+		}) }));
+	};
+	const sessions: AgentSession[] = [];
+	try {
+		let session = await open(extension);
+		sessions.push(session);
+		await session.prompt("First question.");
+		await session.prompt("Second question.");
+		const prompt = requests[0].input[0];
+		expect(prompt).toEqual({ role: "developer", content: session.systemPrompt });
+		expect(session.systemPrompt).not.toBe("");
+		await session.compact();
+		const replacement = [userItem("First question."), userItem("Second question."), { type: "compaction", encrypted_content: "sealed-1" }];
+
+		await session.prompt("Use the tool.");
+		const toolCall = { type: "function_call", id: "fc_1", call_id: "call_1", name: "lookup", arguments: '{"key":"a"}' };
+		const toolResult = { type: "function_call_output", call_id: "call_1", output: "value of a" };
+		expect(requests[2].input).toEqual([prompt, ...replacement, userItem("Use the tool.")]);
+		expect(requests[3].input).toEqual([...requests[2].input, toolCall, toolResult]);
+		expect(requests[3].tools).toEqual(requests[0].tools);
+
+		// The log now holds an existing checkpoint; a reopened session extends the same prefix.
+		session.dispose();
+		session = await open(extension);
+		sessions.push(session);
+		await session.prompt("Continue.");
+		expect(requests[4].input.slice(0, requests[3].input.length)).toEqual(requests[3].input);
+		expect(JSON.stringify(requests[4].input).startsWith(JSON.stringify(requests[3].input).slice(0, -1))).toBe(true);
+		expect(requests[4].input.slice(requests[3].input.length)).toEqual([
+			expect.objectContaining({ role: "assistant", content: [{ type: "output_text", text: "Tool answer.", annotations: [] }] }),
+			userItem("Continue."),
+		]);
+
+		await session.compact();
+		for (const compaction of compactions) {
+			expect(compaction.instructions).toBe("");
+			expect(compaction.input.filter(item => item.role === "developer" || item.role === "system")).toEqual([]);
+		}
+		const latest = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+		const second = [
+			...replacement.slice(0, 2), userItem("Use the tool."), userItem("Continue."), { type: "compaction", encrypted_content: "sealed-2" },
+		];
+		expect(latest?.details).toMatchObject({ replacementHistory: second });
+		await session.prompt("Finish.");
+		expect(requests[5].input).toEqual([prompt, ...second, userItem("Finish.")]);
+		expect(requests).toHaveLength(6);
+	} finally {
+		for (const session of sessions) session.dispose();
+	}
+}, 15_000);
+
+it("sends nothing when another extension removes the checkpoint from a real Pi session's context", async () => {
+	const { requests, open } = piGateway([answer("msg_1", "First answer."), answer("msg_2", "Kept answer.")]);
+	const session = await open(pi => {
+		pi.on("context", event => ({ messages: event.messages.slice(-1) }));
+	});
+	try {
+		await session.prompt("First question.");
+		await session.prompt("Second question.");
+		await session.compact();
+		await session.prompt("New question.");
+		expect(requests).toHaveLength(2);
+		expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+	} finally {
+		session.dispose();
+	}
+}, 15_000);
 
 it("loads and registers compaction from the Magpie directory alone", () => {
 	const extensions = join(root, "extensions");

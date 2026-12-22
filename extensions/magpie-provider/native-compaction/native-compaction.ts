@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
 	buildSessionContext,
 	convertToLlm,
+	type SessionContext,
 	type SessionEntry,
 	type ToolInfo,
 } from "@earendil-works/pi-coding-agent";
@@ -22,6 +23,7 @@ export const DEFAULT_REMOTE_COMPACTION_TIMEOUT_MS = 120_000;
 export const MAX_ERROR_PREFIX_BYTES = 16 * 1024;
 export const MAX_COMPACT_RESPONSE_BYTES = 32 * 1024 * 1024;
 
+type AgentMessage = SessionContext["messages"][number];
 type JsonObject = Record<string, unknown>;
 export type ResponseItem = JsonObject & { type?: string };
 
@@ -268,6 +270,80 @@ export function findNativeCheckpoint(branch: SessionEntry[]): CheckpointLookup {
 	return { status: "none" };
 }
 
+function requireReplayable(
+	lookup: Exclude<CheckpointLookup, { status: "none" }>,
+	model: Model<any>,
+): NativeCheckpoint {
+	if (lookup.status === "invalid") {
+		throw new Error("The latest native Responses compaction checkpoint is malformed.");
+	}
+	if (lookup.checkpoint.details.modelKey !== modelKey(model)) {
+		throw new Error("The latest native compaction checkpoint belongs to a different model.");
+	}
+	return lookup.checkpoint;
+}
+
+function placeholderText(checkpoint: NativeCheckpoint): string {
+	return `Native Responses compaction checkpoint ${checkpoint.entryId}.`;
+}
+
+/** Handlers get copies whose content other extensions may have edited, so compare where a message came from. */
+function messageOrigin(message: AgentMessage): string {
+	if (message.role === "compactionSummary") return message.role;
+	return `${message.role}:${message.timestamp}:${message.role === "toolResult" ? message.toolCallId : ""}`;
+}
+
+/**
+ * Put one placeholder between the messages up to the checkpoint and the later ones. The earlier ones stay for readers of
+ * the context that cannot use the checkpoint, such as relay side requests; `replayCheckpoint` leaves them out of the request.
+ * Returns undefined when none of them is found; the request is then blocked for lack of a placeholder.
+ */
+export function withCheckpointPlaceholder(
+	messages: AgentMessage[],
+	branch: SessionEntry[],
+	checkpoint: NativeCheckpoint,
+): AgentMessage[] | undefined {
+	const replaced = buildSessionContext(branch.slice(0, checkpoint.entryIndex + 1)).messages.map(messageOrigin);
+	let boundary = 0;
+	for (const [index, message] of messages.entries()) {
+		const match = replaced.indexOf(messageOrigin(message));
+		if (match < 0) continue;
+		// Match in order: queued messages on both sides of the checkpoint can share a timestamp.
+		replaced.splice(0, match + 1);
+		boundary = index + 1;
+	}
+	if (boundary === 0) return undefined;
+	return [
+		...messages.slice(0, boundary).filter((message) => message.role !== "compactionSummary"),
+		{ role: "custom", customType: NATIVE_COMPACTION_KIND, content: placeholderText(checkpoint), display: false, timestamp: 0 },
+		...messages.slice(boundary),
+	];
+}
+
+/**
+ * Replace the conversation up to the placeholder in the input Pi built with the replacement history; the system prompt,
+ * tool declarations, and every later item are sent as Pi built them.
+ */
+export function replayCheckpoint(
+	input: unknown,
+	lookup: Exclude<CheckpointLookup, { status: "none" }>,
+	model: Model<any>,
+): ResponseItem[] {
+	const checkpoint = requireReplayable(lookup, model);
+	const items: ResponseItem[] = Array.isArray(input) ? input : [];
+	const text = placeholderText(checkpoint);
+	const index = items.findIndex((item) =>
+		isJsonObject(item) && item.role === "user" && Array.isArray(item.content) &&
+		item.content.length === 1 && isJsonObject(item.content[0]) && item.content[0].text === text,
+	);
+	if (index < 0) throw new Error("The request does not show where the native compaction checkpoint belongs.");
+	return [
+		...items.slice(0, index).filter((item) => item.role === "developer" || item.role === "system"),
+		...checkpoint.details.replacementHistory.map(normalizeResponseInputItem),
+		...items.slice(index + 1),
+	];
+}
+
 function shortHash(value: string): string {
 	return createHash("sha256").update(value).digest("hex").slice(0, 16);
 }
@@ -439,6 +515,7 @@ function messagesToResponseItems(model: Model<any>, messages: Message[], tools: 
 	return items;
 }
 
+/** Canonical input for a compaction request, which carries neither the system prompt nor other extensions' transforms. */
 export function effectiveInputForBranch(params: {
 	branch: SessionEntry[];
 	model: Model<any>;
@@ -458,19 +535,14 @@ export function effectiveInputForBranch(params: {
 		}
 	}
 
-	const checkpoint = findNativeCheckpoint(branch);
-	if (checkpoint.status === "invalid") {
-		throw new Error("The latest native Responses compaction checkpoint is malformed.");
-	}
-	if (checkpoint.status === "valid") {
-		if (checkpoint.checkpoint.details.modelKey !== modelKey(params.model)) {
-			throw new Error("The latest native compaction checkpoint belongs to a different model.");
-		}
-		const tail = branch.slice(checkpoint.checkpoint.entryIndex + 1);
+	const lookup = findNativeCheckpoint(branch);
+	if (lookup.status !== "none") {
+		const checkpoint = requireReplayable(lookup, params.model);
+		const tail = branch.slice(checkpoint.entryIndex + 1);
 		// Project only the tail: Pi stops at its missing checkpoint parent and applies context edits.
 		const { messages } = buildSessionContext(tail);
 		return [
-			...checkpoint.checkpoint.details.replacementHistory.map(normalizeResponseInputItem),
+			...checkpoint.details.replacementHistory.map(normalizeResponseInputItem),
 			...messagesToResponseItems(params.model, convertToLlm(messages), params.tools),
 		];
 	}
