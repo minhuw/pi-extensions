@@ -69,6 +69,24 @@ it("rejects a limit outside 1 to 20", async () => {
 	const h = await session();
 	const result = await callTool(h, "recall_search", { query: "x", limit: 50 });
 	expect(result.isError).toBe(true);
+	expect((await callTool(h, "recall_search", { query: "x", limit: -1 })).isError).toBe(true);
+	expect(pika.requests).toEqual([]);
+});
+
+it("treats blank optional arguments and limit 0 as omitted, and leaves the call in the transcript as it was", async () => {
+	pika.routes.set("search", { body: { items: [], nextCursor: null } });
+	const h = await session();
+	const result = await callTool(h, "recall_search", { query: "x", scope: "", project: " ", sort: "", limit: 0 });
+	expect(result).toMatchObject({ isError: false, details: { query: "x", sort: "relevance", limit: 8, sessionIds: [] } });
+	expect(Object.fromEntries(pika.requestsTo("search")[0]!.query)).toEqual({ q: "x", group: "session", sort: "relevance", limit: "8", exclude: h.session.sessionId });
+	const calls = h.session.messages.flatMap((message) => message.role === "assistant" ? message.content.filter((part) => part.type === "toolCall") : []);
+	expect(calls.map((call) => call.arguments)).toEqual([{ query: "x", scope: "", project: " ", sort: "", limit: 0 }]);
+});
+
+it("still rejects an unknown scope and a blank query", async () => {
+	const h = await session();
+	expect((await callTool(h, "recall_search", { query: "x", scope: "team" })).isError).toBe(true);
+	expect(await callTool(h, "recall_search", { query: " ", scope: "" })).toMatchObject({ isError: true, text: "recall_search needs a non-empty query." });
 	expect(pika.requests).toEqual([]);
 });
 

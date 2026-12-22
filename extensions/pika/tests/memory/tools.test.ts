@@ -197,6 +197,25 @@ it("memory_read by ids or query tells the server which notes it showed in full; 
 	expect(pika.requests.filter((request) => request.method === "POST").map((request) => request.path)).toEqual(["memory/used", "memory/used"]);
 });
 
+it("memory_read treats blank filters as omitted and still rejects an unknown category", async () => {
+	const notes = [note({ scope: USER_SCOPE, category: "feedback" }), note({ tier: "archival" })];
+	pika.routes.set("GET memory", { body: { scopes: [USER_SCOPE, PROJECT_SCOPE], notes, index: "" } });
+	pika.routes.set("POST memory/used", { body: { used: 1 } });
+	const all = await callTool(h, "memory_read", {});
+	expect(all).toMatchObject({ isError: false, details: { noteIds: notes.map((n) => n.id), total: 2 } });
+	expect(await callTool(h, "memory_read", { ids: [""], query: "", category: "", scope: " ", tier: "" })).toEqual(all);
+	expect(pika.requestsTo("memory/search")).toEqual([]);
+
+	const before = pika.requests.length;
+	expect((await callTool(h, "memory_read", { category: "misc" })).isError).toBe(true);
+	expect(pika.requests).toHaveLength(before);
+
+	// A blank among real ids is dropped alone. Its report is the only one: the blank reads above sent none.
+	expect((await callTool(h, "memory_read", { ids: ["", notes[1]!.id], scope: "" })).details).toEqual({ noteIds: [notes[1]!.id], total: 2 });
+	await waitFor(() => used().length > 0, 10_000, "memory/used");
+	expect(used().map((request) => (request.body as { ids: string[] }).ids)).toEqual([[notes[1]!.id]]);
+});
+
 it("memory_read names at most 50 notes as used for ids reads, and at most 3 for query fallback reads", async () => {
 	const notes = Array.from({ length: 60 }, () => note({ title: "Short", hook: "h", body: "b" }));
 	pika.routes.set("GET memory", { body: { scopes: [USER_SCOPE, PROJECT_SCOPE], notes, index: "" } });

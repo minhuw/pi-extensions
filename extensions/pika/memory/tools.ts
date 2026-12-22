@@ -1,6 +1,7 @@
 import { type AgentToolResult, defineTool, type ExtensionContext, type Theme, type ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { omitBlankOptionals } from "../optional-args.ts";
 import { sanitize } from "../relay/protocol.ts";
 import { resolveRepository, type RepositoryInfo } from "../repository.ts";
 import { MemoryServerError, noMemoryApi, request } from "./client.ts";
@@ -145,6 +146,14 @@ export const FORGET_NOTE_FIELDS = {
 	reason: Type.Optional(Type.String({ description: "Why it is forgotten, kept in the note's history" })),
 };
 
+const READ_PARAMETERS = Type.Object({
+	ids: Type.Optional(Type.Array(Type.String(), { description: "Only these note ids" })),
+	query: Type.Optional(Type.String({ description: "Search query matching pinned and archival notes via server-side full-text (FTS5) search, or case-insensitive substring fallback on older servers" })),
+	category: Type.Optional(CATEGORY),
+	scope: Type.Optional(SCOPE),
+	tier: Type.Optional(TIER),
+});
+
 /** The most note ids one `POST memory/used` takes. */
 const MAX_USED = 50;
 /** The most search hits a `query`-only `memory_read` counts as used. */
@@ -182,13 +191,8 @@ export function memoryReadTool(options: { recordUse?: boolean } = {}) {
 			`Write a memory note as: a short title stating the rule or fact itself; a one-line hook saying when a later agent needs it, since every session's index lists both; and a body of at most ${BODY_LIMIT} characters: the rule, a one-sentence "Why:" with the reason, and a one-sentence "How to apply:". Leave out how the rule came up (which session, which day, what the assistant did); write a date only when it matters, and then as an absolute date.`,
 			"Before saving, memory_read related notes and update one (with its id and revision) rather than adding a near-duplicate, rewriting it as a whole instead of appending the new case; memory_forget notes that turned out wrong or obsolete. Never store secrets, credentials, or personal data the user did not ask to keep.",
 		],
-		parameters: Type.Object({
-			ids: Type.Optional(Type.Array(Type.String(), { description: "Only these note ids" })),
-			query: Type.Optional(Type.String({ description: "Search query matching pinned and archival notes via server-side full-text (FTS5) search, or case-insensitive substring fallback on older servers" })),
-			category: Type.Optional(CATEGORY),
-			scope: Type.Optional(SCOPE),
-			tier: Type.Optional(TIER),
-		}),
+		parameters: READ_PARAMETERS,
+		prepareArguments: (args) => omitBlankOptionals(args, READ_PARAMETERS),
 		async execute(_id, params, signal, _onUpdate, ctx): Promise<AgentToolResult<ReadDetails | WriteDetails>> {
 			try {
 				const cwd = cwdOf(ctx);

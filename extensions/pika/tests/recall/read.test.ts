@@ -124,6 +124,21 @@ it("uses zero-filled optional arguments to read and page the overview, then insp
 	expect(pika.requests).toHaveLength(before);
 });
 
+it("treats a blank seq or fromTurn as omitted", async () => {
+	serve([turn(0), turn(1)], []);
+	pika.routes.set("sessions/s-1/entries", { body: { items: [{ seq: 0, type: "message", raw: { type: "message", message: { role: "user", content: "entry 0" } } }] } });
+	const overview = await callTool(h, "recall_read", { sessionId: "s-1", seq: "" });
+	expect(overview).toMatchObject({ isError: false, details: { sessionId: "s-1", turns: [0, 1] } });
+	expect(await callTool(h, "recall_read", { sessionId: "s-1", seq: "", fromTurn: " " })).toEqual(overview);
+	expect(overview.text).not.toContain("placeholder");
+	expect(pika.requestsTo("sessions/s-1/entries")).toHaveLength(0);
+
+	// A blank fromTurn is no zero, so seq 0 is a genuine read.
+	const zero = await callTool(h, "recall_read", { sessionId: "s-1", seq: 0, fromTurn: "" });
+	expect(zero.text).toContain("entries 0 to 8 around seq 0");
+	expect(zero.text).not.toContain("placeholder");
+});
+
 it("stops an overview at the budget and says which fromTurn continues, which then reads on", async () => {
 	const turns = Array.from({ length: 40 }, (_, i) => turn(i, { finalText: `answer ${i} ${"x".repeat(1_500)}` }));
 	serve(turns, []);
