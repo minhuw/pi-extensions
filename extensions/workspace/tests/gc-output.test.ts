@@ -1,4 +1,5 @@
-import { writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
 import { SANDBOX_ENTRY } from "../../sandbox-contract.ts";
@@ -6,9 +7,11 @@ import type {
 	ExtensionAPI, ExtensionCommandContext, ExtensionHandler, ExtensionToolContext, RegisteredCommand, SessionStartEvent, ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import workspaceExtension, { settleWorkspaceSweeps, type WorkspaceToolParameters } from "../index.ts";
-import * as recovery from "../recovery.ts";
+import workspaceExtension, { buildWorkspaceSystemPromptSection, settleWorkspaceSweeps, type WorkspaceToolParameters } from "../index.ts";
+import { workspacesDir } from "../policy.ts";
+import { listRecoveries } from "../recovery.ts";
 import * as registry from "../registry.ts";
+import * as removal from "../removal.ts";
 import { createRecordingUi, createWorkspaceSandbox, type WorkspaceSandbox } from "./support/session-harness.ts";
 
 let sandbox: WorkspaceSandbox;
@@ -22,8 +25,8 @@ afterEach(async () => {
 	await sandbox.cleanup();
 });
 
-function register() {
-	const ui = createRecordingUi();
+function register(...choices: string[]) {
+	const ui = createRecordingUi(async () => choices.shift());
 	const sessionManager = SessionManager.inMemory(sandbox.projectCwd);
 	sessionManager.appendCustomEntry(SANDBOX_ENTRY, { enabled: false });
 	const ctx = { sessionManager, cwd: sandbox.projectCwd, mode: "rpc", hasUI: true, ui: ui.context } as unknown as ExtensionCommandContext & ExtensionToolContext;
@@ -39,7 +42,7 @@ function register() {
 		appendEntry,
 	} as unknown as ExtensionAPI);
 	return {
-		ui, appendEntry,
+		ui, appendEntry, description: tool.description,
 		async start() {
 			await start({ type: "session_start", reason: "startup" }, ctx);
 			await settleWorkspaceSweeps();
@@ -48,7 +51,7 @@ function register() {
 			await command.handler(args, ctx);
 			return ui.noteMessages.at(-1)!;
 		},
-		async tool(action: "list" | "release") {
+		async tool(action: "list" | "release" | "create" | "pin" | "unpin") {
 			const result = await tool.execute("call", { action, name: "demo" }, undefined, undefined, ctx);
 			const [part] = result.content;
 			if (part.type !== "text") throw new Error("Expected workspace text");
@@ -63,65 +66,119 @@ async function scratch(cwd: string, text: string) {
 	return entry;
 }
 
-it("shows artifact and recovery estimates without exposing the list inspection", async () => {
+it("explains the lifecycle and skips scanning active and pinned workspaces", async () => {
 	const h = register();
 	await h.start();
-	const entry = await scratch(sandbox.projectCwd, "secret");
-	vi.spyOn(registry, "inspectWorkspaceSafety").mockResolvedValue({
-		entry, status: "SAFE", reasons: ["save local files for recovery before removal", "discard ignored build artifacts"],
-		sizeBytes: 42, isWorktree: false, snapshot: "internal-hash",
-		inventory: { eligible: true, files: ["private-name"], artifacts: ["node_modules", "target"], preserveBytes: 6, discardBytes: 31 },
-	});
-	const list = await h.tool("list");
-	expect(list.details).toMatchObject({ workspaces: [{ status: "SAFE", reasons: expect.any(Array) }] });
-	expect(JSON.stringify(list)).not.toMatch(/private-name|internal-hash|secret/);
-	for (const text of [list.text, await h.run("list"), await h.run("gc --dry-run")]) {
-		for (const value of ["node_modules/", "target/", "31 B", "6 B", "42 B"]) expect(text).toContain(value);
-		expect(text).toMatch(/permanently discard/i);
-		expect(text).toMatch(/hand-written/i);
-		expect(text).not.toMatch(/saved|removed workspace|private-name|secret/i);
+	const scan = vi.spyOn(removal, "inspectRemoval");
+	const created = await h.tool("create");
+	for (const text of [h.description, buildWorkspaceSystemPromptSection(sandbox.projectCwd), created.text]) {
+		expect(text).toMatch(/release.*24h/);
+		expect(text).toMatch(/permanently deletes.*uncommitted.*unpushed.*without backup/);
+		expect(text).toMatch(/pin important work.*move permanent results out.*release/i);
 	}
-	const gc = await h.run("gc --yes");
-	const [{ id }] = await recovery.listRecoveries(sandbox.projectCwd);
-	expect(gc).toMatch(/42 B removed.*6 B retained in recovery/);
-	expect(gc).toMatch(/permanently discarded node_modules\/ and target\/.*31 B/);
-	expect(gc).toContain(`/workspace recover ${id}`);
+	const dir = join(workspacesDir(sandbox.projectCwd), "demo");
+	await writeFile(join(dir, "private-name"), "secret");
+	const list = await h.tool("list");
+	expect(list.details).toMatchObject({ workspaces: [{ status: "ACTIVE", sizeUnknown: true }] });
+	expect(list.text).toMatch(/ACTIVE.*size unknown.*GC would keep/);
+	expect(await h.run("gc --yes")).toContain("demo (ACTIVE, size unknown)");
+	expect((await h.tool("pin")).text).toContain("until you unpin");
+	const release = await h.tool("release");
+	expect(release.details).toMatchObject({ status: "PINNED", removed: false, sizeUnknown: true });
+	expect(release.text).not.toMatch(/released|delete|release it again/i);
+	expect(scan).not.toHaveBeenCalled();
+	expect((await h.tool("unpin")).text).toContain("without backup");
+	expect((await h.tool("release")).text).toContain("permanently without backup");
+	expect(scan).toHaveBeenCalled();
+	expect(existsSync(dir)).toBe(false);
+	expect(await listRecoveries(sandbox.projectCwd)).toEqual([]);
 });
 
-it("distinguishes projects and keeps saved bytes separate when verification blocks removal", async () => {
+it("previews permanent deletion and reports only removed bytes across projects", async () => {
 	const h = register();
 	await h.start();
-	expect(h.ui.notes).toEqual([]);
 	const local = await scratch(sandbox.projectCwd, "secret");
 	const other = await scratch(sandbox.outsideDir, "abc");
-	const verify = vi.spyOn(recovery, "verifyRecovery");
-	verify.mockRejectedValueOnce(new Error("verification failed"));
-	const release = await h.tool("release");
-	const [{ id }] = await recovery.listRecoveries(sandbox.projectCwd);
-	expect(release.text).toContain(`/workspace recover ${id}`);
-	expect(release.text).toContain("verification failed");
-	expect(release.text).not.toMatch(/release it again|delete|discard/i);
-	expect(release.details).toMatchObject({ removed: false, status: "REVIEW", recoveryId: id });
-	verify.mockRejectedValueOnce(new Error("verification failed"));
-	const gc = await h.run("gc --all --yes");
-	const [saved] = await recovery.listRecoveries(sandbox.outsideDir);
-	for (const value of [local.path, other.path, `/workspace recover ${id}`, `/workspace recover ${saved.id}`, "verification failed"]) {
-		expect(gc).toContain(value);
+	const list = await h.tool("list");
+	expect(list.details).toMatchObject({ workspaces: [{ status: "SAFE", sizeBytes: 6 }] });
+	expect(list.details).not.toHaveProperty("workspaces.0.plan");
+	for (const text of [list.text, await h.run("list")]) {
+		expect(text).toMatch(/SAFE.*6 B logical.*GC would permanently remove/);
 	}
-	expect(gc).toMatch(/3 B removed.*9 B retained in recovery/);
-	expect(JSON.stringify([release, gc, h.appendEntry.mock.calls])).not.toMatch(/private-name|secret/);
+	const preview = await h.run("gc --dry-run");
+	expect(preview).toContain("6 B to remove");
+	expect(preview).toContain("Would permanently remove (1)");
+	expect(preview).toContain("without backup");
+	expect(existsSync(local.path)).toBe(true);
+	const gc = await h.run("gc --all --yes");
+	for (const entry of [local, other]) {
+		expect(gc).toContain(entry.path);
+		expect(existsSync(entry.path)).toBe(false);
+	}
+	expect(gc).toContain("9 B removed");
+	expect(h.ui.prompts).toEqual([]);
+	expect(h.appendEntry).toHaveBeenCalledWith("pi-extensions.workspace", expect.objectContaining({ event: "sweep", trigger: "manual", bytesFreed: 9 }));
+	expect(JSON.stringify([list, preview, gc, h.appendEntry.mock.calls])).not.toMatch(/private-name|secret|recovery|artifacts/i);
+	for (const cwd of [sandbox.projectCwd, sandbox.outsideDir]) expect(await listRecoveries(cwd)).toEqual([]);
 });
 
-it("surfaces blocked startup cleanup once and leaves pinned releases unchanged", async () => {
-	const h = register();
-	await scratch(sandbox.projectCwd, "secret");
-	vi.spyOn(recovery, "verifyRecovery").mockRejectedValueOnce(new Error("verification failed"));
+it("requires explicit review for an older tool-created workspace, even after a new claim and release", async () => {
+	const h = register("Keep for now", "Pin permanently", "Remove anyway");
 	await h.start();
-	const [{ id }] = await recovery.listRecoveries(sandbox.projectCwd);
-	expect(h.ui.notes).toEqual([{ type: "error", message: expect.stringContaining("verification failed") }]);
-	expect(h.ui.notes[0].message).toContain(`/workspace recover ${id}`);
-	await registry.setWorkspacePin(sandbox.projectCwd, "demo", true);
+	const legacy = await scratch(sandbox.projectCwd, "secret");
+	delete legacy.disposable;
+	await registry.writeRegistry(sandbox.projectCwd, [legacy]);
+	const claim = await h.tool("create");
+	expect(claim.text).toContain("manual review");
+	expect(claim.details).toMatchObject({ workspace: { managedId: legacy.managedId } });
 	const release = await h.tool("release");
-	expect(release.text).toContain("PINNED");
-	expect(release.text).not.toMatch(/released|delete|release it again/i);
+	expect(release.details).toMatchObject({ removed: false, status: "REVIEW", sizeBytes: 6 });
+	expect(release.text).toContain("/workspace gc");
+	expect(release.text).not.toMatch(/release it again|recover/i);
+	for (const args of ["gc --dry-run", "gc --yes"]) {
+		expect(await h.run(args)).toContain("demo (REVIEW, 6 B logical)");
+	}
+	expect(h.ui.prompts).toEqual([]);
+	expect(await h.run("gc")).toContain("Kept (1)");
+	expect(h.ui.prompts[0].title).toMatch(/demo.*6 B logical.*permanently deletes.*uncommitted.*unpushed.*without backup/);
+	expect(h.ui.prompts[0].options).toEqual(["Keep for now", "Pin permanently", "Remove anyway"]);
+	expect(await h.run("gc")).toContain("Newly pinned (1): demo");
+	expect(existsSync(legacy.path)).toBe(true);
+	await h.run("unpin demo");
+	expect(await h.run("gc")).toContain("6 B removed");
+	expect(existsSync(legacy.path)).toBe(false);
+	expect(await listRecoveries(sandbox.projectCwd)).toEqual([]);
+});
+
+it("separates unknown sizes from the measured review total in a single sweep notice", async () => {
+	const h = register();
+	const entry = await scratch(sandbox.projectCwd, "secret");
+	await writeFile(join(entry.path, ".git"), "gitdir: missing\n");
+	const known = registry.WORKSPACE_LIMITS.reviewNoticeThreshold - 1;
+	for (let i = 0; i < known; i++) {
+		const dir = join(workspacesDir(sandbox.projectCwd), `legacy-${i}`);
+		await mkdir(dir);
+		await writeFile(join(dir, "draft"), "x");
+	}
+	await h.start();
+	expect(h.ui.notes).toHaveLength(1);
+	expect(h.ui.notes[0].message).toContain(`need review (${known} B known, 1 of unknown size)`);
+	expect(h.ui.notes[0].message).toContain("/workspace gc");
+});
+
+it("surfaces a blocked startup removal once and never offers to override it", async () => {
+	const h = register("Remove anyway");
+	const entry = await scratch(sandbox.projectCwd, "secret");
+	await rename(entry.path, join(sandbox.outsideDir, "original"));
+	await mkdir(entry.path);
+	await h.start();
+	expect(h.ui.notes).toEqual([{ type: "error", message: expect.stringContaining("workspace directory changed") }]);
+	expect(h.ui.notes[0].message).toContain("Kept demo (REVIEW, size unknown)");
+	const release = await h.tool("release");
+	expect(release.details).toMatchObject({ status: "REVIEW", removed: false, removalBlocked: true, sizeUnknown: true });
+	expect(release.text).not.toMatch(/release it again|\/workspace gc|recover/i);
+	expect(await h.run("gc")).toContain("workspace directory changed");
+	expect(h.ui.notes.at(-1)?.type).toBe("warning");
+	expect(h.ui.prompts).toEqual([]);
+	expect(existsSync(entry.path)).toBe(true);
 });

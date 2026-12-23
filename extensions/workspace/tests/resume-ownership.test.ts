@@ -73,7 +73,9 @@ it("claims a legacy pin only after confirmation, then restores it and a managed 
 	const before = await readRegistry(cwd);
 	expect(before[0]).toMatchObject({ pinned: true, ttlMs: 123 });
 	expect(before[0].managedId).toBeUndefined();
+	expect(before[0].disposable).toBeUndefined();
 	expect(before[1].managedId).toBe(before[1].directoryId);
+	expect(before[1].disposable).toBe(true);
 	await first.dispose();
 	expect((await readRegistry(cwd)).every((entry) => entry.closedAt && !entry.pid)).toBe(true);
 

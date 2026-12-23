@@ -3,13 +3,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runWorkspaceGc } from "../gc.ts";
+import { releaseAndCollectWorkspace, runWorkspaceGc, summarizeGc } from "../gc.ts";
 import { allowProjectPath, denyProjectPath, ensureWorkspacesClosure, policyFilePath, readProjectPolicy } from "../policy.ts";
 import {
 	directoryIdentity,
 	inspectWorkspaceSafety,
 	markSessionWorkspacesClosed,
-	readRegistry,
 	registryFilePath,
 	syncWorkspaces,
 	touchWorkspace,
@@ -87,7 +86,8 @@ async function expectReview(entry: WorkspaceEntry, reason: RegExp): Promise<void
 	const report = await inspectWorkspaceSafety(entry);
 	expect(report.status).toBe("REVIEW");
 	expect(report.reasons.join()).toMatch(reason);
-	expect(report.inventory).toBeUndefined();
+	expect(report.removalBlocked).toBe(true);
+	expect(report.plan).toBeUndefined();
 }
 
 describe("managed registration", () => {
@@ -95,17 +95,16 @@ describe("managed registration", () => {
 		const { entry } = await touchWorkspace(cwd, { name: "new", source: "tool", sessionId: "owner", now: new Date(0) }, agentDir);
 		const st = fs.lstatSync(entry.path, { bigint: true });
 		expect(entry.managedId).toBe(`${st.dev}:${st.ino}:${st.birthtimeNs}`);
+		expect(entry.disposable).toBe(true);
 		expect(entry.ttlMs).toBe(24 * 3600_000);
 		write(entry.path, "output", "result");
 		const touched = await touchWorkspace(cwd, { name: entry.name, source: "guard", now: new Date(100) }, agentDir);
-		expect(touched.entry.managedId).toBe(entry.managedId);
+		expect(touched.entry).toMatchObject({ managedId: entry.managedId, disposable: true });
 		await markSessionWorkspacesClosed(cwd, "owner", new Date(1000), agentDir);
 		const [closed] = await syncWorkspaces(cwd, undefined, agentDir);
 		const expires = 1000 + entry.ttlMs;
-		expect(await inspectWorkspaceSafety(closed, { now: expires - 1 })).toMatchObject({ status: "ACTIVE" });
-		expect(await inspectWorkspaceSafety(closed, { now: expires })).toMatchObject({
-			status: "SAFE", inventory: { files: ["output"], preserveBytes: 6 },
-		});
+		expect(await inspectWorkspaceSafety(closed, { now: expires - 1 })).toMatchObject({ status: "ACTIVE", sizeBytes: 0, sizeUnknown: true });
+		expect(await inspectWorkspaceSafety(closed, { now: expires })).toMatchObject({ status: "SAFE", sizeBytes: 6 });
 	});
 
 	it("honors project and input TTLs including explicit zero and preserves an old TTL on re-touch", async () => {
@@ -132,13 +131,32 @@ describe("managed registration", () => {
 		expect(entries).toHaveLength(4);
 		for (const entry of entries) {
 			expect(entry.managedId).toBeUndefined();
+			expect(entry.disposable).toBeUndefined();
 			expect(entry.ttlMs).toBe(0);
 			if (entry.name === "old") fs.rmdirSync(entry.path);
 			const touched = await managed(entry.name);
 			expect(touched.managedId).toBeUndefined();
+			expect(touched.disposable).toBeUndefined();
 			write(touched.path, "result");
-			await expectReview(touched, /non-git/);
+			expect(await inspectWorkspaceSafety(touched)).toMatchObject({ status: "REVIEW", sizeBytes: 1 });
 		}
+	});
+
+	it("never retrofits a legacy creation identity on touch, release or sweep, even for an empty directory", async () => {
+		const original = await managed("legacy");
+		delete original.disposable;
+		fs.writeFileSync(registryFilePath(cwd), JSON.stringify([original]));
+		const touched = await managed(original.name);
+		expect(touched.managedId).toBe(original.managedId);
+		expect(touched.disposable).toBeUndefined();
+		const release = await releaseAndCollectWorkspace({ cwd, agentDir, name: original.name });
+		expect(release).toMatchObject({ removed: false, report: { status: "REVIEW", sizeBytes: 0 } });
+		expect(release?.report.removalBlocked).toBeUndefined();
+		expect((await runWorkspaceGc({ cwd, agentDir })).removed).toEqual([]);
+		expect(fs.existsSync(original.path)).toBe(true);
+		const confirmed = await runWorkspaceGc({ cwd, agentDir, confirmReview: async () => "remove" });
+		expect(confirmed.removed).toMatchObject([{ entry: { name: "legacy" }, status: "REVIEW" }]);
+		expect(fs.existsSync(original.path)).toBe(false);
 	});
 
 	it.each(["replaced", "missing"])("does not transfer managed status to a %s directory on re-touch", async (change) => {
@@ -149,6 +167,7 @@ describe("managed registration", () => {
 		expect(directoryIdentity(touched.path)).not.toBe(original.managedId);
 		const [synced] = await syncWorkspaces(cwd, undefined, agentDir);
 		expect(synced.managedId).toBe(original.managedId);
+		expect(synced.disposable).toBeUndefined();
 		expect(await inspectWorkspaceSafety(synced)).toMatchObject({ status: "REVIEW", removalBlocked: true });
 		write(synced.path, "keep");
 		await expectReview(synced, /changed/);
@@ -160,32 +179,42 @@ describe("managed registration", () => {
 		backdate(original.path);
 		const touched = await managed();
 		expect(touched.managedId).toBe(original.managedId);
-		expect(await inspectWorkspaceSafety(touched)).toMatchObject({ status: "SAFE", inventory: { files: ["result"] } });
+		expect(await inspectWorkspaceSafety(touched)).toMatchObject({ status: "SAFE", sizeBytes: 1 });
 		const gc = await runWorkspaceGc({ cwd, agentDir });
-		expect(gc.removed).toMatchObject([{ entry: { name: original.name }, recoveryId: expect.any(String) }]);
+		expect(gc.removed).toMatchObject([{ entry: { name: original.name, disposable: true } }]);
+		expect(fs.existsSync(path.join(root, ".recovery"))).toBe(false);
 		expect(fs.existsSync(original.path)).toBe(false);
 	});
 
-	it("rejects malformed persisted identities", async () => {
+	it("rejects malformed persisted identities, invalid markers and markers without a matching identity", async () => {
 		const entry = await managed();
-		for (const managedId of [null, true, "", "1:2", "1:2:3:4"]) {
-			fs.writeFileSync(registryFilePath(cwd), JSON.stringify([{ ...entry, managedId }]));
-			await expect(readRegistry(cwd)).rejects.toThrow(/invalid workspace records/);
+		for (const invalid of [
+			...[undefined, null, true, "", "1:2", "1:2:3:4"].map((managedId) => ({ managedId })),
+			...[null, false, "true", 1].map((disposable) => ({ disposable })),
+			{ directoryId: "1:2:3" },
+		]) {
+			const raw = JSON.stringify([{ ...entry, ...invalid }]);
+			fs.writeFileSync(registryFilePath(cwd), raw);
+			await expect(runWorkspaceGc({ cwd, agentDir })).rejects.toThrow(/invalid workspace records/);
+			expect(fs.readFileSync(registryFilePath(cwd), "utf8")).toBe(raw);
+			expect(fs.existsSync(entry.path)).toBe(true);
 		}
 	});
 });
 
 describe("managed safety", () => {
-	it("previews all scratch files without discarding dependency-shaped data or changing the source", async () => {
+	it("counts all scratch data without changing the source or creating a backup", async () => {
 		const entry = await managed();
 		write(entry.path, "node_modules/data", "abc");
 		write(entry.path, "output\nname", "é");
 		const before = await inspectWorkspaceSafety(entry);
-		expect(before).toMatchObject({ status: "SAFE", sizeBytes: 5, inventory: {
-			files: ["node_modules/data", "output\nname"], artifacts: [], preserveBytes: 5, discardBytes: 0,
-		} });
+		expect(before).toMatchObject({ status: "SAFE", sizeBytes: 5, plan: { sizeBytes: 5, worktrees: [] } });
 		expect(await inspectWorkspaceSafety(entry)).toEqual(before);
 		expect(fs.readFileSync(path.join(entry.path, "output\nname"), "utf8")).toBe("é");
+		const gc = await runWorkspaceGc({ cwd, agentDir });
+		expect(summarizeGc(gc)).toEqual({ counts: { SAFE: 1, REVIEW: 0, ACTIVE: 0, PINNED: 0 }, bytesFreed: 5, reviewBytes: 0 });
+		expect(fs.existsSync(entry.path)).toBe(false);
+		expect(fs.existsSync(path.join(root, ".recovery"))).toBe(false);
 	});
 
 	it("stops the initial scan before entering a mount point", async () => {
@@ -198,7 +227,7 @@ describe("managed safety", () => {
 		expect(report.reasons.join()).toMatch(/mount/);
 	});
 
-	it.each(["clone", "worktree"])("classifies ignored directories and NUL-delimited names in a %s", async (kind) => {
+	it.each(["clone", "worktree"])("allows ignored directories, unusual names and local commits in a %s", async (kind) => {
 		const entry = await managed();
 		seed(cwd);
 		if (kind === "clone") git(cwd, "clone", cwd, entry.path);
@@ -208,57 +237,53 @@ describe("managed safety", () => {
 		write(entry.path, " result \n");
 		write(entry.path, "node_modules/pkg/data", "discard");
 		const report = await inspectWorkspaceSafety(entry);
-		expect(report).toMatchObject({ status: "SAFE", isWorktree: kind === "worktree", inventory: {
-			files: [" result \n", ".env", "outputs/ignored"], artifacts: ["node_modules"], head: git(cwd, "rev-parse", "HEAD"),
-			preserveBytes: 11, discardBytes: 7,
-		} });
+		expect(report.status).toBe("SAFE");
+		expect(report.plan?.worktrees).toHaveLength(kind === "worktree" ? 1 : 0);
 		expect(await inspectWorkspaceSafety(entry)).toEqual(report);
 		git(entry.path, "commit", "--allow-empty", "-m", "local commit");
-		await expectReview(entry, /unpushed/);
+		expect((await inspectWorkspaceSafety(entry)).status).toBe("SAFE");
 	});
 
-	it("protects detached clone commits and local repositories without remotes", async () => {
+	it("removes a detached clone with unpublished commits and no remote", async () => {
 		const entry = await managed();
 		seed(cwd);
 		git(cwd, "clone", cwd, entry.path);
 		git(entry.path, "checkout", "--detach");
 		git(entry.path, "commit", "--allow-empty", "-m", "unreferenced");
-		await expectReview(entry, /unpushed/);
 		git(entry.path, "remote", "remove", "origin");
-		await expectReview(entry, /no remote/);
+		expect((await runWorkspaceGc({ cwd, agentDir })).removed).toMatchObject([{ status: "SAFE" }]);
+		expect(fs.existsSync(entry.path)).toBe(false);
 	});
 
-	it("keeps edits, staged renames and stashes even with recoverable files", async () => {
+	it("allows tracked edits, staged renames, untracked files and stashes", async () => {
 		const entry = await managed();
 		seed(cwd);
 		git(cwd, "clone", cwd, entry.path);
 		write(entry.path, "untracked");
 		write(entry.path, "tracked", "edit");
-		await expectReview(entry, /tracked changes/);
 		git(entry.path, "update-index", "--assume-unchanged", "tracked");
-		await expectReview(entry, /cannot verify tracked/);
+		expect((await inspectWorkspaceSafety(entry)).status).toBe("SAFE");
 		git(entry.path, "update-index", "--no-assume-unchanged", "tracked");
-		git(entry.path, "restore", "tracked");
-		git(entry.path, "mv", "tracked", "?? new\nname");
-		await expectReview(entry, /tracked changes/);
 		git(entry.path, "stash", "push");
-		await expectReview(entry, /stash/);
+		git(entry.path, "mv", "tracked", "?? new\nname");
+		expect((await runWorkspaceGc({ cwd, agentDir })).removed).toMatchObject([{ status: "SAFE" }]);
+		expect(fs.existsSync(entry.path)).toBe(false);
 	});
 
-	it("rejects an invalid Git root, nested clones and repositories inside ignored artifacts", async () => {
+	it("allows nested clones and ignored repositories but blocks invalid and redirected Git roots", async () => {
 		const entry = await managed();
 		write(entry.path, ".git", "invalid");
-		expect(await inspectWorkspaceSafety(entry)).toMatchObject({ status: "REVIEW", removalBlocked: true });
+		await expectReview(entry, /\.git/);
 		seed(cwd);
 		const nested = await managed("nested");
 		git(cwd, "clone", cwd, path.join(nested.path, "repo"));
-		await expectReview(nested, /nested|layout/);
+		expect((await inspectWorkspaceSafety(nested)).status).toBe("SAFE");
 		const clone = await managed("clone");
 		git(cwd, "clone", cwd, clone.path);
 		git(clone.path, "config", "core.worktree", cwd);
 		await expectReview(clone, /worktree path/);
 		git(clone.path, "config", "--unset", "core.worktree");
 		git(clone.path, "init", "node_modules/repo");
-		await expectReview(clone, /nested|layout/);
+		expect((await inspectWorkspaceSafety(clone)).status).toBe("SAFE");
 	});
 });

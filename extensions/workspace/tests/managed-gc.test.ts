@@ -69,43 +69,28 @@ function checkout(dir: string, kind: "clone" | "worktree") {
 	return git("-C", dir, "rev-parse", "HEAD");
 }
 
-function recoveryIds() {
-	const store = join(root, ".recovery");
-	return existsSync(store) ? readdirSync(store).filter((name) => !name.startsWith(".")) : [];
-}
-
-async function recover(h: WorkspaceSessionHarness, source: string, release?: string) {
-	expect(existsSync(source), release ?? h.notes.join("\n")).toBe(false);
-	expect(await readRegistry(cwd)).toEqual([]);
-	const ids = recoveryIds();
-	expect(ids).toHaveLength(1);
-	const [id] = ids;
-	expect(existsSync(join(root, ".recovery", id, "files", "node_modules"))).toBe(false);
-	await h.session.prompt(`/workspace recover ${id}`);
-	expect(h.errors).toEqual([]);
-	const entries = await readRegistry(cwd);
-	expect(entries).toMatchObject([{ pinned: true }]);
-	const restored = entries[0].path;
-	expect(restored).toBe(join(root, entries[0].name));
+async function expectPermanentlyRemoved(source: string) {
 	expect(existsSync(source)).toBe(false);
-	return { restored, id };
+	expect(await readRegistry(cwd)).toEqual([]);
+	expect(existsSync(join(root, ".recovery"))).toBe(false);
 }
 
-it("warns about managed cleanup and respects the 24h default, explicit zero and pins after close", async () => {
+it("warns about permanent deletion and respects the 24h default, explicit zero and pins after close", async () => {
 	const owner = await start("headless");
 	const defaultMessage = await owner.workspace("create", "default");
 	const zeroMessage = await owner.workspace("create", "immediate", 0);
 	for (const message of [defaultMessage, zeroMessage]) {
-		expect(message).toContain("permanently discards");
-		expect(message).toContain("node_modules/");
-		expect(message).toContain("target/");
+		expect(message).toMatch(/permanently deletes .*without backup/);
+		expect(message).toContain("uncommitted");
+		expect(message).toContain("unpushed");
+		expect(message).toMatch(/pin/i);
 	}
 	await owner.workspace("create", "pinned", 0);
 	await owner.session.prompt("/workspace pin pinned");
 	expect(owner.errors).toEqual([]);
 	await owner.dispose();
 
-	const closed = { managedId: expect.any(String), closedAt: expect.any(String) };
+	const closed = { disposable: true, managedId: expect.any(String), closedAt: expect.any(String) };
 	expect(await readRegistry(cwd)).toMatchObject([
 		{ ...closed, name: "default", ttlMs: 24 * 3600_000, pinned: false },
 		{ ...closed, name: "immediate", ttlMs: 0, pinned: false },
@@ -119,7 +104,7 @@ it("warns about managed cleanup and respects the 24h default, explicit zero and 
 	expect(existsSync(join(root, "immediate"))).toBe(false);
 });
 
-it.each(["clone", "worktree"] as const)("releases a managed %s and recovers only local results", async (kind) => {
+it.each(["clone", "worktree"] as const)("permanently removes a dirty disposable %s on release", async (kind) => {
 	const h = await start();
 	const dir = join(root, kind);
 	await h.workspace("create", kind);
@@ -128,21 +113,20 @@ it.each(["clone", "worktree"] as const)("releases a managed %s and recovers only
 	writeFileSync(join(dir, "node_modules", "dependency.js"), "module.exports = 1;\n");
 	writeFileSync(join(dir, ".env"), "LOCAL=fixture\n");
 	writeFileSync(join(dir, "result.txt"), "result\n");
+	writeFileSync(join(dir, "package-lock.json"), "edited\n");
 	expect(git("-C", dir, "status", "--porcelain", "--ignored=matching").split("\n").sort()).toEqual([
-		"!! .env", "!! node_modules/", "?? result.txt",
+		"!! .env", "!! node_modules/", "?? result.txt", "M package-lock.json",
 	]);
 
 	const release = await h.workspace("release", kind);
-	const { restored, id } = await recover(h, dir, release);
-	expect(readFileSync(join(restored, ".env"), "utf8")).toBe("LOCAL=fixture\n");
-	expect(readFileSync(join(restored, "result.txt"), "utf8")).toBe("result\n");
-	expect(readdirSync(restored).sort()).toEqual([".env", "result.txt"]);
+	expect(release).toContain("Released and removed workspace");
+	expect(release).not.toContain("/workspace recover");
+	await expectPermanentlyRemoved(dir);
 	expect(git("rev-parse", kind === "worktree" ? "refs/heads/experiment" : "refs/heads/main")).toBe(base);
 	expect(git("worktree", "list", "--porcelain", "-z")).not.toContain(`worktree ${dir}\0`);
-	expect(release).toContain(`/workspace recover ${id}`);
 });
 
-it.each(["manual GC", "startup sweep"])("recovers expired scratch data after %s", async (trigger) => {
+it.each(["manual GC", "startup sweep"])("permanently deletes expired scratch data after %s", async (trigger) => {
 	// Only a UI owner stamps the sweep interval, leaving the next startup sweep due in the headless case.
 	const owner = await start(trigger === "manual GC" ? "ui" : "headless");
 	await owner.workspace("create", "scratch", 0);
@@ -157,35 +141,29 @@ it.each(["manual GC", "startup sweep"])("recovers expired scratch data after %s"
 		await h.session.prompt("/workspace gc --dry-run");
 		expect(h.notes.join("\n")).toContain("scratch");
 		expect(readFileSync(join(dir, "output.bin"))).toEqual(bytes);
-		expect(recoveryIds()).toEqual([]);
+		expect(existsSync(join(root, ".recovery"))).toBe(false);
 		await h.session.prompt("/workspace gc --yes");
 	}
 	expect(h.prompts).toEqual([]);
-	const { restored } = await recover(h, dir);
-	expect(readFileSync(join(restored, "output.bin"))).toEqual(bytes);
+	expect(h.errors).toEqual([]);
+	await expectPermanentlyRemoved(dir);
 });
 
-it.each(["adopted", "tracked"])("keeps %s data through release and gc --yes", async (name) => {
+it("keeps adopted data through release and gc --yes", async () => {
 	const h = await start();
+	const name = "adopted";
 	const dir = join(root, name);
-	if (name === "adopted") {
-		mkdirSync(dir);
-		writeFileSync(join(dir, "result.txt"), "original\n");
-	}
+	mkdirSync(dir);
+	writeFileSync(join(dir, "result.txt"), "original\n");
 	const created = await h.workspace("create", name, 0);
-	if (name === "adopted") {
-		expect((await readRegistry(cwd))[0].managedId).toBeUndefined();
-		expect(created).not.toContain("Managed cleanup");
-	} else {
-		checkout(dir, "clone");
-		writeFileSync(join(dir, "package-lock.json"), "edited\n");
-		writeFileSync(join(dir, "result.txt"), "original\n");
-	}
-	await h.workspace("release", name);
+	const [adopted] = await readRegistry(cwd);
+	expect(adopted.managedId).toBeUndefined();
+	expect(adopted.disposable).toBeUndefined();
+	expect(created).toContain("manual review");
+	expect(await h.workspace("release", name)).toContain("/workspace gc");
 	await h.session.prompt("/workspace gc --yes");
 	expect(h.errors).toEqual([]);
 	expect(await readRegistry(cwd)).toMatchObject([{ name, releasedAt: expect.any(String) }]);
 	expect(readFileSync(join(dir, "result.txt"), "utf8")).toBe("original\n");
-	if (name === "tracked") expect(readFileSync(join(dir, "package-lock.json"), "utf8")).toBe("edited\n");
-	expect(recoveryIds()).toEqual([]);
+	expect(existsSync(join(root, ".recovery"))).toBe(false);
 });

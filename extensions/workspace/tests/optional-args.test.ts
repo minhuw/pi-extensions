@@ -46,15 +46,19 @@ it("lists workspaces when the other fields are blank", async () => {
 });
 
 it("creates with the default retention and no purpose when both are blank", async () => {
-	expect(await workspace({ action: "create", name: "exp", purpose: " ", ttlHours: "" })).toMatchObject({ isError: false });
+	const result = await workspace({ action: "create", name: "exp", purpose: " ", ttlHours: "" });
+	expect(result.isError).toBe(false);
+	expect(result.text).toContain("on release or 24h after the owning session closes");
 	const [entry] = await readRegistry(cwd);
-	expect(entry).toMatchObject({ name: "exp", ttlMs: 24 * 3600_000 });
+	expect(entry).toMatchObject({ name: "exp", disposable: true, managedId: expect.any(String), ttlMs: 24 * 3600_000 });
 	expect(entry).not.toHaveProperty("purpose");
 });
 
 it("keeps ttlHours 0", async () => {
-	expect(await workspace({ action: "create", name: "exp", purpose: "try it", ttlHours: 0 })).toMatchObject({ isError: false });
-	expect(await readRegistry(cwd)).toMatchObject([{ name: "exp", purpose: "try it", ttlMs: 0 }]);
+	const result = await workspace({ action: "create", name: "exp", purpose: "try it", ttlHours: 0 });
+	expect(result.isError).toBe(false);
+	expect(result.text).toContain("on release or as soon as the owning session closes");
+	expect(await readRegistry(cwd)).toMatchObject([{ name: "exp", purpose: "try it", disposable: true, ttlMs: 0 }]);
 });
 
 it.each(["create", "release", "pin", "unpin"])("reports the missing name when %s gets a blank one", async (action) => {

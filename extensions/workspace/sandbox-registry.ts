@@ -223,9 +223,13 @@ async function register(cwd: string, input: CreateOrTouchWorkspaceInput, access:
 					fs.mkdirSync(dir);
 					created = identity(dir);
 					entry.directoryId = created;
-					if (input.source === "tool") entry.managedId = created;
+					if (input.source === "tool") {
+						entry.managedId = created;
+						entry.disposable = true;
+					}
 				} else {
 					entry.directoryId = target.directoryId;
+					if (!sameDirectory(entry.managedId, target.directoryId)) delete entry.disposable;
 				}
 				entry.path = dir;
 				entry.sessionId = session.id;

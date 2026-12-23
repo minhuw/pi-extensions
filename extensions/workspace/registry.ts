@@ -1,15 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { lstat, mkdir, readdir, readFile, readlink, realpath } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
-import { isDeepStrictEqual, promisify } from "node:util";
+import { isDeepStrictEqual } from "node:util";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { createLockFile, readLockFile, replaceLockFile, type LockFile } from "../lock-file.ts";
 import { processStartSync } from "../process-start.ts";
 import { assertNoMovedHold, holdRetention, pidReused, pruneStaleHolds, validHolds, validPid, validStart, type WorkspaceHold } from "./holds.ts";
-import { assertNoLinuxMounts, inspectManagedInventory, parsePorcelainV1Z, type GitStatusEntry, type ManagedInventory } from "./inventory.ts";
 import {
 	ensureWorkspacesClosure,
 	readProjectPolicy,
@@ -17,10 +15,8 @@ import {
 	workspacesDir,
 	writeJsonAtomicSync,
 } from "./policy.ts";
-import { hashReviewedFile } from "./recovery.ts";
+import { inspectRemoval, type RemovalPlan } from "./removal.ts";
 import { sameDirectory } from "./sandbox-grants.ts";
-
-const execFileAsync = promisify(execFile);
 
 /** Lifecycle tunables. These are starting guesses; the `pi-extensions.workspace` telemetry entries exist to tune them. */
 export const WORKSPACE_LIMITS = {
@@ -37,7 +33,9 @@ export interface WorkspaceEntry {
 	path: string;
 	/** The original directory identity, only for workspaces created by the tool. */
 	managedId?: string;
-	/** Protected write authority, independent of eligibility for managed cleanup. */
+	/** Only new tool-created directories opt in to permanent removal. Older managedId records need review. */
+	disposable?: true;
+	/** Protected write authority, independent of eligibility for automatic cleanup. */
 	directoryId?: string;
 	owner?: string;
 	holds?: WorkspaceHold[];
@@ -62,13 +60,10 @@ export interface WorkspaceSafetyReport {
 	reasons: string[];
 	/** A REVIEW caused by a failed check or lock cannot be overridden by confirmation. */
 	removalBlocked?: boolean;
-	/** Filesystem metadata and Git state observed by this inspection, never persisted. */
-	snapshot?: string;
-	inventory?: Extract<ManagedInventory, { eligible: true }> & { head?: string };
-	recoveryId?: string;
-	isWorktree: boolean;
-	worktreeMainRepo?: string;
+	/** Structural removal plan for this inspection only, never persisted. */
+	plan?: RemovalPlan;
 	sizeBytes: number;
+	sizeUnknown?: boolean;
 }
 
 export interface CreateOrTouchWorkspaceInput {
@@ -388,6 +383,8 @@ function isRegistryEntry(value: unknown): value is WorkspaceEntry {
 		typeof entry.path === "string" && path.isAbsolute(entry.path) &&
 		(entry.managedId === undefined || (typeof entry.managedId === "string" && /^\d+:\d+:\d+$/.test(entry.managedId))) &&
 		(entry.directoryId === undefined || (typeof entry.directoryId === "string" && /^\d+:\d+:\d+$/.test(entry.directoryId))) &&
+		(entry.disposable === undefined || (entry.disposable === true && !!entry.managedId &&
+			(entry.directoryId === undefined || sameDirectory(entry.managedId, entry.directoryId)))) &&
 		(entry.owner === undefined || (typeof entry.owner === "string" && entry.owner.length > 0 && !!entry.sessionId && !!entry.directoryId)) &&
 		(entry.holds === undefined || (!!entry.directoryId && validHolds(entry.holds))) &&
 		(entry.purpose === undefined || typeof entry.purpose === "string") &&
@@ -509,7 +506,7 @@ export class WorkspaceQuotaError extends Error {
 
 	constructor(requested: string[], held: string[], limit: number) {
 		super(
-			`Workspace quota reached: this session already holds ${held.length} of ${limit} workspaces (${held.join(", ")}), so it cannot start holding ${requested.map((name) => `"${name}"`).join(", ")}. Call workspace({action: "release", name}) for one you no longer need (release deletes it when it is clean) or workspace({action: "pin", name}) to keep it outside the quota, then retry.`,
+			`Workspace quota reached: this session already holds ${held.length} of ${limit} workspaces (${held.join(", ")}), so it cannot start holding ${requested.map((name) => `"${name}"`).join(", ")}. Call workspace({action: "release", name}) for one you no longer need (release permanently deletes disposable workspaces, including uncommitted files) or workspace({action: "pin", name}) to keep it outside the quota, then retry.`,
 		);
 		this.name = "WorkspaceQuotaError";
 		this.requested = requested;
@@ -616,7 +613,7 @@ export async function touchWorkspace(
 				path: wsPath,
 				...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
 				...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
-				...(managedId ? { managedId } : {}),
+				...(managedId ? { managedId, disposable: true } : {}),
 				createdAt: nowIso,
 				lastAccessedAt: nowIso,
 				pinned: input.pinned ?? false,
@@ -626,6 +623,9 @@ export async function touchWorkspace(
 			entries.push(updatedEntry);
 		}
 
+		if (existing && updatedEntry.disposable && (created || !sameDirectory(updatedEntry.managedId, directoryIdentity(wsPath)))) {
+			delete updatedEntry.disposable;
+		}
 		await writeRegistryUnlocked(cwd, entries, agentDir);
 		return {
 			entry: updatedEntry,
@@ -685,8 +685,9 @@ async function syncWorkspacesUnlocked(cwd: string, now?: Date, agentDir?: string
 			const current = byName.get(dirent.name)!;
 			const canonicalFull = resolveCanonicalPath(fullPath);
 			if (current.path !== canonicalFull) {
-				// Discovery can repair the inventory path, but cannot relocate a protected grant.
+				// Repairing a path cannot relocate a protected grant or permission to delete.
 				delete current.owner;
+				delete current.disposable;
 				current.path = canonicalFull;
 				changed = true;
 			}
@@ -832,109 +833,6 @@ export const isPidAlive = (pid: number): boolean => {
 	}
 };
 
-interface DetectedGitRoot {
-	root: string;
-	isWorktree: boolean;
-}
-
-/** Only interactive REVIEW needs file bytes. Metadata can repeat across same-size writes in one clock tick. */
-export async function reviewWorkspaceDigest(dir: string): Promise<string> {
-	const snapshot = createHash("sha256");
-	await scanWorkspace(dir, snapshot, true);
-	return snapshot.digest("hex");
-}
-
-/** Gather the size and a change detector in the same walk. Never follow links or treat a failed read as empty. */
-async function scanWorkspace(dir: string, snapshot: ReturnType<typeof createHash>, includeContents = false) {
-	let sizeBytes = 0;
-	let empty = true;
-	let outsideGit = false;
-	const gitRoots: DetectedGitRoot[] = [];
-	const device = (await lstat(path.dirname(dir), { bigint: true })).dev;
-	await assertNoLinuxMounts(dir);
-
-	async function visit(file: string, depth: number, insideGit: boolean): Promise<void> {
-		const st = await lstat(file, { bigint: true });
-		if (st.dev !== device) throw new Error("workspace contains a mount point");
-		snapshot.update(`${file}\0${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}\0`);
-		if (includeContents) {
-			if (file.includes("\uFFFD")) throw new Error("unsupported workspace file name encoding");
-			snapshot.update(`${st.mode}\0`);
-			if (st.isFile()) snapshot.update(await hashReviewedFile(file, st));
-			else if (st.isSymbolicLink()) snapshot.update(await readlink(file, { encoding: "buffer" })).update("\0");
-			else if (!st.isDirectory()) throw new Error("cannot verify special workspace file");
-			else if (await realpath(file) !== file) throw new Error("workspace directory path changed");
-		}
-		if (st.isFile()) sizeBytes += Number(st.size);
-		if (!st.isDirectory()) {
-			if (depth === 0) throw new Error("workspace is not a directory");
-			if (!insideGit) outsideGit = true;
-			return;
-		}
-
-		const entries = await readdir(file, { withFileTypes: true });
-		if (depth === 0) empty = entries.length === 0;
-		const marker = entries.find((entry) => entry.name === ".git");
-		if (marker) {
-			if (!marker.isDirectory() && !marker.isFile()) throw new Error("unsupported .git marker");
-			// Git must remove a linked worktree itself. Never recursively remove a container around one.
-			if (marker.isFile() && depth > 0) throw new Error("nested Git worktree or gitfile");
-			if (!insideGit && depth <= 2) {
-				gitRoots.push({ root: file, isWorktree: marker.isFile() });
-				insideGit = true;
-			}
-		}
-		if (!insideGit && entries.length === 0) outsideGit = true;
-		for (const entry of entries) await visit(path.join(file, entry.name), depth + 1, insideGit);
-	}
-
-	await visit(dir, 0, false);
-	return { sizeBytes, empty, outsideGit, gitRoots };
-}
-
-async function runGit(cwd: string, args: string[]): Promise<string> {
-	const command = args.slice(0, ["worktree", "stash"].includes(args[0]) ? 2 : 1).join(" ");
-	try {
-		const { stdout, stderr } = await execFileAsync("git", ["-C", cwd, ...args], {
-			encoding: "utf8",
-			maxBuffer: 4 * 1024 * 1024,
-			// Avoid refreshing the index between the review and the final comparison.
-			env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
-		});
-		if (stderr) throw new Error(stderr);
-		return stdout;
-	} catch (error) {
-		throw new Error(`git ${command} failed in ${cwd}`, { cause: error });
-	}
-}
-
-/** -z separates fields by NUL and terminates each worktree with an extra NUL, even with multiline lock reasons. */
-async function inspectGitWorktree(gitRoot: DetectedGitRoot) {
-	const raw = await runGit(gitRoot.root, ["worktree", "list", "--porcelain", "-z"]);
-	if (!raw.endsWith("\0\0")) throw new Error("incomplete git worktree list");
-	const records = raw.slice(0, -2).split("\0\0").map((record) => record.split("\0"));
-	const root = fs.realpathSync(gitRoot.root);
-	const expected = `worktree ${root}`;
-	const matching = records.filter(([field]) => field === expected);
-	const mainRepo = records[0][0].slice("worktree ".length);
-	if (matching.length !== 1 || !records[0][0].startsWith("worktree ") || !path.isAbsolute(mainRepo)) {
-		throw new Error("cannot verify Git worktree path");
-	}
-	const fields = matching[0];
-	if (fields.some((field) => field === "locked" || field.startsWith("locked "))) throw new Error("Git worktree is locked");
-	if (fields.some((field) => field.startsWith("prunable")) || gitRoot.isWorktree !== (fields !== records[0])) {
-		throw new Error("cannot verify Git worktree metadata");
-	}
-	if (!gitRoot.isWorktree && records.length > 1) throw new Error("repository owns other worktrees");
-	const branch = fields.find((field) => field.startsWith("branch "))?.slice("branch ".length);
-	if (!branch && !fields.includes("detached")) throw new Error("cannot verify Git worktree branch");
-	// core.worktree can redirect status even when worktree list still names the expected directory.
-	const head = fields.find((field) => field.startsWith("HEAD "))?.slice("HEAD ".length);
-	const actual = await runGit(gitRoot.root, ["rev-parse", "--show-toplevel", "--verify", "HEAD"]);
-	if (!head || actual !== `${root}\n${head}\n`) throw new Error("cannot verify Git worktree path or HEAD");
-	return { branch, head, mainRepo };
-}
-
 export function workspaceRetention(
 	entry: WorkspaceEntry,
 	options?: InspectWorkspaceSafetyOptions,
@@ -958,91 +856,34 @@ export function workspaceRetention(
 	return undefined;
 }
 
-export function blockWorkspaceRemoval(report: WorkspaceSafetyReport, error: unknown): WorkspaceSafetyReport {
+export function blockWorkspaceRemoval({ entry }: Pick<WorkspaceSafetyReport, "entry">, error: unknown): WorkspaceSafetyReport {
 	const reason = error instanceof Error ? error.message : String(error);
-	const { inventory, ...rest } = report;
-	return { ...rest, status: "REVIEW", removalBlocked: true, reasons: [`Refusing to remove ${report.entry.name}: ${reason}`] };
+	return {
+		entry, status: "REVIEW", removalBlocked: true,
+		reasons: [`Refusing to remove ${entry.name}: ${reason}`], sizeBytes: 0, sizeUnknown: true,
+	};
 }
 
 export async function inspectWorkspaceSafety(
 	entry: WorkspaceEntry,
 	options?: InspectWorkspaceSafetyOptions,
 ): Promise<WorkspaceSafetyReport> {
-	const report: WorkspaceSafetyReport = { entry, status: "REVIEW", reasons: [], isWorktree: false, sizeBytes: 0 };
+	const retention = workspaceRetention(entry, options);
+	if (retention) return { entry, ...retention, sizeBytes: 0, sizeUnknown: true };
+
 	try {
-		const managed = entry.managedId !== undefined;
-		if (entry.directoryId && !sameDirectory(entry.directoryId, directoryIdentity(entry.path))) throw new Error("workspace directory changed");
-		if (managed && !sameDirectory(entry.managedId, directoryIdentity(entry.path))) throw new Error("workspace directory changed");
-		const snapshot = createHash("sha256");
-		const { sizeBytes, empty, outsideGit, gitRoots } = await scanWorkspace(entry.path, snapshot);
-		report.sizeBytes = sizeBytes;
-		report.isWorktree = gitRoots.some((root) => root.isWorktree);
-		const retention = workspaceRetention(entry, options);
-		if (retention) return { ...report, ...retention };
-
-		// Only a single repository at the managed root can supply the inventory for this directory.
-		if (managed && gitRoots.some(({ root }) => root !== entry.path)) throw new Error("nested Git repository");
-		let managedGit: { head: string; status: GitStatusEntry[]; tracked: string[] } | undefined;
-		const reviewReasons = new Set<string>();
-		if (!managed && !empty && gitRoots.length === 0) reviewReasons.add("contains non-git files");
-		else if (gitRoots.length > 0 && outsideGit) reviewReasons.add("contains files outside git repositories");
-
-		for (const gitRoot of gitRoots) {
-			const { root, isWorktree } = gitRoot;
-			const { branch, head, mainRepo } = await inspectGitWorktree(gitRoot);
-			if (isWorktree) report.worktreeMainRepo = mainRepo;
-			const raw = await runGit(root, ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all"]);
-			const status = parsePorcelainV1Z(raw);
-			for (const { kind } of status) {
-				if (!managed) reviewReasons.add(kind === "ignored" ? "gitignored files present" : "uncommitted or untracked changes");
-				else if (kind === "tracked" || kind === "conflict") reviewReasons.add("tracked changes or conflicts");
-			}
-			// All worktrees share the repository's stash, which outlives them. Only a clone takes its own along.
-			const stash = isWorktree ? "" : await runGit(root, ["stash", "list"]);
-			if (stash.trim()) reviewReasons.add("git stash entries present");
-			snapshot.update(JSON.stringify([head, branch, raw, stash]));
-
-			if (isWorktree) {
-				const refs = await runGit(root, ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes", "refs/tags"]);
-				const otherRefs = refs.split(/\r?\n/).filter((ref) => ref && ref !== branch);
-				if (otherRefs.length === 0 || (await runGit(root, ["rev-list", "HEAD", "--not", ...otherRefs])).trim()) {
-					reviewReasons.add("unmerged or unpushed commits in worktree");
-				}
-			} else if (!(await runGit(root, ["remote"])).trim()) {
-				reviewReasons.add("local git repository with no remote");
-			} else if ((await runGit(root, ["rev-list", "HEAD", "--all", "--not", "--remotes"])).trim()) {
-				reviewReasons.add("unpushed local commits");
-			}
-
-			if (managed && !reviewReasons.size) {
-				// -v exposes assume-unchanged and skip-worktree paths that status may omit even when edited.
-				const records = (await runGit(root, ["ls-files", "-v", "-z"])).split("\0");
-				if (records.pop() !== "") throw new Error("incomplete Git file list");
-				const tracked = records.map((record) => {
-					if (!record.startsWith("H ") || record.length === 2) throw new Error("cannot verify tracked Git files");
-					return record.slice(2);
-				});
-				managedGit = { head, status, tracked };
-			}
-		}
-
-		report.snapshot = snapshot.digest("hex");
-		if (reviewReasons.size > 0) return { ...report, reasons: [...reviewReasons] };
-		if (managed && !empty) {
-			const inventory = await inspectManagedInventory(entry.path, managedGit);
-			if (!inventory.eligible) throw new Error(inventory.reason);
-			report.inventory = managedGit ? { ...inventory, head: managedGit.head } : inventory;
-			if (inventory.files.length) report.reasons.push("save local files for recovery before removal");
-			if (inventory.artifacts.length) report.reasons.push("discard ignored build artifacts");
-			if (!managedGit && !inventory.files.length) report.reasons.push("no files to preserve");
-		}
-		if (managed && !sameDirectory(entry.managedId, directoryIdentity(entry.path))) throw new Error("workspace directory changed");
-		if (!report.reasons.length) {
-			report.reasons.push(empty ? "empty workspace directory" : "clean git workspace with all commits backed up");
-		}
-		return { ...report, status: "SAFE" };
+		if (!isRegistryEntry(entry)) throw new Error("invalid workspace record");
+		const identity = directoryIdentity(entry.path);
+		if ((entry.directoryId && !sameDirectory(entry.directoryId, identity)) ||
+			(entry.managedId && !sameDirectory(entry.managedId, identity))) throw new Error("workspace directory changed");
+		const plan = await inspectRemoval(entry.path);
+		if (!sameDirectory(identity, directoryIdentity(entry.path))) throw new Error("workspace directory changed");
+		return {
+			entry, plan, sizeBytes: plan.sizeBytes,
+			status: entry.disposable ? "SAFE" : "REVIEW",
+			reasons: [entry.disposable ? (entry.releasedAt ? "released" : "retention TTL expired") : "not marked for automatic deletion"],
+		};
 	} catch (error) {
-		const retention = workspaceRetention(entry, options);
-		return retention ? { ...report, ...retention } : blockWorkspaceRemoval(report, error);
+		return blockWorkspaceRemoval({ entry }, error);
 	}
 }

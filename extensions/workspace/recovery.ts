@@ -1,17 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
 import fs, { type FileHandle } from "node:fs/promises";
 import * as path from "node:path";
 import { workspacesDir } from "./policy.ts";
 
-export interface RecoverySource {
-	projectCwd: string;
-	workspaceName: string;
-	/** Complete inventory of ordinary files to preserve, using slash-separated relative paths. */
-	paths: readonly string[];
-	head?: string;
-}
-
+/** Copies written by earlier versions remain available through /workspace recover. */
 export interface RecoveryInfo {
 	id: string;
 	workspaceName: string;
@@ -55,22 +48,11 @@ function checkSource(workspaceName: string, head?: string): void {
 	}
 }
 
-function sortedPaths(paths: readonly string[]): string[] {
-	if (!Array.isArray(paths) || !paths.length || new Set(paths).size !== paths.length) throw new Error("Missing or duplicate recovery paths");
-	for (const name of paths) {
-		if (typeof name !== "string" || ambiguousName.test(name) || /[\\:\0]/.test(name) ||
-			name.split("/").some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")) {
-			throw new Error("Invalid recovery file path");
-		}
-	}
-	return [...paths].sort();
-}
-
 function info(manifest: Manifest): RecoveryInfo {
 	const { workspaceName, head, createdAt, files } = manifest;
 	const sizeBytes = files.reduce((sum, file) => sum + file.size, 0);
 	if (!Number.isSafeInteger(sizeBytes)) throw new Error("Invalid recovery size");
-	// Identical requests can find their copy without registry state, even after a restart.
+	// The legacy ID covers the source, optional HEAD and sorted file metadata, excluding the timestamp.
 	const id = createHash("sha256").update(JSON.stringify({ workspaceName, head, files })).digest("hex");
 	return { id, workspaceName, createdAt, sizeBytes };
 }
@@ -149,13 +131,14 @@ async function makeDirectory(dir: string, dev: bigint, created: Entries): Promis
 	created.set(dir, await directory(dir, dev, true));
 }
 
-async function writeNew<T>(file: string, created: Entries, write: (out: FileHandle) => Promise<T>): Promise<T> {
+async function restoreFile(file: string, created: Entries, input: FileHandle, size: number, mode: number): Promise<string> {
 	await checkParent(file, created);
 	const out = await fs.open(file, "wx", 0o600);
 	try {
-		const result = await write(out);
+		const hash = await digest(input, size, out);
+		await out.chmod(mode);
 		await out.sync();
-		return result;
+		return hash;
 	} finally {
 		try {
 			created.set(file, await out.stat({ bigint: true }));
@@ -170,17 +153,12 @@ async function readRegular<T>(file: string, dev: bigint, entries: Entries, read:
 	if (!stat.isFile() || stat.dev !== dev || stat.nlink !== 1n || (stat.mode & 0o7000n) !== 0n || !Number.isSafeInteger(Number(stat.size))) {
 		throw new Error("Recovery requires ordinary files on the same filesystem");
 	}
-	const result = await readCheckedFile(file, stat, read);
-	entries.set(file, stat);
-	return result;
-}
-
-async function readCheckedFile<T>(file: string, stat: BigIntStats, read: (input: FileHandle, stat: BigIntStats) => Promise<T>): Promise<T> {
 	const input = await fs.open(file, readFlags);
 	try {
 		checkIdentity(stat, await input.stat({ bigint: true }));
 		const result = await read(input, stat);
 		checkIdentity(stat, await input.stat({ bigint: true }));
+		entries.set(file, stat);
 		return result;
 	} finally {
 		await input.close();
@@ -200,26 +178,13 @@ async function digest(input: FileHandle, size: number, out?: FileHandle): Promis
 	return hash.digest("hex");
 }
 
-/** Review can include hard-linked files (e.g. a local clone) which recovery must not copy. */
-export async function hashReviewedFile(file: string, stat: BigIntStats): Promise<string> {
-	if (!stat.isFile() || !Number.isSafeInteger(Number(stat.size))) throw new Error("Cannot verify workspace file");
-	return readCheckedFile(file, stat, async (input) => {
-		// O_NOFOLLOW protects the final component. Reject redirected ancestors before reading any bytes.
-		if (await fs.realpath(file) !== file) throw new Error("Workspace file path changed");
-		const hash = await digest(input, Number(stat.size));
-		checkIdentity(stat, await fs.lstat(file, { bigint: true }));
-		return hash;
-	});
-}
-
 /** Operations share the same component checks when hashing, copying and reading back a copy. */
 async function scanFiles(
-	base: string, dev: bigint, paths: readonly string[], entries: Entries,
+	base: string, dev: bigint, files: readonly SavedFile[], entries: Entries,
 	destination?: { base: string; created: Entries },
-): Promise<SavedFile[]> {
+): Promise<void> {
 	entries.set(base, await directory(base, dev));
-	const files: SavedFile[] = [];
-	for (const name of paths) {
+	for (const { path: name, size, mode, sha256 } of files) {
 		let parent = base;
 		for (const part of name.split("/").slice(0, -1)) {
 			parent = path.join(parent, part);
@@ -231,30 +196,28 @@ async function scanFiles(
 				if (destination) await makeDirectory(path.join(destination.base, path.relative(base, parent)), dev, destination.created);
 			}
 		}
-		const file = await readRegular(path.join(base, name), dev, entries, async (input, stat) => {
-			const mode = Number(stat.mode & 0o777n);
-			const size = Number(stat.size);
-			const sha256 = destination ? await writeNew(path.join(destination.base, name), destination.created, async (out) => {
-				const hash = await digest(input, size, out);
-				await out.chmod(mode);
-				return hash;
-			}) : await digest(input, size);
-			return { path: name, size, mode, sha256 };
+		await readRegular(path.join(base, name), dev, entries, async (input, stat) => {
+			if (Number(stat.mode & 0o777n) !== mode || Number(stat.size) !== size) throw new Error("Recovery file metadata changed");
+			const hash = destination
+				? await restoreFile(path.join(destination.base, name), destination.created, input, size, mode)
+				: await digest(input, size);
+			if (hash !== sha256) throw new Error("Recovery file integrity check failed");
 		});
-		files.push(file);
 	}
-	return files;
 }
 
 function parseManifest(raw: string, id: string): Manifest {
 	try {
 		const { workspaceName, head, createdAt, files } = JSON.parse(raw) as Manifest;
 		checkSource(workspaceName, head);
-		if (new Date(createdAt).toISOString() !== createdAt || !Array.isArray(files)) throw new Error();
-		const paths = sortedPaths(files.map((file) => file.path));
+		if (new Date(createdAt).toISOString() !== createdAt || !Array.isArray(files) || !files.length) throw new Error();
 		const manifest: Manifest = { workspaceName, createdAt, head, files: [] };
-		for (const [index, { path, size, mode, sha256 }] of files.entries()) {
-			if (path !== paths[index] || !Number.isSafeInteger(size) || size < 0 || !Number.isInteger(mode) || mode < 0 ||
+		let previous = "";
+		for (const { path, size, mode, sha256 } of files) {
+			if (typeof path !== "string" || path <= previous || ambiguousName.test(path) || /[\\:\0]/.test(path) ||
+				path.split("/").some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")) throw new Error();
+			previous = path;
+			if (!Number.isSafeInteger(size) || size < 0 || !Number.isInteger(mode) || mode < 0 ||
 				mode > 0o777 || typeof sha256 !== "string" || !digestPattern.test(sha256)) throw new Error();
 			manifest.files.push({ path, size, mode, sha256 });
 		}
@@ -266,9 +229,9 @@ function parseManifest(raw: string, id: string): Manifest {
 	}
 }
 
-async function readSnapshot({ store, dev, parents }: Locations, id: string, options?: { stage?: string; metadataOnly?: boolean }) {
+async function readSnapshot({ store, dev, parents }: Locations, id: string, options?: { metadataOnly: boolean }) {
 	checkId(id);
-	const dir = options?.stage ?? path.join(store, id);
+	const dir = path.join(store, id);
 	await checkEntries(parents);
 	parents.set(store, await directory(store, dev, true));
 	const entries: Entries = new Map([[dir, await directory(dir, dev, true)]]);
@@ -279,90 +242,14 @@ async function readSnapshot({ store, dev, parents }: Locations, id: string, opti
 	const base = path.join(dir, "files");
 	await directory(base, dev, true);
 	if (!options?.metadataOnly) {
-		const files = await scanFiles(base, dev, manifest.files.map((file) => file.path), entries);
-		if (info({ ...manifest, files }).id !== id) throw new Error("Recovery file integrity check failed");
+		await scanFiles(base, dev, manifest.files, entries);
 		await checkEntries(entries, true);
 	}
 	await checkEntries(parents);
 	return { manifest, entries, base };
 }
 
-async function readSource({ root, dev }: Locations, { workspaceName, head, paths }: RecoverySource) {
-	checkSource(workspaceName, head);
-	const base = path.join(root, workspaceName);
-	const entries: Entries = new Map();
-	const files = await scanFiles(base, dev, sortedPaths(paths), entries);
-	const manifest = { workspaceName, createdAt: new Date().toISOString(), head, files };
-	return { base, entries, manifest };
-}
-
-/** Save only the selected files. A retry reuses a copy only after verifying its contents. */
-export async function saveRecovery(source: RecoverySource): Promise<RecoveryInfo> {
-	const loc = await locations(source.projectCwd);
-	const { store, dev } = loc;
-	const { base, entries, manifest } = await readSource(loc, source);
-	const summary = info(manifest);
-	const { id } = summary;
-	const raw = JSON.stringify(manifest);
-	if (Buffer.byteLength(raw) > manifestLimit) throw new Error("Recovery manifest too large");
-	await checkEntries(loc.parents);
-	try {
-		await fs.mkdir(store, { mode: 0o700 });
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-	}
-	loc.parents.set(store, await directory(store, dev, true));
-	const published = path.join(store, id);
-	if (await optionalStat(published)) {
-		const existing = await readSnapshot(loc, id);
-		await checkEntries(entries);
-		return info(existing.manifest);
-	}
-
-	const stage = path.join(store, `.tmp-${randomUUID()}`);
-	const created: Entries = new Map();
-	try {
-		await makeDirectory(stage, dev, created);
-		const target = path.join(stage, "files");
-		await makeDirectory(target, dev, created);
-		await scanFiles(base, dev, manifest.files.map((file) => file.path), new Map(), { base: target, created });
-		await writeNew(path.join(stage, "manifest.json"), created, (out) => out.writeFile(raw));
-		await checkEntries(created);
-		await readSnapshot(loc, id, { stage });
-		await checkEntries(entries);
-		await checkEntries(loc.parents);
-		try {
-			await fs.rename(stage, published);
-		} catch (error) {
-			// Another writer may have published the same nonempty tree first.
-			if (!["ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-			const existing = await readSnapshot(loc, id);
-			await checkEntries(entries);
-			return info(existing.manifest);
-		}
-		created.clear();
-		return summary;
-	} finally {
-		await removeEntries(created, loc.parents);
-	}
-}
-
-/**
- * Throws unless both copies still match. Before deleting, the caller must supply a freshly
- * classified inventory and HEAD, check workspace identity and eligibility, and coordinate
- * deletion with discard under its lock. These reads cannot freeze external writers.
- */
-export async function verifyRecovery(id: string, source: RecoverySource): Promise<void> {
-	const loc = await locations(source.projectCwd);
-	const saved = await readSnapshot(loc, id);
-	const current = await readSource(loc, source);
-	if (info(current.manifest).id !== id) throw new Error("Workspace changed since recovery was saved");
-	await checkEntries(saved.entries, true);
-	await checkEntries(current.entries);
-	await checkEntries(loc.parents);
-}
-
-/** Metadata only. Integrity of the payload is checked before reuse, restore or discard. */
+/** Metadata only. Integrity of the payload is checked before restore or discard. */
 export async function listRecoveries(projectCwd: string): Promise<RecoveryInfo[]> {
 	const loc = await locations(projectCwd);
 	if (!await optionalStat(loc.store)) return [];
@@ -379,15 +266,12 @@ export async function listRecoveries(projectCwd: string): Promise<RecoveryInfo[]
 type ReserveWorkspace = (create: (name: string) => Promise<string>) => Promise<void>;
 
 /**
- * Exclusively creates a workspace. A command can reserve it by calling create(name) and
- * pinning the returned path under its registry lock. File copying starts after reservation.
+ * The caller reserves and pins the new directory under the registry lock before copying.
  * The saved copy survives both success and failure.
  */
-export async function restoreRecovery(projectCwd: string, id: string, reserve: string | ReserveWorkspace): Promise<string> {
-	if (typeof reserve === "string") checkSource(reserve);
+export async function restoreRecovery(projectCwd: string, id: string, reserve: ReserveWorkspace): Promise<string> {
 	const loc = await locations(projectCwd);
 	const { manifest, base } = await readSnapshot(loc, id);
-	const paths = manifest.files.map((file) => file.path);
 	const created: Entries = new Map();
 	let destination: string | undefined;
 	async function create(name: string): Promise<string> {
@@ -400,13 +284,11 @@ export async function restoreRecovery(projectCwd: string, id: string, reserve: s
 		return dir;
 	}
 	try {
-		if (typeof reserve === "string") await create(reserve);
-		else await reserve(create);
+		await reserve(create);
 		if (!destination) throw new Error("Recovery destination was not reserved");
 		await checkEntries(created, true);
-		await scanFiles(base, loc.dev, paths, new Map(), { base: destination, created });
-		const files = await scanFiles(destination, loc.dev, paths, new Map());
-		if (info({ ...manifest, files }).id !== id) throw new Error("Restored file integrity check failed");
+		await scanFiles(base, loc.dev, manifest.files, new Map(), { base: destination, created });
+		await scanFiles(destination, loc.dev, manifest.files, new Map());
 		await checkEntries(created, true);
 		await checkEntries(loc.parents);
 		return destination;
@@ -418,11 +300,10 @@ export async function restoreRecovery(projectCwd: string, id: string, reserve: s
 
 /** Caller confirms the id. Hash outside the lock, then recheck identities and remove under it. */
 export async function discardRecovery(
-	projectCwd: string, selected: string | RecoveryInfo, withLock?: (remove: () => Promise<void>) => Promise<void>,
+	projectCwd: string, selected: RecoveryInfo, withLock: (remove: () => Promise<void>) => Promise<void>,
 ): Promise<void> {
 	const loc = await locations(projectCwd);
-	const { entries, manifest } = await readSnapshot(loc, typeof selected === "string" ? selected : selected.id);
-	if (typeof selected !== "string" && selected.createdAt !== manifest.createdAt) throw new Error("Recovery selection changed");
-	const remove = () => removeEntries(entries, loc.parents);
-	return withLock ? withLock(remove) : remove();
+	const { entries, manifest } = await readSnapshot(loc, selected.id);
+	if (selected.createdAt !== manifest.createdAt) throw new Error("Recovery selection changed");
+	await withLock(() => removeEntries(entries, loc.parents));
 }

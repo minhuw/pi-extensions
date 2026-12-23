@@ -6,13 +6,12 @@ import { getAgentDir, type ExtensionCommandContext } from "@earendil-works/pi-co
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ensureWorkspacesClosure } from "../policy.ts";
 import { handleRecoverCommand } from "../recover-command.ts";
-import { listRecoveries, saveRecovery } from "../recovery.ts";
+import { listRecoveries } from "../recovery.ts";
 import { readRegistry, registryFilePath, registryLockFilePath, writeRegistry } from "../registry.ts";
+import { filename, payload, seedRecovery } from "./support/recovery-fixture.ts";
 
 let cwd: string;
 let root: string;
-const payload = "private-test-payload";
-const filename = "private-file-name";
 
 beforeEach(async () => {
 	cwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-recover-command-"));
@@ -28,12 +27,6 @@ afterEach(async () => {
 	await fs.rm(cwd, { recursive: true, force: true });
 });
 
-async function save(workspaceName = "experiment") {
-	await fs.mkdir(path.join(root, workspaceName));
-	await fs.writeFile(path.join(root, workspaceName, filename), payload);
-	return saveRecovery({ projectCwd: cwd, workspaceName, paths: [filename] });
-}
-
 function command(hasUI = true) {
 	const notify = vi.fn<ExtensionCommandContext["ui"]["notify"]>();
 	const select = vi.fn<ExtensionCommandContext["ui"]["select"]>().mockResolvedValue(undefined);
@@ -47,7 +40,7 @@ it("lists recovery metadata without prompting when empty or headless", async () 
 	await empty.run();
 	expect(empty.notify).toHaveBeenCalledWith(expect.stringMatching(/no recovery/i), "info");
 	expect(empty.select).not.toHaveBeenCalled();
-	const saved = await save();
+	const saved = await seedRecovery(root);
 	const headless = command(false);
 	await headless.run();
 	const message = headless.notify.mock.calls[0]![0];
@@ -60,8 +53,8 @@ it("lists recovery metadata without prompting when empty or headless", async () 
 });
 
 it.each(["cancel", "keep", "decline", "confirm"])("discards only one selected and confirmed copy (%s)", async (action) => {
-	const first = await save();
-	const second = await save("another");
+	const first = await seedRecovery(root);
+	const second = await seedRecovery(root, "another");
 	const { run, select, confirm, notify } = command();
 	const locked = () => existsSync(registryLockFilePath(cwd));
 	select.mockImplementation(async (_title, choices) => {
@@ -100,8 +93,8 @@ it.each(["cancel", "keep", "decline", "confirm"])("discards only one selected an
 	expect(JSON.stringify([notify.mock.calls, select.mock.calls, confirm.mock.calls])).not.toMatch(/private-(test-payload|file-name)/);
 });
 
-it("refuses a stale discard confirmation when the same content was saved again", async () => {
-	const saved = await save();
+it("refuses a stale discard confirmation when the selected copy changes", async () => {
+	const saved = await seedRecovery(root);
 	const { run, select, confirm, notify } = command();
 	select.mockImplementation(async (_title, choices) => choices.find((choice) => choice.includes(saved.id)));
 	confirm.mockImplementation(async () => {
@@ -117,7 +110,7 @@ it("refuses a stale discard confirmation when the same content was saved again",
 });
 
 it("reserves an exclusive pinned destination before copying, skips occupied names and supports repeated restores", async () => {
-	const saved = await save();
+	const saved = await seedRecovery(root);
 	const base = `recovered-${saved.id.slice(0, 12)}`;
 	const occupied = path.join(root, base);
 	await fs.mkdir(occupied);
@@ -143,6 +136,7 @@ it("reserves an exclusive pinned destination before copying, skips occupied name
 	expect(restored).toHaveLength(2);
 	for (const entry of restored) {
 		expect(entry.pinned).toBe(true);
+		expect(entry.disposable).toBeUndefined();
 		expect(await fs.readFile(path.join(entry.path, filename), "utf8")).toBe(payload);
 		expect(notify).toHaveBeenCalledWith(expect.stringContaining(entry.name), "info");
 	}
@@ -151,14 +145,9 @@ it("reserves an exclusive pinned destination before copying, skips occupied name
 });
 
 it("rejects invalid, unknown and ambiguous prefixes without echoing arbitrary input", async () => {
-	const prefixes = new Set<string>();
-	let prefix = "";
-	// At most 17 copies are needed to guarantee a shared first hex digit.
-	for (let i = 0; i < 17; i++) {
-		prefix = (await save(`trial-${i}`)).id[0]!;
-		if (prefixes.has(prefix)) break;
-		prefixes.add(prefix);
-	}
+	const first = await seedRecovery(root);
+	await seedRecovery(root, "another");
+	const prefix = first.id.slice(0, 2);
 	const { run, notify, select } = command();
 	for (const args of [[prefix], ["0".repeat(64)], ["../" + payload], ["bad", "args"], [""]]) {
 		await run(...args);
@@ -171,7 +160,7 @@ it("rejects invalid, unknown and ambiguous prefixes without echoing arbitrary in
 });
 
 it("cleans up its own reservation after a failed copy and lets the user retry", async () => {
-	const saved = await save();
+	const saved = await seedRecovery(root);
 	const { notify, run } = command();
 	const open = fs.open;
 	const spy = vi.spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
@@ -189,7 +178,7 @@ it("cleans up its own reservation after a failed copy and lets the user retry", 
 });
 
 it("reports errors without disclosing corrupt registry data and keeps the recovery copy", async () => {
-	const saved = await save();
+	const saved = await seedRecovery(root);
 	await fs.writeFile(registryFilePath(cwd), `{"${payload}":`);
 	const { notify, run } = command();
 	await run(saved.id);

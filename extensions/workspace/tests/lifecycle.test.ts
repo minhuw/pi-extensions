@@ -119,7 +119,7 @@ describe("pid lease", () => {
 			{ name: "own", sessionId: "ended", pid: process.pid },
 			agentDir,
 		);
-		expect((await inspectWorkspaceSafety(own, { activeSessionIds: new Set() })).status).toBe("SAFE");
+		expect((await inspectWorkspaceSafety(own, { activeSessionIds: new Set() })).status).toBe("REVIEW");
 		expect((await inspectWorkspaceSafety(own, { activeSessionIds: new Set(["ended"]) })).status).toBe("ACTIVE");
 	});
 
@@ -135,6 +135,7 @@ describe("pid lease", () => {
 				const entry = entries.find((item) => item.name === name);
 				expect(entry?.pid, name).toBe(process.pid);
 				expect(entry?.sessionId, name).toBe(h.session.sessionId);
+				expect(entry?.disposable, name).toBe(name === "by-tool" ? true : undefined);
 			}
 
 			await h.session.reload();
@@ -145,7 +146,7 @@ describe("pid lease", () => {
 			for (const entry of afterReload) {
 				expect(entry.closedAt, entry.name).toBeUndefined();
 				const report = await inspectWorkspaceSafety(entry, { activeSessionIds: sharedState().activeSessionIds });
-				expect(report, entry.name).toMatchObject({ status: "ACTIVE", reasons: ["used by an active session"] });
+				expect(report, entry.name).toMatchObject({ status: "ACTIVE", reasons: ["used by an active session"], sizeUnknown: true });
 			}
 			const sessionEnd = h.telemetry().find((data) => data.event === "session_end");
 			expect(sessionEnd).toEqual({ event: "session_end", reason: "reload", held: ["by-tool", "by-guard"] });
@@ -299,7 +300,7 @@ describe("ownership", () => {
 });
 
 describe("release", () => {
-	it("removes a SAFE workspace (including a clean linked worktree) and keeps a REVIEW one with its reasons", async () => {
+	it("removes a dirty disposable worktree and keeps an auto-registered directory even after it becomes empty", async () => {
 		git(projectCwd, ["init"]);
 		git(projectCwd, ["config", "user.email", "test@example.com"]);
 		git(projectCwd, ["config", "user.name", "Test User"]);
@@ -311,23 +312,27 @@ describe("release", () => {
 		try {
 			const wtPath = path.join(workspacesDir(projectCwd), "wt");
 			await h.runTools([
+				create("wt"),
 				fauxToolCall("bash", { command: `git worktree add -b wt-branch ${wtPath} HEAD` }),
+				fauxToolCall("write", { path: ".pi/workspaces/wt/a.txt", content: "uncommitted\n" }),
 				fauxToolCall("write", { path: ".pi/workspaces/scratch/notes.md", content: "draft\n" }),
 				fauxToolCall("workspace", { action: "release", name: "wt" }),
 				fauxToolCall("workspace", { action: "release", name: "scratch" }),
 			]);
-			const [, , releasedWt, releasedScratch] = h.toolResults();
+			expect(h.toolResults().every((result) => !result.isError)).toBe(true);
+			const [releasedWt, releasedScratch] = h.toolResults().slice(-2);
 			expect(releasedWt!.text).toContain('Released and removed workspace "wt"');
 			expect(fs.existsSync(wtPath)).toBe(false);
 			expect(git(projectCwd, ["worktree", "list"])).not.toContain("wt-branch");
 
 			expect(releasedScratch!.isError).toBe(false);
 			expect(releasedScratch!.text).toContain('Released workspace "scratch" but kept it');
-			expect(releasedScratch!.text).toContain("REVIEW — contains non-git files");
-			expect(releasedScratch!.text).toContain("release it again");
+			expect(releasedScratch!.text).toContain("REVIEW — not marked for automatic deletion");
+			expect(releasedScratch!.text).toContain("/workspace gc");
 			const registry = await readRegistry(projectCwd);
 			expect(registry.map((entry) => entry.name)).toEqual(["scratch"]);
 			expect(registry[0]!.managedId).toBeUndefined();
+			expect(registry[0]!.disposable).toBeUndefined();
 			expect(registry[0]!.releasedAt).toBeDefined();
 
 			const releases = h.telemetry().filter((data) => data.event === "release");
@@ -337,22 +342,21 @@ describe("release", () => {
 				name: "scratch",
 				status: "REVIEW",
 				removed: false,
-				reasons: ["contains non-git files"],
+				reasons: ["not marked for automatic deletion"],
 				sizeBytes: 6,
 			});
 			expect(typeof releases[1]!.ageMs).toBe("number");
 
 			await rm(path.join(workspacesDir(projectCwd), "scratch", "notes.md"));
 			await h.runTools([fauxToolCall("workspace", { action: "release", name: "scratch" })]);
-			expect(h.toolResults().at(-1)!.text).toContain('Released and removed workspace "scratch"');
+			expect(h.toolResults().at(-1)!.text).toContain('Released workspace "scratch" but kept it');
+			expect(fs.existsSync(registry[0]!.path)).toBe(true);
 		} finally {
 			await h.dispose();
 		}
 	});
 
-	it("keeps a clean pushed git workspace with gitignored files on release and sweep, while collecting a truly clean one", async () => {
-		const bareRemote = path.join(sandboxRoot, "release-ignored-origin.git");
-		git(sandboxRoot, ["init", "--bare", bareRemote]);
+	it("collects disposable clones with ignored files and unpushed commits but keeps a clean adopted clone", async () => {
 		const seedRepo = path.join(sandboxRoot, "release-ignored-seed");
 		await mkdir(seedRepo, { recursive: true });
 		git(seedRepo, ["init"]);
@@ -362,53 +366,44 @@ describe("release", () => {
 		await writeFile(path.join(seedRepo, "README.md"), "seeded\n", "utf8");
 		git(seedRepo, ["add", ".gitignore", "README.md"]);
 		git(seedRepo, ["commit", "-m", "init"]);
-		git(seedRepo, ["remote", "add", "origin", bareRemote]);
-		git(seedRepo, ["push", "-u", "origin", "HEAD"]);
 
 		const ignoredPath = path.join(workspacesDir(projectCwd), "with-env");
 		const cleanPath = path.join(workspacesDir(projectCwd), "clean-clone");
 
 		const h = await startSession();
 		try {
+			await h.runTools([create("with-env")]);
+			git(projectCwd, ["clone", seedRepo, ignoredPath]);
+			git(projectCwd, ["clone", seedRepo, cleanPath]);
+			await writeFile(path.join(ignoredPath, "README.md"), "local edit\n");
+			git(ignoredPath, ["-c", "user.name=Test User", "-c", "user.email=test@example.com", "commit", "-am", "unpushed"]);
 			await h.runTools([
-				fauxToolCall("bash", { command: `git clone ${bareRemote} ${ignoredPath}` }),
 				fauxToolCall("write", { path: ".pi/workspaces/with-env/.env", content: "TOKEN=local-only\n" }),
-				fauxToolCall("bash", { command: `git clone ${bareRemote} ${cleanPath}` }),
+				create("clean-clone"),
 				fauxToolCall("workspace", { action: "release", name: "with-env" }),
 				fauxToolCall("workspace", { action: "release", name: "clean-clone" }),
 			]);
 
-			const [, , , releasedIgnored, releasedClean] = h.toolResults();
-			expect(releasedIgnored!.isError).toBe(false);
-			expect(releasedIgnored!.text).toContain('Released workspace "with-env" but kept it');
-			expect(releasedIgnored!.text).toContain("REVIEW — gitignored files present");
-			expect(fs.existsSync(path.join(ignoredPath, ".env"))).toBe(true);
+			expect(h.toolResults().every((result) => !result.isError)).toBe(true);
+			const [adopted, releasedIgnored, releasedClean] = h.toolResults().slice(-3);
+			expect(adopted!.text).toContain("manual review");
+			expect(releasedIgnored!.text).toContain('Released and removed workspace "with-env" permanently without backup');
+			expect(fs.existsSync(ignoredPath)).toBe(false);
+			expect(releasedClean!.text).toContain('Released workspace "clean-clone" but kept it');
+			expect(fs.existsSync(cleanPath)).toBe(true);
 
-			expect(releasedClean!.isError).toBe(false);
-			expect(releasedClean!.text).toContain('Released and removed workspace "clean-clone"');
-			expect(fs.existsSync(cleanPath)).toBe(false);
-
-			const releases = h.telemetry().filter((data) => data.event === "release");
-			expect(releases).toHaveLength(2);
-			expect(releases[0]).toMatchObject({
-				name: "with-env",
-				status: "REVIEW",
-				removed: false,
-				reasons: ["gitignored files present"],
-			});
-			expect(releases[1]).toMatchObject({
-				name: "clean-clone",
-				status: "SAFE",
-				removed: true,
-			});
+			expect(h.telemetry().filter((data) => data.event === "release")).toMatchObject([
+				{ name: "with-env", status: "SAFE", removed: true },
+				{ name: "clean-clone", status: "REVIEW", removed: false, reasons: ["not marked for automatic deletion"] },
+			]);
 		} finally {
 			await h.dispose();
 		}
 
-		// Automatic sweep also preserves the released workspace with gitignored files and collects a clean clone.
 		await settleWorkspaceSweeps();
-		const { entry: sweepClean } = await touchWorkspace(projectCwd, { name: "sweep-clean" }, agentDir);
-		git(projectCwd, ["clone", bareRemote, sweepClean.path]);
+		const { entry: expired } = await touchWorkspace(projectCwd, { name: "expired", source: "tool", ttlMs: 0 }, agentDir);
+		git(projectCwd, ["clone", seedRepo, expired.path]);
+		await writeFile(path.join(expired.path, ".env"), "ignored\n");
 
 		const sweep = await runScheduledSweep({
 			cwd: projectCwd,
@@ -416,22 +411,12 @@ describe("release", () => {
 			agentDir,
 			now: Date.now() + WORKSPACE_LIMITS.sweepIntervalMs + 1_000,
 		});
-		expect(sweep?.result.removed.map((report) => report.entry.name)).toEqual(["sweep-clean"]);
-		expect(sweep?.result.kept.map((report) => report.entry.name)).toEqual(["with-env"]);
-		expect(sweep!.result.kept[0]!.entry.managedId).toBeUndefined();
-		expect(fs.existsSync(sweepClean.path)).toBe(false);
-		expect(fs.existsSync(path.join(ignoredPath, ".env"))).toBe(true);
-
-		// Once the gitignored file is removed, the workspace becomes SAFE and is collected on release.
-		await rm(path.join(ignoredPath, ".env"));
-		const afterCleanup = await releaseAndCollectWorkspace({
-			cwd: projectCwd,
-			name: "with-env",
-			agentDir,
-		});
-		expect(afterCleanup?.report.status).toBe("SAFE");
-		expect(afterCleanup?.removed).toBe(true);
-		expect(fs.existsSync(ignoredPath)).toBe(false);
+		expect(sweep?.result.removed.map((report) => report.entry.name)).toEqual(["expired"]);
+		expect(sweep?.result.kept).toMatchObject([{ entry: { name: "clean-clone" }, status: "REVIEW" }]);
+		expect(sweep!.result.kept[0]!.entry.disposable).toBeUndefined();
+		expect(fs.existsSync(expired.path)).toBe(false);
+		expect(fs.existsSync(cleanPath)).toBe(true);
+		expect(fs.existsSync(path.join(workspacesDir(projectCwd), ".recovery"))).toBe(false);
 	});
 
 	it("refuses to release another active session's SAFE workspace, allows owner release, and allows release once the owner ends", async () => {
@@ -486,7 +471,7 @@ describe("release", () => {
 	it("refuses to release a workspace owned by another live process and allows release once that pid is dead", async () => {
 		const { entry: liveForeign } = await touchWorkspace(
 			projectCwd,
-			{ name: "foreign-live", sessionId: "remote-session", pid: process.ppid },
+			{ name: "foreign-live", source: "tool", sessionId: "remote-session", pid: process.ppid },
 			agentDir,
 		);
 		const exited = spawnSync(process.execPath, ["-e", ""]);
@@ -494,7 +479,7 @@ describe("release", () => {
 		expect(isPidAlive(deadPid)).toBe(false);
 		const { entry: deadForeign } = await touchWorkspace(
 			projectCwd,
-			{ name: "foreign-dead", sessionId: "dead-session", pid: deadPid },
+			{ name: "foreign-dead", source: "tool", sessionId: "dead-session", pid: deadPid },
 			agentDir,
 		);
 		await recordWorkspaceSweep(projectCwd, new Date());
@@ -549,12 +534,12 @@ describe("release", () => {
 describe("automatic sweep", () => {
 	it("runs at most once per interval per project and stamps lastSweepAt only after it runs", async () => {
 		const interval = WORKSPACE_LIMITS.sweepIntervalMs;
-		await touchWorkspace(projectCwd, { name: "orphan-1" }, agentDir);
+		await touchWorkspace(projectCwd, { name: "orphan-1", source: "tool", ttlMs: 0 }, agentDir);
 		const first = await runScheduledSweep({ cwd: projectCwd, intervalMs: interval, agentDir, now: 1_000_000 });
 		expect(first?.result.removed.map((report) => report.entry.name)).toEqual(["orphan-1"]);
 		expect((await readRegistryState(projectCwd)).lastSweepAt).toBe(new Date(1_000_000).toISOString());
 
-		await touchWorkspace(projectCwd, { name: "orphan-2" }, agentDir);
+		await touchWorkspace(projectCwd, { name: "orphan-2", source: "tool", ttlMs: 0 }, agentDir);
 		expect(
 			await runScheduledSweep({ cwd: projectCwd, intervalMs: interval, agentDir, now: 1_000_000 + interval - 1 }),
 		).toBeUndefined();
@@ -565,7 +550,7 @@ describe("automatic sweep", () => {
 	});
 
 	it("sweeps SAFE workspaces at a top-level session start, keeps REVIEW ones, records telemetry, and notifies past the review threshold", async () => {
-		await touchWorkspace(projectCwd, { name: "orphan" }, agentDir);
+		await touchWorkspace(projectCwd, { name: "orphan", source: "tool", ttlMs: 0 }, agentDir);
 		for (let i = 0; i < WORKSPACE_LIMITS.reviewNoticeThreshold; i += 1) {
 			const { entry } = await touchWorkspace(projectCwd, { name: `draft-${i}` }, agentDir);
 			await writeFile(path.join(entry.path, "notes.md"), "x", "utf8");
@@ -596,7 +581,7 @@ describe("automatic sweep", () => {
 			});
 			expect(h.notes).toEqual([
 				{
-					message: `${WORKSPACE_LIMITS.reviewNoticeThreshold} workspaces in ${workspacesDir(projectCwd)} need review (${WORKSPACE_LIMITS.reviewNoticeThreshold} B); run /workspace gc to review them.`,
+					message: `${WORKSPACE_LIMITS.reviewNoticeThreshold} workspaces in ${workspacesDir(projectCwd)} need review (${WORKSPACE_LIMITS.reviewNoticeThreshold} B). Run /workspace gc to review them.`,
 					type: "info",
 				},
 			]);
@@ -612,7 +597,7 @@ describe("automatic sweep", () => {
 		}
 
 		// A second top-level session within the interval does not sweep.
-		await touchWorkspace(projectCwd, { name: "orphan-late" }, agentDir);
+		await touchWorkspace(projectCwd, { name: "orphan-late", source: "tool", ttlMs: 0 }, agentDir);
 		const again = await startSession();
 		try {
 			await settleWorkspaceSweeps();
@@ -655,7 +640,7 @@ describe("registry concurrency and locking", () => {
 				agentDir,
 			);
 		}
-		await touchWorkspace(projectCwd, { name: "gc-release-target" }, agentDir);
+		await touchWorkspace(projectCwd, { name: "gc-release-target", source: "tool" }, agentDir);
 
 		const closeTime = new Date(5_000_000);
 		const sweepTime = new Date(6_000_000);

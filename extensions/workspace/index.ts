@@ -43,6 +43,7 @@ import {
 	WORKSPACE_LIMITS,
 	WorkspaceQuotaError,
 	type CreateOrTouchWorkspaceInput,
+	type WorkspaceEntry,
 	type WorkspaceSafetyReport,
 	type WorkspaceTouchResult,
 } from "./registry.ts";
@@ -148,8 +149,20 @@ function findManagedStateFile(targetPaths: string[], cwd: string): string | unde
 const WRITE_DENIAL = process.platform === "darwin" ? /operation not permitted/i : /read-only file system/i;
 const WRITE_DENIAL_HINT = "The command sandbox may have blocked a write outside the allowed paths. Ask the user to run /workspace allow <path>, or create side workspaces with the workspace tool.";
 
+const REMOVAL_WARNING = "Removal permanently deletes all workspace contents, including uncommitted changes and unpushed commits, without backup.";
+const WORKSPACE_ADVICE = "Pin important work across sessions. Move permanent results out and use the release action when done.";
+const WORKSPACE_LIFECYCLE = `Only new directories created by the workspace tool are disposable. GC can remove them on release or TTL expiry (default 24h after session close). Active leases, process holds and pins prevent removal. ${REMOVAL_WARNING} ${WORKSPACE_ADVICE}`;
+
+function cleanupNotice(entry: WorkspaceEntry): string {
+	if (entry.pinned) return "GC keeps it until you unpin it.";
+	if (!entry.disposable) return "Removal requires manual review with /workspace gc.";
+	if (entry.releasedAt) return `Already released and eligible for GC. ${REMOVAL_WARNING}`;
+	const expiry = entry.ttlMs ? `${entry.ttlMs / 3600_000}h after the owning session closes` : "as soon as the owning session closes";
+	return `GC can remove it on release or ${expiry}. ${REMOVAL_WARNING} ${WORKSPACE_ADVICE}`;
+}
+
 export function buildWorkspaceSystemPromptSection(cwd: string): string {
-	return `Workspace rules: Keep file writes inside the current project (${cwd}). When you need a side checkout, clone, worktree, or isolated experiment, first create ${cwd}/.pi/workspaces/<name> (which is git-ignored) with the workspace tool, then use it in commands. git clone and git worktree add accept the empty directory. Commands do not register workspaces, and the command sandbox stops them from creating one. Remove one with the tool's release action, not with rm or git worktree remove. Ephemeral temporary files may use /tmp. Do not create or modify directories in ~/projects or other paths outside ${cwd} unless explicitly approved by the user.`;
+	return `Workspace rules: Keep file writes inside the current project (${cwd}). For side checkouts or experiments, first use the workspace tool to create ${cwd}/.pi/workspaces/<name> (git-ignored). git clone and git worktree add accept the empty directory. Commands do not register workspaces, and the command sandbox stops them from creating one. ${WORKSPACE_LIFECYCLE} Never remove a workspace with rm or git worktree remove. Ephemeral temporary files may use /tmp. Do not create or modify directories in ~/projects or other paths outside ${cwd} unless explicitly approved by the user.`;
 }
 
 export const WorkspaceToolParameters = Type.Object({
@@ -219,41 +232,13 @@ async function inspectWorkspaces(cwd: string): Promise<WorkspaceSafetyReport[]> 
 	return Promise.all(entries.map((entry) => inspectWorkspaceSafety(entry, { activeSessionIds })));
 }
 
-// Keep inspection snapshots, Git HEADs and individual recovery paths out of the session transcript.
-function listDetails(report: WorkspaceSafetyReport) {
-	const { entry, status, reasons, sizeBytes, isWorktree, worktreeMainRepo, removalBlocked, inventory } = report;
-	return {
-		entry, status, reasons, sizeBytes, isWorktree, worktreeMainRepo, removalBlocked,
-		...(inventory && { preserveBytes: inventory.preserveBytes, discardBytes: inventory.discardBytes, artifacts: inventory.artifacts }),
-	};
+// Keep internal removal plans out of tool results and session transcripts.
+function listDetails({ entry, status, reasons, sizeBytes, sizeUnknown, removalBlocked }: WorkspaceSafetyReport) {
+	return { entry, status, reasons, sizeBytes, sizeUnknown, removalBlocked };
 }
 
 function workspaceSize(report: WorkspaceSafetyReport): string {
-	return report.removalBlocked && !report.sizeBytes ? "size unknown" : `${formatBytes(report.sizeBytes)} logical`;
-}
-
-function describeCleanup(report: GcResult["kept"][number], action: "preview" | "removed" | "kept"): string {
-	const { inventory, recoveryId } = report;
-	const parts: string[] = [];
-	// Managed SAFE reasons describe these same actions without names or sizes.
-	if (action !== "kept" && inventory) {
-		const preview = action === "preview";
-		if (inventory.files.length) {
-			parts.push(`${preview ? "would save" : "saved"} ${formatBytes(inventory.preserveBytes)} of local files for recovery`);
-		}
-		if (inventory.artifacts.length) {
-			const names = inventory.artifacts.map((name) => `${name}/`).join(" and ");
-			const discard = preview ? "would permanently discard" : "permanently discarded";
-			const warning = preview ? ", including hand-written files" : "";
-			parts.push(`${discard} ${names} (${formatBytes(inventory.discardBytes)} of ignored artifacts${warning})`);
-		}
-	}
-	if (!parts.length) parts.push(report.reasons.join(", "));
-	if (recoveryId) {
-		if (report.recoveryBytes !== undefined) parts.push(`recovery copy (${formatBytes(report.recoveryBytes)})`);
-		parts.push(`/workspace recover ${recoveryId}`);
-	}
-	return parts.join(" · ");
+	return report.sizeUnknown ? "size unknown" : `${formatBytes(report.sizeBytes)} logical`;
 }
 
 function formatWorkspaceList(cwd: string, reports: WorkspaceSafetyReport[], source: "tool" | "command"): string {
@@ -261,10 +246,9 @@ function formatWorkspaceList(cwd: string, reports: WorkspaceSafetyReport[], sour
 	const lines = reports.map((report) => {
 		const { entry, status } = report;
 		const label = source === "tool" ? `- ${entry.name} [${status}]` : `  ${entry.name}: ${status}`;
-		const remove = status === "SAFE";
-		const reason = describeCleanup(report, remove ? "preview" : "kept");
+		const action = status === "SAFE" ? "permanently remove" : "keep";
 		const purpose = entry.purpose ? ` (${entry.purpose})` : "";
-		return `${label} (${reason}) — ${workspaceSize(report)} · GC would ${remove ? "remove" : "keep"} it — ${entry.path}${purpose}`;
+		return `${label} (${report.reasons.join(", ")}) — ${workspaceSize(report)} · GC would ${action} it — ${entry.path}${purpose}`;
 	});
 	return `Workspaces in ${workspacesDir(cwd)}:\n${lines.join("\n")}`;
 }
@@ -272,32 +256,26 @@ function formatWorkspaceList(cwd: string, reports: WorkspaceSafetyReport[], sour
 function formatGc(result: GcResult, scope: "project" | "all" | "scheduled"): string {
 	const { dryRun, prunedProjects, pinned } = result;
 	const scheduled = scope === "scheduled";
-	// A routine sweep stays quiet unless it saved files, discarded artifacts or hit a blocker.
-	const removed = scheduled ? result.removed.filter((r) => r.recoveryId || r.inventory?.artifacts.length) : result.removed;
-	const kept = scheduled ? result.kept.filter((r) => r.removalBlocked || r.recoveryId) : result.kept;
-	if (scheduled && !removed.length && !kept.length) return "";
+	const removed = scheduled ? [] : result.removed;
+	const kept = scheduled ? result.kept.filter((r) => r.removalBlocked) : result.kept;
+	if (scheduled && !kept.length) return "";
 
-	const { recoveryBytes } = summarizeGc(result);
-	const removedBytes = result.removed.reduce((total, report) => total + report.sizeBytes, 0);
+	const { bytesFreed } = summarizeGc(result);
 	const name = (report: WorkspaceSafetyReport) => scope === "all" ? report.entry.path : report.entry.name;
-	const removedSize = `${formatBytes(removedBytes)} ${dryRun ? "to remove" : "removed"}`;
-	const retainedSize = `${formatBytes(recoveryBytes)} ${dryRun ? "to retain" : "retained"} in recovery`;
 	const lines = [
 		scheduled ? "Workspace sweep" : `${dryRun ? "[Dry run] " : ""}Workspace GC complete`,
-		`Estimated logical sizes — ${removedSize}, ${retainedSize}.`,
+		`Estimated logical size — ${formatBytes(bytesFreed)} ${dryRun ? "to remove" : "removed"}.`,
 	];
-	if (scope === "all" && [...removed, ...kept].some((r) => r.recoveryId)) {
-		lines.push("Run each recovery command in the project shown.");
-	}
+	if (dryRun && removed.length) lines.push(REMOVAL_WARNING);
 	const groups = [
-		{ title: dryRun ? "Would remove" : "Removed", action: dryRun ? "preview" : "removed", reports: removed },
-		{ title: dryRun ? "Would keep" : "Kept", action: "kept", reports: kept },
-	] as const;
-	for (const { title, action, reports } of groups) {
+		{ title: dryRun ? "Would permanently remove" : "Removed permanently", reports: removed },
+		{ title: dryRun ? "Would keep" : "Kept", reports: kept },
+	];
+	for (const { title, reports } of groups) {
 		if (!scheduled) lines.push(`${title} (${reports.length})`);
 		for (const report of reports) {
 			const label = scheduled ? `${title} ${name(report)}` : `  ${name(report)}`;
-			lines.push(`${label} (${report.status}, ${workspaceSize(report)}) — ${describeCleanup(report, action)}`);
+			lines.push(`${label} (${report.status}, ${workspaceSize(report)}) — ${report.reasons.join(", ")}`);
 		}
 	}
 	if (pinned.length) lines.push(`Newly pinned (${pinned.length}): ${pinned.map(name).join(", ")}`);
@@ -365,7 +343,9 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 				const failed = result.kept.some((report) => report.removalBlocked);
 				const notices = [formatGc(result, "scheduled")];
 				if (counts.REVIEW >= WORKSPACE_LIMITS.reviewNoticeThreshold) {
-					notices.push(`${counts.REVIEW} workspaces in ${workspacesDir(projectCwd)} need review (${formatBytes(reviewBytes)}); run /workspace gc to review them.`);
+					const unknown = result.kept.filter((report) => report.status === "REVIEW" && report.sizeUnknown).length;
+					const size = unknown ? `${formatBytes(reviewBytes)} known, ${unknown} of unknown size` : formatBytes(reviewBytes);
+					notices.push(`${counts.REVIEW} workspaces in ${workspacesDir(projectCwd)} need review (${size}). Run /workspace gc to review them.`);
 				}
 				const message = notices.filter(Boolean).join("\n");
 				if (message && bound && ctx.hasUI) ctx.ui.notify(message, failed ? "error" : "info");
@@ -689,7 +669,7 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 		name: "workspace",
 		label: "Workspace",
 		description:
-			"Create, list, pin, unpin, or release isolated project workspaces under <cwd>/.pi/workspaces/<name>. Use this for side git clones, worktrees, or scratch directories that belong to this project. Create a workspace before a command writes to it. The new directory is empty, so git clone and git worktree add accept it.",
+			`Create, list, pin, unpin, or release project workspaces under <cwd>/.pi/workspaces/<name>. Create the empty directory before running git clone, git worktree add or other commands there. ${WORKSPACE_LIFECYCLE}`,
 		promptSnippet: "Manage isolated side workspaces under .pi/workspaces/<name> (create, list, pin, unpin, release).",
 		parameters: WorkspaceToolParameters,
 		prepareArguments: prepareWorkspaceArguments,
@@ -736,14 +716,11 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 				}
 				recordTouch(result, "tool");
 				const entry = result.entry;
-				const cleanup = entry.managedId
-					? ` Managed cleanup can run on release or ${entry.ttlMs / 3600_000}h after the owning session closes. It saves local results for recovery and permanently discards eligible ignored node_modules/ and target/ at the Git root, including hand-written files there.`
-					: "";
 				return {
 					content: [
 						{
 							type: "text",
-							text: `Workspace "${entry.name}" ready at ${entry.path}${entry.purpose ? ` (${entry.purpose})` : ""}.${result.ownedByOther ? " Another active session owns it. It does not count toward this session's quota." : ""}${cleanup}`,
+							text: `Workspace "${entry.name}" ready at ${entry.path}${entry.purpose ? ` (${entry.purpose})` : ""}.${result.ownedByOther ? " Another active session owns it. It does not count toward this session's quota." : ""} ${cleanupNotice(entry)}`,
 						},
 					],
 					details: { action: "create", workspace: entry },
@@ -775,16 +752,17 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 					sizeBytes: report.sizeBytes,
 					ageMs: Number.isFinite(createdAt) ? Date.now() - createdAt : 0,
 				});
-				const { status, reasons, sizeBytes, recoveryId, removalBlocked } = report;
+				const { status, reasons, sizeBytes, sizeUnknown, removalBlocked } = report;
 				let action = `Kept workspace "${entry.name}"`;
-				if (removed) action = `Released and removed workspace "${entry.name}"`;
-				else if (entry.releasedAt && status === "REVIEW") action = `Released workspace "${entry.name}" but kept it`;
-				const reason = describeCleanup(report, removed ? "removed" : "kept");
-				const retry = status === "REVIEW" && !removalBlocked ? ". Review the files before you release it again." : "";
-				const text = `${action} (${entry.path}, ${workspaceSize(report)}). ${status} — ${reason}${retry}`;
+				if (removed) action = `Released and removed workspace "${entry.name}" permanently without backup`;
+				else if (entry.releasedAt && status !== "PINNED") action = `Released workspace "${entry.name}" but kept it`;
+				let note = "";
+				if (status === "REVIEW" && !removalBlocked) note = ". Use /workspace gc for manual review.";
+				if (status === "ACTIVE" && report.entry.releasedAt && report.entry.disposable) note = ". GC can permanently remove it once the process hold ends.";
+				const text = `${action} (${entry.path}, ${workspaceSize(report)}). ${status} — ${reasons.join(", ")}${note}`;
 				return {
 					content: [{ type: "text", text }],
-					details: { action: "release", workspace: report.entry, status, reasons, removed, sizeBytes, recoveryId, removalBlocked },
+					details: { action: "release", workspace: report.entry, status, reasons, removed, sizeBytes, sizeUnknown, removalBlocked },
 				};
 			}
 
@@ -801,7 +779,7 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 					content: [
 						{
 							type: "text",
-							text: `${pinned ? "Pinned" : "Unpinned"} workspace "${entry.name}" (${entry.path}).`,
+							text: `${pinned ? "Pinned" : "Unpinned"} workspace "${entry.name}" (${entry.path}). ${cleanupNotice(entry)}`,
 						},
 					],
 					details: { action: params.action, workspace: entry },
@@ -889,7 +867,7 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 					ctx.ui.notify(`Workspace "${name}" not found.`, "warning");
 					return;
 				}
-				ctx.ui.notify(`${pinned ? "Pinned" : "Unpinned"} workspace "${name}".`, "info");
+				ctx.ui.notify(`${pinned ? "Pinned" : "Unpinned"} workspace "${name}". ${cleanupNotice(updated)}`, "info");
 				return;
 			}
 
@@ -909,7 +887,7 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 						ctx.hasUI && !yes && !dryRun && typeof ctx.ui?.select === "function"
 							? async (report) => {
 									const choice = await ctx.ui.select(
-										`Workspace "${allProjects ? report.entry.path : report.entry.name}" needs review (${workspaceSize(report)}, ${report.reasons.join(", ")}). Action?`,
+										`Workspace "${allProjects ? report.entry.path : report.entry.name}" needs review (${workspaceSize(report)}, ${report.reasons.join(", ")}). ${REMOVAL_WARNING}`,
 										["Keep for now", "Pin permanently", "Remove anyway"],
 									);
 									if (choice === "Remove anyway") return "remove";

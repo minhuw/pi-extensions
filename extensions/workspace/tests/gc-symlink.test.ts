@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runWorkspaceGc } from "../gc.ts";
 import { ensureWorkspacesClosure } from "../policy.ts";
 import {
+	directoryIdentity,
 	inspectWorkspaceSafety,
 	readRegistry,
 	registerProjectInIndex,
@@ -71,7 +72,7 @@ afterEach(async () => {
 	await rm(sandboxRoot, { recursive: true, force: true });
 });
 
-/** Clones a remote whose only commit is pushed into `dir`: it holds `README.md`, and a workspace like it is SAFE. */
+/** Clones a remote with a single commit containing README.md. */
 function cloneCleanRepo(dir: string): void {
 	const remote = path.join(sandboxRoot, "origin.git");
 	if (!fs.existsSync(remote)) {
@@ -90,9 +91,15 @@ function entryAt(name: string, dir: string): WorkspaceEntry {
 	return { name, path: dir, createdAt: epoch, lastAccessedAt: epoch, pinned: false, ttlMs: 0 };
 }
 
-/** The safety state a real workspace with the contents of `dir` is in. */
-async function statusAsWorkspace(dir: string): Promise<string> {
-	return (await inspectWorkspaceSafety(entryAt(path.basename(dir), dir))).status;
+/** Check that an otherwise eligible directory would be removable if registered directly. */
+async function statusAsWorkspace(dir: string, disposable = false): Promise<string> {
+	const canonical = fs.realpathSync(dir);
+	const entry = entryAt(path.basename(canonical), canonical);
+	if (disposable) {
+		entry.managedId = directoryIdentity(canonical);
+		entry.disposable = true;
+	}
+	return (await inspectWorkspaceSafety(entry)).status;
 }
 
 function paths(reports: WorkspaceSafetyReport[]): string[] {
@@ -117,13 +124,13 @@ describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () =
 		it.each(GC_MODES)(
 			`gc $flags keeps the targets of links to directories ${where}`,
 			async ({ dryRun, allProjects }) => {
-				// A clean clone holding a file and an empty directory: both SAFE if they were real workspaces.
+				// A clean clone holding a file and an empty directory: both SAFE with matching disposal markers.
 				const repoDir = path.resolve(wsRoot, linkTo(), "src");
 				const emptyDir = path.resolve(wsRoot, linkTo(), "empty");
 				cloneCleanRepo(repoDir);
 				await mkdir(emptyDir);
-				expect(await statusAsWorkspace(repoDir)).toBe("SAFE");
-				expect(await statusAsWorkspace(emptyDir)).toBe("SAFE");
+				expect(await statusAsWorkspace(repoDir, true)).toBe("SAFE");
+				expect(await statusAsWorkspace(emptyDir, true)).toBe("SAFE");
 
 				const repoLink = path.join(wsRoot, "repo-link");
 				const emptyLink = path.join(wsRoot, "empty-link");
@@ -159,7 +166,7 @@ describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () =
 		commitFile(mainRepo, "main.ts", "console.log('main');\n");
 		const worktreeDir = path.join(outsideDir, "wt");
 		git(mainRepo, ["worktree", "add", "-b", "wt-branch", worktreeDir, "HEAD"]);
-		expect(await statusAsWorkspace(worktreeDir)).toBe("SAFE");
+		expect(await statusAsWorkspace(worktreeDir, true)).toBe("SAFE");
 		await symlink(worktreeDir, path.join(wsRoot, "wt-link"));
 
 		for (const dryRun of [true, false]) {
@@ -223,13 +230,13 @@ describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () =
 				"utf8",
 			);
 
-			const result = await runWorkspaceGc({ cwd: projectCwd, agentDir, dryRun });
-
+			const result = await runWorkspaceGc({ cwd: projectCwd, agentDir, dryRun, confirmReview: async () => "remove" });
+			if (dryRun) expect(paths(result.kept)).toEqual([editedDir]);
 			expect({
 				removed: paths(result.removed),
 				repoFile: fs.existsSync(path.join(repoDir, "README.md")),
 				editedDir: fs.existsSync(editedDir),
-			}).toEqual({ removed: [editedDir], repoFile: true, editedDir: dryRun });
+			}).toEqual({ removed: dryRun ? [] : [editedDir], repoFile: true, editedDir: dryRun });
 		}
 		expect(await readRegistry(projectCwd)).toEqual([]);
 	});
@@ -291,8 +298,8 @@ describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () =
 	});
 
 	it("still removes real SAFE workspace directories next to a symlinked entry", async () => {
-		const { entry: emptyWs } = await touchWorkspace(projectCwd, { name: "real-empty" }, agentDir);
-		const { entry: cloneWs } = await touchWorkspace(projectCwd, { name: "real-clone" }, agentDir);
+		const { entry: emptyWs } = await touchWorkspace(projectCwd, { name: "real-empty", source: "tool", ttlMs: 0 }, agentDir);
+		const { entry: cloneWs } = await touchWorkspace(projectCwd, { name: "real-clone", source: "tool", ttlMs: 0 }, agentDir);
 		cloneCleanRepo(cloneWs.path);
 		await symlink(outsideDir, path.join(wsRoot, "link"));
 

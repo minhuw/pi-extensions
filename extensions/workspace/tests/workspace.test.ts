@@ -269,15 +269,15 @@ describe("policy.ts — path canonicalization and access policy", () => {
 
 describe("registry.ts & gc.ts — workspace lifecycle, safety classification, and garbage collection", () => {
 	it("tracks workspaces, classifies PINNED / ACTIVE / SAFE / REVIEW accurately, and runs GC", async () => {
-		// 1. Empty workspace -> SAFE
+		// 1. Expired tool-created workspace -> SAFE
 		const { entry: emptyEntry } = await touchWorkspace(
 			projectCwd,
-			{ name: "empty-ws", purpose: "empty scratch" },
+			{ name: "empty-ws", source: "tool", ttlMs: 0, purpose: "empty scratch" },
 			agentDir,
 		);
 		const emptyReport = await inspectWorkspaceSafety(emptyEntry);
 		expect(emptyReport.status).toBe("SAFE");
-		expect(emptyReport.reasons).toEqual(["empty workspace directory"]);
+		expect(emptyReport.reasons).toEqual(["retention TTL expired"]);
 
 		// 2. Pinned workspace -> PINNED
 		const { entry: pinnedEntry } = await touchWorkspace(
@@ -293,7 +293,7 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		// 3. Active workspace by sessionId, PID, and TTL -> ACTIVE
 		const { entry: activeSessionEntry } = await touchWorkspace(
 			projectCwd,
-			{ name: "active-session-ws", sessionId: "sess-live" },
+			{ name: "active-session-ws", source: "tool", sessionId: "sess-live" },
 			agentDir,
 		);
 		expect(
@@ -330,22 +330,22 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		expect(released?.releasedAt).toBeDefined();
 		expect((await inspectWorkspaceSafety(released!, owner)).status).toBe("SAFE");
 
-		// 4. Non-git files -> REVIEW
+		// 4. Unmarked files need explicit review regardless of their contents.
 		const { entry: nonGitEntry } = await touchWorkspace(projectCwd, { name: "non-git-ws" }, agentDir);
 		await writeFile(path.join(nonGitEntry.path, "notes.md"), "# draft\n", "utf8");
 		const nonGitReport = await inspectWorkspaceSafety(nonGitEntry);
 		expect(nonGitReport.status).toBe("REVIEW");
-		expect(nonGitReport.reasons).toContain("contains non-git files");
+		expect(nonGitReport.reasons).toEqual(["not marked for automatic deletion"]);
 
-		// 5. Local git repo with no remote -> REVIEW
+		// 5. An unmarked repository gets the same review reason.
 		const { entry: localGitEntry } = await touchWorkspace(projectCwd, { name: "local-git-ws" }, agentDir);
 		initGitRepo(localGitEntry.path);
 		commitFile(localGitEntry.path, "README.md", "local only\n");
 		const localGitReport = await inspectWorkspaceSafety(localGitEntry);
 		expect(localGitReport.status).toBe("REVIEW");
-		expect(localGitReport.reasons).toContain("local git repository with no remote");
+		expect(localGitReport.reasons).toEqual(nonGitReport.reasons);
 
-		// 6. Remote clone with all commits pushed -> SAFE, then dirty/stash/unpushed -> REVIEW
+		// 6. Inactive clone workspaces depend on their marker, regardless of Git state.
 		const bareRemote = path.join(sandboxRoot, "remote-origin.git");
 		git(sandboxRoot, ["init", "--bare", bareRemote]);
 		const seedRepo = path.join(sandboxRoot, "seed-repo");
@@ -354,32 +354,32 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		git(seedRepo, ["remote", "add", "origin", bareRemote]);
 		git(seedRepo, ["push", "-u", "origin", "HEAD"]);
 
-		const { entry: cloneEntry } = await touchWorkspace(projectCwd, { name: "clean-clone-ws" }, agentDir);
+		const { entry: cloneEntry } = await touchWorkspace(projectCwd, { name: "clean-clone-ws", source: "tool", ttlMs: 0 }, agentDir);
 		git(projectCwd, ["clone", bareRemote, path.join(cloneEntry.path, "repo")]);
 
 		const cleanCloneReport = await inspectWorkspaceSafety(cloneEntry);
 		expect(cleanCloneReport.status).toBe("SAFE");
-		expect(cleanCloneReport.reasons).toEqual(["clean git workspace with all commits backed up"]);
+		expect(cleanCloneReport.reasons).toEqual(emptyReport.reasons);
 
-		// Dirty clone -> REVIEW
+		// An unmarked clone can be removed through manual review.
 		const { entry: dirtyCloneEntry } = await touchWorkspace(projectCwd, { name: "dirty-clone-ws" }, agentDir);
 		git(projectCwd, ["clone", bareRemote, dirtyCloneEntry.path]);
 		await writeFile(path.join(dirtyCloneEntry.path, "untracked.txt"), "dirty\n", "utf8");
 		const dirtyCloneReport = await inspectWorkspaceSafety(dirtyCloneEntry);
 		expect(dirtyCloneReport.status).toBe("REVIEW");
-		expect(dirtyCloneReport.reasons).toContain("uncommitted or untracked changes");
+		expect(dirtyCloneReport.reasons).toEqual(nonGitReport.reasons);
 
-		// Unpushed commit -> REVIEW
-		const { entry: unpushedEntry } = await touchWorkspace(projectCwd, { name: "unpushed-clone-ws" }, agentDir);
+		// A marked clone with an unpushed commit can still be removed automatically.
+		const { entry: unpushedEntry } = await touchWorkspace(projectCwd, { name: "unpushed-clone-ws", source: "tool", ttlMs: 0 }, agentDir);
 		git(projectCwd, ["clone", bareRemote, unpushedEntry.path]);
 		git(unpushedEntry.path, ["config", "user.email", "test@example.com"]);
 		git(unpushedEntry.path, ["config", "user.name", "Test User"]);
 		commitFile(unpushedEntry.path, "new-feature.ts", "export const x = 1;\n");
 		const unpushedReport = await inspectWorkspaceSafety(unpushedEntry);
-		expect(unpushedReport.status).toBe("REVIEW");
-		expect(unpushedReport.reasons).toContain("unpushed local commits");
+		expect(unpushedReport.status).toBe("SAFE");
+		expect(unpushedReport.reasons).toEqual(emptyReport.reasons);
 
-		// Stash present -> REVIEW
+		// The unmarked clone with a stash remains eligible for review.
 		const { entry: stashEntry } = await touchWorkspace(projectCwd, { name: "stash-clone-ws" }, agentDir);
 		git(projectCwd, ["clone", bareRemote, stashEntry.path]);
 		git(stashEntry.path, ["config", "user.email", "test@example.com"]);
@@ -388,20 +388,19 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		git(stashEntry.path, ["stash", "push", "-m", "wip"]);
 		const stashReport = await inspectWorkspaceSafety(stashEntry);
 		expect(stashReport.status).toBe("REVIEW");
-		expect(stashReport.reasons).toContain("git stash entries present");
+		expect(stashReport.reasons).toEqual(nonGitReport.reasons);
 
-		// 7. Linked git worktrees: clean worktree -> SAFE, unmerged commit -> REVIEW
+		// 7. Only the marked linked worktree can be automatically removed.
 		initGitRepo(projectCwd);
 		commitFile(projectCwd, "main.ts", "console.log('main');\n");
 
-		const cleanWtPath = path.join(workspacesDir(projectCwd), "clean-wt");
+		const { entry: { path: cleanWtPath } } = await touchWorkspace(projectCwd, { name: "clean-wt", source: "tool", ttlMs: 0 }, agentDir);
 		git(projectCwd, ["worktree", "add", "-b", "clean-wt-branch", cleanWtPath, "HEAD"]);
 		const syncedAfterWt = await syncWorkspaces(projectCwd, undefined, agentDir);
 		const cleanWtEntry = syncedAfterWt.find((e) => e.name === "clean-wt")!;
 		expect(cleanWtEntry).toBeDefined();
 		const cleanWtReport = await inspectWorkspaceSafety(cleanWtEntry);
-		expect(cleanWtReport.isWorktree).toBe(true);
-		expect(cleanWtReport.worktreeMainRepo).toBe(resolveCanonicalPath(projectCwd));
+		expect(cleanWtReport.plan?.worktrees).toMatchObject([{ root: cleanWtPath, common: resolveCanonicalPath(path.join(projectCwd, ".git")) }]);
 		expect(cleanWtReport.status).toBe("SAFE");
 
 		const unmergedWtPath = path.join(workspacesDir(projectCwd), "unmerged-wt");
@@ -414,7 +413,7 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		)!;
 		const unmergedWtReport = await inspectWorkspaceSafety(unmergedWtEntry);
 		expect(unmergedWtReport.status).toBe("REVIEW");
-		expect(unmergedWtReport.reasons).toContain("unmerged or unpushed commits in worktree");
+		expect(unmergedWtReport.reasons).toEqual(nonGitReport.reasons);
 
 		// 8. Run GC dry-run first -> nothing deleted on disk
 		const dryGc = await runWorkspaceGc({
@@ -426,7 +425,7 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		});
 		expect(dryGc.dryRun).toBe(true);
 		expect(dryGc.removed.map((r) => r.entry.name).sort()).toEqual(
-			["active-session-ws", "clean-clone-ws", "clean-wt", "empty-ws"].sort(),
+			["active-session-ws", "clean-clone-ws", "clean-wt", "empty-ws", "unpushed-clone-ws"].sort(),
 		);
 		expect(fs.existsSync(emptyEntry.path)).toBe(true);
 		expect(fs.existsSync(cleanWtPath)).toBe(true);
@@ -445,7 +444,7 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		});
 
 		expect(realGc.removed.map((r) => r.entry.name).sort()).toEqual(
-			["active-session-ws", "clean-clone-ws", "clean-wt", "dirty-clone-ws", "empty-ws"].sort(),
+			["active-session-ws", "clean-clone-ws", "clean-wt", "dirty-clone-ws", "empty-ws", "unpushed-clone-ws"].sort(),
 		);
 		expect(fs.existsSync(activePidEntry.path)).toBe(true);
 		expect(realGc.pinned.map((r) => r.entry.name)).toEqual(["non-git-ws"]);
@@ -492,7 +491,7 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 			/Invalid workspace name/,
 		);
 
-		// Detects non-git files outside a nested git root at depth 1
+		// Mixed data and nested Git roots require manual review in an unmarked workspace.
 		const { entry: mixedWs } = await touchWorkspace(projectCwd, { name: "mixed-ws" }, agentDir);
 		const bareOrigin = path.join(sandboxRoot, "mixed-origin.git");
 		git(sandboxRoot, ["init", "--bare", bareOrigin]);
@@ -505,10 +504,10 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		await writeFile(path.join(mixedWs.path, "stray.txt"), "outside git repo\n", "utf8");
 		const mixedReport = await inspectWorkspaceSafety(mixedWs);
 		expect(mixedReport.status).toBe("REVIEW");
-		expect(mixedReport.reasons).toContain("contains files outside git repositories");
+		expect(mixedReport.reasons).toEqual(["not marked for automatic deletion"]);
 	});
 
-	it("classifies git workspaces with untracked gitignored files as REVIEW and keeps clean pushed clones SAFE", async () => {
+	it("removes only marked clones, including ignored or untracked data, while keeping clean unmarked clones", async () => {
 		const bareRemote = path.join(sandboxRoot, "ignored-origin.git");
 		git(sandboxRoot, ["init", "--bare", bareRemote]);
 		const seedRepo = path.join(sandboxRoot, "ignored-seed");
@@ -518,52 +517,52 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		git(seedRepo, ["remote", "add", "origin", bareRemote]);
 		git(seedRepo, ["push", "-u", "origin", "HEAD"]);
 
-		// 1. Clean, pushed clone with a gitignored file -> REVIEW ("gitignored files present")
+		// 1. Unmarked clone with a gitignored file.
 		const { entry: ignoredFileWs } = await touchWorkspace(projectCwd, { name: "ignored-file-ws" }, agentDir);
 		git(projectCwd, ["clone", bareRemote, ignoredFileWs.path]);
 		await writeFile(path.join(ignoredFileWs.path, ".env"), "API_KEY=secret\n", "utf8");
 		const ignoredFileReport = await inspectWorkspaceSafety(ignoredFileWs);
 		expect(ignoredFileReport.status).toBe("REVIEW");
-		expect(ignoredFileReport.reasons).toEqual(["gitignored files present"]);
+		expect(ignoredFileReport.reasons).toEqual(["not marked for automatic deletion"]);
 
-		// 2. Clean, pushed clone with a gitignored directory containing local output -> REVIEW
+		// 2. Unmarked clone with a gitignored directory containing local output.
 		const { entry: ignoredDirWs } = await touchWorkspace(projectCwd, { name: "ignored-dir-ws" }, agentDir);
 		git(projectCwd, ["clone", bareRemote, ignoredDirWs.path]);
 		await mkdir(path.join(ignoredDirWs.path, "outputs"), { recursive: true });
 		await writeFile(path.join(ignoredDirWs.path, "outputs", "result.json"), '{"ok":true}\n', "utf8");
 		const ignoredDirReport = await inspectWorkspaceSafety(ignoredDirWs);
 		expect(ignoredDirReport.status).toBe("REVIEW");
-		expect(ignoredDirReport.reasons).toEqual(["gitignored files present"]);
+		expect(ignoredDirReport.reasons).toEqual(ignoredFileReport.reasons);
 
-		// 3. Clone with both a non-ignored untracked file and a gitignored file reports both reasons
-		const { entry: bothWs } = await touchWorkspace(projectCwd, { name: "both-dirty-and-ignored-ws" }, agentDir);
+		// 3. Disposable clone with both an untracked file and a gitignored file.
+		const { entry: bothWs } = await touchWorkspace(projectCwd, { name: "both-dirty-and-ignored-ws", source: "tool", ttlMs: 0 }, agentDir);
 		git(projectCwd, ["clone", bareRemote, bothWs.path]);
 		await writeFile(path.join(bothWs.path, ".env"), "API_KEY=secret\n", "utf8");
 		await writeFile(path.join(bothWs.path, "scratch.txt"), "untracked\n", "utf8");
 		const bothReport = await inspectWorkspaceSafety(bothWs);
-		expect(bothReport.status).toBe("REVIEW");
-		expect(bothReport.reasons).toContain("uncommitted or untracked changes");
-		expect(bothReport.reasons).toContain("gitignored files present");
+		expect(bothReport.status).toBe("SAFE");
+		expect(bothReport.reasons).toEqual(["retention TTL expired"]);
 
-		// 4. Truly clean, pushed clone without ignored files -> SAFE
+		// 4. Unmarked clone with no local changes.
 		const { entry: cleanWs } = await touchWorkspace(projectCwd, { name: "truly-clean-ws" }, agentDir);
 		git(projectCwd, ["clone", bareRemote, cleanWs.path]);
 		const cleanReport = await inspectWorkspaceSafety(cleanWs);
-		expect(cleanReport.status).toBe("SAFE");
-		expect(cleanReport.reasons).toEqual(["clean git workspace with all commits backed up"]);
+		expect(cleanReport.status).toBe("REVIEW");
+		expect(cleanReport.reasons).toEqual(ignoredFileReport.reasons);
 
-		// Non-interactive GC (--yes) removes only the truly clean clone and preserves ignored-file workspaces
+		// Non-interactive GC (--yes) leaves all three unmarked clones alone.
 		const gcResult = await runWorkspaceGc({
 			cwd: projectCwd,
 			agentDir,
 		});
-		expect(gcResult.removed.map((r) => r.entry.name)).toEqual(["truly-clean-ws"]);
+		expect(gcResult.removed.map((r) => r.entry.name)).toEqual(["both-dirty-and-ignored-ws"]);
 		expect(gcResult.kept.map((r) => r.entry.name).sort()).toEqual([
-			"both-dirty-and-ignored-ws",
 			"ignored-dir-ws",
 			"ignored-file-ws",
+			"truly-clean-ws",
 		]);
-		expect(fs.existsSync(cleanWs.path)).toBe(false);
+		expect(fs.existsSync(bothWs.path)).toBe(false);
+		expect(fs.existsSync(cleanWs.path)).toBe(true);
 		expect(fs.existsSync(path.join(ignoredFileWs.path, ".env"))).toBe(true);
 		expect(fs.existsSync(path.join(ignoredDirWs.path, "outputs", "result.json"))).toBe(true);
 	});
@@ -998,13 +997,13 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 			expect((await readRegistry(projectCwd)).some((e) => e.name === "exp-alpha")).toBe(false);
 			expect(fs.existsSync(path.join(workspacesDir(projectCwd), "exp-alpha"))).toBe(false);
 
-			// An empty workspace no session owns: SAFE for the commands below.
-			await touchWorkspace(projectCwd, { name: "exp-alpha" }, agentDir);
+			// Create an eligible disposable directory with no active owner.
+			await touchWorkspace(projectCwd, { name: "exp-alpha", source: "tool", ttlMs: 0 }, agentDir);
 
 			// 2. Create two REVIEW workspaces ("exp-dirty-pin" and "exp-dirty-remove") and a linked git worktree ("exp-wt")
 			initGitRepo(projectCwd);
 			commitFile(projectCwd, "index.ts", "export const main = true;\n");
-			const wtPath = path.join(workspacesDir(projectCwd), "exp-wt");
+			const { entry: { path: wtPath } } = await touchWorkspace(projectCwd, { name: "exp-wt", source: "tool", ttlMs: 0 }, agentDir);
 			git(projectCwd, ["worktree", "add", "-b", "exp-wt-branch", wtPath, "HEAD"]);
 
 			const { entry: dirtyPinEntry } = await touchWorkspace(
@@ -1069,7 +1068,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 
 			// 8. Test /workspace gc --all across a second project closure and a deleted project closure
 			const otherProject = path.join(sandboxRoot, "other-project");
-			const { entry: otherSafe } = await touchWorkspace(otherProject, { name: "other-safe" }, agentDir);
+			const { entry: otherSafe } = await touchWorkspace(otherProject, { name: "other-safe", source: "tool", ttlMs: 0 }, agentDir);
 			const deletedProject = path.join(sandboxRoot, "deleted-project");
 			await touchWorkspace(deletedProject, { name: "gone-ws" }, agentDir);
 			await rm(deletedProject, { recursive: true, force: true });
