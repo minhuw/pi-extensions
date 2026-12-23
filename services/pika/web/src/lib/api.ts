@@ -1,6 +1,7 @@
 import { createContext, useContext } from "react";
 import { withBase } from "./base";
 import type {
+	ArenaMatchPage,
 	AuthMode,
 	BrowserSession,
 	Device,
@@ -226,6 +227,14 @@ export class PikaApi {
 	/** Owner only: there is no public variant. */
 	extensionUsage(days = 90): Promise<ExtensionUsage> {
 		return this.request("extension-usage", { days });
+	}
+
+	/**
+	 * Owner only: Foreman Arena matches, newest first. The server takes `limit` (50 by default, at most 100) and pages
+	 * through `cursor`; the last page's `nextCursor` is `null`.
+	 */
+	arenaMatches(cursor?: string, limit?: number): Promise<ArenaMatchPage> {
+		return this.request("arena/matches", { cursor, limit });
 	}
 
 	visitorOrigins(): Promise<VisitorOrigins> {

@@ -9,6 +9,7 @@ import { Skeleton, SkeletonLines } from "./components/ui";
 import { PortalContainer } from "./components/ui-shadcn/portal";
 import { ApiContext, ApiError, PikaApi } from "./lib/api";
 import { ActiveSessionsPage } from "./pages/ActiveSessions";
+import { ArenaPage } from "./pages/Arena";
 import { ChatroomsPage } from "./pages/Chatrooms";
 import { DevicesPage } from "./pages/Devices";
 import { ExtensionsPage } from "./pages/Extensions";
@@ -97,6 +98,7 @@ export function AppRoutes() {
 					/>
 					<Route path="statistics" element={<Suspense fallback={<SessionPageLoading />}><StatisticsPage /></Suspense>} />
 					<Route path="extensions" element={<ExtensionsPage />} />
+					<Route path="arena" element={<ArenaPage />} />
 					<Route path="runs" element={<HerderRunsPage />} />
 					<Route path="runs/:id" element={<HerderRunPage />} />
 					<Route path="herder" element={<Navigate to="/runs" replace />} />

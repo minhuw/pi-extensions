@@ -68,7 +68,7 @@ describe("devices page", () => {
 		expect(more.getAttribute("aria-current")).toBeNull();
 		fireEvent.click(more);
 		const items = (await screen.findAllByRole("menuitem")).map((el) => el.textContent);
-		expect(items).toEqual(["Chatrooms", "Memory", "Extensions", "Devices", "Documentation", "Settings"]);
+		expect(items).toEqual(["Chatrooms", "Memory", "Extensions", "Arena", "Devices", "Documentation", "Settings"]);
 		fireEvent.click(screen.getByRole("menuitem", { name: "Devices" }));
 		expect(await screen.findByRole("heading", { name: "Devices", level: 1 })).toBeTruthy();
 		expect(within(nav).getByRole("button", { name: "More" }).getAttribute("aria-current")).toBe("true");

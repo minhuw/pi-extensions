@@ -322,6 +322,18 @@ export const Icons = {
 			<path d="M3 4.5h10M6 4.5V3c0-.3.2-.5.5-.5h3c.3 0 .5.2.5.5v1.5M4.5 4.5l.6 8.5c0 .6.4 1 1 1h3.8c.6 0 1-.4 1-1l.6-8.5" />
 		</Svg>
 	),
+	// Two candidates facing each other, for Arena's blind A/B matches.
+	arena: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="M2.5 4 7 8l-4.5 4zM13.5 4 9 8l4.5 4z" />
+		</Svg>
+	),
+	// An arrow going round, for reloading.
+	refresh: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="M13.5 8a5.5 5.5 0 1 1-5.5-5.5c1.5 0 2.9.6 3.9 1.6l1.5 1.5M13.4 2.2v3.4H10" />
+		</Svg>
+	),
 };
 
 export type IconName = keyof typeof Icons;

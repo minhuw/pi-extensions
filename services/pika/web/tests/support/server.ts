@@ -4,6 +4,8 @@ import { normalizePairingCode } from "../../src/lib/devices";
 import { findMentions } from "../../src/lib/mentions";
 import { bareModel, bareModelOf } from "../../src/lib/model";
 import type {
+	ArenaMatch,
+	ArenaRanking,
 	AuthMode,
 	SwarmBoard,
 	BrowserSession,
@@ -357,6 +359,8 @@ export function createFakeServer({
 	requests = [],
 	runs = [],
 	hits = [],
+	arenaMatches = [],
+	arenaRankings = [],
 	password,
 	updates = true,
 	authMode,
@@ -388,6 +392,9 @@ export function createFakeServer({
 	runs?: RunDetail[];
 	/** Search hits; the fake matches `q` against the snippet text and applies device/project via the sessions. */
 	hits?: SearchHit[];
+	/** Arena matches, newest first, as `GET arena/matches` pages them: 50 by default, 100 at most. */
+	arenaMatches?: ArenaMatch[];
+	arenaRankings?: ArenaRanking[];
 	/** Requires a login cookie for everything but `me` and `login`. */
 	password?: string;
 	/** Serves `sessions/:id/updates`; older servers answer 404. */
@@ -1062,6 +1069,17 @@ export function createFakeServer({
 			if (parts.length === 2) return json(200, page(runs.map((run) => run.run), params, 50));
 			const run = runsById.get(parts[2]);
 			return run ? json(200, run) : json(404, { error: "not found" });
+		}
+		if (parts[0] === "arena" && parts[1] === "matches") {
+			// Owner only, like every route under `api/v1/`; there is no public Arena route.
+			if (parts.length !== 2 || method !== "GET") return json(405, { error: "method not allowed" });
+			const start = Math.max(Number(params.get("cursor") ?? 0) || 0, 0);
+			const limit = Math.min(Math.max(Number(params.get("limit") ?? 50) || 50, 1), 100);
+			return json(200, {
+				...(start === 0 && { rankings: arenaRankings }),
+				items: arenaMatches.slice(start, start + limit),
+				nextCursor: start + limit < arenaMatches.length ? String(start + limit) : null,
+			});
 		}
 		if (parts[0] === "memory" && method === "GET") {
 			if (parts.length === 1) return json(200, { scopes: memory.scopes });
