@@ -14,6 +14,7 @@ import { ActivityBoard } from "./activity.ts";
 import { BackgroundLaunch, followUpText } from "./background.ts";
 import { confirmDelivery } from "./confirm.ts";
 import { StepAgents } from "./external-agents.ts";
+import { withForemanWorkers } from "./foreman-workers.ts";
 import type { RunState } from "../journal/fold.ts";
 import type { DeliveryOutcome, DeliveryRequest, HerderRuntime, LaunchRequest, LiveOperation, RuntimeFactory, StatusReport, StepActivity } from "./runtime.ts";
 import { isFinished, planTasks, severalRunsText, statusPart, statusText, type RunEntry } from "./status.ts";
@@ -219,7 +220,7 @@ export class Herder {
 	runtime(s: Session, held: Held): HerderRuntime {
 		return held.runtime ??= this.options.createRuntime({
 			cwd: s.ctx.cwd, sessionId: s.id, vcs: held.vcs, run: held.run, signal: held.controller.signal,
-			runner: () => held.runner ??= this.#runner(s, held.run),
+			runner: () => held.runner ??= withForemanWorkers(this.pi, () => s.ctx, this.#runner(s, held.run)),
 			onActivity: (activity) => this.activity(s, held, activity),
 			onProgress: () => { if (s.held === held && !held.closing) this.refresh(s); },
 		});

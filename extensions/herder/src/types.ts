@@ -28,6 +28,8 @@ export interface StepSessionInfo { id: string; file?: string }
  */
 export interface AgentRunRequest {
 	role: RoleDefinition; prompt: string; cwd: string; schema?: object; signal: AbortSignal; timeoutMs: number; stallMs: number; onEvent?: (kind: string) => void; effort?: string;
+	/** Internal exact Foreman worker route for this attempt; never set from agent, workflow or tool inputs. */
+	worker?: { provider: string; modelId: string };
 	step?: StepIdentityInfo; onSession?: (session: StepSessionInfo) => void;
 	/** The attempt's live agent session (Pi's `AgentSession`, opaque here) once it exists, then undefined once disposed. */
 	onLiveSession?: (session: object | undefined) => void;

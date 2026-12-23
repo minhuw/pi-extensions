@@ -5,7 +5,8 @@ import { basename, join } from "node:path";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { claimDelegationMode } from "../../../session-modes.ts";
 import { createRuntimeFactory } from "../../src/adapter/runtime.ts";
 import { openRun } from "../../src/run/store.ts";
 import type { StepCompletedEvent, StepFailedEvent } from "../../src/types.ts";
@@ -98,6 +99,32 @@ describe("default step runner", () => {
 		});
 		const completed = run.journal.read().find((event): event is StepCompletedEvent => event.t === "step.completed");
 		expect(completed).toMatchObject({ key: step.details.key, sessionId: header.id, sessionFile: file });
+	});
+
+	it("uses the live Foreman pool for fresh writes and keeps the main model for read-only and Swarm steps", async () => {
+		const runtime = await emptyRuntime();
+		const faux = fauxProvider({ api: "herder-faux-api", provider: "herder-faux", models: [{ id: "main", reasoning: true }, { id: "worker", reasoning: true }] });
+		runtime.registerNativeProvider(faux.provider);
+		vi.spyOn(runtime, "getAvailableSnapshot").mockReturnValue([faux.getModel("main")!, faux.getModel("worker")!]);
+		const seen: unknown[] = [];
+		faux.setResponses(Array.from({ length: 3 }, () => (_context, options, _state, model) => {
+			seen.push([model.id, options?.reasoning]);
+			return fauxAssistantMessage("done");
+		}));
+		const { h } = await approvedRun(runtime, { model: faux.getModel("main") });
+		const owner = claimDelegationMode("session-a");
+		try {
+			owner.publish({ workers: [{ provider: "herder-faux", modelId: "worker" }], thinking: "high", arena: true });
+			const write = { prompt: "write something", effort: "low" };
+			const first = await h.tool("herder_step", write);
+			expect(first.details).toMatchObject({ status: "no_changes" });
+			await h.tool("herder_step", { prompt: "inspect", role: "explorer", effort: "low" });
+			owner.publish("swarm");
+			await h.tool("herder_step", { ...write, prompt: "another task" });
+			expect(seen).toEqual([["worker", "high"], ["main", "low"], ["main", "low"]]);
+		} finally {
+			owner.release();
+		}
 	});
 
 	it("journals no session file for a step whose prompt fails before the first message", async () => {

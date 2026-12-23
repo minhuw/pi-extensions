@@ -278,6 +278,58 @@ describe("Pi agent runner", () => {
 		expect(seen).toEqual([{ model: "main", reasoning: "low" }, { model: "other", reasoning: "high" }, { model: "main", reasoning: "medium" }]);
 	});
 
+	it("uses an exact bound worker route and thinking instead of the role model, with slashes in provider and model id", async () => {
+		const slash = fauxProvider({ api: "herder-slash-api", provider: "gateway/api", models: [{ id: "team/other", reasoning: true }] });
+		runtime.registerNativeProvider(slash.provider);
+		vi.spyOn(runtime, "getAvailableSnapshot").mockReturnValue([slash.getModel("team/other")!]);
+		const seen: { provider: string; id: string; reasoning: unknown }[] = [];
+		const record: FauxResponseStep = (_context, options, _state, model) => {
+			seen.push({ provider: model.provider, id: model.id, reasoning: options?.reasoning });
+			return fauxAssistantMessage("bound");
+		};
+		slash.setResponses([record, record]);
+		const role = { ...fakeRole("worker"), model: "herder-faux/main", thinking: "minimal" };
+		const worker = { provider: "gateway/api", modelId: "team/other" };
+		const first = await runner().run(request({ role, worker, effort: "high" }));
+		const second = await runner().run(request({ role, worker }));
+		expect(first.text).toBe("bound");
+		expect(second.text).toBe("bound");
+		expect(seen).toEqual([
+			{ provider: "gateway/api", id: "team/other", reasoning: "high" },
+			{ provider: "gateway/api", id: "team/other", reasoning: "minimal" },
+		]);
+		expect(slash.state.callCount).toBe(2);
+		expect(faux.state.callCount).toBe(0);
+	});
+
+	it.each([
+		{ provider: "herder-faux", modelId: "missing/route" },
+		{ provider: "missing/provider", modelId: "other" },
+	])("fails clearly when the bound worker route is not registered, without inheriting another model", async (worker) => {
+		const error = await rejection(runner().run(request({
+			role: { ...fakeRole("worker"), model: "herder-faux/main" },
+			worker,
+		})));
+		expect(error.errorClass).toBe("fatal");
+		expect(error.message).toMatch(/Foreman worker model/);
+		expect(faux.state.callCount).toBe(0);
+	});
+
+	it("fails clearly when the bound worker route is no longer available instead of inheriting", async () => {
+		const available = vi.spyOn(runtime, "getAvailableSnapshot").mockReturnValue([]);
+		try {
+			const error = await rejection(runner().run(request({
+				role: { ...fakeRole("worker"), model: "herder-faux/main" },
+				worker: { provider: "herder-faux", modelId: "other" },
+			})));
+			expect(error.errorClass).toBe("fatal");
+			expect(error.message).toMatch(/not available|availability/);
+			expect(faux.state.callCount).toBe(0);
+		} finally {
+			available.mockRestore();
+		}
+	});
+
 	it("fails fatally for an unknown model, an unknown effort, or an invalid schema", async () => {
 		expect((await rejection(runner().run(request({ role: { ...fakeRole("worker"), model: "herder-faux/missing" } })))).errorClass).toBe("fatal");
 		expect((await rejection(runner().run(request({ effort: "extreme" })))).errorClass).toBe("fatal");

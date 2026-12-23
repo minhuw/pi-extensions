@@ -111,7 +111,7 @@ async function runAgent(request: AgentRunRequest, context: RunContext): Promise<
 	try {
 		session = await watch.race((async () => {
 			const runtime = await context.modelRuntime();
-			const model = resolveModel(role.model, runtime, context);
+			const model = resolveModel(request, runtime, context);
 			const settingsManager = (context.settings ?? stepSettings)(request.cwd, context.agentDir);
 			const loader = new DefaultResourceLoader({
 				cwd: request.cwd, agentDir: context.agentDir, settingsManager, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
@@ -154,6 +154,9 @@ async function runAgent(request: AgentRunRequest, context: RunContext): Promise<
 			}
 			const registered = new Set(live.getAllTools().map((tool) => tool.name));
 			live.setActiveToolsByName(sessionTools.filter((name) => registered.has(name)));
+		}
+		if (request.worker && (live.model?.provider !== request.worker.provider || live.model.id !== request.worker.modelId)) {
+			throw new AgentError("fatal", "The step session changed its Foreman worker before the first request.");
 		}
 		unsubscribe = live.subscribe((event) => {
 			watch.touch();
@@ -274,12 +277,31 @@ function storeFailedTranscript(session: AgentSession, outputs: OutputStore): str
 	try { return outputs.put(JSON.stringify(session.messages)); } catch { return undefined; }
 }
 
-function resolveModel(spec: string, runtime: ModelRuntime, context: RunContext): Model | undefined {
+function resolveModel(request: AgentRunRequest, runtime: ModelRuntime, context: RunContext): Model | undefined {
+	if (request.worker) return resolveWorkerModel(request.worker, runtime);
+	const spec = request.role.model;
 	if (spec === "inherit") return context.inheritModel?.();
 	const slash = spec.indexOf("/");
 	const model = slash > 0 ? runtime.getModel(spec.slice(0, slash), spec.slice(slash + 1)) : undefined;
 	if (!model) throw new AgentError("fatal", `Unknown model ${JSON.stringify(spec)}`);
 	return model;
+}
+
+/** Exact approved Foreman pair, with no string splitting and no fallback to another route. */
+function resolveWorkerModel(worker: NonNullable<AgentRunRequest["worker"]>, runtime: ModelRuntime): Model {
+	const { provider, modelId } = worker;
+	if (typeof provider !== "string" || !provider || typeof modelId !== "string" || !modelId) {
+		throw new AgentError("fatal", "Foreman worker model binding is not a valid provider/model pair.");
+	}
+	const label = `${JSON.stringify(provider)}/${JSON.stringify(modelId)}`;
+	try {
+		const model = runtime.getModel(provider, modelId);
+		if (model?.provider === provider && model.id === modelId &&
+			runtime.getAvailableSnapshot().some((entry) => entry.provider === provider && entry.id === modelId)) return model;
+	} catch (error) {
+		throw new AgentError("fatal", `Foreman worker model ${label} availability could not be verified.`, { cause: error });
+	}
+	throw new AgentError("fatal", `Foreman worker model ${label} is not available.`);
 }
 
 function resolveThinking(request: AgentRunRequest, context: RunContext): ThinkingLevel | undefined {
