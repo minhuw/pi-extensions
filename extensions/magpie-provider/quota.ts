@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { parseMagpieGatewayOrigin } from "./gateway-url.ts";
+import type { MagpieModel } from "./model-aliases.ts";
 
 export interface MagpieConnection { origin: string; apiKey: string }
 
@@ -13,9 +14,37 @@ export async function magpieConnection(ctx: ExtensionContext, model = ctx.model,
 	const request = ctx.modelRegistry.getApiKeyAndHeaders(model).catch(() => undefined);
 	const auth = await (signal ? abortable(request, signal) : request);
 	if (!auth?.ok || !auth.apiKey) throw new QuotaLookupError("Magpie credentials are unavailable; check /login magpie.");
-	const parsed = parseMagpieGatewayOrigin(auth.baseUrl ?? model.baseUrl, { allowV1: true });
+	return resolvedConnection(auth.baseUrl ?? model.baseUrl, auth.apiKey);
+}
+
+/** Without a catalog, only Pi's provider resolver can supply both halves of the connection. */
+export async function magpieProviderConnection(ctx: ExtensionContext, signal: AbortSignal): Promise<MagpieConnection> {
+	checkCancelled(signal);
+	const request = ctx.modelRegistry.getProviderAuth("magpie").catch(() => undefined);
+	const auth = (await abortable(request, signal))?.auth;
+	if (!auth?.baseUrl || !auth.apiKey) throw new QuotaLookupError("Magpie connection unavailable. Check /login magpie and run /magpie-refresh.");
+	return resolvedConnection(auth.baseUrl, auth.apiKey);
+}
+
+function resolvedConnection(baseUrl: string, apiKey: string): MagpieConnection {
+	const parsed = parseMagpieGatewayOrigin(baseUrl, { allowV1: true });
 	if (!parsed.ok) throw new QuotaLookupError("Magpie gateway configuration is invalid; check /login magpie.");
-	return { origin: parsed.origin, apiKey: auth.apiKey };
+	return { origin: parsed.origin, apiKey };
+}
+
+export function validQuotaId(value: unknown): value is string {
+	return typeof value === "string" && /^[\p{L}\p{N}._:+@-]+(?:\/[\p{L}\p{N}._:+@-]+)*$/u.test(value);
+}
+
+/** Only the catalog can establish a shortened route. Owners and final model names are insufficient. */
+export function quotaModelRoute(model: MagpieModel) {
+	const { id, magpieAliasTarget: target, magpieRoute: metadata } = model;
+	const group = metadata?.group || [id, target, metadata?.canonicalId].some(value => typeof value === "string" && /^(?:auto|group)\//.test(value));
+	const route = target !== undefined ? target : metadata?.canonicalId ?? id;
+	if (!validQuotaId(route) || (target !== undefined && metadata && target !== metadata.canonicalId)) {
+		return { id, group, concrete: false };
+	}
+	return { id: route, group, concrete: !group && route.includes("/") };
 }
 
 /** An observed retry opportunity, not a guarantee that the next request can run. */
@@ -81,7 +110,7 @@ function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
 	});
 }
 
-async function getJSON(connection: MagpieConnection, path: string, endpoint: "quotas" | "route", signal: AbortSignal): Promise<unknown> {
+async function getJSON(connection: MagpieConnection, path: string, endpoint: "quotas" | "route" | "accounts", signal: AbortSignal): Promise<unknown> {
 	checkCancelled(signal);
 	const controller = new AbortController();
 	const abort = () => controller.abort();
@@ -164,19 +193,22 @@ function providerId(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0 && value === value.trim()
 		&& !/[\u0000-\u001f\u007f]/.test(value) && value.split("/").every(part => part.length > 0);
 }
-function providerFor(model: string | undefined, providers: string[]): string | undefined {
+export function providerFor(model: string | undefined, providers: ReadonlySet<string>): string | undefined {
 	if (!model) return undefined;
 	// Include even unusable/balance cards in prefix selection: a parent's card
 	// must not stand in for a more specific remote provider's missing reading.
-	return providers.filter(provider => model.startsWith(`${provider}/`) && model.length > provider.length + 1)
-		.sort((a, b) => b.length - a.length)[0];
+	for (let end = model.lastIndexOf("/", model.length - 2); end > 0; end = model.lastIndexOf("/", end - 1)) {
+		const prefix = model.slice(0, end);
+		if (providers.has(prefix)) return prefix;
+	}
+	return undefined;
 }
 function quotaCards(quotas: unknown) {
 	if (!object(quotas) || quotas.object !== "list" || !Array.isArray(quotas.data)) {
 		throw new QuotaLookupError("Magpie quotas returned an invalid list; check gateway compatibility.");
 	}
 	const cards = quotas.data.filter(object);
-	const providers = [...new Set(cards.flatMap(card => providerId(card.provider) ? [card.provider] : []))];
+	const providers = new Set(cards.flatMap(card => providerId(card.provider) ? [card.provider] : []));
 	return { cards, providers };
 }
 function percentageWindow(window: Record<string, unknown>): window is Record<string, unknown> & { used?: number; remaining?: number } {
@@ -193,22 +225,98 @@ function exhausted(window: Record<string, unknown>, threshold: number): boolean 
 		|| (typeof window.remaining === "number" && window.remaining <= 100 - threshold);
 }
 
-function describeWindow(window: unknown, now: number): string | undefined {
+interface WindowReading { remaining?: number; used?: number; resetsAt?: number; credits?: boolean; unlimited?: boolean }
+export function quotaWindowReading(window: unknown, now: number): WindowReading | undefined {
 	// Magpie fills unread windows with 100% after a reset. Separate lanes and side allowances don't govern model usage.
-	if (!object(window) || !percentageWindow(window) || window.stale || window.notReadSince !== undefined
-		|| window.lane || window.aside || window.apart) return undefined;
+	if (!object(window) || window.stale || window.notReadSince !== undefined || window.lane || window.aside || window.apart) return undefined;
+	const resetsAt = timestamp(window.resetsAt);
+	if (window.resetsAt !== undefined && (resetsAt === undefined || resetsAt <= now)) return undefined;
+	if (window.unlimited === true && (window.text === undefined || window.text === false) && window.balance === undefined) {
+		return { unlimited: true, resetsAt };
+	}
+	if (!percentageWindow(window)) return undefined;
 	const { remaining, used } = window;
-	const reset = timestamp(window.resetsAt);
-	if (window.resetsAt !== undefined && (reset === undefined || reset <= now)) return undefined;
 	if ((remaining === undefined && used === undefined) || (remaining !== undefined && (remaining < 0 || remaining > 100))
 		|| (used !== undefined && (used < 0 || (used > 100 && remaining !== 0)))
 		|| (remaining !== undefined && used !== undefined && Math.abs(remaining - Math.max(0, 100 - used)) > 1e-6)) return undefined;
+	return { remaining, used, resetsAt, credits: window.credits === true };
+}
+
+function describeWindow(window: unknown, now: number): string | undefined {
+	const reading = quotaWindowReading(window, now);
+	if (!reading || reading.unlimited) return undefined;
+	const { remaining, used, resetsAt, credits } = reading;
 	const readings = [];
 	if (remaining !== undefined) readings.push(`${remaining}% remaining`);
 	if (used !== undefined) readings.push(`${used}% used`);
-	readings.push(reset === undefined ? "reset unknown" : `resets ${new Date(reset).toISOString()}`);
-	if (window.credits === true) readings.push("may spend other credits after exhaustion");
+	readings.push(resetsAt === undefined ? "reset unknown" : `resets ${new Date(resetsAt).toISOString()}`);
+	if (credits) readings.push("may spend other credits after exhaustion");
 	return readings.join(", ");
+}
+
+interface QuotaCard { provider: string; kind: "subscription" | "plan"; pin?: string; info: string; windows: unknown[] }
+
+// Only local cards have a pin in this gateway's account namespace. It is a join key, never a display label.
+function localPin(provider: string, row: Record<string, unknown>): string | undefined {
+	if (row.from !== undefined && row.from !== "") return undefined;
+	if (!/^[\p{L}\p{N}._-]+$/u.test(provider) || typeof row.pin !== "string" || !row.pin.startsWith(`${provider}/`)) return undefined;
+	return /^[^/\s\p{C}]+$/u.test(row.pin.slice(provider.length + 1)) ? row.pin : undefined;
+}
+
+/** Retain all provider prefixes, including those offering only a balance, for longest-prefix matching. */
+export async function fetchMagpieQuotaCards(connection: MagpieConnection, signal: AbortSignal) {
+	const scoped = { origin: connectionOrigin(connection), apiKey: connection.apiKey };
+	const { cards, providers } = quotaCards(await getJSON(scoped, "/v1/magpie/quotas", "quotas", signal));
+	checkCancelled(signal);
+	const fetchedAt = Date.now();
+	const subscriptions: QuotaCard[] = [];
+	for (const card of cards) {
+		const { provider, kind } = card;
+		if (!providerId(provider) || (kind !== "subscription" && kind !== "plan")) continue;
+		const pin = localPin(provider, card);
+		const asOf = timestamp(card.asOf);
+		const readAt = timestamp(card.readAt);
+		if (card.stale || card.error || card.readError || !Array.isArray(card.windows) || !card.windows.length
+			|| (card.asOf !== undefined && (asOf === undefined || asOf > fetchedAt))
+			|| (card.readAt !== undefined && (readAt === undefined || readAt > fetchedAt))) {
+			subscriptions.push({ provider, kind, pin, info: card.stale ? " (stale)" : " (reading unavailable)", windows: [] });
+			continue;
+		}
+		// The underlying reading can predate the cached card. Show only normalized timestamps.
+		const observed = readAt ?? asOf;
+		const cached = asOf !== undefined || card.readDeferred || card.readWhenAsked;
+		const info = [];
+		if (cached) info.push("cached");
+		if (observed !== undefined) info.push(`read ${new Date(observed).toISOString()}`);
+		else if (cached) info.push("reading time unknown");
+		subscriptions.push({ provider, kind, pin, info: info.length ? ` (${info.join(", ")})` : "", windows: card.windows });
+	}
+	return { cards: subscriptions, providers, fetchedAt };
+}
+
+/** Optional /quota evidence only. Duplicated pins cannot identify an account, even if one row looks valid. */
+export async function fetchMagpieQuotaAccounts(connection: MagpieConnection, signal: AbortSignal) {
+	const scoped = { origin: connectionOrigin(connection), apiKey: connection.apiKey };
+	const list = await getJSON(scoped, "/v1/magpie/accounts?models=1", "accounts", signal);
+	checkCancelled(signal);
+	if (!object(list) || list.object !== "list" || !Array.isArray(list.data)) {
+		throw new QuotaLookupError("Magpie accounts returned an invalid list. Check gateway compatibility.");
+	}
+	const accounts = new Map<string, { provider: string; on: boolean; models: string[] } | undefined>();
+	for (const row of list.data) {
+		if (!object(row) || typeof row.pin !== "string") continue;
+		const { provider, pin, kind, on, models } = row;
+		if (accounts.has(pin) || !providerId(provider) || localPin(provider, row) !== pin) {
+			accounts.set(pin, undefined);
+		} else if (on === false) {
+			accounts.set(pin, { provider, on, models: [] });
+		} else if (on === true && (kind === "account" || kind === "key") && Array.isArray(models) && models.every(validQuotaId)) {
+			accounts.set(pin, { provider, on, models });
+		} else {
+			accounts.set(pin, undefined);
+		}
+	}
+	return accounts;
 }
 
 export interface ProviderQuota { provider: string; cards: string[]; partial?: boolean }
@@ -217,9 +325,7 @@ const MAX_WINDOWS = 4;
 
 /** Only return anonymous readings for the requested concrete routes. Never consult the last session route. */
 export async function queryMagpieQuotas(connection: MagpieConnection, routes: readonly string[], signal: AbortSignal) {
-	const scoped = { origin: connectionOrigin(connection), apiKey: connection.apiKey };
-	const { cards, providers } = quotaCards(await getJSON(scoped, "/v1/magpie/quotas", "quotas", signal));
-	checkCancelled(signal);
+	const { cards, providers, fetchedAt } = await fetchMagpieQuotaCards(connection, signal);
 	const matched = new Map<string, ProviderQuota>();
 	const result = new Map<string, ProviderQuota>();
 	for (const route of routes) {
@@ -229,37 +335,19 @@ export async function queryMagpieQuotas(connection: MagpieConnection, routes: re
 		matched.set(provider, quota);
 		result.set(route, quota);
 	}
-	const now = Date.now();
 	for (const card of cards) {
-		if (!providerId(card.provider) || (card.kind !== "subscription" && card.kind !== "plan")) continue;
 		const quota = matched.get(card.provider);
 		if (!quota) continue;
 		// Bound output per provider without letting failed or malformed rows crowd out usable readings.
-		const asOf = timestamp(card.asOf);
-		const readAt = timestamp(card.readAt);
-		if (card.stale || card.error || card.readError || !Array.isArray(card.windows) || !card.windows.length || quota.cards.length >= MAX_CARDS
-			|| (card.asOf !== undefined && (asOf === undefined || asOf > now))
-			|| (card.readAt !== undefined && (readAt === undefined || readAt > now))) {
-			quota.partial = true;
-			continue;
-		}
+		if (!card.windows.length || quota.cards.length >= MAX_CARDS) { quota.partial = true; continue; }
 		const readings: string[] = [];
 		for (const window of card.windows) {
 			if (readings.length >= MAX_WINDOWS) { quota.partial = true; break; }
-			const reading = describeWindow(window, now);
+			const reading = describeWindow(window, fetchedAt);
 			if (reading) readings.push(reading);
 			else quota.partial = true;
 		}
-		if (!readings.length) continue;
-		// The underlying reading can predate the cached card. Show only normalized timestamps.
-		const observed = readAt ?? asOf;
-		const cached = asOf !== undefined || card.readDeferred || card.readWhenAsked;
-		const info = [];
-		if (cached) info.push("cached");
-		if (observed !== undefined) info.push(`read ${new Date(observed).toISOString()}`);
-		else if (cached) info.push("reading time unknown");
-		const label = info.length ? ` (${info.join(", ")})` : "";
-		quota.cards.push(`card ${quota.cards.length + 1}${label} [${readings.join(" / ")}]`);
+		if (readings.length) quota.cards.push(`card ${quota.cards.length + 1}${card.info} [${readings.join(" / ")}]`);
 	}
 	return result;
 }

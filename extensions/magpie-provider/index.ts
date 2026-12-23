@@ -17,7 +17,9 @@ import { isOpenAiModelName, magpieModelName } from "./model-identity.ts";
 import { assertNativeCatalog } from "./models-config.ts";
 import { selectMagpiePickerModels } from "./model-picker.ts";
 import { hasConfiguredModelScope } from "./picker-scope.ts";
+import { loadQuotaReport } from "./quota-report.ts";
 import { foremanQuota } from "./quota-tool.ts";
+import { openQuotaView } from "./quota-view.ts";
 import { MAGPIE_SEARCH_SERVER, magpieSearchConfig, type MagpieSearchConnection } from "./mcp.ts";
 import { createMagpieStreams, type MagpieApi } from "./streams.ts";
 import { createMagpiePricingResolver, withMagpiePricing, type MagpiePricing } from "./pricing.ts";
@@ -333,6 +335,21 @@ export default async function magpie(pi: ExtensionAPI): Promise<void> {
 		async execute(_id, _args, signal, _update, ctx) {
 			const text = await foremanQuota(ctx, signal, offline());
 			return { content: [{ type: "text", text }], details: undefined };
+		},
+	});
+	pi.registerCommand("quota", {
+		description: "Show remaining Magpie quota by provider and model, optionally filtered by name",
+		async handler(args, ctx) {
+			pi.appendEntry("pi-extensions.command", { command: "quota", kind: "extension", extension: "magpie-provider" });
+			if (ctx.mode !== "tui" || !ctx.hasUI) {
+				ctx.ui.notify("/quota requires the interactive Pi TUI.", "warning");
+				return;
+			}
+			if (offline()) {
+				ctx.ui.notify("Magpie quota is unavailable while Pi is offline.", "warning");
+				return;
+			}
+			await openQuotaView(ctx, signal => loadQuotaReport(ctx, signal), args.trim());
 		},
 	});
 	pi.registerCommand("magpie-refresh", {

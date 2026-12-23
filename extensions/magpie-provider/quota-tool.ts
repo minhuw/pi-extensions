@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { MagpieModel } from "./model-aliases.ts";
-import { magpieConnection, queryMagpieQuotas, QuotaLookupError, type ProviderQuota } from "./quota.ts";
+import { magpieConnection, queryMagpieQuotas, QuotaLookupError, quotaModelRoute, validQuotaId, type ProviderQuota } from "./quota.ts";
 
 // Magpie also ships independently of the extension that publishes Foreman mode.
 const SESSION_MODES = Symbol.for("pi-extensions.session-modes");
@@ -10,9 +10,6 @@ interface SessionModes {
 	foreman?: Map<string, { workers: readonly Worker[]; thinking?: string }>;
 }
 
-function validId(value: unknown): value is string {
-	return typeof value === "string" && /^[\p{L}\p{N}._:+@-]+(?:\/[\p{L}\p{N}._:+@-]+)*$/u.test(value);
-}
 function foremanWorkers(ctx: ExtensionContext): readonly Worker[] | undefined {
 	const id = ctx.sessionManager.getSessionId();
 	const registry = (globalThis as { [SESSION_MODES]?: SessionModes })[SESSION_MODES];
@@ -35,16 +32,10 @@ function candidate(ctx: ExtensionContext, worker: Worker, offline: boolean): Can
 	try { model = ctx.modelRegistry.find("magpie", worker.modelId) as MagpieModel | undefined; }
 	catch { return { issue: "catalog unavailable" }; }
 	if (model?.provider !== "magpie" || model.id !== worker.modelId) return { issue: "model missing from catalog" };
-	const { magpieAliasTarget: target, magpieRoute: metadata } = model;
-	if (metadata?.group || [model.id, target, metadata?.canonicalId].some(id => typeof id === "string" && /^(?:auto|group)\//.test(id))) {
-		return { issue: "automatic or group route" };
-	}
-	// Only the catalog can establish a shortened route. Never match by owner or final model name.
-	const route = target !== undefined ? target : metadata?.canonicalId ?? model.id;
-	if (!validId(route) || !route.includes("/") || (target !== undefined && metadata && target !== metadata.canonicalId)) {
-		return { issue: "no proven concrete route" };
-	}
-	return { route, model };
+	const route = quotaModelRoute(model);
+	if (route.group) return { issue: "automatic or group route" };
+	if (!route.concrete) return { issue: "no proven concrete route" };
+	return { route: route.id, model };
 }
 
 export async function foremanQuota(ctx: ExtensionContext, toolSignal: AbortSignal | undefined, offline: boolean): Promise<string> {
@@ -55,7 +46,7 @@ export async function foremanQuota(ctx: ExtensionContext, toolSignal: AbortSigna
 	const changed = "Foreman candidates changed during the lookup. Request a new reading.";
 	if (signal.aborted) return cancelled;
 	const candidates = workers.map((worker, index): Candidate & { label: string } => {
-		if (!validId(worker.provider) || !validId(worker.modelId)) {
+		if (!validQuotaId(worker.provider) || !validQuotaId(worker.modelId)) {
 			return { label: `${index + 1}. [identifier withheld]`, issue: "unsupported identifier" };
 		}
 		return { label: `${index + 1}. ${worker.provider}/${worker.modelId}`, ...candidate(ctx, worker, offline) };

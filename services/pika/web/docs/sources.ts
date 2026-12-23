@@ -106,6 +106,7 @@ const commandEntries: [string, string, string, string?][] = [
 	["relay", "pika", "Check relay status, send messages, join or leave rooms, or toggle relay for this session."],
 	["memory", "pika", "Check memory dream status, start or stop a dream, or view the memory log."],
 	["magpie-refresh", "magpie-provider", "Refresh the gateway's model catalog."],
+	["quota", "magpie-provider", "Check Magpie quota usage and reset times."],
 	["magpie-native-compaction", "magpie-provider", "Check whether native compaction is enabled for the selected model."],
 	["fast", "magpie-provider", "Toggle priority Fast mode for eligible Magpie Responses models."],
 	["magpie-auto-continue", "magpie-provider", "Inspect, toggle, cancel, or resume automatic retry after a quota reset."],
