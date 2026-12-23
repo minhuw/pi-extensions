@@ -1,6 +1,5 @@
 import type { ForemanPool } from "../session-modes.ts";
 
-export const FOREMAN = "foreman";
 export const SETUP = "/foreman <provider/model> [more provider/model ...] [thinking]";
 const PICKER = "/foreman models (TUI picker)";
 export const FOREMAN_USAGE = `/foreman [on | off | status | board [clear]], ${PICKER} or ${SETUP}`;

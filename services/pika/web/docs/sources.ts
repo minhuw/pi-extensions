@@ -73,6 +73,7 @@ const commandEntries: [string, string, string, string?][] = [
 	["agents", "subagents", "Inspect and manage the agent fleet and settings."],
 	["council", "council", "Convene the three-model technical council on an architectural or design question."],
 	["swarm", "delegation", "Toggle swarm mode, inspect or clear the swarm board, or set the default."],
+	["foreman", "delegation", "Toggle Foreman mode or choose models for background workers."],
 	["herder", "herder", "Start or manage a verified coding run."],
 	["herder-improve", "herder", "Audit a repository and choose improvements for a Herder run."],
 	["herder-simplify", "herder", "Audit a repository and choose simplifications for a Herder run."],

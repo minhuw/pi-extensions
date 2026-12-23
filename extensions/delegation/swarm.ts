@@ -10,12 +10,13 @@ import { readJsonDefault, writeJsonDefault } from "../json-default.ts";
 import { claimDelegationMode, type DelegationMode, type ForemanPool } from "../session-modes.ts";
 import { formatBoard, isConversation, isCoordinator, pruneSettled, swarmBoards, type SwarmBoard } from "./board.ts";
 import {
-	FOREMAN, FOREMAN_PREFIX, FOREMAN_USAGE, SETUP, foremanPrompt, foremanStatus, isForemanPool, samePool, verifyPool,
+	FOREMAN_PREFIX, FOREMAN_USAGE, SETUP, foremanPrompt, foremanStatus, isForemanPool, samePool, verifyPool,
 	type ForemanEntry, type WorkerVerifier,
 } from "./foreman.ts";
 import { pickForemanWorkers } from "./worker-picker.ts";
 
 const NAME = "swarm";
+const FOREMAN = "foreman";
 const STATUS = "🐝 swarm";
 const SYNTAX = "/swarm [on | off | status | board [clear] | default [on | off] | model | [<agent>] <provider/model> [thinking] | [<agent>] inherit [thinking]]";
 const USAGE = `Usage: ${SYNTAX}`;
