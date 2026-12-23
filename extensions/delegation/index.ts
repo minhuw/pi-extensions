@@ -6,8 +6,9 @@ import { registerSwarm } from "./swarm.ts";
 
 /** Swarm and Foreman share a board and a coach for context, stalled agents and blocked cards. */
 export default function delegationExtension(pi: ExtensionAPI): void {
-	const isDelegating = registerSwarm(pi);
-	registerArena(pi);
+	// Swarm must claim the session first. Commands read the live counts only when invoked.
+	const isDelegating = registerSwarm(pi, ctx => arenaActivity(ctx));
+	const arenaActivity = registerArena(pi);
 	// Restore the board before the coach seeds known blockers on session_start and session_tree.
 	registerBoard(pi, isDelegating);
 	registerCoach(pi, isDelegating);

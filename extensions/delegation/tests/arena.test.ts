@@ -4,6 +4,7 @@ import { claimDelegationMode, sessionModes, type ForemanPool } from "../../sessi
 import { arenaHistory } from "../arena-history.ts";
 import type { ArenaQuota } from "../arena-pairs.ts";
 import { registerArena, type ArenaRunner } from "../arena.ts";
+import { CONCURRENCY } from "../foreman.ts";
 
 const shared = globalThis as Record<symbol, unknown>;
 const HOOK = Symbol.for("pi-extensions.subagent-model-overrides");
@@ -66,7 +67,7 @@ function start(manager = SessionManager.inMemory(), initial = pool, signal?: Abo
 	} as unknown as ExtensionAPI;
 	const run = vi.fn<ArenaRunner["runArenaWorker"]>(async (_id, { slot }) => worker(slot));
 	shared[HOOK] = { runArenaWorker: run };
-	registerArena(pi);
+	const activity = registerArena(pi);
 	emit("session_start");
 	const call = (name: string, raw: unknown, signal?: AbortSignal) => {
 		const tool = tools.get(name)!;
@@ -74,25 +75,43 @@ function start(manager = SessionManager.inMemory(), initial = pool, signal?: Abo
 	};
 	return {
 		ctx, manager, id, mode, emit, tools, exec, run, sendMessage, notify, active: () => active,
-		history: () => arenaHistory(ctx),
+		history: () => arenaHistory(ctx), activity: () => activity(ctx),
 		quota: (rows: Promise<readonly ArenaQuota[]>, onAbort?: () => void) => events.on("pi-extensions.foreman-quota", raw => {
 			const { signal, respond } = raw as { signal: AbortSignal; respond: (value: typeof rows) => void };
 			if (onAbort) signal.addEventListener("abort", onAbort, { once: true });
 			respond(rows);
 		}),
-		launch: (signal?: AbortSignal) => call("foreman_arena", task, signal),
+		launch: (signal?: AbortSignal, description = task.description) => call("foreman_arena", { ...task, description }, signal),
 		vote: (match_id: string, fields: object, signal?: AbortSignal) => call("foreman_verdict", { match_id, ...fields }, signal),
 	};
 }
 
 function attachTui(ctx: ExtensionContext) {
-	let view: { render(width: number): string[] } | undefined;
-	const setWidget = vi.fn((key: string, factory?: (tui: unknown, theme: unknown) => typeof view) => {
-		expect(key).toBe("foreman-arena");
-		view = factory?.({ requestRender: vi.fn() }, { fg: (_: string, text: string) => text });
+	type View = { render(width: number): string[] };
+	const views = new Map<string, View>();
+	const setWidget = vi.fn((key: string, factory?: (tui: unknown, theme: unknown) => View) => {
+		expect(key).toMatch(/^foreman-arena-/);
+		if (factory) views.set(key, factory({ requestRender: vi.fn() }, { fg: (_: string, text: string) => text }));
+		else views.delete(key);
 	});
 	Object.assign(ctx, { mode: "tui", hasUI: true, ui: { ...ctx.ui, setWidget } });
-	return { setWidget, lines: () => view?.render(80) ?? [] };
+	return { setWidget, lines: () => [...views.values()].flatMap(view => view.render(80)) };
+}
+
+function holdWorkers(h: ReturnType<typeof start>) {
+	const pending = new Map<string, (() => void)[]>();
+	h.run.mockImplementation((_id, req) => new Promise<Result>(resolve => {
+		req.onProgress?.({ activity: "editing", tokens: 12 });
+		const sides = pending.get(req.matchId) ?? [];
+		sides.push(() => resolve(worker(req.slot)));
+		pending.set(req.matchId, sides);
+	}));
+	return async (id: string) => {
+		const sides = pending.get(id)!;
+		expect(sides).toHaveLength(2);
+		for (const complete of sides) complete();
+		await flush();
+	};
 }
 
 afterEach(() => {
@@ -101,13 +120,110 @@ afterEach(() => {
 	delete shared[SESSION];
 });
 
+it("accepts five simultaneous tasks by default and rejects the sixth before launching workers", async () => {
+	const h = start();
+	const batch = Promise.all(Array.from({ length: 5 }, () => h.launch()));
+	await expect(h.launch()).rejects.toThrow(/limit reached \(5\)/);
+	await batch;
+	await flush();
+	expect(h.run).toHaveBeenCalledTimes(10);
+	expect(h.activity()).toBe("0 in progress, 4 queued for review, 1 awaiting verdict.");
+	await expect(h.launch()).rejects.toThrow(/limit reached \(5\)/);
+	h.emit("session_shutdown");
+});
+
+it("runs three matches, reserves before preflight and delivers one ballot at a time in completion order", async () => {
+	const h = start();
+	h.manager.appendCustomEntry(CONCURRENCY, 3);
+	const ui = attachTui(h.ctx);
+	const complete = holdWorkers(h);
+	const batch = Promise.all(["First", "Second", "Third"].map(name => h.launch(undefined, name)));
+	await expect(h.launch()).rejects.toThrow(/limit reached \(3\)/);
+	const [first, second, third] = (await batch).map(r => r.details.match_id);
+	expect(h.run).toHaveBeenCalledTimes(6);
+	expect(ui.lines().filter(line => line.startsWith("Arena"))).toEqual(["Arena · First", "Arena · Second", "Arena · Third"]);
+	expect(ui.lines().filter(line => line.includes("editing"))).toHaveLength(6);
+	await complete(second);
+	await complete(third);
+	expect(h.activity()).toBe("1 in progress, 1 queued for review, 1 awaiting verdict.");
+	await complete(first);
+	expect(ui.lines().filter(line => line === "queued for review")).toHaveLength(2);
+	expect(ui.lines().filter(line => line === "awaiting verdict")).toHaveLength(1);
+	expect(ui.lines().join(" ")).not.toMatch(/north|beta|child-|private-/);
+	expect(h.history().pending).toBe(second);
+	expect(h.history().matches.get(third)?.last.phase).toBe("dispatch");
+	const vote = { verdict: "tie", reason: "Same results" };
+	await expect(h.vote(first, vote)).rejects.toThrow(/phase/);
+	await expect(h.launch()).rejects.toThrow(/awaiting a verdict/);
+	for (const [index, id] of [second, third, first].entries()) {
+		expect(h.sendMessage).toHaveBeenCalledTimes(index + 1);
+		expect(h.sendMessage.mock.calls[index][0].content).toContain(id);
+		expect(h.history().pending).toBe(id);
+		await h.vote(id, vote);
+	}
+	expect(h.history().pending).toBeUndefined();
+	const phases = h.manager.getBranch().flatMap(e => e.type === "custom" && e.customType === "foreman-arena" ? [(e.data as { phase: string }).phase] : []);
+	expect(phases).toEqual(["dispatch", "dispatch", "dispatch", "ready", "verdict", "ready", "verdict", "ready", "verdict"]);
+	expect(JSON.stringify(h.manager.getBranch())).not.toMatch(/Private instructions|Implementation|fixed the boundary/);
+	h.emit("session_shutdown");
+	expect(ui.lines()).toEqual([]);
+});
+
+it("draws from current history after simultaneous Git checks and favors idle workers", async () => {
+	const h = start(undefined, { ...pool, workers: [...pool.workers, { provider: "other", modelId: "gamma" }, { provider: "other", modelId: "delta" }] });
+	holdWorkers(h);
+	const calls = await Promise.all([h.launch(), h.launch(), h.launch()]);
+	const ids = calls.map(r => r.details.match_id);
+	expect(new Set(ids.map(id => h.history().matches.get(id)!.dispatch.pairKey)).size).toBe(3);
+	expect(new Set(h.run.mock.calls.slice(0, 4).map(([, req]) => req.slot)).size).toBe(4);
+	h.emit("session_shutdown");
+});
+
+it("does not lose the next queued report if delivery fails or an earlier vote is retried", async () => {
+	const h = start();
+	const [first, second, third] = (await Promise.all([h.launch(), h.launch(), h.launch()])).map(r => r.details.match_id);
+	await flush();
+	expect(h.history().pending).toBe(first);
+	h.sendMessage.mockImplementationOnce(() => { throw new Error("private details"); });
+	const vote = { verdict: "neither", reason: "Failed edge case" };
+	await h.vote(first, vote);
+	expect(h.history().matches.get(second)?.last).toMatchObject({ phase: "failed", failure: "error" });
+	expect(h.history().pending).toBe(third);
+	await expect(h.vote(first, vote)).rejects.toThrow(/phase/);
+	expect(h.sendMessage).toHaveBeenCalledTimes(3);
+	expect(h.notify).toHaveBeenCalledTimes(1);
+});
+
+it("cancels a queued task without dropping the pending ballot or stopping its live peer", async () => {
+	const h = start();
+	const complete = holdWorkers(h);
+	const controller = new AbortController();
+	const [first, queued, live] = (await Promise.all([h.launch(), h.launch(controller.signal), h.launch()])).map(r => r.details.match_id);
+	await complete(first);
+	await complete(queued);
+	controller.abort();
+	expect(h.history().matches.get(queued)?.last).toMatchObject({ phase: "failed", failure: "cancelled" });
+	expect(h.history().pending).toBe(first);
+	expect(h.run.mock.calls.filter(([, req]) => req.matchId === live).every(([, req]) => !req.signal.aborted)).toBe(true);
+	await complete(live);
+	h.emit("session_shutdown");
+	const restored = start(h.manager);
+	expect(restored.history().pending).toBe(first);
+	expect(restored.activity()).toBe("0 in progress, 0 queued for review, 1 awaiting verdict.");
+	expect(restored.history().matches.get(live)?.last).toMatchObject({ phase: "failed", failure: "cancelled" });
+	await restored.vote(first, { verdict: "A", reason: "Verified" });
+	expect(restored.sendMessage).not.toHaveBeenCalled();
+	expect(h.sendMessage).toHaveBeenCalledTimes(1);
+});
+
 it("reserves before quota, launches together and produces exactly one anonymous, independently testable report", async () => {
 	const h = start();
+	h.manager.appendCustomEntry(CONCURRENCY, 1);
 	h.quota(Promise.resolve([{ slot: 1, status: "available", canonicalId: "alias-name" }]));
 	let complete!: (result: Result) => void;
 	h.run.mockImplementationOnce(() => new Promise<Result>(resolve => { complete = resolve; }));
 	const first = h.launch();
-	await expect(h.launch()).rejects.toThrow(/already/);
+	await expect(h.launch()).rejects.toThrow(/limit reached/);
 	const receipt = await first;
 	const matchId = receipt.details.match_id;
 	expect(receipt.content[0].text).toContain(`match_id ${matchId}`);
@@ -231,6 +347,7 @@ it("keeps a verdict recorded synchronously during a send that then throws", asyn
 
 it("restores the exact ballot phase on reload, rejects duplicate or mixed ballots, and records actual use separately", async () => {
 	const h = start();
+	h.manager.appendCustomEntry(CONCURRENCY, 1);
 	const { match_id } = (await h.launch()).details;
 	await flush();
 	h.emit("session_shutdown");
@@ -339,14 +456,15 @@ it("aborts a hung quota lookup without spending a pair and releases the reservat
 	const off = h.quota(new Promise(() => {}), aborted);
 	const expired = expect(h.launch()).rejects.toThrow(/^Arena preflight timed out\. Check worker quota and Git status, then retry\.$/);
 	vi.advanceTimersByTime(25_000);
-	await expect(h.launch()).rejects.toThrow(/already/);
+	h.manager.appendCustomEntry(CONCURRENCY, 1);
+	await expect(h.launch()).rejects.toThrow(/limit reached/);
 	vi.advanceTimersByTime(5_000);
 	await expired;
 	expect(aborted).toHaveBeenCalledTimes(1);
 	expect(h.exec).not.toHaveBeenCalled();
 	expect(h.run).not.toHaveBeenCalled();
 	expect(h.sendMessage).not.toHaveBeenCalled();
-	expect(h.manager.getBranch()).toEqual([]);
+	expect(h.history().used).toEqual([]);
 	expect(vi.getTimerCount()).toBe(0);
 
 	off();

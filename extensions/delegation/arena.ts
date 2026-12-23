@@ -4,7 +4,8 @@ import { Type, type Static } from "typebox";
 import { sessionModes, unsubscribeModeListener, type ForemanPool } from "../session-modes.ts";
 import { arenaBase, blindCandidate } from "./arena-artifacts.ts";
 import { ADOPTIONS, VERDICTS, arenaHistory, judge, record, summary, type Failure, type Sides, type WorkerRecord } from "./arena-history.ts";
-import { chooseArenaPair, readArenaQuota } from "./arena-pairs.ts";
+import { prepareArenaPair, readArenaQuota } from "./arena-pairs.ts";
+import { arenaConcurrency } from "./foreman.ts";
 import { createArenaWidget, type ArenaProgress } from "./arena-widget.ts";
 import { isCoordinator } from "./board.ts";
 
@@ -101,16 +102,36 @@ async function compare(
 	].join("\n\n") };
 }
 
-export function registerArena(pi: ExtensionAPI): void {
+export function registerArena(pi: ExtensionAPI): (ctx: ExtensionContext) => string {
 	let session: { id: string; owner?: symbol } | undefined;
-	let active: { pool: ForemanPool; cancel: () => void } | undefined;
-	// The display outlives the runners while the judge reviews their work.
-	let display: { pool: ForemanPool; matchId: string; widget: NonNullable<ReturnType<typeof createArenaWidget>> } | undefined;
+	type Run = { pool: ForemanPool; cancel: () => void; pairKey?: string };
+	type Widget = NonNullable<ReturnType<typeof createArenaWidget>>;
+	// Reservations cover preflight, execution and the in-memory review queue. The branch holds
+	// the one delivered ballot, which also counts toward the limit and survives a reload.
+	const runs = new Map<string, Run>();
+	const waiting = new Map<string, () => void>();
+	const displays = new Map<string, { pool: ForemanPool; widget: Widget }>();
+	let delivering = false;
 
-	function clearDisplay() {
-		const previous = display;
-		display = undefined;
-		previous?.widget.dispose();
+	function cancelInactive(pool?: ForemanPool) {
+		for (const run of runs.values()) if (run.pool !== pool) run.cancel();
+		for (const display of displays.values()) if (display.pool !== pool) display.widget.dispose();
+	}
+
+	// Only publish ready immediately before delivery. Later completions stay private until
+	// this ballot closes. A synchronous vote or a failed send may free the slot right away.
+	function deliverNext(ctx: ExtensionContext) {
+		if (delivering) return;
+		delivering = true;
+		try {
+			while (waiting.size && !arenaHistory(ctx).pending) {
+				const [id, deliver] = waiting.entries().next().value!;
+				waiting.delete(id);
+				deliver();
+			}
+		} finally {
+			delivering = false;
+		}
 	}
 
 	function poolFor(id: string): ForemanPool | undefined {
@@ -129,14 +150,12 @@ export function registerArena(pi: ExtensionAPI): void {
 	function onMode(id: string): void {
 		if (id !== session?.id) return;
 		const pool = poolFor(id);
-		if (active && active.pool !== pool) active.cancel();
-		if (display && display.pool !== pool) clearDisplay();
+		cancelInactive(pool);
 		activate(!!pool);
 	}
 
 	function restore(event: { type: string }, ctx: ExtensionContext): void {
-		active?.cancel();
-		clearDisplay();
+		cancelInactive();
 		if (!isCoordinator(ctx)) {
 			session = undefined;
 			unsubscribeModeListener(onMode);
@@ -151,15 +170,14 @@ export function registerArena(pi: ExtensionAPI): void {
 	pi.on("session_start", restore);
 	pi.on("session_tree", restore);
 	pi.on("session_shutdown", () => {
-		active?.cancel();
-		clearDisplay();
+		cancelInactive();
 		unsubscribeModeListener(onMode);
 		session = undefined;
 	});
 
 	pi.registerTool({
-		name: TOOLS[0], label: "Foreman Arena", defaultActive: false, exposure: "model-only", executionMode: "sequential",
-		description: "Launch two approved workers on the same self-contained task in isolated worktrees from a clean HEAD. End your turn immediately. One blind comparison arrives automatically. Only one match may await a verdict.",
+		name: TOOLS[0], label: "Foreman Arena", defaultActive: false, exposure: "model-only",
+		description: "Launch two approved workers per task in isolated worktrees from a clean HEAD. Dispatch independent tasks together up to the Foreman concurrency limit, then end your turn. Blind comparisons arrive one at a time in completion order.",
 		parameters: request,
 		async execute(parentToolCallId, { description, category, prompt }, signal, _update, ctx) {
 			const id = ctx.sessionManager.getSessionId();
@@ -168,16 +186,20 @@ export function registerArena(pi: ExtensionAPI): void {
 			const caller = signal && ctx.signal && signal !== ctx.signal ? AbortSignal.any([signal, ctx.signal]) : signal ?? ctx.signal;
 			if (caller?.aborted) throw new Error("Arena cancelled.");
 			if (!description.trim() || !category.trim() || !prompt.trim()) throw new Error("Arena needs a description, category and prompt.");
-			if (active) throw new Error("A match is already running. End your turn now.");
-			const { pending, used } = arenaHistory(ctx);
-			if (pending) throw new Error(`Arena match_id ${pending} is awaiting a verdict.`);
+			const limit = arenaConcurrency(ctx);
+			const { pending } = arenaHistory(ctx);
+			if (runs.size + Number(!!pending) >= limit) {
+				throw new Error(pending
+					? `Arena concurrency limit reached (${limit}). Match ${pending} is awaiting a verdict.`
+					: `Arena concurrency limit reached (${limit}). End your turn and resume after a report.`);
+			}
 
 			const controller = new AbortController();
 			const matchId = randomUUID();
 			const workers: Sides<WorkerRecord> = { A: {}, B: {} };
 			const cancel = () => finish({ failure: "cancelled" }, false);
-			const run = { pool, cancel };
-			active = run; // Reserve synchronously, including while quota and the clean base are being checked.
+			const run: Run = { pool, cancel };
+			runs.set(matchId, run); // Reserve before the first await so simultaneous calls cannot overbook.
 			let dispatched = false;
 			let preflightTimedOut = false;
 			let timer = setTimeout(() => {
@@ -188,12 +210,13 @@ export function registerArena(pi: ExtensionAPI): void {
 			caller?.addEventListener("abort", cancel, { once: true });
 
 			function release() {
-				if (active === run) active = undefined;
+				runs.delete(matchId);
+				waiting.delete(matchId);
 				clearTimeout(timer);
 				caller?.removeEventListener("abort", cancel);
 			}
 			function finish(outcome: Outcome, notify = true) {
-				if (active !== run) return;
+				if (!runs.has(matchId)) return;
 				release();
 				if ("failure" in outcome) controller.abort();
 				if (!dispatched) return;
@@ -205,7 +228,7 @@ export function registerArena(pi: ExtensionAPI): void {
 					if (notify && (poolFor(id) !== pool || caller?.aborted)) return;
 					record(pi, matchId, "failure" in outcome ? { phase: "failed", failure: outcome.failure, workers } : { phase: "ready", workers });
 					if (!notify) return;
-					if ("report" in outcome && display?.matchId === matchId) display.widget.ready();
+					if ("report" in outcome) displays.get(matchId)?.widget.ready();
 					const text = "report" in outcome ? outcome.report : `Operational failure (${outcome.failure}). No score or winner. Do not submit a verdict. Reassess the task before retrying.`;
 					try {
 						pi.sendMessage({ customType: "foreman-arena-ready", content: `Arena match_id ${matchId}\n${text}`, display: false }, { triggerTurn: true, deliverAs: "followUp" });
@@ -223,15 +246,26 @@ export function registerArena(pi: ExtensionAPI): void {
 				} catch {
 					console.error("Arena could not save the match outcome. Check session storage before retrying.");
 				} finally {
-					if (!awaitingVerdict && display?.matchId === matchId) clearDisplay();
+					if (!awaitingVerdict) displays.get(matchId)?.widget.dispose();
 				}
 			}
 
-			const current = () => active === run && !caller?.aborted && ctx.sessionManager.getSessionId() === id && poolFor(id) === pool && isCoordinator(ctx);
+			const current = () => runs.has(matchId) && !caller?.aborted && ctx.sessionManager.getSessionId() === id && poolFor(id) === pool && isCoordinator(ctx);
+			function completed(outcome: Outcome) {
+				if (!runs.has(matchId)) return;
+				if ("failure" in outcome) return finish(outcome);
+				if (!current()) return cancel();
+				clearTimeout(timer);
+				run.pairKey = undefined;
+				waiting.set(matchId, () => finish(outcome));
+				deliverNext(ctx);
+				if (waiting.has(matchId)) displays.get(matchId)?.widget.ready(true);
+			}
+
 			try {
 				const rows = await readArenaQuota(pi, ctx, controller.signal);
 				if (!current()) throw new Error();
-				const choice = chooseArenaPair(pool, rows, used);
+				const choice = prepareArenaPair(pool, rows);
 				if (choice.kind === "none") return reply("Arena unavailable. No eligible workers. Skip dispatch.");
 				if (choice.kind === "single") return reply(`Only one eligible worker. Use ordinary Agent with subagent_type: "worker", worker_slot: ${choice.slot}, run_in_background: true and the same task. No match was started.`);
 				const runner = (globalThis as { [OVERRIDES]?: ArenaRunner })[OVERRIDES];
@@ -239,7 +273,10 @@ export function registerArena(pi: ExtensionAPI): void {
 				const { cwd } = ctx;
 				const baseSha = await arenaBase(pi, cwd, controller.signal);
 				if (!current()) throw new Error();
-				const { slots, key: pairKey, reset } = choice;
+				// A parallel preflight may have spent a pair during either await. Draw and record atomically.
+				const running = [...runs.values()].flatMap(other => other.pairKey ? [other.pairKey] : []);
+				const { slots, key: pairKey, reset } = choice.draw(arenaHistory(ctx).used, running);
+				run.pairKey = pairKey;
 				const identities: string[] = [];
 				const models = slots.map(slot => {
 					const { provider, modelId } = pool.workers[slot - 1];
@@ -258,24 +295,22 @@ export function registerArena(pi: ExtensionAPI): void {
 				clearTimeout(timer);
 				timer = setTimeout(() => finish({ failure: "timeout" }), MATCH_TIMEOUT);
 				timer.unref();
-				clearDisplay();
 				// Only the live Subagents owner emits progress, and only if widgets are enabled.
 				const onProgress = (side: "A" | "B") => (progress: ArenaProgress) => {
-					if (!current()) return;
-					if (!display) {
-						const widget = createArenaWidget(ctx, `Arena · ${title}`);
-						if (widget) display = { pool, matchId, widget };
+					if (!current() || waiting.has(matchId)) return;
+					if (!displays.has(matchId)) {
+						const widget = createArenaWidget(ctx, `Arena · ${title}`, `foreman-arena-${matchId}`, () => displays.delete(matchId));
+						if (widget) displays.set(matchId, { pool, widget });
 					}
-					display?.widget.update(side, progress);
+					displays.get(matchId)?.widget.update(side, progress);
 				};
 				void compare(pi, cwd, baseSha, controller.signal, identities, slots, a, workers, (slot, side) => runner.runArenaWorker(id, {
 					slot, prompt, baseSha, matchId, parentToolCallId, signal: controller.signal,
 					...(ctx.mode === "tui" && ctx.hasUI && { onProgress: onProgress(side) }),
 				}), (side, worker) => {
-					if (display?.matchId !== matchId) return;
-					display.widget.update(side, { activity: worker.failure ? "failed" : "done", tokens: worker.tokens, durationMs: worker.durationMs });
-				}).then(finish, () => finish({ failure: "error" }));
-				return reply(`Arena match_id ${matchId} dispatched. End your turn now. Do not wait, poll or inspect workers. One anonymous A/B report will follow.`, matchId);
+					displays.get(matchId)?.widget.update(side, { activity: worker.failure ? "failed" : "done", tokens: worker.tokens, durationMs: worker.durationMs });
+				}).then(completed, () => finish({ failure: "error" }));
+				return reply(`Arena match_id ${matchId} dispatched. End your turn after the batch. Do not wait, poll or inspect workers. Anonymous reports arrive one at a time.`, matchId);
 			} catch {
 				if (preflightTimedOut) throw new Error("Arena preflight timed out. Check worker quota and Git status, then retry.");
 				throw new Error(controller.signal.aborted ? "Arena cancelled." : "Arena could not start. Check worker availability and use a clean, committed Git checkout.");
@@ -293,8 +328,9 @@ export function registerArena(pi: ExtensionAPI): void {
 			if (!poolFor(ctx.sessionManager.getSessionId()) || !isCoordinator(ctx)) throw new Error(UNAVAILABLE);
 			if (signal?.aborted || ctx.signal?.aborted) throw new Error("Arena cancelled.");
 			const matchId = match_id.trim();
-			const match = arenaHistory(ctx).matches.get(matchId);
-			if (match?.last.phase === "ready" && verdict && VERDICTS.includes(verdict) && reason?.trim() && adopted === undefined && repaired === undefined) {
+			const { matches, pending } = arenaHistory(ctx);
+			const match = matches.get(matchId);
+			if (pending === matchId && match?.last.phase === "ready" && verdict && VERDICTS.includes(verdict) && reason?.trim() && adopted === undefined && repaired === undefined) {
 				const { workers } = match.last;
 				const { mapping } = match.dispatch;
 				const lines = (["A", "B"] as const).map(side => {
@@ -303,9 +339,8 @@ export function registerArena(pi: ExtensionAPI): void {
 					return `${side} = ${provider}/${modelId} (${branch && commit ? `branch ${branch}, commit ${commit}` : "unchanged base"})`;
 				});
 				record(pi, matchId, { phase: "verdict", verdict, reason: summary(reason, 800), judge: judge(ctx) });
-				if (display?.matchId === matchId) {
-					display.widget.reveal({ A: mapping.A.modelId, B: mapping.B.modelId }, `Verdict · ${verdict}`);
-				}
+				displays.get(matchId)?.widget.reveal({ A: mapping.A.modelId, B: mapping.B.modelId }, `Verdict · ${verdict}`);
+				deliverNext(ctx);
 				return reply(`Verdict saved.\n${lines.join("\n")}\nReview the pinned commits and integrate the changes you choose. Nothing was merged. Then report adopted and repaired with foreman_verdict.`, matchId);
 			}
 			if (match?.last.phase === "verdict" && adopted && ADOPTIONS.includes(adopted) && typeof repaired === "boolean" && verdict === undefined && reason === undefined) {
@@ -315,4 +350,11 @@ export function registerArena(pi: ExtensionAPI): void {
 			throw new Error("Invalid Arena ballot or phase. Submit verdict and reason once after the report, then adopted and repaired once after integration.");
 		},
 	});
+
+	// In-flight tasks belong to this activation. Only the delivered ballot survives a reload.
+	return ctx => {
+		if (!poolFor(ctx.sessionManager.getSessionId())) return "";
+		const { pending } = arenaHistory(ctx);
+		return `${runs.size - waiting.size} in progress, ${waiting.size} queued for review, ${pending ? 1 : 0} awaiting verdict.`;
+	};
 }

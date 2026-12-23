@@ -8,10 +8,7 @@ export type ArenaQuota = {
 	status: "available" | "exhausted" | "unknown";
 };
 
-export type ArenaChoice =
-	| { kind: "pair"; slots: [number, number]; key: string; reset: boolean }
-	| { kind: "single"; slot: number }
-	| { kind: "none" };
+type Pair = { slots: [number, number]; key: string; reset: boolean };
 
 const identity = (provider: string, modelId: string) => JSON.stringify([provider, modelId]);
 
@@ -50,12 +47,14 @@ function waitForQuota(response: Promise<readonly ArenaQuota[]>, signal: AbortSig
 	});
 }
 
-type Candidate = { slot: number; id: string; verified: boolean; group?: string; counts: number[] };
+type Candidate = { slot: number; id: string; verified: boolean; group?: string; priority: number; counts: number[] };
 
-// Each verified slot is worth two tiers. Only two known, distinct groups break a tie.
-const emptyCounts = () => [0, 0, 0, 0, 0, 0];
+// Prefer verified quota, then idle models, then distinct known quota groups. One verified
+// model outweighs both idle bonuses. There are five possible priority indices (0 through 4).
+const PRIORITIES = 5;
+const emptyCounts = () => Array<number>(4 * (PRIORITIES - 1) + 2).fill(0);
 function tier(a: Candidate, b: Candidate): number {
-	return 2 * (Number(a.verified) + Number(b.verified)) + Number(!!a.group && !!b.group && a.group !== b.group);
+	return 2 * (a.priority + b.priority) + Number(!!a.group && !!b.group && a.group !== b.group);
 }
 
 function candidates(pool: ForemanPool, rows: readonly ArenaQuota[]) {
@@ -84,7 +83,7 @@ function candidates(pool: ForemanPool, rows: readonly ArenaQuota[]) {
 		const previous = models.get(id);
 		if (previous && (previous.verified || !verified)) continue;
 		models.delete(id); // Keep representatives in ascending slot order when replacing an alias.
-		models.set(id, { slot, id, verified, group, counts: emptyCounts() });
+		models.set(id, { slot, id, verified, group, priority: 0, counts: [] });
 	}
 	return models;
 }
@@ -106,17 +105,17 @@ function countPartners(models: Map<string, Candidate>, drawn: Set<string>): bool
 	const reset = used === models.size * (models.size - 1) / 2;
 	if (reset) drawn.clear();
 
-	// Count earlier slots by verification and group without enumerating the quadratic pair list.
-	const earlier = Array.from({ length: 2 }, () => ({ total: 0, grouped: 0, groups: new Map<string, number>() }));
+	// Count earlier slots by priority and group without enumerating the quadratic pair list.
+	const earlier = Array.from({ length: PRIORITIES }, () => ({ total: 0, grouped: 0, groups: new Map<string, number>() }));
 	for (const model of models.values()) {
 		if (reset) model.counts.fill(0);
-		for (const [verified, bucket] of earlier.entries()) {
-			const base = 2 * (Number(model.verified) + verified);
+		for (const [priority, bucket] of earlier.entries()) {
+			const base = 2 * (model.priority + priority);
 			const distinct = model.group ? bucket.grouped - (bucket.groups.get(model.group) ?? 0) : 0;
 			model.counts[base] += bucket.total - distinct;
 			model.counts[base + 1] += distinct;
 		}
-		const bucket = earlier[Number(model.verified)];
+		const bucket = earlier[model.priority];
 		bucket.total++;
 		if (model.group) {
 			bucket.grouped++;
@@ -126,12 +125,25 @@ function countPartners(models: Map<string, Candidate>, drawn: Set<string>): bool
 	return reset;
 }
 
-export function chooseArenaPair(
-	pool: ForemanPool, rows: readonly ArenaQuota[], used: readonly string[], random: () => number = Math.random,
-): ArenaChoice {
+/** Check fallback before Git I/O. Draw synchronously with fresh history after the last await. */
+export function prepareArenaPair(pool: ForemanPool, rows: readonly ArenaQuota[]) {
 	const models = candidates(pool, rows);
-	if (!models.size) return { kind: "none" };
-	if (models.size === 1) return { kind: "single", slot: models.values().next().value!.slot };
+	if (!models.size) return { kind: "none" } as const;
+	if (models.size === 1) return { kind: "single", slot: models.values().next().value!.slot } as const;
+	return {
+		kind: "pair" as const,
+		draw(used: readonly string[], running: readonly string[], random = Math.random): Pair {
+			const busy = new Set(running.flatMap(key => key.split("\t")));
+			for (const model of models.values()) {
+				model.priority = 3 * Number(model.verified) + Number(!busy.has(model.id));
+				model.counts = emptyCounts();
+			}
+			return drawPair(models, used, random);
+		},
+	};
+}
+
+function drawPair(models: Map<string, Candidate>, used: readonly string[], random: () => number): Pair {
 	const drawn = new Set(used);
 	const reset = countPartners(models, drawn);
 	const totals = emptyCounts();
@@ -148,7 +160,7 @@ export function chooseArenaPair(
 			if (a === b) break;
 			if (tier(a, b) !== best) continue;
 			const key = pairKey(a, b);
-			if (!drawn.has(key) && rank-- === 0) return { kind: "pair", slots: [a.slot, b.slot], key, reset };
+			if (!drawn.has(key) && rank-- === 0) return { slots: [a.slot, b.slot], key, reset };
 		}
 		break;
 	}

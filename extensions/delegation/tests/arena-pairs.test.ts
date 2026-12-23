@@ -1,7 +1,7 @@
 import { createEventBus, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ForemanPool } from "../../session-modes.ts";
-import { chooseArenaPair, readArenaQuota, type ArenaQuota } from "../arena-pairs.ts";
+import { prepareArenaPair, readArenaQuota, type ArenaQuota } from "../arena-pairs.ts";
 
 const magpie = (modelId: string) => ({ provider: "magpie", modelId });
 const local = { provider: "local", modelId: "four" };
@@ -13,9 +13,9 @@ const quotas: ArenaQuota[] = [
 ];
 
 function pair(workers: ForemanPool, rows: readonly ArenaQuota[] = [], used: readonly string[] = [], random = () => 0) {
-	const choice = chooseArenaPair(workers, rows, used, random);
+	const choice = prepareArenaPair(workers, rows);
 	if (choice.kind !== "pair") throw new Error(`Expected a pair, got ${choice.kind}`);
-	return choice;
+	return choice.draw(used, [], random);
 }
 
 it("assigns equal probability to the six unordered pairs and skips drawn ranks without retrying", () => {
@@ -45,6 +45,22 @@ it("prefers verified separate groups, then shared headroom, and still draws ever
 	}
 });
 
+it("balances simultaneous pairs by canonical route without overriding headroom or skipping a pair", () => {
+	const first = pair(pool);
+	const plan = prepareArenaPair(pool, []);
+	if (plan.kind !== "pair") throw new Error("Expected multiple workers");
+	expect(plan.draw([first.key], [first.key], () => 0).slots).toEqual([3, 4]);
+	expect(plan.draw([first.key], [], () => 0).slots).toEqual([1, 3]);
+	const verified = prepareArenaPair(pool, quotas);
+	if (verified.kind !== "pair") throw new Error("Expected multiple workers");
+	expect(verified.draw([], [first.key], () => 0).slots).toEqual([1, 3]);
+	const alias = prepareArenaPair({ workers: [magpie("one"), ...pool.workers.slice(1)] }, [
+		{ slot: 1, status: "unknown", canonicalId: "east/one" },
+	]);
+	if (alias.kind !== "pair") throw new Error("Expected multiple workers");
+	expect(alias.draw([], [first.key], () => 0).slots).toEqual([3, 4]);
+});
+
 it("does not assume an unobserved provider group is independent", () => {
 	const rows: ArenaQuota[] = [
 		{ slot: 1, status: "available", providerGroup: "east" },
@@ -69,9 +85,9 @@ it("excludes exhausted groups, including unknown siblings, and keeps the origina
 	expect(pair(pool, rows, [only.key])).toEqual({ ...only, reset: true });
 	expect(pair(pool, quotas, [only.key]).reset).toBe(false);
 	rows[2].status = "exhausted";
-	expect(chooseArenaPair(pool, rows, [])).toEqual({ kind: "single", slot: 4 });
+	expect(prepareArenaPair(pool, rows)).toEqual({ kind: "single", slot: 4 });
 	rows[3].status = "exhausted";
-	expect(chooseArenaPair(pool, rows, [])).toEqual({ kind: "none" });
+	expect(prepareArenaPair(pool, rows)).toEqual({ kind: "none" });
 });
 
 it("collapses Magpie aliases into one opponent and preserves history across slot and alias changes", () => {
@@ -83,9 +99,9 @@ it("collapses Magpie aliases into one opponent and preserves history across slot
 	const choice = pair({ workers: [alias, local, route] }, rows);
 	expect(choice.slots).toEqual([2, 3]);
 	expect(pair({ workers: [alias, local] }, rows, [choice.key])).toEqual({ ...choice, slots: [1, 2], reset: true });
-	expect(chooseArenaPair({ workers: [alias, route] }, rows, [])).toEqual({ kind: "single", slot: 1 });
+	expect(prepareArenaPair({ workers: [alias, route] }, rows)).toEqual({ kind: "single", slot: 1 });
 	rows[0].status = "exhausted";
-	expect(chooseArenaPair({ workers: [alias, local, route] }, rows, [])).toEqual({ kind: "single", slot: 2 });
+	expect(prepareArenaPair({ workers: [alias, local, route] }, rows)).toEqual({ kind: "single", slot: 2 });
 });
 
 it("keeps equal model IDs at different providers and distinguishes both splits of a slash-containing route", () => {
@@ -135,7 +151,7 @@ it("keeps available slots eligible without a quota listener and skips models rem
 	expect(rows.map(row => row.status)).toEqual(["unknown", "unknown", "unknown", "unknown"]);
 	expect(pair(pool, rows).slots).toEqual([1, 2]);
 	catalog.splice(0, 3);
-	expect(chooseArenaPair(pool, await read(), [])).toEqual({ kind: "single", slot: 4 });
+	expect(prepareArenaPair(pool, await read())).toEqual({ kind: "single", slot: 4 });
 });
 
 it("awaits the structured response and excludes a missing exact model without exhausting its group", async () => {

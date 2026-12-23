@@ -10,7 +10,8 @@ import { readJsonDefault, writeJsonDefault } from "../json-default.ts";
 import { claimDelegationMode, type DelegationMode, type ForemanPool } from "../session-modes.ts";
 import { formatBoard, isConversation, isCoordinator, pruneSettled, swarmBoards, type SwarmBoard } from "./board.ts";
 import {
-	ARENA_USAGE, FOREMAN_PREFIX, FOREMAN_USAGE, SETUP, foremanPrompt, foremanStatus, isForemanPool, samePool, verifyPool, withArena,
+	ARENA_USAGE, CONCURRENCY, CONCURRENCY_USAGE, FOREMAN_PREFIX, FOREMAN_USAGE, SETUP, arenaConcurrency,
+	foremanPrompt, foremanStatus, isForemanPool, samePool, verifyPool, withArena,
 	WorkerVerifierUnavailableError, type ForemanEntry, type WorkerVerifier,
 } from "./foreman.ts";
 import { pickForemanWorkers } from "./worker-picker.ts";
@@ -216,7 +217,7 @@ function handleBoard(rest: string, ctx: ExtensionContext, active: DelegationMode
 }
 
 /** Register mutually exclusive /swarm and /foreman. Board and Coach use the result for either mode. */
-export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => boolean {
+export function registerSwarm(pi: ExtensionAPI, arenaActivity?: (ctx: ExtensionContext) => string): (ctx: ExtensionContext) => boolean {
 	/** The configured default, read at each session start and before a session's first run. */
 	let configured = false;
 	let currentCtx: ExtensionContext | undefined;
@@ -248,6 +249,10 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 		// Before the first run, a fresh session follows the default, and a session with earlier conversation stays off.
 		const unpinned = () => configured && !ctx.sessionManager.getEntries().some(isConversation);
 		return { base, pinned: pin !== undefined, active: active ?? ((base ?? unpinned()) ? NAME : "off"), pool };
+	}
+
+	function arenaStatus(ctx: ExtensionContext): string {
+		return `Arena is on. Concurrency limit: ${arenaConcurrency(ctx)}. ${arenaActivity?.(ctx) ?? ""}`.trimEnd();
 	}
 
 	function setStatus(ctx: ExtensionContext, active: DelegationMode): void {
@@ -304,7 +309,7 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 		// Set on every run: Pi diffs each run's sections against the transcript, so a missing one would be removed.
 		if (state.base) event.systemPromptOptions.sections[NAME] = SECTION_TEXT;
 		const base = state.base ? ON_TEXT : OFF_TEXT;
-		const next = state.active === NAME ? ON_TEXT : state.active === "off" ? OFF_TEXT : foremanPrompt(state.active);
+		const next = state.active === NAME ? ON_TEXT : state.active === "off" ? OFF_TEXT : foremanPrompt(state.active, arenaConcurrency(ctx));
 		const seen = readSeen(ctx, base);
 		// Without a projection, repeat while the switch differs from the section, so a compaction cannot drop it for long.
 		const told = seen ?? readTold(ctx, base);
@@ -361,7 +366,7 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 			if (keyword === "status" && rest.length === 0) {
 				ctx.ui.notify(swarmOn ? NOTES.isOn : NOTES.isOff, "info");
 				reportBinding(ctx);
-				if (typeof active === "object") ctx.ui.notify(foremanStatus(true, active), "info");
+				if (typeof active === "object") ctx.ui.notify(foremanStatus(true, active, arenaStatus(ctx)), "info");
 				return;
 			}
 			if (keyword === "board") {
@@ -410,6 +415,17 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 			const { active, pool } = readBranch(ctx);
 			const on = typeof active === "object";
 			if (keyword === "board") return handleBoard(rest.join(" ").toLowerCase(), ctx, active, FOREMAN);
+			if (keyword === "concurrency") {
+				const current = arenaConcurrency(ctx);
+				const value = rest.length === 0 ? current : Number(rest[0]);
+				if (rest.length > 1 || (rest.length === 1 && !/^[1-9]\d*$/.test(rest[0])) || !Number.isSafeInteger(value)) {
+					ctx.ui.notify(`Usage: ${CONCURRENCY_USAGE}`, "warning");
+					return;
+				}
+				if (value !== current) pi.appendEntry(CONCURRENCY, value);
+				ctx.ui.notify(`Arena concurrency limit: ${value}. Matches count until the verdict.`, "info");
+				return;
+			}
 			if (keyword === "arena") {
 				const action = rest[0]?.toLowerCase() ?? "status";
 				if (rest.length > 1 || !["on", "off", "status"].includes(action)) {
@@ -422,7 +438,7 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 				}
 				const enabled = on && active.arena === true;
 				if (!on || action === "status" || enabled === (action === "on")) {
-					ctx.ui.notify(`Foreman Arena is ${enabled ? "on" : "off"}.`, "info");
+					ctx.ui.notify(enabled ? `Foreman ${arenaStatus(ctx)}` : "Foreman Arena is off.", "info");
 					return;
 				}
 				activateForeman(ctx, active, withArena(active, action === "on"));
@@ -432,7 +448,7 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 				return;
 			}
 			if (rest.length === 0 && (keyword === "status" || (keyword === "on" && on))) {
-				ctx.ui.notify(foremanStatus(on, pool), "info");
+				ctx.ui.notify(foremanStatus(on, pool, arenaStatus(ctx)), "info");
 				return;
 			}
 			if (rest.length === 0 && (keyword === "off" || (keyword === "" && on))) {
@@ -475,7 +491,7 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 			// Each new activation starts in Arena. Edits preserve the branch's setting, including older pools without Arena.
 			next = withArena(next, !on || active.arena === true);
 			activateForeman(ctx, active, next);
-			ctx.ui.notify(foremanStatus(true, next), "info");
+			ctx.ui.notify(foremanStatus(true, next, arenaStatus(ctx)), "info");
 		},
 	});
 

@@ -2,9 +2,9 @@ import { execFileSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import magpie from "../../magpie-provider/index.ts";
-import { sessionModes } from "../../session-modes.ts";
+import { foremanProgress, sessionModes } from "../../session-modes.ts";
 import subagents from "../../subagents/src/index.js";
 import type { SubagentSessionOverridesHook } from "../../subagents/src/session-override-hook.js";
 import type { Sides, WorkerRecord } from "../arena-history.ts";
@@ -13,7 +13,7 @@ import { captureRequest, createDelegationSandbox, createDelegationSession, textO
 const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) =>
 	fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
 
-it("defaults Foreman to a blind match in real worktrees and reveals worker identities only after voting", { timeout: 30_000 }, async ({ onTestFinished }) => {
+async function arenaSession() {
 	const sandbox = await createDelegationSandbox("pi-foreman-arena-");
 	onTestFinished(async () => {
 		try { await sandbox.cleanup(); }
@@ -53,7 +53,7 @@ it("defaults Foreman to a blind match in real worktrees and reveals worker ident
 			provider: id.split("/")[0], kind: "subscription", windows: [{ remaining: patches.has(id) ? 80 : 0 }],
 		})),
 	}));
-	const { session, sessionId, faux, errors } = await createDelegationSession({
+	const { session, sessionId, faux, errors, ui } = await createDelegationSession({
 		sandbox, mode: "tui",
 		// Keep Magpie's event listener and replace its model transport with the local faux provider.
 		extensionFactories: [magpie, pi => pi.registerProvider({
@@ -77,7 +77,72 @@ it("defaults Foreman to a blind match in real worktrees and reveals worker ident
 		workers: pool.map(modelId => ({ provider: "magpie", modelId })), arena: true,
 	});
 	expect(session.getActiveToolNames()).toEqual(expect.arrayContaining(["foreman_arena", "foreman_verdict"]));
+	return { session, sessionId, faux, errors, workers, quota, auth, patches, git, baseSha, run, progress, ui };
+}
 
+it("dispatches two tasks in one Pi turn and wakes the judge for each without overlapping ballots", { timeout: 30_000 }, async () => {
+	const { session, faux, errors, workers, run, git, baseSha, ui } = await arenaSession();
+	let release!: () => void;
+	const gate = new Promise<void>(resolve => { release = resolve; });
+	// Keep all four worktrees open together, then let each worker inspect its own copy.
+	workers.setResponses([
+		...Array.from({ length: 4 }, () => async () => {
+			await gate;
+			return call("read", { path: "answer.js" });
+		}),
+		...Array.from({ length: 4 }, () => fauxAssistantMessage("Checked the fixture.")),
+	]);
+	const votes: string[] = [];
+	const reports: string[] = [];
+	const review: FauxResponseFactory = ({ messages }) => {
+		const report = captureRequest(messages).conversation.map(textOf).findLast(text => text.includes("Arena match_id ")) ?? "";
+		reports.push(report);
+		const id = /Arena match_id (\S+)/.exec(report)?.[1] ?? "";
+		votes.push(id);
+		return call("foreman_verdict", { match_id: id, verdict: "tie", reason: "Both left the fixture unchanged." });
+	};
+	faux.setResponses([
+		fauxAssistantMessage(["first", "second"].map(id => fauxToolCall("foreman_arena", {
+			description: `Check ${id}`, prompt: `Inspect ${id} without modifying files.`, category: "review",
+		}, { id })), { stopReason: "toolUse" }),
+		fauxAssistantMessage("Dispatched."),
+		review, fauxAssistantMessage("Recorded."), review, fauxAssistantMessage("Finished."),
+	]);
+	try {
+		await session.prompt("Check both tasks in parallel.");
+		await vi.waitFor(() => expect(workers.state.callCount).toBe(4), { timeout: 10_000 });
+		expect(git("worktree", "list").split("\n")).toHaveLength(5);
+		// Tool contexts and the TUI must share the manager used to find the live rows.
+		const { displays } = foremanProgress(session.sessionManager);
+		expect([...displays].map(task => task.title).sort()).toEqual(["Check first", "Check second"]);
+		await session.prompt("/foreman concurrency 1");
+		await session.prompt("/foreman arena status");
+		expect(ui.notes.at(-1)?.message).toContain("limit: 1. 2 in progress, 0 queued for review, 0 awaiting verdict");
+		expect(votes).toEqual([]);
+	} finally {
+		release();
+	}
+	await vi.waitFor(() => expect(votes).toHaveLength(2), { timeout: 15_000 });
+	await session.waitForIdle();
+	await session.prompt("/foreman status");
+	expect(ui.notes.at(-1)?.message).toContain("0 in progress, 0 queued for review, 0 awaiting verdict");
+	expect(errors).toEqual([]);
+	const results = await Promise.all(run.mock.results.map(result => result.value));
+	expect(results).toMatchObject(Array.from({ length: 4 }, () => ({ status: "completed", output: "Checked the fixture." })));
+	const ids = new Set(run.mock.calls.map(([, req]) => req.matchId));
+	expect(ids.size).toBe(2);
+	for (const report of reports) expect(report).toContain("Candidate A (tree ");
+	expect(new Set(votes)).toEqual(ids);
+	const history = session.sessionManager.getBranch().flatMap(entry => entry.type === "custom" && entry.customType === "foreman-arena" ? [entry.data] : []);
+	expect(history).toMatchObject([
+		{ phase: "dispatch", baseSha }, { phase: "dispatch", baseSha },
+		...votes.flatMap(matchId => [{ phase: "ready", matchId }, { phase: "verdict", matchId }]),
+	]);
+	expect(git("worktree", "list").split("\n")).toHaveLength(1);
+});
+
+it("defaults Foreman to a blind match in real worktrees and reveals worker identities only after voting", { timeout: 30_000 }, async () => {
+	const { session, sessionId, faux, errors, workers, quota, auth, patches, git, baseSha, run, progress } = await arenaSession();
 	// Each child calls Pi's write tool in its own checkout, then deliberately names its model in the report.
 	const seen: string[] = [];
 	const reply: FauxResponseFactory = ({ messages }, _options, _state, model) => {

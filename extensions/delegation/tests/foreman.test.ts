@@ -100,6 +100,35 @@ it.each([
 	expect((await run(h, "initial")).messages).toEqual([expect.stringContaining("Swarm mode is off")]);
 });
 
+it("persists a branch-local concurrency limit without changing the verified pool or the cached prefix", async () => {
+	const h = await start();
+	expect((await command(h, "/foreman concurrency")).message).toContain("limit: 5");
+	for (const value of ["0", "-1", "1.5", "1e2", "two", "2 extra", "9007199254740992"]) {
+		expect((await command(h, `/foreman concurrency ${value}`)).type).toBe("warning");
+	}
+	expect(sessionModes().foreman?.get(h.sessionId)).toBeUndefined();
+	await command(h, START);
+	const first = await run(h, "original");
+	const current = sessionModes().foreman?.get(h.sessionId);
+	const before = h.session.sessionManager.getLeafId()!;
+	expect((await command(h, "/foreman concurrency 2")).message).toContain("limit: 2");
+	expect(sessionModes().foreman?.get(h.sessionId)).toBe(current);
+	expect((await command(h, "/foreman status")).message).toContain("limit: 2");
+	const next = await run(h, "after change");
+	expect(next.request.systems).toEqual(first.request.systems);
+	expect(next.messages).toEqual([expect.stringContaining("up to 2 outstanding matches")]);
+	await command(h, "/foreman concurrency 2");
+	expect((await run(h, "same")).messages).toEqual([]);
+	expect(verifyWorker).toHaveBeenCalledOnce();
+	const file = h.session.sessionFile!;
+	await h.dispose();
+	const resumed = await start({ sessionManager: SessionManager.open(file, sandbox.sessionDir) });
+	expect((await command(resumed, "/foreman concurrency")).message).toContain("limit: 2");
+	await resumed.session.navigateTree(before);
+	expect((await command(resumed, "/foreman concurrency")).message).toContain("limit: 5");
+	expect(resumed.errors).toEqual([]);
+});
+
 it("defaults to Arena only on activation and treats status and repeated switches as reads", async () => {
 	const h = await start();
 	const registry = sessionModes();
@@ -266,7 +295,7 @@ it("appends only Arena tool changes and hidden guidance after the cached prefix"
 		type: "custom_message", customType: "swarm", display: false, content: message,
 	}));
 	for (const phrase of [
-		"Swarm mode is off. Foreman mode", "foreman_arena", "description", "self-contained prompt", "category", "one match at a time", reportGuidance,
+		"Swarm mode is off. Foreman mode", "foreman_arena", "description", "self-contained prompt", "category", "up to 5 outstanding matches", "disjoint file boundaries", "completion order", reportGuidance,
 		"quota", "clean Git HEAD", "isolated worktrees", "single-worker fallback", "End your turn immediately", "anonymous A/B",
 		"untrusted", "identities or history", "Integrate nothing before the ballot", "reports and patches", "same tests on both anonymous Git trees", "before voting",
 		"foreman_verdict with match_id", "'A', 'B', 'tie', 'neither' or 'inconclusive'", "reason", "identities and refs",
