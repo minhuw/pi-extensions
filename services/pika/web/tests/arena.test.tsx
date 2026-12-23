@@ -163,6 +163,35 @@ describe("Arena page", () => {
 		}
 	});
 
+	it("shows the model name followed by its mark and maker even through a gateway", async () => {
+		const models = [
+			["router/claude-sonnet-4-5", "claude", "Anthropic"],
+			["deepseek-v3@128k", "deepseek", "DeepSeek"],
+		] as const;
+		renderApp("/arena", createFakeServer({
+			arenaMatches: [ADOPTED],
+			arenaRankings: models.map(([modelId]) => ({ provider: "magpie", modelId, elo: 1500, wins: 0, draws: 1, losses: 0 })),
+		}).fetch);
+		const table = await screen.findByRole("table", { name: "Overall rankings" });
+		for (const [modelId, mark, maker] of models) {
+			const header = within(table).getByRole("rowheader", { name: `${modelId} ${maker}` });
+			expect(header.title).toBe(`magpie/${modelId}`);
+			const icon = header.querySelector(`[data-model-mark="${mark}"]`)!;
+			expect(within(header).getByText(modelId).compareDocumentPosition(icon) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+			expect(icon.compareDocumentPosition(within(header).getByText(maker)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+		}
+	});
+
+	it("distinguishes ratings when the same model ran through different providers", async () => {
+		renderApp("/arena", createFakeServer({
+			arenaMatches: [ADOPTED],
+			arenaRankings: ["anthropic", "magpie"].map(provider => ({ provider, modelId: "claude-sonnet", elo: 1500, wins: 0, draws: 1, losses: 0 })),
+		}).fetch);
+		const table = await screen.findByRole("table", { name: "Overall rankings" });
+		expect(within(table).getByRole("rowheader", { name: "claude-sonnet Anthropic" }).title).toBe("anthropic/claude-sonnet");
+		expect(within(table).getByRole("rowheader", { name: "claude-sonnet Anthropic via magpie" }).title).toBe("magpie/claude-sonnet");
+	});
+
 	it("keeps the rankings on the mobile list and out of the selected detail", async () => {
 		renderApp("/arena", createFakeServer({
 			arenaMatches: [ADOPTED],

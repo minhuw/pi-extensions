@@ -2,7 +2,7 @@ import { useId, useState } from "react";
 import { plural } from "../lib/format";
 import type { ArenaRanking } from "../lib/types";
 import { Icon } from "./icons";
-import { ModelMark } from "./ModelName";
+import { modelMakerName, ModelMark } from "./ModelName";
 import { cx } from "./ui";
 
 const PREVIEW_ROWS = 5;
@@ -13,6 +13,8 @@ export function ArenaRankings({ rankings }: { rankings: ArenaRanking[] }) {
 	const [explain, setExplain] = useState(false);
 	const infoId = useId();
 	const heading = useId();
+	const routes = new Map<string, number>();
+	for (const { modelId } of rankings) routes.set(modelId, (routes.get(modelId) ?? 0) + 1);
 	const games = rankings.reduce((n, row) => n + row.wins + row.draws + row.losses, 0) / 2;
 	const visible = expanded ? rankings : rankings.slice(0, PREVIEW_ROWS);
 	let rank = 0;
@@ -59,15 +61,17 @@ export function ArenaRankings({ rankings }: { rankings: ArenaRanking[] }) {
 					<tbody>
 						{visible.map(({ provider, modelId, elo, wins, draws, losses }, index) => {
 							if (index === 0 || elo !== visible[index - 1].elo) rank = index + 1;
+							const maker = modelMakerName(modelId);
+							const showRoute = maker && routes.get(modelId)! > 1 && maker.toLowerCase() !== provider.toLowerCase();
 							return (
 								<tr key={JSON.stringify([provider, modelId])} className="border-b border-line text-ink last:border-b-0 hover:bg-hover">
 									<td className={cx("text-center", rank === 1 ? "font-semibold text-accent" : "text-subtle")}>{rank}</td>
 									<th scope="row" className="py-1.5 text-left font-medium" title={`${provider}/${modelId}`}>
-										<div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
-											<ModelMark model={modelId} size={14} className="shrink-0" />
-											<span className="min-w-0 sm:flex sm:items-baseline sm:gap-2">
-												<span className="block [overflow-wrap:anywhere]">{modelId}</span>
-												<span className="block text-[11.5px] font-normal text-muted [overflow-wrap:anywhere]">{provider}</span>
+										<div className="flex flex-wrap items-center gap-x-2 pr-1">
+											<span className="min-w-0 [overflow-wrap:anywhere]">{modelId}</span>{" "}
+											<span className="inline-flex min-w-0 items-center gap-1 text-[11.5px] font-normal text-muted">
+												<ModelMark model={modelId} size={14} className="shrink-0" />
+												<span className="[overflow-wrap:anywhere]">{maker ?? provider}{showRoute && ` via ${provider}`}</span>
 											</span>
 										</div>
 									</th>
