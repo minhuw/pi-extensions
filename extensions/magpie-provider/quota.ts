@@ -1,6 +1,22 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { parseMagpieGatewayOrigin } from "./gateway-url.ts";
 
 export interface MagpieConnection { origin: string; apiKey: string }
+
+/** Only fixed local messages and numeric HTTP status codes can cross the tool boundary. */
+export class QuotaLookupError extends Error {}
+
+export async function magpieConnection(ctx: ExtensionContext, model = ctx.model, signal?: AbortSignal): Promise<MagpieConnection> {
+	checkCancelled(signal);
+	if (model?.provider !== "magpie") throw new Error("Select the original Magpie model before resuming.");
+	// Runtime auth or a saved login can supersede the selected model's stale baseUrl.
+	const request = ctx.modelRegistry.getApiKeyAndHeaders(model).catch(() => undefined);
+	const auth = await (signal ? abortable(request, signal) : request);
+	if (!auth?.ok || !auth.apiKey) throw new QuotaLookupError("Magpie credentials are unavailable; check /login magpie.");
+	const parsed = parseMagpieGatewayOrigin(auth.baseUrl ?? model.baseUrl, { allowV1: true });
+	if (!parsed.ok) throw new QuotaLookupError("Magpie gateway configuration is invalid; check /login magpie.");
+	return { origin: parsed.origin, apiKey: auth.apiKey };
+}
 
 /** An observed retry opportunity, not a guarantee that the next request can run. */
 export interface QuotaWait { dueAt: number; providers: string[] }
@@ -48,7 +64,7 @@ function checkCancelled(signal?: AbortSignal): void {
 function connectionOrigin(connection: MagpieConnection): string {
 	const parsed = parseMagpieGatewayOrigin(connection.origin, { allowV1: false });
 	if (!parsed.ok || typeof connection.apiKey !== "string" || !connection.apiKey.trim() || /[\r\n]/.test(connection.apiKey)) {
-		throw new Error("Invalid Magpie connection; check the gateway origin and API credentials.");
+		throw new QuotaLookupError("Invalid Magpie connection; check the gateway origin and API credentials.");
 	}
 	return parsed.origin;
 }
@@ -80,7 +96,7 @@ async function getJSON(connection: MagpieConnection, path: string, endpoint: "qu
 			signal: controller.signal, redirect: "error", cache: "no-store", credentials: "omit",
 		}), controller.signal);
 		if (!response.ok) {
-			failure = `request failed (HTTP ${response.status}); check gateway availability, API credentials, and sharing permissions`;
+			if (Number.isInteger(response.status)) failure = `request failed (HTTP ${response.status}); check gateway availability, API credentials, and sharing permissions`;
 			throw new Error();
 		}
 		failure = "response exceeds 1 MiB; check gateway compatibility";
@@ -101,9 +117,9 @@ async function getJSON(connection: MagpieConnection, path: string, endpoint: "qu
 		return JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
 	} catch {
 		checkCancelled(signal);
-		if (controller.signal.aborted) throw new Error(`Magpie ${endpoint} request timed out after 15 seconds.`);
-		// Neither transport errors nor response bodies are safe to put in a footer.
-		throw new Error(`Magpie ${endpoint} ${failure}.`);
+		if (controller.signal.aborted) throw new QuotaLookupError(`Magpie ${endpoint} request timed out after 15 seconds.`);
+		// Neither transport errors nor response bodies are safe to put in a footer or tool result.
+		throw new QuotaLookupError(`Magpie ${endpoint} ${failure}.`);
 	} finally {
 		clearTimeout(timer);
 		signal.removeEventListener("abort", abort);
@@ -155,15 +171,97 @@ function providerFor(model: string | undefined, providers: string[]): string | u
 	return providers.filter(provider => model.startsWith(`${provider}/`) && model.length > provider.length + 1)
 		.sort((a, b) => b.length - a.length)[0];
 }
-function exhausted(window: Record<string, unknown>, threshold: number): boolean {
+function quotaCards(quotas: unknown) {
+	if (!object(quotas) || quotas.object !== "list" || !Array.isArray(quotas.data)) {
+		throw new QuotaLookupError("Magpie quotas returned an invalid list; check gateway compatibility.");
+	}
+	const cards = quotas.data.filter(object);
+	const providers = [...new Set(cards.flatMap(card => providerId(card.provider) ? [card.provider] : []))];
+	return { cards, providers };
+}
+function percentageWindow(window: Record<string, unknown>): window is Record<string, unknown> & { used?: number; remaining?: number } {
 	if ((window.unlimited !== undefined && window.unlimited !== false) || (window.text !== undefined && window.text !== false)
 		|| window.balance !== undefined) return false;
 	for (const field of ["used", "remaining"] as const) {
 		if (window[field] !== undefined && (typeof window[field] !== "number" || !Number.isFinite(window[field]))) return false;
 	}
-	if (typeof window.used === "number" && window.used < 0) return false;
+	return true;
+}
+function exhausted(window: Record<string, unknown>, threshold: number): boolean {
+	if (!percentageWindow(window) || (typeof window.used === "number" && window.used < 0)) return false;
 	return (typeof window.used === "number" && window.used >= threshold)
 		|| (typeof window.remaining === "number" && window.remaining <= 100 - threshold);
+}
+
+function describeWindow(window: unknown, now: number): string | undefined {
+	// Magpie fills unread windows with 100% after a reset. Separate lanes and side allowances don't govern model usage.
+	if (!object(window) || !percentageWindow(window) || window.stale || window.notReadSince !== undefined
+		|| window.lane || window.aside || window.apart) return undefined;
+	const { remaining, used } = window;
+	const reset = timestamp(window.resetsAt);
+	if (window.resetsAt !== undefined && (reset === undefined || reset <= now)) return undefined;
+	if ((remaining === undefined && used === undefined) || (remaining !== undefined && (remaining < 0 || remaining > 100))
+		|| (used !== undefined && (used < 0 || (used > 100 && remaining !== 0)))
+		|| (remaining !== undefined && used !== undefined && Math.abs(remaining - Math.max(0, 100 - used)) > 1e-6)) return undefined;
+	const readings = [];
+	if (remaining !== undefined) readings.push(`${remaining}% remaining`);
+	if (used !== undefined) readings.push(`${used}% used`);
+	readings.push(reset === undefined ? "reset unknown" : `resets ${new Date(reset).toISOString()}`);
+	if (window.credits === true) readings.push("may spend other credits after exhaustion");
+	return readings.join(", ");
+}
+
+export interface ProviderQuota { provider: string; cards: string[]; partial?: boolean }
+const MAX_CARDS = 4;
+const MAX_WINDOWS = 4;
+
+/** Only return anonymous readings for the requested concrete routes. Never consult the last session route. */
+export async function queryMagpieQuotas(connection: MagpieConnection, routes: readonly string[], signal: AbortSignal) {
+	const scoped = { origin: connectionOrigin(connection), apiKey: connection.apiKey };
+	const { cards, providers } = quotaCards(await getJSON(scoped, "/v1/magpie/quotas", "quotas", signal));
+	checkCancelled(signal);
+	const matched = new Map<string, ProviderQuota>();
+	const result = new Map<string, ProviderQuota>();
+	for (const route of routes) {
+		const provider = providerFor(route, providers);
+		if (!provider) continue;
+		const quota = matched.get(provider) ?? { provider, cards: [] };
+		matched.set(provider, quota);
+		result.set(route, quota);
+	}
+	const now = Date.now();
+	for (const card of cards) {
+		if (!providerId(card.provider) || (card.kind !== "subscription" && card.kind !== "plan")) continue;
+		const quota = matched.get(card.provider);
+		if (!quota) continue;
+		// Bound output per provider without letting failed or malformed rows crowd out usable readings.
+		const asOf = timestamp(card.asOf);
+		const readAt = timestamp(card.readAt);
+		if (card.stale || card.error || card.readError || !Array.isArray(card.windows) || !card.windows.length || quota.cards.length >= MAX_CARDS
+			|| (card.asOf !== undefined && (asOf === undefined || asOf > now))
+			|| (card.readAt !== undefined && (readAt === undefined || readAt > now))) {
+			quota.partial = true;
+			continue;
+		}
+		const readings: string[] = [];
+		for (const window of card.windows) {
+			if (readings.length >= MAX_WINDOWS) { quota.partial = true; break; }
+			const reading = describeWindow(window, now);
+			if (reading) readings.push(reading);
+			else quota.partial = true;
+		}
+		if (!readings.length) continue;
+		// The underlying reading can predate the cached card. Show only normalized timestamps.
+		const observed = readAt ?? asOf;
+		const cached = asOf !== undefined || card.readDeferred || card.readWhenAsked;
+		const info = [];
+		if (cached) info.push("cached");
+		if (observed !== undefined) info.push(`read ${new Date(observed).toISOString()}`);
+		else if (cached) info.push("reading time unknown");
+		const label = info.length ? ` (${info.join(", ")})` : "";
+		quota.cards.push(`card ${quota.cards.length + 1}${label} [${readings.join(" / ")}]`);
+	}
+	return result;
 }
 
 /**
@@ -187,11 +285,7 @@ export async function queryMagpieQuotaWait(connection: MagpieConnection, request
 				.then(value => ({ value, error: undefined }), (error: Error) => ({ value: undefined, error })),
 		]);
 		checkCancelled(signal);
-		if (!object(quotas) || quotas.object !== "list" || !Array.isArray(quotas.data)) {
-			throw new Error("Magpie quotas returned an invalid list; check gateway compatibility.");
-		}
-		const cards = quotas.data.filter(object);
-		const providers = [...new Set(cards.flatMap(card => providerId(card.provider) ? [card.provider] : []))];
+		const { cards, providers } = quotaCards(quotas);
 		const directProvider = providerFor(request.directModel, providers);
 		if (route.error && !directProvider) throw route.error;
 		const models = triedModels(route.value, request);

@@ -5,6 +5,7 @@ import {
 	type ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
 import { getAgentDir, readStoredCredential, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { registerMagpieAutoContinue } from "./auto-continue.ts";
 import { loadModelsDevPricing } from "./catalog-pricing.ts";
 import { emptyMagpieCatalog, sharedMagpieCatalogs, type MagpieCatalogs } from "./catalog.ts";
@@ -16,6 +17,7 @@ import { isOpenAiModelName, magpieModelName } from "./model-identity.ts";
 import { assertNativeCatalog } from "./models-config.ts";
 import { selectMagpiePickerModels } from "./model-picker.ts";
 import { hasConfiguredModelScope } from "./picker-scope.ts";
+import { foremanQuota } from "./quota-tool.ts";
 import { MAGPIE_SEARCH_SERVER, magpieSearchConfig, type MagpieSearchConnection } from "./mcp.ts";
 import { createMagpieStreams, type MagpieApi } from "./streams.ts";
 import { createMagpiePricingResolver, withMagpiePricing, type MagpiePricing } from "./pricing.ts";
@@ -295,6 +297,11 @@ export function createMagpieProvider(
 	};
 }
 
+// Pi normalizes --offline to PI_OFFLINE=1 before loading extensions.
+function offline(): boolean {
+	return ["1", "true", "yes"].includes(process.env.PI_OFFLINE?.toLowerCase() ?? "");
+}
+
 export default async function magpie(pi: ExtensionAPI): Promise<void> {
 	assertNativeCatalog();
 	const preserveScope = () => hasConfiguredModelScope(() => pi.getSettings());
@@ -310,16 +317,24 @@ export default async function magpie(pi: ExtensionAPI): Promise<void> {
 	// Validate saved configuration outside the best-effort network refresh.
 	if (credential?.type === "api_key") readConfig({ ...process.env, ...credential.env, MAGPIE_API_KEY: credential.key ?? process.env.MAGPIE_API_KEY });
 	try {
-		// Match Pi's CLI flag semantics; --offline normalizes PI_OFFLINE to "1" before loading.
-		const offline = ["1", "true", "yes"].includes(process.env.PI_OFFLINE?.toLowerCase() ?? "");
 		const context = { credential, allowNetwork: false, signal: new AbortController().signal,
 			publish: async ({ update }: { update?: () => void }) => { update?.(); return true; } };
 		await provider.refreshModels!(context);
-		if (!offline) await provider.refreshModels!({ ...context, allowNetwork: true });
+		if (!offline()) await provider.refreshModels!({ ...context, allowNetwork: true });
 	} catch {
 		// Optional gateway may be stopped. /model retries and reports discovery errors.
 	}
 	pi.registerProvider(provider);
+	pi.registerTool({
+		name: "magpie_quota", label: "Magpie quota",
+		description: "Read provider-level subscription quota and reset times for this session's numbered /foreman worker candidates. Availability is not guaranteed.",
+		annotations: { readOnlyHint: true },
+		parameters: Type.Object({}, { additionalProperties: false }),
+		async execute(_id, _args, signal, _update, ctx) {
+			const text = await foremanQuota(ctx, signal, offline());
+			return { content: [{ type: "text", text }], details: undefined };
+		},
+	});
 	pi.registerCommand("magpie-refresh", {
 		description: "Refresh Magpie's model list immediately",
 		async handler(_args, ctx) {

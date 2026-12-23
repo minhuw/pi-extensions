@@ -675,9 +675,10 @@ it("loads and registers compaction from the Magpie directory alone", () => {
 		import assert from 'node:assert/strict';
 		globalThis.fetch = () => { throw new Error('No network allowed'); };
 		const { default: extension } = await import(${JSON.stringify(entry)});
-		const events = [], commands = [], providers = [];
-		await extension({ registerProvider: p => providers.push(p), on: n => events.push(n), registerCommand: n => commands.push(n) });
+		const events = [], commands = [], providers = [], tools = [];
+		await extension({ registerProvider: p => providers.push(p), on: n => events.push(n), registerCommand: n => commands.push(n), registerTool: t => tools.push(t.name) });
 		assert.equal(providers[0].id, 'magpie');
+		assert.ok(tools.includes('magpie_quota'));
 		assert.ok(events.includes('session_before_compact'));
 		assert.ok(events.includes('before_provider_request'));
 		assert.ok(commands.includes('magpie-native-compaction'));

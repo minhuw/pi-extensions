@@ -198,7 +198,7 @@ describe("discovery and lifecycle", () => {
 		vi.stubEnv("MAGPIE_API_KEY", "");
 		http(catalog());
 		const registerProvider = vi.fn();
-		await magpie({ registerProvider, on: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI);
+		await magpie({ registerProvider, registerTool: vi.fn(), on: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI);
 		expect(fetch).not.toHaveBeenCalled();
 		expect(registerProvider).toHaveBeenCalledOnce();
 		const provider = registerProvider.mock.calls[0][0] as Provider;
@@ -209,7 +209,7 @@ describe("discovery and lifecycle", () => {
 		vi.stubEnv("PI_OFFLINE", offline);
 		vi.stubEnv("MAGPIE_BASE_URL", "http://127.0.0.1:3425");
 		http(catalog());
-		await magpie({ registerProvider: vi.fn(), on: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI);
+		await magpie({ registerProvider: vi.fn(), registerTool: vi.fn(), on: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI);
 		expect(fetch).toHaveBeenCalledOnce();
 	});
 	it("retains a live same-scope catalog across extension loads, but registers empty for an unavailable new connection", async () => {
@@ -217,7 +217,7 @@ describe("discovery and lifecycle", () => {
 		vi.stubEnv("MAGPIE_BASE_URL", "http://127.0.0.1:3425");
 		vi.stubEnv("MAGPIE_API_KEY", "");
 		const registered: Provider[] = [];
-		const pi = { registerProvider: (provider: Provider) => registered.push(provider), on: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI;
+		const pi = { registerProvider: (provider: Provider) => registered.push(provider), registerTool: vi.fn(), on: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI;
 		http(catalog());
 		await magpie(pi);
 		expect(registered[0].getModels()[0].id).toBe("group/foo");
@@ -244,7 +244,7 @@ it("records session pricing provenance for usage that Pi may merge into a summar
 	vi.stubEnv("MAGPIE_BASE_URL", "http://127.0.0.1:3425");
 	const registerProvider = vi.fn();
 	const appendEntry = vi.fn();
-	await magpie({ registerProvider, appendEntry, on: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI);
+	await magpie({ registerProvider, registerTool: vi.fn(), appendEntry, on: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI);
 	const provider = registerProvider.mock.calls[0][0] as Provider;
 	const [model] = parseModels(catalog(), config.origin);
 	const source = createAssistantMessageEventStream();

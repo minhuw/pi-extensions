@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { parseMagpieGatewayOrigin } from "./gateway-url.ts";
 import type { MagpieModel } from "./model-aliases.ts";
-import { isMagpieQuotaError, queryMagpieQuotaWait, type MagpieConnection } from "./quota.ts";
+import { isMagpieQuotaError, magpieConnection, queryMagpieQuotaWait, QuotaLookupError, type MagpieConnection } from "./quota.ts";
 
 const ENTRY = "magpie-auto-continue";
 const STATUS = "magpie-quota";
@@ -76,16 +75,6 @@ function remaining(ms: number): string {
 }
 function when(at: number): string {
 	return new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-}
-async function connection(ctx: ExtensionContext): Promise<MagpieConnection> {
-	if (ctx.model?.provider !== "magpie") throw new Error("Select the original Magpie model before resuming.");
-	// The registry pairs the effective credential with its endpoint, including
-	// runtime auth and a saved login that supersedes a stale selected baseUrl.
-	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model).catch(() => undefined);
-	if (!auth?.ok || !auth.apiKey) throw new Error("Magpie credentials are unavailable; check /login magpie.");
-	const parsed = parseMagpieGatewayOrigin(auth.baseUrl ?? ctx.model.baseUrl, { allowV1: true });
-	if (!parsed.ok) throw new Error("Magpie gateway configuration is invalid; check /login magpie.");
-	return { origin: parsed.origin, apiKey: auth.apiKey };
 }
 function authTag(config: MagpieConnection): string {
 	return createHash("sha256").update(config.origin).update("\0").update(config.apiKey).digest("hex");
@@ -171,7 +160,7 @@ export function registerMagpieAutoContinue(pi: ExtensionAPI): void {
 		r.resuming = true;
 		const epoch = r.epoch;
 		let config: MagpieConnection;
-		try { config = await connection(r.ctx); }
+		try { config = await magpieConnection(r.ctx); }
 		catch {
 			if (r.epoch === epoch && !r.closed) pause(r, "check /login magpie, then resume");
 			return;
@@ -204,7 +193,7 @@ export function registerMagpieAutoContinue(pi: ExtensionAPI): void {
 		const signal = AbortSignal.any([controller.signal, ...(r.ctx.signal ? [r.ctx.signal] : [])]);
 		r.phase = "checking"; status(r);
 		try {
-			const config = await connection(r.ctx);
+			const config = await magpieConnection(r.ctx);
 			if (signal.aborted || r.epoch !== epoch || r.closed) return;
 			const physical = target(model);
 			const canonical = model.magpieRoute?.canonicalId ?? physical;
@@ -226,7 +215,7 @@ export function registerMagpieAutoContinue(pi: ExtensionAPI): void {
 			// Only quota.ts's own sanitized errors are exposed; credential/runtime
 			// failures may contain secrets and get a fixed message instead.
 			r.reason = "quota lookup failed";
-			if (error instanceof Error && /^Magpie (?:quotas|route) /.test(error.message)) r.reason = error.message;
+			if (error instanceof QuotaLookupError && /^Magpie (?:quotas|route) /.test(error.message)) r.reason = error.message;
 		} finally {
 			if (r.epoch === epoch) r.lookup = undefined;
 		}
@@ -327,7 +316,7 @@ export function registerMagpieAutoContinue(pi: ExtensionAPI): void {
 				}
 				const epoch = r.epoch;
 				try {
-					const config = await connection(ctx);
+					const config = await magpieConnection(ctx);
 					if (r.epoch !== epoch || r.closed || !matches(ctx, wait) || !sameFailure(ctx, wait)) return;
 					if (config.origin !== wait.origin) { pause(r, "gateway changed; send a message to retry"); return; }
 					r.authTag = authTag(config); r.phase = "waiting"; r.reason = undefined;

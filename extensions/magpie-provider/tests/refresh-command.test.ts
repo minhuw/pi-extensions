@@ -31,7 +31,7 @@ async function setup(credentials = new InMemoryCredentialStore(), getSettings = 
 	const commands = new Map<string, Command>();
 	const refresh = vi.spyOn(runtime, "refresh");
 	await magpie({
-		registerProvider: (provider: Provider) => runtime.registerNativeProvider(provider),
+		registerProvider: (provider: Provider) => runtime.registerNativeProvider(provider), registerTool: vi.fn(),
 		registerCommand: (name: string, command: Command) => { commands.set(name, command); },
 		appendEntry: vi.fn(),
 		registerMcpServer: vi.fn(), unregisterMcpServer: vi.fn(), on: vi.fn(), getSettings,

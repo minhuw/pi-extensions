@@ -41,7 +41,7 @@ it.each([true, false])("registers saved startup connection exactly once, offline
 	vi.stubEnv("PI_OFFLINE", offline ? "1" : "0");
 	const registerMcpServer = vi.fn();
 	const unregisterMcpServer = vi.fn();
-	await magpie({ registerProvider: vi.fn(), registerMcpServer, unregisterMcpServer, on: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI);
+	await magpie({ registerProvider: vi.fn(), registerTool: vi.fn(), registerMcpServer, unregisterMcpServer, on: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI);
 	expect(registerMcpServer).toHaveBeenCalledExactlyOnceWith(MAGPIE_SEARCH_SERVER, magpieSearchConfig({ origin: "https://saved.example", apiKey: "saved-key" }));
 	expect(unregisterMcpServer).not.toHaveBeenCalled();
 	expect(readdirSync(directory)).toEqual(["auth.json"]);
