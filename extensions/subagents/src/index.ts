@@ -558,6 +558,19 @@ export default function (pi: ExtensionAPI) {
       if (resolution.scope.kind === "error") throw new Error(resolution.scope.message);
       if (resolution.scope.kind === "warn") ctx.ui.notify("Foreman Arena worker uses an out-of-scope model.", "warning");
 
+      // Manager callbacks run after it updates the record. Only send the
+      // display total and a fixed activity label to the coordinator's TUI.
+      const notify = ctx.mode === "tui" && ctx.hasUI && getWidgetMode() !== "off" ? req.onProgress : undefined;
+      let live: AgentRecord | undefined;
+      const progress = () => {
+        if (!notify || req.signal.aborted || shuttingDown || getWidgetMode() === "off") return;
+        const name = live?.activeTools.at(-1);
+        const activity = !live ? "queued" : !name ? "working"
+          : ["read", "grep", "find", "ls", "ffgrep", "fffind"].includes(name) ? "reading"
+          : name === "edit" || name === "write" ? "editing" : "running";
+        notify({ activity, tokens: getLifetimeTotal(live?.lifetimeUsage) });
+      };
+      progress();
       // Use this activation's manager. The shared host may belong to an
       // unrelated session, and must never accept these internal options.
       const { record } = await manager.spawnAndWait(pi, ctx, worker, req.prompt, {
@@ -576,7 +589,11 @@ export default function (pi: ExtensionAPI) {
         arenaBaseSha: req.baseSha,
         cwd: ctx.cwd,
         signal: req.signal,
-      });
+        ...(notify && { onToolActivity: progress, onAssistantUsage: progress }),
+      }, notify ? id => {
+        live = manager.getRecord(id);
+        progress();
+      } : undefined);
       return arenaWorkerResult(record, req.signal);
     },
   };

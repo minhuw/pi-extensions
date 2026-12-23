@@ -73,7 +73,7 @@ function start(manager = SessionManager.inMemory(), initial = pool, signal?: Abo
 		return tool.execute("call", tool.prepareArguments ? tool.prepareArguments(raw) : raw, signal, undefined, ctx);
 	};
 	return {
-		manager, id, mode, emit, tools, exec, run, sendMessage, notify, active: () => active,
+		ctx, manager, id, mode, emit, tools, exec, run, sendMessage, notify, active: () => active,
 		history: () => arenaHistory(ctx),
 		quota: (rows: Promise<readonly ArenaQuota[]>, onAbort?: () => void) => events.on("pi-extensions.foreman-quota", raw => {
 			const { signal, respond } = raw as { signal: AbortSignal; respond: (value: typeof rows) => void };
@@ -83,6 +83,16 @@ function start(manager = SessionManager.inMemory(), initial = pool, signal?: Abo
 		launch: (signal?: AbortSignal) => call("foreman_arena", task, signal),
 		vote: (match_id: string, fields: object, signal?: AbortSignal) => call("foreman_verdict", { match_id, ...fields }, signal),
 	};
+}
+
+function attachTui(ctx: ExtensionContext) {
+	let view: { render(width: number): string[] } | undefined;
+	const setWidget = vi.fn((key: string, factory?: (tui: unknown, theme: unknown) => typeof view) => {
+		expect(key).toBe("foreman-arena");
+		view = factory?.({ requestRender: vi.fn() }, { fg: (_: string, text: string) => text });
+	});
+	Object.assign(ctx, { mode: "tui", hasUI: true, ui: { ...ctx.ui, setWidget } });
+	return { setWidget, lines: () => view?.render(80) ?? [] };
 }
 
 afterEach(() => {
@@ -134,6 +144,44 @@ it("reserves before quota, launches together and produces exactly one anonymous,
 	}
 	expect(JSON.stringify(h.manager.getBranch())).not.toMatch(/private-key|Private instructions|Implementation|fixed the boundary/);
 	await expect(h.launch()).rejects.toThrow(/awaiting a verdict/);
+});
+
+it("shows private progress on the assigned side, then reveals only after the verdict is saved", async () => {
+	const h = start();
+	const ui = attachTui(h.ctx);
+	const finish = new Map<number, (result: Result) => void>();
+	h.run.mockImplementation((_id, req) => new Promise<Result>(resolve => {
+		req.onProgress!({ activity: req.slot === 1 ? "editing" : "reading", tokens: req.slot * 111 });
+		finish.set(req.slot, resolve);
+	}));
+	const { match_id } = (await h.launch()).details;
+	const { mapping } = h.history().matches.get(match_id)!.dispatch;
+	const editingRow = mapping.A.modelId === pool.workers[0].modelId ? 1 : 2;
+	const readingRow = 3 - editingRow;
+	const lines = ui.lines();
+	expect(lines[0]).toContain(task.description);
+	expect(lines[1]).toMatch(/^A /);
+	expect(lines[2]).toMatch(/^B /);
+	expect(lines[editingRow]).toMatch(/editing.*111 tok/);
+	expect(lines[readingRow]).toMatch(/reading.*222 tok/);
+	finish.get(2)!(worker(2));
+	await flush();
+	expect(ui.lines()[readingRow]).toContain("done");
+	expect(ui.lines()[editingRow]).toContain("editing");
+	expect(h.sendMessage).not.toHaveBeenCalled();
+	finish.get(1)!(worker(1));
+	await flush();
+	expect(ui.lines().at(-1)).toBe("awaiting verdict");
+	expect(ui.lines().join(" ")).not.toMatch(/north|beta|child-|private-/);
+	expect(JSON.stringify(h.sendMessage.mock.calls)).not.toMatch(/111 tok|editing|awaiting verdict/);
+	await expect(h.vote(match_id, { verdict: "tie" })).rejects.toThrow(/phase/);
+	expect(ui.lines().join(" ")).not.toContain("beta");
+	await h.vote(match_id, { verdict: "tie", reason: "Equivalent changes" });
+	expect(ui.lines()[1]).toContain(mapping.A.modelId);
+	expect(ui.lines()[2]).toContain(mapping.B.modelId);
+	expect(ui.lines()[3]).toContain("tie");
+	h.emit("session_shutdown");
+	expect(ui.lines()).toEqual([]);
 });
 
 it("closes an undelivered ballot once and remembers its spent pair after reload", async () => {
@@ -257,16 +305,24 @@ it.each(["quota", "timeout", "cancelled", "error"] as const)("makes a %s failure
 it.each(["session_tree", "session_shutdown", "abort", "off", "replace"])("cancels and ignores late completions on %s", async change => {
 	const h = start();
 	const before = h.manager.appendSessionInfo("before");
+	const ui = attachTui(h.ctx);
 	let finish!: (result: Result) => void;
-	h.run.mockImplementationOnce(() => new Promise<Result>(resolve => { finish = resolve; }));
+	h.run.mockImplementationOnce((_id, req) => new Promise<Result>(resolve => {
+		req.onProgress!({ activity: "working" });
+		finish = resolve;
+	}));
 	const controller = new AbortController();
 	await h.launch(controller.signal);
+	expect(ui.lines()).toHaveLength(3);
 	if (change === "session_tree") { h.manager.branch(before); h.emit(change); }
 	else if (change === "off") h.mode.publish("off");
 	else if (change === "replace") start(h.manager, { ...pool });
 	else if (change === "abort") controller.abort("raw reason");
 	else h.emit(change);
 	expect(h.run.mock.calls.every(([, request]) => request.signal.aborted)).toBe(true);
+	h.run.mock.calls[0][1].onProgress!({ activity: "reading" });
+	expect(ui.lines()).toEqual([]);
+	expect(ui.setWidget).toHaveBeenCalledTimes(2);
 	finish(worker(1));
 	await flush();
 	expect(h.sendMessage).not.toHaveBeenCalled();

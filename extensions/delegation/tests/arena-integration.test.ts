@@ -54,7 +54,7 @@ it("defaults Foreman to a blind match in real worktrees and reveals worker ident
 		})),
 	}));
 	const { session, sessionId, faux, errors } = await createDelegationSession({
-		sandbox,
+		sandbox, mode: "tui",
 		// Keep Magpie's event listener and replace its model transport with the local faux provider.
 		extensionFactories: [magpie, pi => pi.registerProvider({
 			...workers.provider, auth: { apiKey: { name: "Faux", resolve: async () => ({ auth }) } },
@@ -62,7 +62,14 @@ it("defaults Foreman to a blind match in real worktrees and reveals worker ident
 	});
 	vi.stubEnv("PI_OFFLINE", undefined);
 	const hook = (globalThis as Record<symbol, unknown>)[Symbol.for("pi-extensions.subagent-model-overrides")] as SubagentSessionOverridesHook;
-	const run = vi.spyOn(hook, "runArenaWorker");
+	const progress = vi.fn();
+	const launch = hook.runArenaWorker.bind(hook);
+	const run = vi.spyOn(hook, "runArenaWorker").mockImplementation((id, req) => launch(id, {
+		...req, onProgress(update) {
+			progress(req.slot, update);
+			req.onProgress!(update);
+		},
+	}));
 	expect(session.getActiveToolNames()).not.toContain("foreman_arena");
 	expect(session.getActiveToolNames()).not.toContain("foreman_verdict");
 	await session.prompt(`/foreman ${pool.map(id => `magpie/${id}`).join(" ")}`);
@@ -116,6 +123,10 @@ it("defaults Foreman to a blind match in real worktrees and reveals worker ident
 	expect(errors).toEqual([]);
 	expect(faux.state.callCount).toBe(5);
 	expect(seen.sort()).toEqual([...patches.keys()].sort());
+	for (const slot of [2, 3]) {
+		expect(progress).toHaveBeenCalledWith(slot, { activity: "editing", tokens: expect.any(Number) });
+	}
+	expect(JSON.stringify(progress.mock.calls)).not.toMatch(/azurite|linden|cinnabar|rowan|answer.js/);
 
 	const entries = session.sessionManager.getBranch();
 	expect(entries.some(entry => entry.type === "custom" && entry.customType === "subagents:record")).toBe(false);

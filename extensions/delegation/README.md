@@ -11,6 +11,9 @@ The collection loads this extension automatically; use `/reload` after installin
 /swarm model                 show this session's model and thinking overrides
 /swarm [<agent>] <provider/model> [thinking]   set a model for one or all agent types
 /swarm [<agent>] inherit [thinking]            restore the usual model for one or all types
+/foreman [on | off | status]  toggle, set, or show Foreman mode for this session
+/foreman models               choose allowed worker models in the TUI
+/foreman arena [on | off | status]   control blind comparisons, enabled when entering Foreman
 ```
 
 ## Swarm mode

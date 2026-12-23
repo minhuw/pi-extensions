@@ -163,6 +163,31 @@ it("uses the owning activation for the real worker and writes only the private P
   expect(b.pi.sendMessage).not.toHaveBeenCalled();
 });
 
+it("forwards only coarse activity and accumulated display tokens to the trusted TUI callback", async () => {
+  initRepo();
+  const b = await boot();
+  Object.assign(b.context, { mode: "tui", hasUI: true });
+  const onProgress = vi.fn();
+  scriptRun(async options => {
+    await flush();
+    for (const toolName of ["read", "edit", "private-command"]) {
+      options.onToolActivity?.({ type: "start", toolName });
+      options.onToolActivity?.({ type: "end", toolName });
+    }
+    options.onAssistantUsage?.({ input: 10, output: 4, cacheWrite: 5, cacheRead: 900 });
+  });
+  const result = await b.run(request({ onProgress }));
+  const events = onProgress.mock.calls.map(([event]) => event);
+  expect(events[0]).toEqual({ activity: "queued", tokens: 0 });
+  for (const activity of ["reading", "editing", "running"]) expect(events).toContainEqual({ activity, tokens: 16 });
+  expect(events.at(-1)).toEqual({ activity: "working", tokens: 35 });
+  expect(result.tokens).toBe(35);
+  expect(JSON.stringify(events)).not.toMatch(/private|child|faux|first|second/);
+  expect(b.emitted).toEqual([]);
+  expect(b.pi.appendEntry).not.toHaveBeenCalled();
+  expect(b.pi.sendMessage).not.toHaveBeenCalled();
+});
+
 it("runs two slots concurrently, keeps owned records private and reports no branch for equal trees", async () => {
   initRepo();
   const b = await boot();
@@ -200,6 +225,7 @@ it("refuses missing or stale owners, inactive pools, invalid slots, arbitrary mo
   b.modes.set(ROOT, new Set(["foreman"]));
   for (const slot of [undefined, 0, -1, 1.5, 3]) await expect(b.run(request({ slot }))).rejects.toThrow(/worker_slot/);
   await expect(b.run({ ...request(), model: "faux/first" } as ArenaWorkerRequest)).rejects.toThrow(/approved slot/);
+  await expect(b.run(request({ onProgress: false as never }))).rejects.toThrow(/approved slot/);
   b.context.modelRegistry.getAvailable = () => [faux.getModel()];
   await expect(b.run()).rejects.toThrow(/not available/);
   b.context.sessionManager.getSessionId = () => "different";

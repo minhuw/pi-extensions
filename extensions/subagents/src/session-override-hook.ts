@@ -30,6 +30,11 @@ export type ArenaWorkerRequest = {
   matchId: string;
   parentToolCallId: string;
   signal: AbortSignal;
+  /** In-process TUI only. No worker identifiers, tool names or arguments. */
+  onProgress?: (progress: {
+    activity: "queued" | "working" | "reading" | "editing" | "running";
+    tokens: number;
+  }) => void;
 };
 
 export type ArenaWorkerResult = {
@@ -213,11 +218,12 @@ function createHook(): SubagentSessionOverridesHook {
         throw new Error("Foreman Arena is unavailable in this session.");
       }
       if (!req) throw new Error("Missing Foreman Arena worker request.");
-      const { slot, prompt, baseSha, matchId, parentToolCallId, signal } = req;
+      const { slot, prompt, baseSha, matchId, parentToolCallId, signal, onProgress } = req;
       if (!Number.isSafeInteger(slot) || slot < 1) throw new Error("Foreman Arena requires a 1-based worker_slot.");
       if ([prompt, baseSha, matchId, parentToolCallId].some(value => typeof value !== "string" || !value.trim())
         || !(signal instanceof AbortSignal)
-        || Object.keys(req).some(key => !["slot", "prompt", "baseSha", "matchId", "parentToolCallId", "signal"].includes(key))) {
+        || (onProgress !== undefined && typeof onProgress !== "function")
+        || Object.keys(req).some(key => !["slot", "prompt", "baseSha", "matchId", "parentToolCallId", "signal", "onProgress"].includes(key))) {
         throw new Error("Invalid Foreman Arena worker request. Only an approved slot can select a model.");
       }
       // The same saved session can be claimed by a new activation before the
@@ -230,6 +236,7 @@ function createHook(): SubagentSessionOverridesHook {
       }
       return owner.runArenaWorker(id, {
         slot, prompt, baseSha, matchId, parentToolCallId, signal: AbortSignal.any([signal, lifetime.signal]),
+        ...(onProgress && { onProgress }),
       });
     },
 

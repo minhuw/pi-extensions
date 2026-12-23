@@ -5,6 +5,7 @@ import { sessionModes, unsubscribeModeListener, type ForemanPool } from "../sess
 import { arenaBase, blindCandidate } from "./arena-artifacts.ts";
 import { ADOPTIONS, VERDICTS, arenaHistory, judge, record, summary, type Failure, type Sides, type WorkerRecord } from "./arena-history.ts";
 import { chooseArenaPair, readArenaQuota } from "./arena-pairs.ts";
+import { createArenaWidget, type ArenaProgress } from "./arena-widget.ts";
 import { isCoordinator } from "./board.ts";
 
 const TOOLS = ["foreman_arena", "foreman_verdict"];
@@ -22,6 +23,7 @@ interface WorkerResult extends Omit<WorkerRecord, "tree"> {
 export interface ArenaRunner {
 	runArenaWorker(sessionId: string, request: {
 		slot: number; prompt: string; baseSha: string; matchId: string; parentToolCallId: string; signal: AbortSignal;
+		onProgress?: (progress: ArenaProgress) => void;
 	}): Promise<WorkerResult>;
 }
 
@@ -59,12 +61,14 @@ function workerFailure({ status, failure }: WorkerResult): Failure | undefined {
 /** The runner and git helpers return private data. Only the two blind previews can reach the judge. */
 async function compare(
 	pi: ExtensionAPI, cwd: string, baseSha: string, signal: AbortSignal, identities: string[],
-	slots: [number, number], a: number, workers: Sides<WorkerRecord>, launch: (slot: number) => Promise<WorkerResult>,
+	slots: [number, number], a: number, workers: Sides<WorkerRecord>,
+	launch: (slot: number, side: "A" | "B") => Promise<WorkerResult>,
+	settled: (side: "A" | "B", worker: WorkerRecord) => void,
 ): Promise<Outcome> {
 	const results = await Promise.all(slots.map(async (slot, index) => {
 		const side = index === a ? "A" : "B";
 		try {
-			const result = await launch(slot);
+			const result = await launch(slot, side);
 			if (signal.aborted) return;
 			const { output, sessionId, durationMs, tokens, branch, commit, recoveryPath } = result;
 			const failure = workerFailure(result);
@@ -74,6 +78,8 @@ async function compare(
 			if (signal.aborted) return;
 			const name = error instanceof Error ? error.name : undefined;
 			workers[side] = { failure: name === "TimeoutError" ? "timeout" : name === "AbortError" ? "cancelled" : "error" };
+		} finally {
+			if (!signal.aborted) settled(side, workers[side]);
 		}
 	}));
 	signal.throwIfAborted();
@@ -98,6 +104,14 @@ async function compare(
 export function registerArena(pi: ExtensionAPI): void {
 	let session: { id: string; owner?: symbol } | undefined;
 	let active: { pool: ForemanPool; cancel: () => void } | undefined;
+	// The display outlives the runners while the judge reviews their work.
+	let display: { pool: ForemanPool; matchId: string; widget: NonNullable<ReturnType<typeof createArenaWidget>> } | undefined;
+
+	function clearDisplay() {
+		const previous = display;
+		display = undefined;
+		previous?.widget.dispose();
+	}
 
 	function poolFor(id: string): ForemanPool | undefined {
 		const registry = sessionModes();
@@ -116,11 +130,13 @@ export function registerArena(pi: ExtensionAPI): void {
 		if (id !== session?.id) return;
 		const pool = poolFor(id);
 		if (active && active.pool !== pool) active.cancel();
+		if (display && display.pool !== pool) clearDisplay();
 		activate(!!pool);
 	}
 
 	function restore(event: { type: string }, ctx: ExtensionContext): void {
 		active?.cancel();
+		clearDisplay();
 		if (!isCoordinator(ctx)) {
 			session = undefined;
 			unsubscribeModeListener(onMode);
@@ -136,6 +152,7 @@ export function registerArena(pi: ExtensionAPI): void {
 	pi.on("session_tree", restore);
 	pi.on("session_shutdown", () => {
 		active?.cancel();
+		clearDisplay();
 		unsubscribeModeListener(onMode);
 		session = undefined;
 	});
@@ -180,6 +197,7 @@ export function registerArena(pi: ExtensionAPI): void {
 				release();
 				if ("failure" in outcome) controller.abort();
 				if (!dispatched) return;
+				let awaitingVerdict = false;
 				try {
 					const owner = sessionModes().delegationOwners?.get(id);
 					if ((owner && owner !== session?.owner) || ctx.sessionManager.getSessionId() !== id || !isCoordinator(ctx)) return;
@@ -187,9 +205,11 @@ export function registerArena(pi: ExtensionAPI): void {
 					if (notify && (poolFor(id) !== pool || caller?.aborted)) return;
 					record(pi, matchId, "failure" in outcome ? { phase: "failed", failure: outcome.failure, workers } : { phase: "ready", workers });
 					if (!notify) return;
+					if ("report" in outcome && display?.matchId === matchId) display.widget.ready();
 					const text = "report" in outcome ? outcome.report : `Operational failure (${outcome.failure}). No score or winner. Do not submit a verdict. Reassess the task before retrying.`;
 					try {
 						pi.sendMessage({ customType: "foreman-arena-ready", content: `Arena match_id ${matchId}\n${text}`, display: false }, { triggerTurn: true, deliverAs: "followUp" });
+						awaitingVerdict = "report" in outcome;
 					} catch {
 						// A synchronous recipient may already have voted. Never undo a ballot or resend the report.
 						if (session?.id !== id || sessionModes().delegationOwners?.get(id) !== owner || ctx.sessionManager.getSessionId() !== id) return;
@@ -202,6 +222,8 @@ export function registerArena(pi: ExtensionAPI): void {
 					}
 				} catch {
 					console.error("Arena could not save the match outcome. Check session storage before retrying.");
+				} finally {
+					if (!awaitingVerdict && display?.matchId === matchId) clearDisplay();
 				}
 			}
 
@@ -227,17 +249,32 @@ export function registerArena(pi: ExtensionAPI): void {
 					return { provider, modelId, thinking: pool.thinking };
 				});
 				const a = randomInt(2); // Presentation is independent of slot, launch and completion order.
+				const title = summary(description, 240);
 				record(pi, matchId, {
-					phase: "dispatch", pairKey, reset, baseSha, category: summary(category, 64), description: summary(description, 240),
+					phase: "dispatch", pairKey, reset, baseSha, category: summary(category, 64), description: title,
 					mapping: { A: models[a], B: models[1 - a] }, judge: judge(ctx),
 				});
 				dispatched = true;
 				clearTimeout(timer);
 				timer = setTimeout(() => finish({ failure: "timeout" }), MATCH_TIMEOUT);
 				timer.unref();
-				void compare(pi, cwd, baseSha, controller.signal, identities, slots, a, workers, slot => runner.runArenaWorker(id, {
+				clearDisplay();
+				// Only the live Subagents owner emits progress, and only if widgets are enabled.
+				const onProgress = (side: "A" | "B") => (progress: ArenaProgress) => {
+					if (!current()) return;
+					if (!display) {
+						const widget = createArenaWidget(ctx, `Arena · ${title}`);
+						if (widget) display = { pool, matchId, widget };
+					}
+					display?.widget.update(side, progress);
+				};
+				void compare(pi, cwd, baseSha, controller.signal, identities, slots, a, workers, (slot, side) => runner.runArenaWorker(id, {
 					slot, prompt, baseSha, matchId, parentToolCallId, signal: controller.signal,
-				})).then(finish, () => finish({ failure: "error" }));
+					...(ctx.mode === "tui" && ctx.hasUI && { onProgress: onProgress(side) }),
+				}), (side, worker) => {
+					if (display?.matchId !== matchId) return;
+					display.widget.update(side, { activity: worker.failure ? "failed" : "done", tokens: worker.tokens, durationMs: worker.durationMs });
+				}).then(finish, () => finish({ failure: "error" }));
 				return reply(`Arena match_id ${matchId} dispatched. End your turn now. Do not wait, poll or inspect workers. One anonymous A/B report will follow.`, matchId);
 			} catch {
 				if (preflightTimedOut) throw new Error("Arena preflight timed out. Check worker quota and Git status, then retry.");
@@ -266,6 +303,9 @@ export function registerArena(pi: ExtensionAPI): void {
 					return `${side} = ${provider}/${modelId} (${branch && commit ? `branch ${branch}, commit ${commit}` : "unchanged base"})`;
 				});
 				record(pi, matchId, { phase: "verdict", verdict, reason: summary(reason, 800), judge: judge(ctx) });
+				if (display?.matchId === matchId) {
+					display.widget.reveal({ A: mapping.A.modelId, B: mapping.B.modelId }, `Verdict · ${verdict}`);
+				}
 				return reply(`Verdict saved.\n${lines.join("\n")}\nReview the pinned commits and integrate the changes you choose. Nothing was merged. Then report adopted and repaired with foreman_verdict.`, matchId);
 			}
 			if (match?.last.phase === "verdict" && adopted && ADOPTIONS.includes(adopted) && typeof repaired === "boolean" && verdict === undefined && reason === undefined) {
