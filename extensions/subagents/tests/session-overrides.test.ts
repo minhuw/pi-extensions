@@ -39,6 +39,7 @@ import { writeSavedSession } from "./support/saved-session.js";
 // The real runAgent builds a real pi session, which a loaded suite can take a while to do.
 vi.setConfig({ testTimeout: 30_000 });
 
+const MODES_KEY = Symbol.for("pi-extensions.session-modes");
 const HOOK_KEY = Symbol.for("pi-extensions.subagent-model-overrides");
 const HOOK_STATE_KEY = Symbol.for("pi-extensions.subagent-model-overrides.hook-state");
 const SESSIONS_KEY = Symbol.for("pi-extensions.subagent-model-overrides.sessions");
@@ -83,7 +84,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const key of [HOOK_KEY, HOOK_STATE_KEY, SESSIONS_KEY]) delete (globalThis as Record<PropertyKey, unknown>)[key];
+  for (const key of [MODES_KEY, HOOK_KEY, HOOK_STATE_KEY, SESSIONS_KEY]) delete (globalThis as Record<PropertyKey, unknown>)[key];
   clearAgentModelOverride("recon", "persistent");
   registerAgents(new Map());
   rmSync(cwd, { recursive: true, force: true });
@@ -109,6 +110,39 @@ describe("the session-override hook", () => {
     expect(h.get(OTHER)).toEqual({});
     expect(getAgentConfig("recon")?.model).toBe(DEFAULT_AGENTS.get("recon")?.model);
     expect(h.clear(SESSION).sort()).toEqual(["analyst", "recon", "worker"]);
+    expect(h.get(SESSION)).toEqual({});
+  });
+
+  it("verifies ordered Foreman pairs once against the live owner without writing overrides", () => {
+    const models = registry([["gw/private", "one"], ["faux", "two"]]);
+    const lookup = vi.spyOn(models, "getAvailable");
+    const live = owner(models);
+    claimSession(SESSION, live);
+    const h = hook()!;
+    h.set(SESSION, { thinking: "low" }, "worker");
+    expect(h.verifyWorker(SESSION, ["gw/private/one", "faux/two"], " HIGH ")).toEqual({
+      workers: [{ provider: "gw/private", modelId: "one" }, { provider: "faux", modelId: "two" }],
+      thinking: "high",
+    });
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(h.get(SESSION)).toEqual({ worker: { thinking: "low" } });
+    releaseSession(SESSION, live);
+    expect(() => h.verifyWorker(SESSION, ["faux/two"])).toThrow(/no live session/);
+  });
+
+  it("refuses invalid Foreman pools and disabled or hidden workers", () => {
+    claimSession(SESSION, owner(registry([["gw/private", "one"], ["gw", "private/one"], ["faux", "two"]])));
+    const h = hook()!;
+    expect(() => h.verifyWorker(SESSION, [])).toThrow(/at least one/);
+    expect(() => h.verifyWorker(SESSION, ["inherit"])).toThrow(/provider\/model/);
+    expect(() => h.verifyWorker(SESSION, ["gw/private/one"])).toThrow(/ambiguous/);
+    expect(() => h.verifyWorker(SESSION, ["faux/two", " faux/two "])).toThrow(/duplicate/i);
+    expect(() => h.verifyWorker(SESSION, ["other/two"])).toThrow(/not registered/);
+    expect(() => h.verifyWorker(SESSION, ["faux/two"], "invalid")).toThrow(/thinking/);
+    for (const config of [DISABLED, HIDDEN]) {
+      registerAgents(new Map([["worker", { ...config, name: "worker" }]]));
+      expect(() => h.verifyWorker(SESSION, ["faux/two"])).toThrow(/disabled|hidden/);
+    }
     expect(h.get(SESSION)).toEqual({});
   });
 
@@ -283,6 +317,31 @@ describe("what a real child session runs on", () => {
     expect(fresh.error?.message).toContain("other/gone");
   });
 
+  it("uses the root pool for a fresh nested worker but keeps a nested continuation on its saved pair and thinking", async () => {
+    claimSession(SESSION, owner(fauxRegistry()));
+    const pool = hook()!.verifyWorker(SESSION, ["faux/faux-a", "faux/faux-parent"], "low");
+    (globalThis as Record<symbol, unknown>)[MODES_KEY] = {
+      modes: new Map([[SESSION, new Set(["foreman"])]]), foreman: new Map([[SESSION, pool]]),
+    };
+    const spawnAndWait = vi.fn(async (..._args: any[]) => ({ record: { status: "completed", result: "ok" } }));
+    const [agent] = createNestedSubagentTools({
+      manager: { spawnAndWait, getRecord: () => ({ rootSessionId: SESSION }) } as any,
+      pi: {} as any, parentAgentId: "parent", depth: 1, maxSubagentDepth: 2, allowedSubagents: ["worker"], configCwd: cwd,
+    });
+    const child = { cwd, modelRegistry: fauxRegistry(), sessionManager: { getSessionId: () => OTHER } } as any;
+    const params = { prompt: "go", description: "nested", subagent_type: "worker" };
+    await agent.execute("default", params, undefined, undefined, child);
+    await agent.execute("second", { ...params, worker_slot: 2 }, undefined, undefined, child);
+    expect(spawnAndWait.mock.calls[0][4]).toMatchObject({ model: faux.getModel("faux-a"), thinkingLevel: "low", rootSessionId: SESSION });
+    expect(spawnAndWait.mock.calls[1][4]).toMatchObject({ model: faux.getModel("faux-parent"), thinkingLevel: "low", rootSessionId: SESSION });
+    const resume = await agent.execute("resume", { ...params, resume: "old", worker_slot: 1 }, undefined, undefined, child);
+    expect(resume.content[0]).toMatchObject({ text: expect.stringContaining("worker_slot") });
+    const file = writeSavedSession(join(cwd, "worker.jsonl"), cwd, join(cwd, "parent.jsonl"));
+    const { captured } = await runChild("worker", { rootSessionId: SESSION, nested: true, resumeSessionFile: file, isolated: true });
+    expect(captured.model).toBe(faux.getModel("faux-saved"));
+    expect(captured.thinkingLevel).toBe("high");
+  });
+
   it("loads a nested spawn's agents once, with the root session read off the parent record", async () => {
     claimSession(SESSION, owner(fauxRegistry()));
     hook()!.set(SESSION, { model: "faux/faux-a", thinking: "low" }, "recon");
@@ -313,9 +372,11 @@ describe("what a real child session runs on", () => {
     });
     vi.mocked(loadCustomAgents).mockClear();
 
+    const raw = { prompt: "go", description: "nested", subagent_type: "recon", thinking: "high", worker_slot: "   " };
+    expect(agentTool.prepareArguments!(raw)).not.toHaveProperty("worker_slot");
     await agentTool.execute(
       "tc-nested",
-      { prompt: "go", description: "nested", subagent_type: "recon", thinking: "high" } as any,
+      raw,
       undefined,
       undefined,
       { cwd, model: faux.getModel("faux-parent"), modelRegistry: fauxRegistry() } as any,

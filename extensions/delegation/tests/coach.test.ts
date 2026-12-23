@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
+import { sessionModes } from "../../session-modes.ts";
 import { blockedText, COACH, contextText, stallText } from "../coach.ts";
 import type { SwarmBoard, SwarmBoards, SwarmCard } from "../board.ts";
 import {
@@ -21,7 +22,7 @@ const CONTEXT_WINDOW = 20_000;
 
 type Step = string | AssistantMessage | (() => AssistantMessage | Promise<AssistantMessage>);
 
-const isCoach = (text: string) => text.startsWith("Swarm mode: ");
+const isCoach = (text: string) => text.startsWith("Swarm mode: ") || text.startsWith("Foreman mode: ");
 const coachTexts = (request: CapturedRequest) => request.conversation.map(textOf).filter(isCoach);
 
 /** One assistant message calling `tools` in order, each with arguments that suit it. */
@@ -100,6 +101,8 @@ async function start(options: { clock?: { now: number } } = {}) {
 			return base.requests.slice(before);
 		},
 		command: (text: string) => base.session.prompt(text),
+		/** Switch the sandbox's mode registry without requiring a configured worker pool. */
+		foreman: () => sessionModes().modes.set(base.sessionId, new Set(["foreman"])),
 		/** Telemetry for a top-level agent of this session, running with no active tool unless `fields` says otherwise. */
 		emit(agentId: string, fields: Record<string, unknown> = {}) {
 			base.events.emit(SUBAGENTS_TELEMETRY, {
@@ -142,6 +145,24 @@ describe("the context nudge", () => {
 		const bigger = filler(COACH.contextShare + 5);
 		expect(nudges(await h.run(bigger, calls("edit"), "done"), bigger).map((texts) => texts.length)).toEqual([0, 1]);
 		expect(h.coachEntries()).toHaveLength(2);
+		expect(h.errors).toEqual([]);
+	});
+
+	it("keeps first-hand review, narrow assignments and limited retries in a Foreman context nudge", async () => {
+		const h = await start();
+		const big = filler(COACH.contextShare);
+		const made = await h.run(big, () => {
+			h.foreman();
+			return calls("edit");
+		}, "done");
+		const full = nudges(made, big);
+		expect(full).toEqual([[], [expect.stringMatching(/^Foreman mode: your context is \d+% full\./)]]);
+		const text = full[1][0];
+		expect(text).toContain("small tasks with explicit file boundaries and acceptance checks");
+		expect(text).toContain("Review each diff and run the relevant checks yourself before marking the card done");
+		expect(text).toContain("one targeted retry, then take over");
+		expect(text).not.toContain("keep only their summaries");
+		expect(h.coachEntries().map(({ display }) => display)).toEqual([false]);
 		expect(h.errors).toEqual([]);
 	});
 
@@ -211,6 +232,22 @@ describe("stall detection", () => {
 		await settle();
 		expect(h.requests).toHaveLength(2);
 		expect(h.coachEntries()).toHaveLength(1);
+		expect(h.errors).toEqual([]);
+	});
+
+	it("allows one targeted retry when a stalled agent's coordinator switches to Foreman", async () => {
+		const { h, clock } = await idle();
+		h.reply("checking");
+		h.emit("a1");
+		h.foreman();
+		clock.now += STALL_MS;
+		await waitFor(() => h.requests.length === 2);
+		await h.session.waitForIdle();
+		const text = h.requests[1]!.conversation.map(textOf).at(-1);
+		expect(text).toMatch(/^Foreman mode: .*a1 \(worker, "task a1", idle 10 min\)/);
+		expect(text).toContain("get_subagent_result (pass verbose: true and omit wait)");
+		expect(text).toContain("steer_subagent for one targeted retry");
+		expect(text).not.toContain("relaunch");
 		expect(h.errors).toEqual([]);
 	});
 
@@ -371,6 +408,22 @@ describe("blocked card alerts", () => {
 		await waitFor(() => h.requests.length === 4);
 		await h.session.waitForIdle();
 		expect(h.coachEntries()).toHaveLength(3);
+		expect(h.errors).toEqual([]);
+	});
+
+	it("asks the Foreman coordinator to resolve the blocker and review the result", async () => {
+		const h = await start();
+		await h.run("start", "ok");
+		h.foreman();
+		h.reply("unblocking");
+		publishBoard(h.session.sessionManager.getSessionId(), [card("c1")]);
+		await waitFor(() => h.requests.length === 2);
+		await h.session.waitForIdle();
+		const text = h.requests[1]!.conversation.map(textOf).at(-1);
+		expect(text).toMatch(/^Foreman mode: .*blocked: c1 .*need API key/);
+		expect(text).toContain("Inspect the blocker yourself");
+		expect(text).toContain("one targeted retry");
+		expect(text).toContain("Review the changes before marking the card done");
 		expect(h.errors).toEqual([]);
 	});
 

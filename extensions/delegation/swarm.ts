@@ -7,8 +7,13 @@ import {
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { readJsonDefault, writeJsonDefault } from "../json-default.ts";
-import { publishSessionMode } from "../session-modes.ts";
+import { claimDelegationMode, type DelegationMode, type ForemanPool } from "../session-modes.ts";
 import { formatBoard, isConversation, isCoordinator, pruneSettled, swarmBoards, type SwarmBoard } from "./board.ts";
+import {
+	FOREMAN, FOREMAN_PREFIX, FOREMAN_USAGE, SETUP, foremanPrompt, foremanStatus, isForemanPool, samePool, verifyPool,
+	type ForemanEntry, type WorkerVerifier,
+} from "./foreman.ts";
+import { pickForemanWorkers } from "./worker-picker.ts";
 
 const NAME = "swarm";
 const STATUS = "🐝 swarm";
@@ -53,7 +58,7 @@ interface AgentBinding {
  * returns the canonical names it changed; an omitted field clears that field's override. `clear` drops the session's
  * overrides. Invalid input throws an Error naming the valid values.
  */
-interface SubagentOverridesHook {
+interface SubagentOverridesHook extends WorkerVerifier {
 	set(sessionId: string, binding: AgentBinding, agent?: string): string[];
 	clear(sessionId: string, agent?: string): string[];
 	get(sessionId: string): Record<string, AgentBinding>;
@@ -121,20 +126,20 @@ interface SwarmState {
 	base: boolean | undefined;
 	/** Whether the current branch holds the pin. `/tree` can move to before it. */
 	pinned: boolean;
-	active: boolean;
+	active: DelegationMode;
+	/** Last explicit choices on this branch, including while Foreman is off. */
+	pool?: ForemanPool;
 }
 
 const isPin = (entry: SessionEntry): entry is CustomEntry<{ base: boolean }> =>
-	entry.type === "custom" && entry.customType === NAME && "base" in (entry.data as SwarmEntry);
+	entry.type === "custom" && entry.customType === NAME && typeof (entry.data as { base?: unknown } | undefined)?.base === "boolean";
 
 const hidden = (content: string) => ({ message: { customType: NAME, content, display: false } });
 
-/**
- * What a swarm message says: true for on, false for off, undefined when it says neither. The readers below take what
- * the latest message said, not which switch it followed: a run already starting can land its message after a later switch.
- */
+/** Read the actual message since a run can land its message after a later switch. Foreman's text includes its pool. */
 const stateOf = (content: unknown) => typeof content !== "string" ? undefined
-	: content.startsWith(ON_PREFIX) ? true : content.startsWith(OFF_PREFIX) ? false : undefined;
+	: content.startsWith(FOREMAN_PREFIX) ? content
+	: content.startsWith(ON_PREFIX) ? ON_TEXT : content.startsWith(OFF_PREFIX) ? OFF_TEXT : undefined;
 
 /**
  * The state the model sees: what the latest swarm message in the context Pi builds from the branch says, else the
@@ -142,9 +147,9 @@ const stateOf = (content: unknown) => typeof content !== "string" ? undefined
  * kept range) and what a context edit omits, so a message on the branch can be gone from it. Undefined in Pi 1.3 and
  * 1.4, which have no projection.
  */
-function readSeen(ctx: ExtensionContext, base: boolean): boolean | undefined {
+function readSeen(ctx: ExtensionContext, base: string): string | undefined {
 	if (typeof ctx.sessionManager.buildSessionProjection !== "function") return undefined;
-	let seen: boolean | undefined;
+	let seen: string | undefined;
 	for (const { sourceEntry, messages } of ctx.sessionManager.buildSessionProjection().entries) {
 		if (sourceEntry.type !== "custom_message" || sourceEntry.customType !== NAME) continue;
 		for (const message of messages) seen = stateOf("content" in message ? message.content : undefined) ?? seen;
@@ -153,8 +158,8 @@ function readSeen(ctx: ExtensionContext, base: boolean): boolean | undefined {
 }
 
 /** What the model was last told on the branch, whether it still sees it or not: the latest swarm message, else the section. */
-function readTold(ctx: ExtensionContext, base: boolean): boolean {
-	let told: boolean | undefined;
+function readTold(ctx: ExtensionContext, base: string): string {
+	let told: string | undefined;
 	for (const entry of ctx.sessionManager.getBranch()) {
 		if (entry.type === "custom_message" && entry.customType === NAME) told = stateOf(entry.content) ?? told;
 	}
@@ -178,19 +183,20 @@ async function readDefault(ctx?: ExtensionContext): Promise<boolean> {
 	});
 }
 
-function formatSwarmStatus(sessionId: string, active: boolean): string | undefined {
-	if (!active) return undefined;
+function formatStatus(sessionId: string, active: DelegationMode): string | undefined {
+	if (active === "off") return undefined;
 	const board = swarmBoards().boards.get(sessionId);
 	const blocked = board?.cards.filter((card) => card.status === "blocked").length ?? 0;
-	return blocked > 0 ? `${STATUS} · ${blocked} blocked` : STATUS;
+	const label = active === NAME ? STATUS : "👷 foreman";
+	return blocked > 0 ? `${label} · ${blocked} blocked` : label;
 }
 
-function handleBoard(rest: string, ctx: ExtensionContext, active: boolean): void {
+function handleBoard(rest: string, ctx: ExtensionContext, active: DelegationMode, command: typeof NAME | typeof FOREMAN): void {
 	const sessionId = ctx.sessionManager.getSessionId();
 	const board = swarmBoards().boards.get(sessionId);
 	if (rest === "") {
-		if (!active && !board?.cards.length) {
-			ctx.ui.notify("Swarm mode is off and the swarm board has no cards.", "info");
+		if (active === "off" && !board?.cards.length) {
+			ctx.ui.notify(`${command === NAME ? "Swarm" : "Foreman"} mode is off and the swarm board has no cards.`, "info");
 			return;
 		}
 		ctx.ui.notify(formatBoard(board), "info");
@@ -205,45 +211,55 @@ function handleBoard(rest: string, ctx: ExtensionContext, active: boolean): void
 		ctx.ui.notify(`Cleared ${removed} settled ${removed === 1 ? "card" : "cards"}.`, "info");
 		return;
 	}
-	ctx.ui.notify(USAGE, "warning");
+	ctx.ui.notify(command === NAME ? USAGE : FOREMAN_USAGE, "warning");
 }
 
-/**
- * `/swarm`, on by default in fresh sessions: the session coordinates background agents and stays free for its user and
- * relay messages, published in the session modes registry for relay. Goes in the `<swarm>` system prompt section from a
- * session's start, or by hidden per-run messages after it so the cached prefix holds. Returns whether swarm mode applies
- * to a context's session and branch.
- */
+/** Register mutually exclusive /swarm and /foreman. Board and Coach use the result for either mode. */
 export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => boolean {
 	/** The configured default, read at each session start and before a session's first run. */
 	let configured = false;
 	let currentCtx: ExtensionContext | undefined;
+	let publication: ReturnType<typeof claimDelegationMode> | undefined;
 	const refreshDefault = async () => { configured = await readDefault(); };
 
-	/** Swarm mode's state on the current branch. */
 	function readBranch(ctx: ExtensionContext): SwarmState {
 		let pin: boolean | undefined;
-		let active: boolean | undefined;
+		let active: DelegationMode | undefined;
+		let pool: ForemanPool | undefined;
 		for (const entry of ctx.sessionManager.getBranch()) {
-			if (entry.type !== "custom" || entry.customType !== NAME) continue;
-			const data = entry.data as SwarmEntry;
-			if ("base" in data) pin = data.base;
-			else active = data.active;
+			if (entry.type !== "custom") continue;
+			if (entry.customType === FOREMAN) {
+				const data = entry.data as ForemanEntry | undefined;
+				if (data?.active === false) active = "off";
+				else {
+					// Subagents starts later than Delegation. Restore the exact pairs without resolving their names again.
+					pool = data?.active === true && isForemanPool(data.pool) ? data.pool : undefined;
+					active = pool ?? "off";
+				}
+			} else if (isPin(entry)) pin = entry.data?.base;
+			else if (entry.customType === NAME) {
+				const data = entry.data as { active?: boolean } | undefined;
+				if (typeof data?.active === "boolean") active = data.active ? NAME : "off";
+			}
 		}
 		// Off the branch only for this: a session's first run fixes its prompt on every branch, even one that leaves before the pin.
 		const base = pin ?? ctx.sessionManager.getEntries().find(isPin)?.data?.base;
 		// Before the first run, a fresh session follows the default, and a session with earlier conversation stays off.
 		const unpinned = () => configured && !ctx.sessionManager.getEntries().some(isConversation);
-		return { base, pinned: pin !== undefined, active: active ?? base ?? unpinned() };
+		return { base, pinned: pin !== undefined, active: active ?? ((base ?? unpinned()) ? NAME : "off"), pool };
 	}
 
-	function setStatus(ctx: ExtensionContext, active: boolean): void {
-		try { ctx.ui.setStatus(NAME, formatSwarmStatus(ctx.sessionManager.getSessionId(), active)); } catch {}
+	function setStatus(ctx: ExtensionContext, active: DelegationMode): void {
+		try {
+			const text = formatStatus(ctx.sessionManager.getSessionId(), active);
+			ctx.ui.setStatus(NAME, active === NAME ? text : undefined);
+			ctx.ui.setStatus(FOREMAN, typeof active === "object" ? text : undefined);
+		} catch {}
 	}
 
 	function writePin({ base, active }: SwarmState, ctx: ExtensionContext): void {
 		// The pin holds across the session, so conversation on any branch counts: such a prefix may be cached and never gains a section.
-		const pinned = base ?? (active && !ctx.sessionManager.getEntries().some(isConversation));
+		const pinned = base ?? (active === NAME && !ctx.sessionManager.getEntries().some(isConversation));
 		pi.appendEntry<SwarmEntry>(NAME, { base: pinned });
 	}
 
@@ -252,15 +268,14 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 		try {
 			if (board.sessionId !== currentCtx.sessionManager.getSessionId()) return;
 			const { active } = readBranch(currentCtx);
-			if (!active) return;
-			setStatus(currentCtx, active);
+			if (active !== "off") setStatus(currentCtx, active);
 		} catch {}
 	};
 
-	function applyState(ctx: ExtensionContext, active: boolean): void {
+	function applyState(ctx: ExtensionContext, active: DelegationMode): void {
 		currentCtx = ctx;
 		setStatus(ctx, active);
-		publishSessionMode(ctx.sessionManager.getSessionId(), NAME, active);
+		publication?.publish(active);
 		swarmBoards().listeners.add(onBoard);
 	}
 
@@ -270,6 +285,7 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (!isCoordinator(ctx)) return;
+		publication = claimDelegationMode(ctx.sessionManager.getSessionId());
 		await refreshDefault();
 		showBranch(ctx);
 	});
@@ -282,33 +298,42 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 		if (!state.pinned) {
 			writePin(state, ctx);
 			state = readBranch(ctx);
+			applyState(ctx, state.active);
 		}
 		// Set on every run: Pi diffs each run's sections against the transcript, so a missing one would be removed.
 		if (state.base) event.systemPromptOptions.sections[NAME] = SECTION_TEXT;
-		const base = state.base ?? false;
+		const base = state.base ? ON_TEXT : OFF_TEXT;
+		const next = state.active === NAME ? ON_TEXT : state.active === "off" ? OFF_TEXT : foremanPrompt(state.active);
 		const seen = readSeen(ctx, base);
-		// Sent once, and again only after a compaction or `/tree` takes it out of what the model sees: each copy stays in the context.
-		// Without a projection, repeated while the switch differs from the section, so a compaction cannot drop it for long.
-		const send = seen === undefined ? state.active !== base || readTold(ctx, base) !== state.active : seen !== state.active;
-		if (send) return hidden(state.active ? ON_TEXT : OFF_TEXT);
-		return undefined;
+		// Without a projection, repeat while the switch differs from the section, so a compaction cannot drop it for long.
+		const told = seen ?? readTold(ctx, base);
+		if (told === next && (seen !== undefined || next === base)) return undefined;
+		// The legacy section grants precedence to a later swarm mode message. Keep that custom type for both modes.
+		if (told.startsWith(FOREMAN_PREFIX) && typeof state.active !== "object") {
+			return hidden(`${next} Foreman mode is off. Ignore earlier Foreman instructions and worker slots.`);
+		}
+		return hidden(next);
 	});
 
-	// Only eligible sessions are ever published, so any other has nothing to remove.
 	pi.on("session_shutdown", async (_event, ctx) => {
+		if (!publication) return;
 		swarmBoards().listeners.delete(onBoard);
 		currentCtx = undefined;
-		publishSessionMode(ctx.sessionManager.getSessionId(), NAME, false);
+		if (publication.release()) setStatus(ctx, "off");
+		publication = undefined;
 	});
+
+	function canRun(command: string, ctx: ExtensionContext): boolean {
+		pi.appendEntry("pi-extensions.command", { command, kind: "extension", extension: "delegation" });
+		if (isCoordinator(ctx)) return true;
+		ctx.ui.notify(`/${command} works only in top-level TUI and RPC sessions.`, "warning");
+		return false;
+	}
 
 	pi.registerCommand(NAME, {
 		description: `Toggle swarm mode 🐝 or set the model and thinking level for one or all agent types in this session. ${SYNTAX}`,
 		handler: async (args, ctx) => {
-			pi.appendEntry("pi-extensions.command", { command: NAME, kind: "extension", extension: "delegation" });
-			if (!isCoordinator(ctx)) {
-				ctx.ui.notify(`/${NAME} works only in top-level TUI and RPC sessions.`, "warning");
-				return;
-			}
+			if (!canRun(NAME, ctx)) return;
 			const tokens = args.trim().split(/\s+/).filter(Boolean);
 			const [first = "", ...rest] = tokens;
 			const keyword = first.toLowerCase();
@@ -331,13 +356,15 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 				return;
 			}
 			const { active } = readBranch(ctx);
+			const swarmOn = active === NAME;
 			if (keyword === "status" && rest.length === 0) {
-				ctx.ui.notify(active ? NOTES.isOn : NOTES.isOff, "info");
+				ctx.ui.notify(swarmOn ? NOTES.isOn : NOTES.isOff, "info");
 				reportBinding(ctx);
+				if (typeof active === "object") ctx.ui.notify(foremanStatus(true, active), "info");
 				return;
 			}
 			if (keyword === "board") {
-				handleBoard(rest.join(" ").toLowerCase(), ctx, active);
+				handleBoard(rest.join(" ").toLowerCase(), ctx, active, NAME);
 				return;
 			}
 			if (keyword === "model" && rest.length === 0) {
@@ -355,13 +382,70 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 				ctx.ui.notify(USAGE, "warning");
 				return;
 			}
-			const next = tokens.length === 0 ? !active : keyword === "on";
-			if (next !== active) pi.appendEntry<SwarmEntry>(NAME, { active: next });
-			applyState(ctx, next);
-			if (next === active) ctx.ui.notify(next ? NOTES.alreadyOn : NOTES.alreadyOff, "info");
-			else ctx.ui.notify(next ? NOTES.on : NOTES.off, "info");
+			const next = tokens.length === 0 ? !swarmOn : keyword === "on";
+			if (next === swarmOn) {
+				ctx.ui.notify(next ? NOTES.alreadyOn : NOTES.alreadyOff, "info");
+				return;
+			}
+			pi.appendEntry<SwarmEntry>(NAME, { active: next });
+			applyState(ctx, next ? NAME : "off");
+			ctx.ui.notify(next ? NOTES.on : NOTES.off, "info");
 		},
 	});
 
-	return (ctx) => isCoordinator(ctx) && readBranch(ctx).active;
+	pi.registerCommand(FOREMAN, {
+		description: `Coordinate background workers and review their changes. ${FOREMAN_USAGE}`,
+		handler: async (args, ctx) => {
+			if (!canRun(FOREMAN, ctx)) return;
+			const tokens = args.trim().split(/\s+/).filter(Boolean);
+			const [first = "", ...rest] = tokens;
+			const keyword = first.toLowerCase();
+			const { active, pool } = readBranch(ctx);
+			const on = typeof active === "object";
+			if (keyword === "board") return handleBoard(rest.join(" ").toLowerCase(), ctx, active, FOREMAN);
+			if (rest.length === 0 && (keyword === "status" || (keyword === "on" && on))) {
+				ctx.ui.notify(foremanStatus(on, pool), "info");
+				return;
+			}
+			if (rest.length === 0 && (keyword === "off" || (keyword === "" && on))) {
+				if (on) {
+					pi.appendEntry<ForemanEntry>(FOREMAN, { active: false });
+					applyState(ctx, "off");
+				}
+				ctx.ui.notify(on ? "Foreman mode off. Takes effect with the next prompt." : "Foreman mode is already off.", "info");
+				return;
+			}
+			const resume = rest.length === 0 && (keyword === "" || keyword === "on");
+			const pick = (keyword === "models" && rest.length === 0) || (resume && !pool);
+			const sessionId = ctx.sessionManager.getSessionId();
+			const branchCtx = currentCtx;
+			let next: ForemanPool;
+			try {
+				if (pick) {
+					if (ctx.mode !== "tui" || !ctx.hasUI) {
+						ctx.ui.notify(`The worker picker requires an interactive TUI. Use ${SETUP}.`, "warning");
+						return;
+					}
+					const selected = await pickForemanWorkers(ctx, pool);
+					// /tree and mode changes replace currentCtx. Shutdown clears it before Pi invalidates ctx.
+					if (!selected || branchCtx !== currentCtx || ctx.sessionManager.getSessionId() !== sessionId) return;
+					next = verifyPool(overridesHook(), sessionId, [], selected);
+				} else {
+					next = verifyPool(overridesHook(), sessionId, resume ? [] : tokens, pool);
+				}
+			} catch (error) {
+				if (branchCtx !== currentCtx) return;
+				const message = error instanceof Error ? error.message : String(error);
+				ctx.ui.notify(`${message}\nUse ${SETUP}.`, "warning");
+				return;
+			}
+			if (!on || !samePool(active, next)) {
+				pi.appendEntry<ForemanEntry>(FOREMAN, { active: true, pool: next });
+				applyState(ctx, next);
+			}
+			ctx.ui.notify(foremanStatus(true, next), "info");
+		},
+	});
+
+	return (ctx) => isCoordinator(ctx) && readBranch(ctx).active !== "off";
 }

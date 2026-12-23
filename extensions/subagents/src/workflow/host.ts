@@ -283,6 +283,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       // the difference between one refused model and a discarded fan-out.
       if (!modelResolution.ok) return { ok: false, error: modelResolution.message };
       const model = modelResolution.model;
+      const thinking = modelResolution.foremanThinking ?? (request.effort as ThinkingLevel | undefined);
       const scopeVerdict = modelResolution.scope;
       if (scopeVerdict.kind === "error") return { ok: false, error: scopeVerdict.message };
       if (scopeVerdict.kind === "warn" && !warnedScopeMessages.has(scopeVerdict.message)) {
@@ -368,11 +369,8 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
             // never queued behind it.
             ...(deps.workflowId !== undefined ? { workflowId: deps.workflowId } : {}),
             ...(model !== undefined ? { model } : {}),
-            // Validated worker-side against the same list pi accepts, so the
-            // cast asserts what the boundary has already checked. Left unset,
-            // the agent definition's `thinking` (then the parent's) still wins —
-            // same precedence as `model` above.
-            ...(request.effort !== undefined ? { thinkingLevel: request.effort as ThinkingLevel } : {}),
+            ...(thinking !== undefined ? { thinkingLevel: thinking } : {}),
+            foremanThinking: modelResolution.foremanThinking,
             // Seeded with the REQUEST, not the outcome. The manager overwrites
             // the effective half at session creation; without a seed there is
             // nothing for it to compare against, so a level pi clamped would be

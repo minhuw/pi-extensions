@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { sessionModes } from "../session-modes.ts";
 import { swarmBoards, type SwarmBoard } from "./board.ts";
 
 /**
@@ -12,7 +13,11 @@ export const COACH = { contextShare: 50, stallMs: 10 * 60_000, activeToolStallMs
 const ENTRY = "swarm-coach";
 const COORDINATOR = "coordinator";
 
-export const contextText = (percent: number) => `Swarm mode: your context is ${percent}% full. Delegate the remaining investigation and implementation to background agents and keep only their summaries.`;
+const isForeman = (sessionId: string) => sessionModes().modes.get(sessionId)?.has("foreman") === true;
+
+export const contextText = (percent: number, foreman = false) => foreman
+	? `Foreman mode: your context is ${percent}% full. Give background workers small tasks with explicit file boundaries and acceptance checks. Review each diff and run the relevant checks yourself before marking the card done on swarm_board. Allow one targeted retry, then take over.`
+	: `Swarm mode: your context is ${percent}% full. Delegate the remaining investigation and implementation to background agents and keep only their summaries.`;
 
 /** What a stalled agent's telemetry says about it. */
 interface StalledAgent {
@@ -23,7 +28,7 @@ interface StalledAgent {
 	activeTools?: readonly string[];
 }
 
-export const stallText = (agents: readonly StalledAgent[]) => {
+export const stallText = (agents: readonly StalledAgent[], foreman = false) => {
 	const anyActive = agents.some((agent) => (agent.activeTools?.length ?? 0) > 0);
 	const allActive = agents.every((agent) => (agent.activeTools?.length ?? 0) > 0);
 	const list = agents.map(({ agentId, type, description, idleMs, activeTools }) => {
@@ -39,8 +44,10 @@ export const stallText = (agents: readonly StalledAgent[]) => {
 		: allActive
 			? "been stuck in a tool call with no telemetry for a while"
 			: "stalled with no telemetry for a while";
-	return `Swarm mode: ${subject} ${reason}: ${list}. `
-		+ "Check each with get_subagent_result (pass verbose: true to inspect progress; do not pass wait: true), redirect it with steer_subagent, or drop its card on swarm_board to stop and relaunch it.";
+	const action = foreman
+		? "Inspect progress with get_subagent_result (pass verbose: true and omit wait). Review partial changes yourself. Use steer_subagent for one targeted retry. If the agent stalls again, drop its card on swarm_board to stop it and take over."
+		: "Check each with get_subagent_result (pass verbose: true to inspect progress; do not pass wait: true), redirect it with steer_subagent, or drop its card on swarm_board to stop and relaunch it.";
+	return `${foreman ? "Foreman" : "Swarm"} mode: ${subject} ${reason}: ${list}. ${action}`;
 };
 
 /** A swarm board card a subagent marked blocked. */
@@ -52,14 +59,16 @@ interface BlockedCard {
 	note?: string;
 }
 
-export const blockedText = (cards: readonly BlockedCard[]) => {
+export const blockedText = (cards: readonly BlockedCard[], foreman = false) => {
 	const list = cards.map(({ id, title, agent, agentId, note }) => {
 		const who = [agent, agentId].filter(Boolean).join(" ");
 		const head = who ? `${id} (${who}, "${title}")` : `${id} ("${title}")`;
 		return note ? `${head}: ${note}` : head;
 	}).join("; ");
-	return `Swarm mode: ${cards.length === 1 ? "a subagent marked a board card" : `${cards.length} board cards were marked`} blocked: ${list}. `
-		+ "Inspect the blocker, unblock or steer the subagent, or take over the card.";
+	const action = foreman
+		? "Inspect the blocker yourself. Allow one targeted retry with a clear acceptance check, then take over if still blocked. Review the changes before marking the card done."
+		: "Inspect the blocker, unblock or steer the subagent, or take over the card.";
+	return `${foreman ? "Foreman" : "Swarm"} mode: ${cards.length === 1 ? "a subagent marked a board card" : `${cards.length} board cards were marked`} blocked: ${list}. ${action}`;
 };
 
 /** The fields of pi-subagents' `subagents:telemetry` payload the coach reads. */
@@ -80,9 +89,8 @@ interface Tracked { telemetry: Telemetry; receivedAt: number; reported: boolean 
 export interface CoachOptions { stallMs?: number; activeToolStallMs?: number; checkMs?: number; now?: () => number }
 
 /**
- * Hidden `swarm-coach` messages while swarm mode is on: the context nudge joins a run's next request and never starts a
- * turn; the stall and blocked-card notices wake an idle session. Appended messages leave the cached prefix intact.
- * `isOn` tells whether swarm mode applies to the session and branch.
+ * Hidden `swarm-coach` messages while Swarm or Foreman is on. The context nudge joins a run's next request and never
+ * starts a turn. Stall and blocked-card notices wake an idle session. Appended messages leave the cached prefix intact.
  */
 export function registerCoach(pi: ExtensionAPI, isOn: (ctx: ExtensionContext) => boolean, options: CoachOptions = {}): void {
 	const stallMs = options.stallMs ?? COACH.stallMs;
@@ -151,7 +159,7 @@ export function registerCoach(pi: ExtensionAPI, isOn: (ctx: ExtensionContext) =>
 		}
 		if (newlyBlocked.length === 0) return;
 		try {
-			pi.sendMessage({ customType: ENTRY, content: blockedText(newlyBlocked), display: false }, { deliverAs: "steer", triggerTurn: true });
+			pi.sendMessage({ customType: ENTRY, content: blockedText(newlyBlocked, isForeman(sessionId)), display: false }, { deliverAs: "steer", triggerTurn: true });
 			for (const card of newlyBlocked) reportedBlocked.set(card.id, card.note ?? "");
 		} catch {}
 	}
@@ -184,7 +192,7 @@ export function registerCoach(pi: ExtensionAPI, isOn: (ctx: ExtensionContext) =>
 		if (stalled.length === 0) return;
 		try {
 			// A steer while streaming; when idle, `triggerTurn` starts a turn so the coordinator acts on it.
-			pi.sendMessage({ customType: ENTRY, content: stallText(stalled), display: false }, { deliverAs: "steer", triggerTurn: true });
+			pi.sendMessage({ customType: ENTRY, content: stallText(stalled, isForeman(ctx.sessionManager.getSessionId())), display: false }, { deliverAs: "steer", triggerTurn: true });
 			for (const tracked of marked) tracked.reported = true;
 		} catch {}
 	}
@@ -236,6 +244,6 @@ export function registerCoach(pi: ExtensionAPI, isOn: (ctx: ExtensionContext) =>
 		const percent = ctx.getContextUsage()?.percent;
 		if (percent == null || percent < COACH.contextShare || !isOn(ctx)) return;
 		nudged = true;
-		try { pi.sendMessage({ customType: ENTRY, content: contextText(Math.floor(percent)), display: false }, { deliverAs: "steer" }); } catch {}
+		try { pi.sendMessage({ customType: ENTRY, content: contextText(Math.floor(percent), isForeman(ctx.sessionManager.getSessionId())), display: false }, { deliverAs: "steer" }); } catch {}
 	});
 }

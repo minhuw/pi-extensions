@@ -8,12 +8,13 @@
  *      (runner `options.model`, host `request.resolvedModel`, RPC payload). It
  *      outranks a session binding and the agent's config; each entry point says
  *      whether the choice is caller-supplied for scope policy.
- *   2. Session binding — `getSessionModelPair`; resolves only its exact verified
- *      pair or refuses. No fuzzy, cross-provider, or parent fallback.
- *   3. Configured model — launchers use `resolveModel` leniently. A fresh
+ *   2. Fresh Foreman worker — the selected slot of the root's approved pool.
+ *   3. Session binding — `getSessionModelPair`. Both this and the pool require
+ *      the exact verified pair, without fuzzy, cross-provider or parent fallback.
+ *   4. Configured model — launchers use `resolveModel` leniently. A fresh
  *      choice left to the runner requires an exact pair. Both fall back to
  *      the parent model if the configured model cannot be resolved.
- *   4. Parent model default.
+ *   5. Parent model default.
  *
  * Council advisors resolve only their pinned `config.model` and never fall back
  * to the parent. An explicit model is accepted only when it names the pinned
@@ -35,11 +36,29 @@ import type { ModelRegistryRef } from "./enabled-models.js";
 import { checkModelScope, type ModelScopeVerdict } from "./model-scope.js";
 import { getSessionModelPair, isCouncilAgentName } from "./model-overrides.js";
 import {
+  type ModelPair,
   type ModelRegistry,
   resolveModel,
   resolveSessionModel,
   type SessionModelRegistry,
 } from "./model-resolver.js";
+import { THINKING_LEVELS, type ThinkingLevel } from "./types.js";
+
+const SESSION_MODES_KEY = Symbol.for("pi-extensions.session-modes");
+const shared = globalThis as {
+  [SESSION_MODES_KEY]?: {
+    modes: Map<string, Set<string>>;
+    foreman?: Map<string, { workers: readonly ModelPair[]; thinking?: string }>;
+  };
+};
+
+/** Delegation owns this registry. A leftover pool alone never enables Foreman. */
+export function delegationMode(sessionId?: string): "foreman" | "swarm" | undefined {
+  if (!sessionId) return undefined;
+  const modes = shared[SESSION_MODES_KEY]?.modes?.get?.(sessionId);
+  if (modes?.has?.("foreman")) return "foreman";
+  return modes?.has?.("swarm") ? "swarm" : undefined;
+}
 
 /**
  * An unresolved runner config may select only its exact pair or the parent.
@@ -127,6 +146,8 @@ export interface SpawnModelConfig {
 export interface ResolveSpawnModelInput {
   agentType: string;
   sessionId?: string;
+  /** One-based choice from the root session's worker pool, for this spawn only. */
+  workerSlot?: number;
   /** Effective agent configuration: configured model and display name. */
   config?: SpawnModelConfig;
   /** Fresh runner-only choices require the configured provider and id. */
@@ -152,6 +173,8 @@ export type ResolveSpawnModelResult =
   | {
       ok: true;
       model: Model<any> | undefined;
+      /** Carry the pool's thinking pin with its model, even if the spawn queues. */
+      foremanThinking?: ThinkingLevel;
       scope: ModelScopeVerdict;
     }
   | {
@@ -174,6 +197,12 @@ export function resolveSpawnModel(input: ResolveSpawnModelInput): ResolveSpawnMo
   const agentLabel = input.config?.displayName ?? input.agentType;
 
   let model: Model<any> | undefined;
+  let foremanThinking: ThinkingLevel | undefined;
+  const foremanRoot = !input.explicitModel && input.agentType.toLowerCase() === "worker"
+    && delegationMode(input.sessionId) === "foreman" ? input.sessionId : undefined;
+  if (input.workerSlot !== undefined && !foremanRoot) {
+    return { ok: false, reason: "session", message: "worker_slot is only valid for a fresh worker in Foreman mode." };
+  }
   if (isCouncilAgentName(input.agentType)) {
     if (input.explicitModel) {
       const supplied = `${input.explicitModel.provider}/${input.explicitModel.id}`;
@@ -192,6 +221,30 @@ export function resolveSpawnModel(input: ResolveSpawnModelInput): ResolveSpawnMo
     }
   } else if (input.explicitModel) {
     model = input.explicitModel;
+  } else if (foremanRoot) {
+    const pool = shared[SESSION_MODES_KEY]?.foreman?.get(foremanRoot);
+    if (!pool || !Array.isArray(pool.workers) || !pool.workers.length) {
+      return { ok: false, reason: "session", message: "Foreman has no approved worker pool. Configure it with /foreman." };
+    }
+    const slot = input.workerSlot ?? 1;
+    if (!Number.isSafeInteger(slot) || slot < 1 || slot > pool.workers.length) {
+      return { ok: false, reason: "session", message: `Invalid worker_slot ${slot}. Choose 1–${pool.workers.length}.` };
+    }
+    const pair = pool.workers[slot - 1];
+    if (typeof pair?.provider !== "string" || !pair.provider.trim() || typeof pair.modelId !== "string" || !pair.modelId.trim()) {
+      return { ok: false, reason: "session", message: `Foreman worker_slot ${slot} has no valid provider/model pair.` };
+    }
+    if (pool.thinking !== undefined) {
+      if (!(THINKING_LEVELS as readonly string[]).includes(pool.thinking)) {
+        return { ok: false, reason: "session", message: "Invalid Foreman worker thinking level." };
+      }
+      foremanThinking = pool.thinking as ThinkingLevel;
+    }
+    try {
+      model = resolveSessionModel(pair, input.modelRegistry, input.agentType);
+    } catch (error) {
+      return { ok: false, reason: "session", message: `Foreman worker_slot ${slot}: ${errorMessage(error)}` };
+    }
   } else {
     const boundPair = getSessionModelPair(input.agentType, input.sessionId);
     if (boundPair) {
@@ -224,5 +277,5 @@ export function resolveSpawnModel(input: ResolveSpawnModelInput): ResolveSpawnMo
         modelInput: input.modelInput ?? configuredModel,
       });
 
-  return { ok: true, model, scope };
+  return { ok: true, model, foremanThinking, scope };
 }

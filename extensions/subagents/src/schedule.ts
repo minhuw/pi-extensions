@@ -24,7 +24,7 @@ import type { AgentManager } from "./agent-manager.js";
 import { getAgentConfig } from "./agent-types.js";
 import { normalizeMaxTurns } from "./agent-runner.js";
 import { resolveSpawnType } from "./agent-types.js";
-import { MODEL_OVERRIDE_ERROR } from "./invocation-config.js";
+import { isWorkerSlotFiller, MODEL_OVERRIDE_ERROR } from "./invocation-config.js";
 import { trustsProject } from "./project-trust.js";
 import { resolveSpawnModel } from "./spawn-model.js";
 import { modelSupportsServiceTier } from "./service-tier.js";
@@ -334,6 +334,7 @@ export class SubagentScheduler {
       if (!dispatch.ok) throw new Error(dispatch.message);
       // Jobs stored before model overrides were removed may still name one.
       if (job.model !== undefined) throw new Error(MODEL_OVERRIDE_ERROR);
+      if ("worker_slot" in job && !isWorkerSlotFiller(job.worker_slot)) throw new Error("Scheduled jobs cannot select a worker_slot.");
       // Resolve model and apply scope at fire time — settings, registry and
       // bindings may all have changed since the job was created (auth added or
       // removed, enabledModels narrowed). The shared spawn resolver applies the
@@ -354,7 +355,7 @@ export class SubagentScheduler {
       const scopeVerdict = modelResolution.scope;
       if (scopeVerdict.kind === "error") throw new Error(scopeVerdict.message);
       if (scopeVerdict.kind === "warn") ctx.ui?.notify(scopeVerdict.message, "warning");
-      const effectiveThinking = config?.thinking ?? job.thinking;
+      const effectiveThinking = modelResolution.foremanThinking ?? config?.thinking ?? job.thinking;
       let effectiveServiceTier = config?.serviceTier ?? job.service_tier;
       if (effectiveServiceTier && resolvedModel && !modelSupportsServiceTier(resolvedModel)) effectiveServiceTier = undefined;
 
@@ -366,6 +367,7 @@ export class SubagentScheduler {
         maxTurns: config?.maxTurns ?? job.max_turns,
         isolated: job.isolated,
         thinkingLevel: effectiveThinking,
+        foremanThinking: modelResolution.foremanThinking,
         serviceTier: effectiveServiceTier,
         isolation: job.isolation,
         // A scheduled run has no tool call to build this, so without it the

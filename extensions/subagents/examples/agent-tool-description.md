@@ -17,14 +17,14 @@ If the target is already known, use a direct tool — `read` for a known path, `
 - When you launch multiple agents for independent work, send them in a single message with multiple tool uses so they run concurrently. If the user specifies that they want you to run agents "in parallel", you MUST send a single message with multiple Agent tool use content blocks.
 - When the agent is done, it returns a single message back to you. The result is not visible to the user — to show the user, send a text message with a concise summary.
 - Trust but verify: an agent's summary describes what it intended to do, not necessarily what it did. When an agent writes or edits code, check the actual changes before reporting the work as done.
-- Individual agents run in the foreground by default. Use `run_in_background: true` only when explicitly requested. Background agents notify on completion; do not sleep or poll while waiting.
+- Swarm and Foreman default to background. Use `run_in_background: true` only when explicitly requested. Background agents notify on completion. Do not sleep or poll while waiting.
 - Use SubagentWorkflow only when the user explicitly opts into a multi-agent workflow.
 - **Don't race**: after launching a background agent, you know nothing about its results. Never fabricate or predict them in any format — not as prose, summary, or structured output. The completion notification arrives in a later turn; it is never something you write yourself. If the user asks before it lands, say the agent is still running — give status, not a guess.
 - Use resume with an agent ID to continue a previous agent's work. A new (non-resume) Agent call starts a fresh agent with no memory of prior runs, so the prompt must be self-contained.
 - Use steer_subagent to send mid-run messages to a running background agent.
 - Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, etc.), since it is not aware of the user's intent.
 - If an agent's description says it should be used proactively, try to use it without the user having to ask for it first.
-- Select an existing agent type; its configured model is authoritative, otherwise inherit the current parent model. Model overrides are unavailable.
+- Select an existing agent type. Foreman workers use approved slots. Otherwise the configured model is authoritative. If unset, inherit the current parent model. Model overrides are unavailable.
 - Use thinking to control extended thinking level.
 - Use inherit_context if the agent needs the parent conversation history.{{isolationGuideline}}{{scheduleGuideline}}
 

@@ -39,6 +39,8 @@ const PERSIST_DELAY_MS = 100;
 const COORDINATOR = "coordinator";
 /** Why a restored card failed, at the end of its note until its agent runs again. */
 const CLOSED_NOTE = "agent's session closed";
+/** A prefix so even a full progress note shows the coordinator what is still open. */
+const REVIEW_NOTE = "Foreman worker awaiting coordinator review.";
 
 export const MAX_TITLE_CHARS = 240;
 export const MAX_NOTE_CHARS = 500;
@@ -141,6 +143,21 @@ function withClosedNote(note?: string): string {
 	const kept = withoutClosedNote(note);
 	const added = `; ${CLOSED_NOTE}`;
 	return kept ? `${truncate(kept, MAX_NOTE_CHARS - added.length)}${added}` : CLOSED_NOTE;
+}
+
+const hasReviewNote = (note?: string) => note === REVIEW_NOTE || note?.startsWith(`${REVIEW_NOTE} `) === true;
+const awaitingReview = (card: SwarmCard) => card.status === "todo" && !!card.agentId && hasReviewNote(card.note);
+
+function withReviewNote(note?: string): string {
+	if (!note) return REVIEW_NOTE;
+	return truncate(hasReviewNote(note) ? note : `${REVIEW_NOTE} ${note}`, MAX_NOTE_CHARS);
+}
+
+function clearReview(card: SwarmCard): void {
+	if (!awaitingReview(card)) return;
+	const progress = card.note!.slice(REVIEW_NOTE.length).trim();
+	if (progress) card.note = progress;
+	else delete card.note;
 }
 
 const serializedBytes = (sessionId: string, updatedAt: number, cards: SwarmCard[]) =>
@@ -302,14 +319,16 @@ const trimOpt = (value?: string) => value?.trim() || undefined;
 function linkAgent(cards: SwarmCard[], card: SwarmCard, agentId: string, explicitStatus: boolean): void {
 	const other = cards.find((candidate) => candidate.agentId === agentId && candidate.id !== card.id);
 	if (other) {
+		// A fast worker can already be awaiting review by the time the coordinator links its planned card.
+		const review = other.status === "todo" && other.note === REVIEW_NOTE;
 		const autoCreated = other.createdBy === COORDINATOR
 			&& other.updatedBy === COORDINATOR
-			&& !other.note
-			&& (other.status === "doing" || other.status === "done" || other.status === "failed");
+			&& (review || (!other.note && (other.status === "doing" || other.status === "done" || other.status === "failed")));
 		if (!autoCreated) throw new Error(`Agent ${agentId} is already on card ${other.id}.`);
 		cards.splice(cards.indexOf(other), 1);
 		if (!card.agent && other.agent) card.agent = other.agent;
-		if (card.status === "todo" && !explicitStatus) card.status = other.status;
+		if (!explicitStatus && (card.status === "todo" || (review && card.status === "doing"))) card.status = other.status;
+		if (review && card.status === "todo") card.note = withReviewNote(card.note);
 	}
 	card.agentId = agentId;
 }
@@ -364,12 +383,14 @@ async function coordinatorAction(pi: ExtensionAPI, sessionId: string, params: Bo
 			let droppedAgentId: string | undefined;
 			const board = mutate(sessionId, (cards, now) => {
 				const card = findCard(cards, id);
+				if ((status && status !== "todo") || (agentId && agentId !== card.agentId)) clearReview(card);
+				if (status) card.status = status;
 				if (agentId) linkAgent(cards, card, agentId, status !== undefined);
 				if (params.action === "update" && params.title !== undefined) card.title = formatTitle(params.title);
-				if (status) card.status = status;
 				if (params.note !== undefined) {
 					const note = formatNote(params.note);
-					if (note) card.note = note;
+					if (awaitingReview(card)) card.note = withReviewNote(note);
+					else if (note) card.note = note;
 					else delete card.note;
 				}
 				Object.assign(card, { updatedBy: by, updatedAt: now });
@@ -586,6 +607,8 @@ export function registerBoard(pi: ExtensionAPI, isOn: (ctx: ExtensionContext) =>
 	/** `updatedAt` of the board this session last persisted or restored. */
 	let persisted: number | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	/** Keep the review requirement through a mode switch for the lifetime of each run. */
+	const foremanWorkers = new Set<string>();
 
 	const instance: CoordinatorInstance = {
 		isActive: () => {
@@ -628,7 +651,10 @@ export function registerBoard(pi: ExtensionAPI, isOn: (ctx: ExtensionContext) =>
 		}
 		current = ctx;
 		const id = ctx.sessionManager.getSessionId();
-		if (sessionId !== undefined && sessionId !== id) swarmBoards().boards.delete(sessionId);
+		if (sessionId !== undefined && sessionId !== id) {
+			swarmBoards().boards.delete(sessionId);
+			foremanWorkers.clear();
+		}
 		sessionId = id;
 		swarmBoards().listeners.add(listener);
 		coordinators().add(instance);
@@ -691,6 +717,7 @@ export function registerBoard(pi: ExtensionAPI, isOn: (ctx: ExtensionContext) =>
 		unsubscribeModeListener(onModeChange);
 		current = undefined;
 		sessionId = undefined;
+		foremanWorkers.clear();
 		syncChildHook();
 	});
 
@@ -698,11 +725,12 @@ export function registerBoard(pi: ExtensionAPI, isOn: (ctx: ExtensionContext) =>
 		const ctx = current;
 		const telemetry = data as Telemetry;
 		if (!ctx || sessionId === undefined || (telemetry.phase !== "started" && telemetry.phase !== "completed")) return;
-		if (!isOn(ctx)) return;
 		// Only this session's agents and their nested children: other sessions in the process have their own boards.
 		const parent = telemetry.parentSessionId;
 		if (!parent || (parent !== sessionId && members().get(parent) !== sessionId)) return;
-		trackAgent(sessionId, telemetry);
+		// Switching off stops new tracking. A worker already assigned in Foreman still owes a review.
+		if (!isOn(ctx) && !(telemetry.phase === "completed" && foremanWorkers.has(telemetry.agentId))) return;
+		trackAgent(sessionId, telemetry, foremanWorkers);
 	});
 
 	pi.events.on("subagents:steered", (data) => {
@@ -722,19 +750,21 @@ export function registerBoard(pi: ExtensionAPI, isOn: (ctx: ExtensionContext) =>
 }
 
 /**
- * Cards follow the agents: a start opens a `doing` card (or moves the linked card back to `doing`, unless the
- * coordinator dropped it); a completion settles an open card — completed or steered as `done`, anything else as
- * `failed`. A `blocked` card stays blocked when its agent ends normally, as the blocker still needs the coordinator,
- * and settled cards are left as they are.
+ * A start opens or resumes a `doing` card unless dropped. Successful Foreman workers leave a `todo` for the
+ * coordinator to review. Other successes settle as `done`. Blockers survive success and failures settle as `failed`.
  */
-function trackAgent(sessionId: string, telemetry: Telemetry): void {
-	const board = swarmBoards().boards.get(sessionId);
-	const card = board?.cards.find((candidate) => candidate.agentId === telemetry.agentId);
+function trackAgent(sessionId: string, telemetry: Telemetry, foremanWorkers: Set<string>): void {
+	const card = ownCard(sessionId, telemetry.agentId);
+	const foreman = telemetry.type === "worker" && sessionModes().modes.get(sessionId)?.has("foreman") === true;
 	if (telemetry.phase === "started") {
-		if (card && (card.status === "doing" || card.status === "dropped")) return;
+		if (card?.status === "dropped") return;
+		// Resuming unreviewed work carries its review forward even if the coordinator has switched to Swarm.
+		if (foreman || (card && awaitingReview(card))) foremanWorkers.add(telemetry.agentId);
+		if (card?.status === "doing") return;
 		mutate(sessionId, (cards, now, allocateId) => {
 			const linked = cards.find((candidate) => candidate.agentId === telemetry.agentId);
 			if (linked) {
+				clearReview(linked);
 				const note = linked.status === "blocked" ? undefined : withoutClosedNote(linked.note);
 				if (note) linked.note = note;
 				else delete linked.note;
@@ -745,10 +775,15 @@ function trackAgent(sessionId: string, telemetry: Telemetry): void {
 		});
 		return;
 	}
+	const review = foremanWorkers.delete(telemetry.agentId) || foreman;
 	if (!card || TERMINAL.includes(card.status)) return;
 	const ok = telemetry.status === "completed" || telemetry.status === "steered";
-	if (ok && card.status === "blocked") return;
+	if (ok && (card.status === "blocked" || awaitingReview(card))) return;
 	mutate(sessionId, (cards, now) => {
-		Object.assign(findCard(cards, card.id), { status: ok ? "done" : "failed", updatedBy: COORDINATOR, updatedAt: now });
+		const target = findCard(cards, card.id);
+		const status = !ok ? "failed" : review ? "todo" : "done";
+		if (status === "todo") target.note = withReviewNote(target.note);
+		else clearReview(target);
+		Object.assign(target, { status, updatedBy: COORDINATOR, updatedAt: now });
 	});
 }

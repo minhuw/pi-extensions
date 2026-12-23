@@ -16,13 +16,15 @@
 
 import { isModelVisible } from "./agent-types.js";
 import { getSessionModelOverrides, isCouncilAgentName, writeSessionOverride } from "./model-overrides.js";
-import { type SessionModelRegistry, verifySessionModel } from "./model-resolver.js";
+import { type ModelPair, type SessionModelRegistry, verifySessionModel } from "./model-resolver.js";
 import { type AgentConfig, THINKING_LEVELS, type ThinkingLevel } from "./types.js";
 
 const HOOK_KEY = Symbol.for("pi-extensions.subagent-model-overrides");
 const HOOK_STATE_KEY = Symbol.for("pi-extensions.subagent-model-overrides.hook-state");
 
 export interface SubagentSessionOverridesHook {
+  /** Validate the user-selected Foreman pool without changing any overrides. */
+  verifyWorker(sessionId: string, models: string[], thinking?: string): { workers: ModelPair[]; thinking?: string };
   /** Bind agent types in `sessionId`; an omitted field clears that half. `agent` omitted = every model-visible, non-council type. Returns canonical names changed. */
   set(sessionId: string, binding: { model?: string; thinking?: string }, agent?: string): string[];
   /** Remove `sessionId`'s overrides for `agent`, or for every type when omitted. Returns canonical names changed. */
@@ -156,8 +158,39 @@ function ownerTypes(sessionId: string): Map<string, AgentConfig> | undefined {
   return owner ? readOwner(owner, o => o.types()) : undefined;
 }
 
+function requireOwner(id: string) {
+  const owner = sessionOwner(id);
+  const types = owner && readOwner(owner, o => o.types());
+  if (!owner || !types) {
+    throw new Error(
+      `subagent-model-overrides: no live session owns session id "${id}". Bind a session this process has started.`,
+    );
+  }
+  return { owner, types };
+}
+
 function createHook(): SubagentSessionOverridesHook {
   return {
+    verifyWorker(sessionId, models, thinking) {
+      const { owner, types } = requireOwner(requireSessionId(sessionId));
+      resolveTargets("worker", types);
+      if (!Array.isArray(models) || !models.length) throw new Error("Foreman requires at least one worker model.");
+      const level = thinking === undefined ? undefined : validateThinking(thinking);
+      const registry = readOwner(owner, o => o.modelRegistry());
+      const workers: ModelPair[] = [];
+      for (const model of models) {
+        if (typeof model !== "string" || !model.trim() || model.trim().toLowerCase() === "inherit") {
+          throw new Error('Foreman requires an explicit "provider/model" for each worker.');
+        }
+        const pair = verifySessionModel(model.trim(), registry, "worker");
+        if (workers.some(w => w.provider === pair.provider && w.modelId === pair.modelId)) {
+          throw new Error(`Duplicate Foreman worker model "${model}".`);
+        }
+        workers.push(pair);
+      }
+      return level === undefined ? { workers } : { workers, thinking: level };
+    },
+
     set(sessionId, binding, agent) {
       const id = requireSessionId(sessionId);
       if (typeof binding !== "object" || binding === null || Array.isArray(binding)) {
@@ -169,13 +202,7 @@ function createHook(): SubagentSessionOverridesHook {
         throw new Error('subagent-model-overrides: "model" must be a "provider/model" string.');
       }
       const thinking = binding.thinking === undefined ? undefined : validateThinking(binding.thinking);
-      const owner = sessionOwner(id);
-      const types = owner && readOwner(owner, o => o.types());
-      if (!owner || !types) {
-        throw new Error(
-          `subagent-model-overrides: no live session owns session id "${id}". Bind a session this process has started.`,
-        );
-      }
+      const { owner, types } = requireOwner(id);
       // Verified against the owner's registry, so a pair only another session
       // can run is refused here rather than at spawn.
       const model = binding.model === undefined

@@ -505,6 +505,8 @@ export interface RunOptions {
   isolated?: boolean;
   inheritContext?: boolean;
   thinkingLevel?: ThinkingLevel;
+  /** A launcher already selected an approved worker model with this thinking pin. */
+  foremanThinking?: ThinkingLevel;
   /** Pin OpenAI-style service tier on every request of this session. */
   serviceTier?: ServiceTierInput;
   /**
@@ -1244,9 +1246,8 @@ export async function runAgent(
     }
   }
 
-  // Direct mentions and RPC spawns without an override leave model selection
-  // to the runner. Use the configured pair or inherit, and check that choice
-  // here. A launcher that supplied a model already checked its scope.
+  // Resolve any choice left to the runner (e.g. the agent generator).
+  // A launcher that supplied a model already checked its scope.
   const modelResolution = resolveSpawnModel({
     agentType: type,
     sessionId,
@@ -1263,7 +1264,7 @@ export async function runAgent(
   if (scope.kind === "error") throw new Error(scope.message);
   if (scope.kind === "warn") ctx.ui.notify(scope.message, "warning");
 
-  // Resolve thinking level: session pin > explicit option > agent config >
+  // Resolve thinking level: Foreman pin > session pin > explicit option > agent config >
   // parent session level. The pin is read on its own because the explicit
   // option outranks `agentConfig.thinking`.
   // Without the parent step, an unset level falls through to pi's
@@ -1271,7 +1272,8 @@ export async function runAgent(
   // Undefined for a continuation, so pi restores the saved level.
   const explicitThinkingLevel = normalizeOptionalString(options.thinkingLevel) as ThinkingLevel | undefined;
   const configThinkingLevel = normalizeOptionalString(agentConfig?.thinking) as ThinkingLevel | undefined;
-  const thinkingLevel = getSessionThinking(type, sessionId)
+  const thinkingLevel = (continuesConversation ? undefined : options.foremanThinking ?? modelResolution.foremanThinking)
+    ?? getSessionThinking(type, sessionId)
     ?? explicitThinkingLevel
     ?? (continuesConversation ? undefined : (configThinkingLevel ?? ctx.thinkingLevel));
 

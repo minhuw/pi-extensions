@@ -21,8 +21,10 @@ import {
   MODEL_OVERRIDE_ERROR,
   MODEL_SELECTION_GUIDANCE,
   normalizeAgentToolParams,
+  prepareAgentArguments,
   resolveAgentInvocationConfig,
   thinkingParam,
+  workerSlotParam,
 } from "./invocation-config.js";
 import { resolveSpawnModel } from "./spawn-model.js";
 import {
@@ -65,6 +67,7 @@ interface NestedSpawnOptions {
   isolated?: boolean;
   inheritContext?: boolean;
   thinkingLevel?: ThinkingLevel;
+  foremanThinking?: ThinkingLevel;
   serviceTier?: ServiceTierInput;
   isBackground?: boolean;
   isolation?: IsolationMode;
@@ -204,6 +207,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
   const agentTool = defineTool({
     name: NESTED_TOOL_NAMES[0],
     label: "Agent",
+    prepareArguments: prepareAgentArguments,
     description:
       "Launch a child-safe nested subagent for bounded delegated work. " +
       "Only use agent types allowed by this parent agent; nesting is depth-limited. " + MODEL_SELECTION_GUIDANCE + " " +
@@ -214,6 +218,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       prompt: Type.String({ description: "Self-contained task for the nested agent." }),
       description: Type.String({ description: "Short 3-5 word task description." }),
       subagent_type: Type.String({ description: `Allowed nested agent type. Available: ${availableIn(loadRegistry()).join(", ") || "none"}.` }),
+      worker_slot: workerSlotParam,
       thinking: thinkingParam("Optional thinking level."),
       max_turns: maxTurnsParam(),
       run_in_background: Type.Optional(
@@ -308,6 +313,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       const modelResolution = resolveSpawnModel({
         agentType: resolvedType,
         sessionId: rootSessionId,
+        workerSlot: params.worker_slot,
         config: { model: invocation.modelInput, displayName: config?.displayName },
         parentModel: ctx.model,
         modelRegistry: ctx.modelRegistry,
@@ -318,6 +324,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       const scopeVerdict = modelResolution.scope;
       if (scopeVerdict.kind === "error") return textResult(scopeVerdict.message, true);
 
+      const thinking = modelResolution.foremanThinking ?? invocation.thinking;
       const childDepth = context.depth + 1;
       const options: NestedSpawnOptions = {
         description: params.description,
@@ -325,11 +332,12 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         maxTurns: invocation.maxTurns,
         isolated: invocation.isolated,
         inheritContext: invocation.inheritContext,
-        thinkingLevel: invocation.thinking,
+        thinkingLevel: thinking,
+        foremanThinking: modelResolution.foremanThinking,
         serviceTier: invocation.serviceTier,
         isolation: invocation.isolation,
         invocation: {
-          thinking: invocation.thinking,
+          thinking,
           serviceTier: invocation.serviceTier,
           maxTurns: invocation.maxTurns,
           isolated: invocation.isolated,

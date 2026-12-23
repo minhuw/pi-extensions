@@ -223,6 +223,7 @@ interface SpawnOptions {
   isolated?: boolean;
   inheritContext?: boolean;
   thinkingLevel?: ThinkingLevel;
+  foremanThinking?: ThinkingLevel;
   /** Pin OpenAI-style service tier on the child session. */
   serviceTier?: ServiceTierInput;
   isBackground?: boolean;
@@ -1023,6 +1024,7 @@ export class AgentManager {
       isolated: options.isolated,
       inheritContext: options.inheritContext,
       thinkingLevel: options.thinkingLevel,
+      foremanThinking: options.foremanThinking,
       serviceTier: getAgentConfig(type)?.serviceTier ?? options.serviceTier,
       structuredOutput: options.structuredOutput,
       resumeSessionFile: options.resumeSessionFile,

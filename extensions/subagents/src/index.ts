@@ -40,10 +40,12 @@ import {
   normalizeAgentToolParams,
   normalizeOptionalString,
   type NormalizedAgentToolParams,
+  prepareAgentArguments,
   resolveAgentInvocationConfig,
   resolveJoinMode,
   serviceTierParam,
   thinkingParam,
+  workerSlotParam,
 } from "./invocation-config.js";
 import { describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
 import { runMentionClone } from "./mention-clone.js";
@@ -65,7 +67,7 @@ import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, ses
 import { getPackageAgentsGate, getPackageWorkflowsGate, invalidatePackageCache, seedProjectTrust, setPackageAgentsGate, setPackageWorkflowsGate, setProjectTrusted } from "./package-resources.js";
 import { hasSavedTrust, projectTrustOf, startedElsewhere, trustsChildProject, trustsProject } from "./project-trust.js";
 import { SubagentScheduler } from "./schedule.js";
-import { resolveSpawnModel } from "./spawn-model.js";
+import { delegationMode, resolveSpawnModel } from "./spawn-model.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import {
   applyAndEmitLoaded,
@@ -493,6 +495,7 @@ export default function (pi: ExtensionAPI) {
   // (session-override-hook.ts). It claims its session from `session_start`,
   // after its own clear and registry reload, so a sibling extension's
   // `session_start` cannot bind before ours wipes it.
+  let claimedSessionId: string | undefined;
   const sessionOverrideOwner: SessionOwner = {
     types: () => getAgentRegistrySnapshot(),
     modelRegistry: () => currentCtx?.modelRegistry,
@@ -949,7 +952,7 @@ export default function (pi: ExtensionAPI) {
       const scopeVerdict = modelResolution.scope;
       if (scopeVerdict.kind === "error") throw new Error(scopeVerdict.message);
       if (scopeVerdict.kind === "warn") scopeCtx.ui.notify(scopeVerdict.message, "warning");
-      const effectiveThinking = config?.thinking ?? request.thinking;
+      const effectiveThinking = modelResolution.foremanThinking ?? config?.thinking ?? request.thinking;
       let effectiveServiceTier = config?.serviceTier ?? request.serviceTier;
       if (effectiveServiceTier && effectiveModel && !modelSupportsServiceTier(effectiveModel)) {
         if (!request.serviceTier && getActiveModelOverride(descriptor.name, undefined, sessionId)) {
@@ -966,6 +969,7 @@ export default function (pi: ExtensionAPI) {
         isolated: true,
         inheritContext: false,
         thinkingLevel: effectiveThinking,
+        foremanThinking: modelResolution.foremanThinking,
         serviceTier: effectiveServiceTier,
         cwd: request.cwd,
         signal: request.signal,
@@ -1017,11 +1021,14 @@ export default function (pi: ExtensionAPI) {
     const dispatch = resolveSpawnType(type, { includeHidden: true });
     if (!dispatch.ok) throw new Error(dispatch.message);
     let resolvedOptions = options;
-    if (isCouncilAgentName(dispatch.type)) {
-      // Validate the pin before acknowledging the RPC. Only explicit RPC
-      // overrides have already passed the caller-supplied scope check.
+    const rootSessionId = sessionIdOf(ctxRef);
+    const needsWorkerModel = dispatch.type.toLowerCase() === "worker"
+      && options?.resumeSessionFile === undefined && options?.model == null;
+    if (isCouncilAgentName(dispatch.type) || (needsWorkerModel && delegationMode(rootSessionId) === "foreman")) {
+      // Check the pin before acknowledging a mention or RPC, even if the run queues.
       const resolution = resolveSpawnModel({
         agentType: dispatch.type,
+        sessionId: rootSessionId,
         config: getAgentConfig(dispatch.type),
         parentModel: ctxRef.model,
         modelRegistry: ctxRef.modelRegistry,
@@ -1032,7 +1039,12 @@ export default function (pi: ExtensionAPI) {
       if (!resolution.ok) throw new Error(resolution.message);
       if (resolution.scope.kind === "error") throw new Error(resolution.scope.message);
       if (resolution.scope.kind === "warn") ctxRef.ui.notify(resolution.scope.message, "warning");
-      resolvedOptions = { ...options, model: resolution.model };
+      resolvedOptions = {
+        ...options,
+        model: resolution.model,
+        thinkingLevel: resolution.foremanThinking ?? options?.thinkingLevel,
+        foremanThinking: resolution.foremanThinking,
+      };
     }
     // Every programmatic spawn lands here — cross-extension RPC and both `@handle`
     // mention paths — and
@@ -1056,7 +1068,7 @@ export default function (pi: ExtensionAPI) {
     // (`spawnTopLevel` strips a forged one): it selects the session overrides.
     const id = manager.spawn(piRef, ctxRef, dispatch.type, prompt, {
       ...resolvedOptions,
-      rootSessionId: sessionIdOf(ctxRef),
+      rootSessionId,
       ...callbacks,
     });
     agentActivity.set(id, state);
@@ -1092,6 +1104,7 @@ export default function (pi: ExtensionAPI) {
     // Also internal: it names a transcript directory, so a forged value would
     // be a path-traversal primitive.
     delete safeOptions.rootSessionId;
+    delete safeOptions.foremanThinking;
     // Worse than rootSessionId: this one names a file to OPEN and replay as a
     // conversation. Only the mention dispatcher may set it, and only from a
     // path this extension itself recorded — never from anything a caller sent.
@@ -1243,6 +1256,12 @@ export default function (pi: ExtensionAPI) {
   // This also wires the RPC handlers and broadcasts readiness — on the first
   // bound session_start, so a filtered-out activation never advertises (#142).
   pi.on("session_start", async (_event, ctx) => {
+    const sessionId = sessionIdOf(ctx);
+    // A rebound activation must never verify an old root against the new registry.
+    if (claimedSessionId !== undefined && claimedSessionId !== sessionId) {
+      if (releaseSession(claimedSessionId, sessionOverrideOwner)) clearSessionModelOverrides(claimedSessionId);
+      scheduler.stop();
+    }
     currentCtx = ctx;
     hostRegistration ??= registerSubagentHost(host);
     updateActivity();
@@ -1263,7 +1282,7 @@ export default function (pi: ExtensionAPI) {
     reloadCustomAgents(settingsChanged && strictAgentFiles);
     // Activation knew nothing of a session of another project, and may have listed packages that do not count now.
     if (settleToolDescription(ctx, appliedBefore) || settingsChanged || startedElsewhere(ctx)) registerConfiguredTools();
-    const sessionId = sessionIdOf(ctx);
+    claimedSessionId = sessionId;
     if (sessionId !== undefined) {
       if (mayClearSession(sessionId)) clearSessionModelOverrides(sessionId);
       claimSession(sessionId, sessionOverrideOwner);
@@ -1596,7 +1615,8 @@ export default function (pi: ExtensionAPI) {
   // If the session is going down, there's nothing left to consume agent results.
   pi.on("session_shutdown", async (_event, ctx) => {
     shuttingDown = true;
-    const sessionId = sessionIdOf(ctx);
+    const sessionId = claimedSessionId ?? sessionIdOf(ctx);
+    claimedSessionId = undefined;
     if (sessionId !== undefined && (releaseSession(sessionId, sessionOverrideOwner) || sessionOwner(sessionId) === undefined)) {
       clearSessionModelOverrides(sessionId);
     }
@@ -1808,18 +1828,6 @@ export default function (pi: ExtensionAPI) {
   let backgroundByDefault = false;
   function getBackgroundByDefault(): boolean { return backgroundByDefault; }
   function setBackgroundByDefault(b: boolean) { backgroundByDefault = b; }
-
-  const SESSION_MODES_KEY = Symbol.for("pi-extensions.session-modes");
-  function isSwarmModeActive(ctx: ExtensionContext): boolean {
-    const sessionId = ctx.sessionManager?.getSessionId?.();
-    if (!sessionId) return false;
-    const registry = (globalThis as Record<symbol, unknown>)[SESSION_MODES_KEY] as
-      | { modes?: Map<string, Set<string>> }
-      | undefined;
-    if (typeof registry?.modes?.get !== "function") return false;
-    const modes = registry.modes.get(sessionId);
-    return typeof modes?.has === "function" && modes.has("swarm") === true;
-  }
 
   // Master switch for the schedule subagent feature. Defaults to enabled.
   // Read once at extension init (before tool registration) so the Agent tool's
@@ -2201,7 +2209,7 @@ If the target is already known, use a direct tool — \`read\` for a known path,
 - When you launch multiple agents for independent work, send them in a single message with multiple tool uses so they run concurrently. If the user specifies that they want you to run agents "in parallel", you MUST send a single message with multiple Agent tool use content blocks.
 - When the agent is done, it returns a single message back to you. The result is not visible to the user — to show the user, send a text message with a concise summary.
 - Trust but verify: an agent's summary describes what it intended to do, not necessarily what it did. When an agent writes or edits code, check the actual changes before reporting the work as done.
-- Individual agents run in the foreground by default. Use \`run_in_background: true\` only when explicitly requested. Background agents notify on completion; do not sleep or poll while waiting.
+- Swarm and Foreman default to background. Use \`run_in_background: true\` only when explicitly requested. Background agents notify on completion. Do not sleep or poll while waiting.
 - Use SubagentWorkflow only when the user explicitly opts into a multi-agent workflow.
 - **Don't race**: after launching a background agent, you know nothing about its results. Never fabricate or predict them in any format — not as prose, summary, or structured output. The completion notification arrives in a later turn; it is never something you write yourself. If the user asks before it lands, say the agent is still running — give status, not a guess.
 - Use resume with an agent ID to continue a previous agent's work. A new (non-resume) Agent call starts a fresh agent with no memory of prior runs, so the prompt must be self-contained.
@@ -2285,6 +2293,7 @@ Terse command-style prompts produce shallow, generic work.
   const agentTool = defineTool({
     name: SUBAGENT_TOOL_NAMES.AGENT,
     label: "Agent",
+    prepareArguments: prepareAgentArguments,
     get description() {
       return "Individual agents run foreground unless background is explicitly requested. Scripted multi-agent workflows require explicit user opt-in.\n\n" + agentToolDescription();
     },
@@ -2324,19 +2333,20 @@ Terse command-style prompts produce shallow, generic work.
       subagent_type: Type.String({
         description: `The type of specialized agent to use. Available types: ${getAvailableTypes().join(", ")}. Custom agents from .pi/agents/*.md (project) or ${getAgentDir()}/agents/*.md (global) are also available.`,
       }),
-      thinking: thinkingParam(`Thinking level: ${THINKING_LEVELS.join(", ")}. Overrides agent default.`),
+      worker_slot: workerSlotParam,
+      thinking: thinkingParam(`Thinking level: ${THINKING_LEVELS.join(", ")}. Agent and mode pins take precedence.`),
       service_tier: serviceTierParam(
         'Optional service tier for OpenAI-compatible models: "fast"|"standard" (or raw "priority"|"default"|"flex"|"auto"). Frontmatter service_tier is authoritative when set.',
       ),
       max_turns: maxTurnsParam("Maximum number of agentic turns before stopping. Omit or pass 0 for unlimited (default)."),
       run_in_background: Type.Optional(
         Type.Boolean({
-          description: "Defaults to false — blocks and returns the full result inline. Set true only when background execution is explicitly requested; returns an ID and notifies on completion.",
+          description: "Defaults to true in Swarm and Foreman, otherwise false unless configured. Background calls return an ID and notify on completion.",
         }),
       ),
       resume: Type.Optional(
         Type.String({
-          description: "Optional agent ID to resume from. Continues from previous context. Resumes in the foreground by default; pass run_in_background: true only for explicitly requested background execution. The resumed run gets a fresh max_turns budget. An agent can only be resumed once its current run has finished — use steer_subagent to reach one mid-run.",
+          description: "Continue a finished agent by ID with its saved context and a fresh max_turns budget. Use steer_subagent mid-run.",
         }),
       ),
       isolated: Type.Optional(
@@ -2565,7 +2575,8 @@ Terse command-style prompts produce shallow, generic work.
       // reopen continues a conversation on its own model, so no session binding
       // applies to it — not even to fail it.
       const continuesConversation = params.resume !== undefined || reopenOptions !== undefined;
-      const sessionId = continuesConversation ? undefined : sessionIdOf(ctx);
+      const rootSessionId = sessionIdOf(ctx);
+      const sessionId = continuesConversation ? undefined : rootSessionId;
       const customConfig = getAgentConfig(subagentType, sessionId);
 
       // service_tier was normalized and validated upfront by normalizeAgentToolParams.
@@ -2573,19 +2584,18 @@ Terse command-style prompts produce shallow, generic work.
 
       const resolvedConfig = resolveAgentInvocationConfig(customConfig, { ...params, model: undefined }, {
         worktreeAllowed: isWorktreeIsolationEnabled(),
-        defaultRunInBackground: getBackgroundByDefault() || isSwarmModeActive(ctx),
+        defaultRunInBackground: getBackgroundByDefault() || delegationMode(rootSessionId) !== undefined,
       });
 
       // Frontmatter wins; the already-normalized tool value fills the gap.
       let serviceTier = resolvedConfig.serviceTierFromParams ? toolServiceTier : resolvedConfig.serviceTier;
 
-      // Only the selected agent definition can choose a model; otherwise inherit
-      // (except council advisors, whose pinned models never fall back to parent).
       // The shared spawn resolver owns precedence and scope policy; this surface
       // only presents its refusal/warning in its own tool-result shape.
       const modelResolution = resolveSpawnModel({
         agentType: subagentType,
         sessionId,
+        workerSlot: params.worker_slot,
         config: { model: resolvedConfig.modelInput, displayName: customConfig?.displayName },
         parentModel: ctx.model,
         modelRegistry: ctx.modelRegistry,
@@ -2601,7 +2611,7 @@ Terse command-style prompts produce shallow, generic work.
       if (scopeVerdict.kind === "error") return textResult(scopeVerdict.message);
       if (scopeVerdict.kind === "warn") ctx.ui.notify(scopeVerdict.message, "warning");
 
-      const thinking = resolvedConfig.thinking;
+      const thinking = modelResolution.foremanThinking ?? resolvedConfig.thinking;
       const inheritContext = resolvedConfig.inheritContext;
       const runInBackground = resolvedConfig.runInBackground;
       const isolated = resolvedConfig.isolated;
@@ -2660,9 +2670,8 @@ Terse command-style prompts produce shallow, generic work.
         modelId,
         thinking,
         serviceTier,
-        // Only set where the agent file outranked the caller, so the surfaces can
-        // disclose a parameter that was accepted but could not take effect (#182).
-        requestedThinking: resolvedConfig.overridden?.thinking,
+        // Disclose a parameter that an agent or mode pin overrode (#182).
+        requestedThinking: params.thinking !== thinking ? params.thinking : undefined,
         // Explicit value only — the default fallback would just add noise.
         // Normalize so `0` (unlimited) doesn't surface as a misleading "max turns: 0".
         maxTurns: normalizeMaxTurns(resolvedConfig.maxTurns),
@@ -2934,11 +2943,12 @@ Terse command-style prompts produce shallow, generic work.
           isolated,
           inheritContext,
           thinkingLevel: reopenOptions ? undefined : thinking,
+          foremanThinking: modelResolution.foremanThinking,
           serviceTier,
           isBackground: true,
           isolation,
           invocation: agentInvocation,
-          rootSessionId: ctx.sessionManager.getSessionId(),
+          rootSessionId,
           parentToolCallId: toolCallId,
           ...reopenOptions,
           ...bgCallbacks,
@@ -3094,11 +3104,12 @@ Terse command-style prompts produce shallow, generic work.
           isolated,
           inheritContext,
           thinkingLevel: reopenOptions ? undefined : thinking,
+          foremanThinking: modelResolution.foremanThinking,
           serviceTier,
           isolation,
           invocation: agentInvocation,
           signal,
-          rootSessionId: ctx.sessionManager.getSessionId(),
+          rootSessionId,
           parentToolCallId: toolCallId,
           ...reopenOptions,
           // Deliberately does NOT set fgId: that drives agentActivity, the

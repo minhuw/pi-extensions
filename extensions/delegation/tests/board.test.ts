@@ -406,6 +406,115 @@ describe("telemetry", () => {
 	});
 });
 
+describe("Foreman review", () => {
+	const REVIEW = "Foreman worker awaiting coordinator review.";
+
+	async function startForeman() {
+		const h = await start();
+		modeRegistry()!.modes.set(h.sessionId, new Set(["foreman"]));
+		return h;
+	}
+
+	it("keeps the linked card open with the worker's progress through restore until the coordinator marks it done", async () => {
+		const h = await startForeman();
+		await h.call({ action: "add", title: "Parser", agentId: "a1" });
+		h.telemetry({ phase: "started", agentId: "a1" });
+		const child = await startChild(h, { agentId: "a1" });
+		await child.call({ action: "note", note: "parser tests pass" });
+		await child.dispose();
+		h.telemetry({ phase: "completed", agentId: "a1", status: "completed" });
+		expect((await h.call({ action: "list" })).text).toBe(`todo:\n- c1 [a1] Parser — ${REVIEW} parser tests pass`);
+		expect(h.snapshots().at(-1)?.cards).toEqual(h.board!.cards);
+		const file = h.session.sessionFile!;
+		await h.dispose();
+
+		const reopened = await start({ sessionManager: SessionManager.open(file, sandbox.sessionDir) });
+		expect(reopened.board!.cards[0]).toMatchObject({ status: "todo", note: `${REVIEW} parser tests pass` });
+		await reopened.call({ action: "update", id: "c1", status: "done" });
+		reopened.telemetry({ phase: "completed", agentId: "a1", status: "completed" });
+		expect(reopened.board!.cards[0]).toMatchObject({ status: "done", note: "parser tests pass", updatedBy: "coordinator" });
+		expect(reopened.errors).toEqual([]);
+	});
+
+	it("bounds the review note, removes it on resume and adds it only once on success", async () => {
+		const h = await startForeman();
+		h.telemetry({ phase: "started", agentId: "a1" });
+		await h.call({ action: "update", id: "c1", note: "N".repeat(MAX_NOTE_CHARS) });
+		h.telemetry({ phase: "completed", agentId: "a1", status: "steered" });
+		const progress = `${"N".repeat(MAX_NOTE_CHARS - REVIEW.length - 2)}…`;
+		expect(h.board!.cards[0]).toMatchObject({ status: "todo", note: `${REVIEW} ${progress}` });
+		h.telemetry({ phase: "started", agentId: "a1" });
+		expect(h.board!.cards[0]).toMatchObject({ status: "doing", note: progress });
+		h.telemetry({ phase: "completed", agentId: "a1", status: "completed" });
+		expect(h.board!.cards[0]).toMatchObject({ status: "todo", note: `${REVIEW} ${progress}` });
+		const pending = h.board;
+		h.telemetry({ phase: "completed", agentId: "a1", status: "completed" });
+		expect(h.board).toBe(pending);
+		// A queued retry can be cancelled before it sends a start.
+		h.telemetry({ phase: "completed", agentId: "a1", status: "stopped" });
+		expect(h.board!.cards[0]).toMatchObject({ status: "failed", note: progress });
+	});
+
+	it("retains review across a switch to Swarm for the running worker only", async () => {
+		const h = await startForeman();
+		h.telemetry({ phase: "started", agentId: "a1" });
+		modeRegistry()!.modes.set(h.sessionId, new Set(["swarm"]));
+		h.telemetry({ phase: "completed", agentId: "a1", status: "completed" });
+		h.telemetry({ phase: "completed", agentId: "a1", status: "completed" });
+		h.telemetry({ phase: "started", agentId: "a2" });
+		h.telemetry({ phase: "completed", agentId: "a2", status: "completed" });
+		expect(h.board!.cards.map(({ status, note }) => [status, note])).toEqual([["todo", REVIEW], ["done", undefined]]);
+		// A retry still needs review. A new run after explicit acceptance follows Swarm.
+		h.telemetry({ phase: "started", agentId: "a1" });
+		expect(h.board!.cards[0]!.note).toBeUndefined();
+		h.telemetry({ phase: "completed", agentId: "a1", status: "completed" });
+		expect(h.board!.cards[0]).toMatchObject({ status: "todo", note: REVIEW });
+		await h.call({ action: "update", id: "c1", status: "done" });
+		expect(h.board!.cards[0]!.note).toBeUndefined();
+		h.telemetry({ phase: "started", agentId: "a1" });
+		h.telemetry({ phase: "completed", agentId: "a1", status: "completed" });
+		expect(h.board!.cards[0]!.status).toBe("done");
+	});
+
+	it("keeps the review when the worker finishes after switching off and ignores new work", async () => {
+		const h = await startForeman();
+		h.telemetry({ phase: "started", agentId: "a1" });
+		modeRegistry()!.modes.delete(h.sessionId);
+		h.on.value = false;
+		h.telemetry({ phase: "started", agentId: "a2" });
+		h.telemetry({ phase: "completed", agentId: "a1", status: "completed" });
+		expect(h.board!.cards).toMatchObject([{ agentId: "a1", status: "todo", note: REVIEW }]);
+	});
+
+	it("transfers a fast worker's review to its planned card and respects a drop", async () => {
+		const h = await startForeman();
+		await h.call({ action: "add", title: "Planned", note: "check parser" });
+		h.telemetry({ phase: "started", agentId: "a1" });
+		h.telemetry({ phase: "completed", agentId: "a1", status: "completed" });
+		await h.call({ action: "update", id: "c1", agentId: "a1" });
+		expect(h.board!.cards).toMatchObject([{ id: "c1", status: "todo", agentId: "a1", note: `${REVIEW} check parser` }]);
+		await h.call({ action: "drop", id: "c1" });
+		h.telemetry({ phase: "completed", agentId: "a1", status: "aborted" });
+		expect(h.board!.cards[0]).toMatchObject({ status: "dropped", note: "check parser" });
+	});
+
+	it("keeps blockers, settles non-workers and fails unsuccessful workers without requesting review", async () => {
+		const h = await startForeman();
+		h.telemetry({ phase: "started", agentId: "a1" });
+		await h.call({ action: "update", id: "c1", status: "blocked", note: "needs API" });
+		h.telemetry({ phase: "completed", agentId: "a1", status: "completed" });
+		h.telemetry({ phase: "started", agentId: "a2", type: "recon" });
+		h.telemetry({ phase: "completed", agentId: "a2", type: "recon", status: "completed" });
+		for (const status of ["error", "aborted", "stopped"]) {
+			h.telemetry({ phase: "started", agentId: status });
+			h.telemetry({ phase: "completed", agentId: status, status });
+		}
+		expect(h.board!.cards.map(({ status, note }) => [status, note])).toEqual([
+			["blocked", "needs API"], ["done", undefined], ["failed", undefined], ["failed", undefined], ["failed", undefined],
+		]);
+	});
+});
+
 describe("children", () => {
 	it("dynamically registers the child-session hook only while a coordinator is active or a board exists", async () => {
 		expect(boardHook()).toBeUndefined();

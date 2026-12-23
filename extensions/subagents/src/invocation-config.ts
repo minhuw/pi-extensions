@@ -86,6 +86,26 @@ export function serviceTierParam(description: string) {
   );
 }
 
+export const workerSlotParam = Type.Optional(
+  Type.Integer({
+    minimum: 1,
+    description: "Fresh Foreman workers only. Choose an approved slot (1-based, default 1).",
+  }),
+);
+
+export function isWorkerSlotFiller(value: unknown): boolean {
+  return value === 0 || (typeof value === "string" && !value.trim());
+}
+
+/** Strip only an inert worker_slot before Pi validates either Agent schema. */
+export function prepareAgentArguments<T>(raw: unknown): T {
+  if (raw && typeof raw === "object" && !Array.isArray(raw) && "worker_slot" in raw && isWorkerSlotFiller(raw.worker_slot)) {
+    const { worker_slot, ...rest } = raw;
+    return rest as T;
+  }
+  return raw as T;
+}
+
 /** Shared optional `max_turns` schema accepting `0` (treated as omitted) or positive numbers, while rejecting negatives. */
 export function maxTurnsParam(description?: string) {
   return Type.Optional(
@@ -168,6 +188,7 @@ export interface RawAgentToolParams {
   description: string;
   subagent_type: string;
   name?: unknown;
+  worker_slot?: unknown;
   thinking?: unknown;
   service_tier?: unknown;
   max_turns?: unknown;
@@ -184,6 +205,7 @@ export interface NormalizedAgentToolParams {
   description: string;
   subagent_type: string;
   name?: string;
+  worker_slot?: number;
   thinking?: ThinkingLevel;
   service_tier?: ServiceTierInput;
   max_turns?: number;
@@ -202,12 +224,24 @@ export type NormalizeAgentToolParamsResult =
 /**
  * Normalize and validate optional Agent tool parameters shared by both
  * top-level and nested `Agent` tools so the two cannot drift:
- * - blank/whitespace-only optional strings collapse to `undefined`
- * - `max_turns: 0` collapses to `undefined` (omitted)
+ * - blank strings and numeric zero for `worker_slot` or `max_turns` mean omitted
  * - invalid non-blank enum values and negative numeric limits fail loudly
  */
 export function normalizeAgentToolParams(raw: RawAgentToolParams): NormalizeAgentToolParamsResult {
   try {
+    const resume = normalizeOptionalString(raw.resume);
+    const schedule = normalizeOptionalString(raw.schedule);
+    let workerSlot: number | undefined;
+    if (raw.worker_slot !== undefined && !isWorkerSlotFiller(raw.worker_slot)) {
+      if (resume || schedule || raw.subagent_type.trim().toLowerCase() !== "worker") {
+        throw new Error("worker_slot is only valid for a fresh Foreman worker. Omit it for resume or schedule.");
+      }
+      const slot = raw.worker_slot;
+      if (typeof slot !== "number" || !Number.isSafeInteger(slot) || slot < 1) {
+        throw new Error("Invalid worker_slot. Use a one-based integer.");
+      }
+      workerSlot = slot;
+    }
     return {
       ok: true,
       params: {
@@ -215,15 +249,16 @@ export function normalizeAgentToolParams(raw: RawAgentToolParams): NormalizeAgen
         description: raw.description,
         subagent_type: raw.subagent_type,
         name: normalizeOptionalString(raw.name),
+        worker_slot: workerSlot,
         thinking: normalizeOptionalThinking(raw.thinking),
         service_tier: normalizeOptionalServiceTier(raw.service_tier),
         max_turns: normalizeOptionalPositiveLimit(raw.max_turns, "max_turns"),
         run_in_background: raw.run_in_background,
-        resume: normalizeOptionalString(raw.resume),
+        resume,
         isolated: raw.isolated,
         inherit_context: raw.inherit_context,
         isolation: normalizeOptionalIsolation(raw.isolation),
-        schedule: normalizeOptionalString(raw.schedule),
+        schedule,
       },
     };
   } catch (err) {
@@ -253,7 +288,7 @@ export function isolationParam(enabled: boolean): Partial<typeof isolationParamS
 
 /** Model selection at LLM boundaries is limited to user-configured agent types. */
 export const MODEL_SELECTION_GUIDANCE =
-  "Select an existing agent type; its configured model is authoritative, otherwise inherit the current parent model. Model overrides are unavailable.";
+  "Select an existing agent type. Foreman workers use approved slots. Otherwise the configured model is authoritative. If unset, inherit the current parent model. Model overrides are unavailable.";
 
 export const MODEL_OVERRIDE_ERROR =
   "Model overrides are unavailable. Remove the model field and select an existing agent type (subagent_type or agentType); configure its model in the agent definition, or inherit the current parent model.";

@@ -31,6 +31,7 @@ import { writeSavedSession } from "./support/saved-session.js";
 // The continuation tests run the real runAgent, which builds a real pi session.
 vi.setConfig({ testTimeout: 30_000 });
 
+const MODES_KEY = Symbol.for("pi-extensions.session-modes");
 const HOOK_KEY = Symbol.for("pi-extensions.subagent-model-overrides");
 const HOOK_STATE_KEY = Symbol.for("pi-extensions.subagent-model-overrides.hook-state");
 const SESSIONS_KEY = Symbol.for("pi-extensions.subagent-model-overrides.sessions");
@@ -106,7 +107,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   for (const b of booted.splice(0)) await b.lifecycle.get("session_shutdown")?.({}, sessionCtx());
-  for (const key of [HOOK_KEY, HOOK_STATE_KEY, SESSIONS_KEY, Symbol.for("pi-subagents:host")]) {
+  for (const key of [MODES_KEY, HOOK_KEY, HOOK_STATE_KEY, SESSIONS_KEY, Symbol.for("pi-subagents:host")]) {
     delete (globalThis as Record<PropertyKey, unknown>)[key];
   }
   registerAgents(new Map());
@@ -125,6 +126,16 @@ describe("which activation clears and publishes", () => {
 
     expect(getSessionModelOverrides(ROOT)).toEqual({});
     expect(typeof hook()?.set).toBe("function");
+  });
+
+  it("cannot verify a stale root through an activation rebound to another session", async () => {
+    const b = await start();
+    const h = hook()!;
+    await b.lifecycle.get("session_start")({}, sessionCtx(CHILD));
+    expect(() => h.verifyWorker(ROOT, ["magpie/deepseek-v3.2"])).toThrow(/no live session/);
+    expect(h.verifyWorker(CHILD, ["magpie/deepseek-v3.2"])).toEqual({
+      workers: [{ provider: "magpie", modelId: "deepseek-v3.2" }],
+    });
   });
 
   it("leaves a live instance's bindings to a superseded instance's start, switch and shutdown, and spawns on them", async () => {
@@ -260,6 +271,29 @@ describe("what the runner is handed", () => {
     expect(job?.thinking).toBe("off");
   });
 
+  it("resolves the first Foreman worker at schedule fire time, then returns to the session binding", async () => {
+    hermetic!.restore();
+    hermetic = hermeticDir({ settings: { schedulingEnabled: true, outputTranscript: false } });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    scriptRun();
+    const b = await start();
+    const h = hook()!;
+    h.set(ROOT, { model: "magpie/codex/gpt-6-luna", thinking: "low" }, "worker");
+    const reply = await b.tools.get("Agent").execute(
+      "tc-job", { prompt: "go", description: "job", schedule: "1s", subagent_type: "worker", worker_slot: "" },
+      undefined, undefined, sessionCtx(),
+    );
+    expect(textOf(reply)).toContain("Scheduled");
+    const modes = new Map([[ROOT, new Set(["foreman"])]]);
+    const pool = h.verifyWorker(ROOT, ["magpie/deepseek-v3.2", "magpie/codex/gpt-6-luna"], "high");
+    (globalThis as Record<symbol, unknown>)[MODES_KEY] = { modes, foreman: new Map([[ROOT, pool]]) };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(lastRunOptions()).toMatchObject({ rootSessionId: ROOT, model: MODELS[1], thinkingLevel: "high" });
+    modes.clear();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(lastRunOptions()).toMatchObject({ rootSessionId: ROOT, model: MODELS[0], thinkingLevel: "low" });
+  });
+
   it("spawns the /agents generate wizard's worker with the root session id", async () => {
     const spawnAndWait = vi.fn(async () => ({ record: { status: "completed", result: "ok" } }));
     const menu = createAgentsMenu({
@@ -375,10 +409,12 @@ describe("a continuation's options, run by the real runner", () => {
     );
     const agentId = (spawned as any).details.agentId as string;
 
+    // A missing pool would refuse any fresh worker, including on a later activation.
+    (globalThis as Record<symbol, unknown>)[MODES_KEY] = { modes: new Map([[ROOT, new Set(["foreman"])]]) };
     writeSessionOverride(ROOT, "worker", { model: UNAVAILABLE });
     const resumed = await first.tools.get("Agent").execute(
       "tc-resume",
-      { prompt: "more", description: "d", subagent_type: "worker", resume: agentId, run_in_background: false },
+      { prompt: "more", description: "d", subagent_type: "worker", resume: agentId, run_in_background: false, worker_slot: 0 },
       undefined,
       vi.fn(),
       sessionCtx(),
@@ -394,7 +430,7 @@ describe("a continuation's options, run by the real runner", () => {
     writeSessionOverride(ROOT, "worker", { model: UNAVAILABLE });
     await second.tools.get("Agent").execute(
       "tc-reopen",
-      { prompt: "keep going", description: "d", subagent_type: "worker", resume: agentId, run_in_background: false },
+      { prompt: "keep going", description: "d", subagent_type: "worker", resume: agentId, run_in_background: false, worker_slot: "   " },
       undefined,
       vi.fn(),
       sessionCtx(),
