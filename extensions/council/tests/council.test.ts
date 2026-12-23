@@ -540,11 +540,11 @@ describe("pure council helpers", () => {
 				return { provider, id };
 			},
 			hasConfiguredAuth(model) {
-				return model.id !== "gpt-6.2-astra";
+				return model.id !== "gpt-6.3-astra";
 			},
 		};
 		expect(() => assertCouncilModelsAvailable(allSpecs, noAuthMelchior)).toThrow(
-			/melchior \(magpie\/gpt-6\.2-astra: model unavailable or missing credentials\)/i,
+			/melchior \(magpie\/gpt-6\.3-astra: model unavailable or missing credentials\)/i,
 		);
 
 		// getAvailable() omitting a model fails even when hasConfiguredAuth is omitted
@@ -555,7 +555,7 @@ describe("pure council helpers", () => {
 			getAvailable() {
 				return [
 					{ provider: "magpie", id: "gemini-4-carbon" },
-					{ provider: "magpie", id: "gpt-6.2-astra" },
+					{ provider: "magpie", id: "gpt-6.3-astra" },
 				];
 			},
 		};
@@ -616,7 +616,7 @@ describe("pure council helpers", () => {
 			peers: [
 				{
 					label: "Peer A",
-					text: "Proposal from council-melchior on magpie/gpt-6.2-astra: append-only log at `src/journal.ts:12`.",
+					text: "Proposal from council-melchior on magpie/gpt-6.3-astra: append-only log at `src/journal.ts:12`.",
 				},
 				{
 					label: "Peer B",
@@ -1020,7 +1020,7 @@ describe("council tool execution and RPC deliberation", () => {
 	});
 
 	it("fails fast before spawning any subagent when any selected pinned model is unavailable, and allows an available 2-member subset", async () => {
-		// 1 of 3 pinned models unregistered (melchior / magpie/gpt-6.2-astra missing)
+		// 1 of 3 pinned models unregistered (melchior / magpie/gpt-6.3-astra missing)
 		const missingMelchiorHarness = bootCouncilHarness({
 			availableModels: ["magpie/gemini-4-carbon", "magpie/claude-fable-5-2"],
 		});
@@ -1032,7 +1032,7 @@ describe("council tool execution and RPC deliberation", () => {
 				undefined,
 				missingMelchiorHarness.ctx,
 			),
-		).rejects.toThrow(/pinned council model\(s\) unavailable.*melchior.*magpie\/gpt-6\.2-astra/i);
+		).rejects.toThrow(/pinned council model\(s\) unavailable.*melchior.*magpie\/gpt-6\.3-astra/i);
 		expect(missingMelchiorHarness.spawns).toHaveLength(0);
 
 		// Explicit 2-member subset whose pinned models ARE available succeeds even when unselected 3rd is unavailable
@@ -1058,7 +1058,7 @@ describe("council tool execution and RPC deliberation", () => {
 
 		// 1 of 3 pinned models registered in find() but missing credentials
 		const unauthMelchiorHarness = bootCouncilHarness({
-			unauthenticatedModels: ["magpie/gpt-6.2-astra"],
+			unauthenticatedModels: ["magpie/gpt-6.3-astra"],
 		});
 		await expect(
 			unauthMelchiorHarness.tool.execute(
@@ -1069,7 +1069,7 @@ describe("council tool execution and RPC deliberation", () => {
 				unauthMelchiorHarness.ctx,
 			),
 		).rejects.toThrow(
-			/pinned council model\(s\) unavailable.*melchior \(magpie\/gpt-6\.2-astra: model unavailable or missing credentials\)/i,
+			/pinned council model\(s\) unavailable.*melchior \(magpie\/gpt-6\.3-astra: model unavailable or missing credentials\)/i,
 		);
 		expect(unauthMelchiorHarness.spawns).toHaveLength(0);
 
@@ -1092,7 +1092,7 @@ describe("council tool execution and RPC deliberation", () => {
 		}
 		expect(allFailedMessage).toMatch(/pinned council model\(s\) unavailable/i);
 		expect(allFailedMessage).toContain("caspar (magpie/gemini-4-carbon: model unavailable or missing credentials)");
-		expect(allFailedMessage).toContain("melchior (magpie/gpt-6.2-astra: model not registered)");
+		expect(allFailedMessage).toContain("melchior (magpie/gpt-6.3-astra: model not registered)");
 		expect(allFailedMessage).toContain("balthasar (magpie/claude-fable-5-2: model not registered)");
 		expect(noneAvailableHarness.spawns).toHaveLength(0);
 
@@ -1169,7 +1169,7 @@ describe("council tool execution and RPC deliberation", () => {
 			{
 				member: "melchior",
 				agentType: "council-melchior",
-				model: "magpie/gpt-6.2-astra",
+				model: "magpie/gpt-6.3-astra",
 				round: 1,
 				error: "Gateway timeout on melchior",
 			},
@@ -1612,7 +1612,7 @@ describe("/council command and package contracts", () => {
 		expect(notify).toHaveBeenCalledTimes(1);
 		expect(notify.mock.calls[0][0]).toContain("/council <topic or design question>");
 		expect(notify.mock.calls[0][0]).toContain("magpie/gemini-4-carbon");
-		expect(notify.mock.calls[0][0]).toContain("magpie/gpt-6.2-astra");
+		expect(notify.mock.calls[0][0]).toContain("council-melchior (magpie/gpt-6.3-astra, thinking: max)");
 		expect(notify.mock.calls[0][0]).toContain("magpie/claude-fable-5-2");
 		expect(harness.sendUserMessage).not.toHaveBeenCalled();
 		expect(harness.activeTools).toEqual(["bash"]);
@@ -1751,7 +1751,7 @@ async function createCouncilAgentSession(
 		});
 		const magpieModels = options.magpieModels ?? [
 			{ id: "gemini-4-carbon" },
-			{ id: "gpt-6.2-astra" },
+			{ id: "gpt-6.3-astra" },
 			{ id: "claude-fable-5-2" },
 		];
 		const magpieFaux =
@@ -2166,7 +2166,7 @@ describe("council tool activation in real AgentSession + fauxProvider", () => {
 						topic: "Design lock leases",
 					}),
 				]),
-				fauxAssistantMessage("Council could not convene because magpie/gpt-6.2-astra is unavailable."),
+				fauxAssistantMessage("Council could not convene because magpie/gpt-6.3-astra is unavailable."),
 			]);
 
 			await h.runPrompt("Convene the council on lock leases");
@@ -2192,7 +2192,7 @@ describe("council tool activation in real AgentSession + fauxProvider", () => {
 					.map((block) => block.text)
 					.join("\n");
 				expect(resultText).toMatch(/pinned council model\(s\) unavailable/i);
-				expect(resultText).toContain("magpie/gpt-6.2-astra");
+				expect(resultText).toContain("magpie/gpt-6.3-astra");
 			}
 		} finally {
 			await h.cleanup();

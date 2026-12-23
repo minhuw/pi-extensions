@@ -112,7 +112,7 @@ it("keeps the Agent tool's lenient match and warns only once for the effective p
 });
 
 it("warns once for a council pin selected by a model-less RPC", async () => {
-  const pinned = "magpie/gpt-6.2-astra";
+  const pinned = "magpie/gpt-6.3-astra";
   expect(await launch("rpc", [parent, pinned], "council-melchior")).toEqual({
     model: pinned, warnings: warnedOnce(pinned),
   });

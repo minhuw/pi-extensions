@@ -708,7 +708,7 @@ describe("cross-extension RPC", () => {
 
   describe("spawn RPC pinned council advisor enforcement (end-to-end extension)", () => {
     const parentModel = { id: "parent-model", provider: "anthropic", name: "Parent Model" };
-    const melchiorModel = { id: "gpt-6.2-astra", provider: "magpie", name: "GPT 6.2 Astra" };
+    const melchiorModel = { id: "gpt-6.3-astra", provider: "magpie", name: "GPT 6.3 Astra" };
     const overrideModel = { id: "gpt-5.5", provider: "openai-codex", name: "GPT 5.5" };
 
     let hermetic: Hermetic | undefined;
@@ -752,7 +752,7 @@ describe("cross-extension RPC", () => {
       return { rpcSpawn };
     }
 
-    it("rejects council-melchior when magpie/gpt-6.2-astra is absent instead of falling back to ctx.model", async () => {
+    it("rejects council-melchior when magpie/gpt-6.3-astra is absent instead of falling back to ctx.model", async () => {
       const spawnSpy = vi.spyOn(AgentManager.prototype, "spawn");
       const { rpcSpawn } = await bootWithRegistry({
         find: (provider: string, id: string) =>
@@ -768,12 +768,12 @@ describe("cross-extension RPC", () => {
 
       expect(reply).toEqual({
         success: false,
-        error: expect.stringMatching(/magpie\/gpt-6\.2-astra.*not (registered|available)/i),
+        error: expect.stringMatching(/magpie\/gpt-6\.3-astra.*not (registered|available)/i),
       });
       expect(spawnSpy).not.toHaveBeenCalled();
     });
 
-    it("rejects council-melchior when magpie/gpt-6.2-astra is registered but unavailable", async () => {
+    it("rejects council-melchior when magpie/gpt-6.3-astra is registered but unavailable", async () => {
       const spawnSpy = vi.spyOn(AgentManager.prototype, "spawn");
       const { rpcSpawn } = await bootWithRegistry({
         find: (provider: string, id: string) =>
@@ -790,7 +790,7 @@ describe("cross-extension RPC", () => {
 
       expect(reply).toEqual({
         success: false,
-        error: expect.stringMatching(/magpie\/gpt-6\.2-astra.*not (registered|available)/i),
+        error: expect.stringMatching(/magpie\/gpt-6\.3-astra.*not (registered|available)/i),
       });
       expect(spawnSpy).not.toHaveBeenCalled();
     });
@@ -814,12 +814,12 @@ describe("cross-extension RPC", () => {
 
       expect(reply).toEqual({
         success: false,
-        error: 'Council advisor "council-melchior" has pinned model "magpie/gpt-6.2-astra" and cannot be overridden.',
+        error: 'Council advisor "council-melchior" has pinned model "magpie/gpt-6.3-astra" and cannot be overridden.',
       });
       expect(spawnSpy).not.toHaveBeenCalled();
     });
 
-    it("forwards the resolved pinned model to manager.spawn when magpie/gpt-6.2-astra is available", async () => {
+    it("forwards the resolved pinned model to manager.spawn when magpie/gpt-6.3-astra is available", async () => {
       const spawnSpy = vi.spyOn(AgentManager.prototype, "spawn").mockReturnValueOnce("council-42");
       vi.spyOn(AgentManager.prototype, "awaitStartup").mockResolvedValueOnce(undefined);
       const models = [melchiorModel, parentModel];

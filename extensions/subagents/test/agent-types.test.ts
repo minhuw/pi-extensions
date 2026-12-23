@@ -167,8 +167,8 @@ describe("agent type registry", () => {
       expect(getAgentConfig("council-melchior")).toMatchObject({
         name: "council-melchior",
         displayName: "Council (Melchior)",
-        model: "magpie/gpt-6.2-astra",
-        thinking: "xhigh",
+        model: "magpie/gpt-6.3-astra",
+        thinking: "max",
         modelVisible: false,
         isolation: "off",
         builtinToolNames: ["read", "bash", "grep", "find", "ls"],

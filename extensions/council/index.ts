@@ -11,7 +11,7 @@ interface CouncilMemberSpec {
 	displayName: string;
 	agentType: `council-${CouncilMemberId}`;
 	model: string;
-	thinking: "high" | "xhigh";
+	thinking: "high" | "max";
 	label: string;
 }
 
@@ -19,7 +19,7 @@ function defineCouncilMember(
 	id: CouncilMemberId,
 	displayName: string,
 	model: string,
-	thinking: "high" | "xhigh",
+	thinking: CouncilMemberSpec["thinking"],
 ): CouncilMemberSpec {
 	return {
 		id,
@@ -37,7 +37,7 @@ type CouncilMemberLiteralTuple<Ids extends readonly CouncilMemberId[]> = {
 
 export const COUNCIL_MEMBERS: Record<CouncilMemberId, CouncilMemberSpec> = {
 	caspar: defineCouncilMember("caspar", "Caspar", "magpie/gemini-4-carbon", "high"),
-	melchior: defineCouncilMember("melchior", "Melchior", "magpie/gpt-6.2-astra", "xhigh"),
+	melchior: defineCouncilMember("melchior", "Melchior", "magpie/gpt-6.3-astra", "max"),
 	balthasar: defineCouncilMember("balthasar", "Balthasar", "magpie/claude-fable-5-2", "high"),
 };
 
