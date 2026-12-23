@@ -8,11 +8,15 @@ import { type CheckResult, type CheckSpec, type Faults, INTEGRATE_OPTION_KEYS, t
 import { hasHerderTrailer } from "../vcs/git.ts";
 
 interface IntegrateDeps { runId: string; store: RunStore; vcs: Vcs; checks: readonly CheckSpec[]; faults?: Faults; signal?: AbortSignal; onProgress?: () => void }
+/** A merge commit that passed its checks and is about to become the head: `from` is its parent, `source` the commit merged. */
+export interface IntegrationCandidate { commit: string; from: string; source: string; task?: string; checks: CheckResult[] }
 /**
  * `from`: a launch's logical head (it keys replayed integrations); default: the real integration head.
  * `signal`: cancels this call as well as `deps.signal` (a launch that settles or stops cancels its integrations).
+ * `beforeAdvance`: trusted host approval of a live, non-empty integration; rejecting keeps the head and records no
+ * integration. The run's other integrations wait behind it, so it must settle once its signal aborts.
  */
-export interface IntegrateContext { from?: string; signal?: AbortSignal; onCheck?: (id: string) => void }
+export interface IntegrateContext { from?: string; signal?: AbortSignal; onCheck?: (id: string) => void; beforeAdvance?: (candidate: IntegrationCandidate, signal: AbortSignal) => Promise<void> }
 interface Integrator { integrate(source: StepResult | string, opts: IntegrateOptions, ctx?: IntegrateContext): Promise<IntegrateResult>; head(): string }
 
 const INTEGRATION_SLOT = "integration";
@@ -105,7 +109,7 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 	};
 	const append = (event: JournalInput) => { store.journal.append(event); deps.onProgress?.(); };
 
-	async function integrateLocked(source: string, opts: IntegrateOptions, specs: CheckSpec[], logicalFrom: string, signal: AbortSignal | undefined, onCheck?: (id: string) => void): Promise<IntegrateResult> {
+	async function integrateLocked(source: string, opts: IntegrateOptions, specs: CheckSpec[], logicalFrom: string, signal: AbortSignal | undefined, { onCheck, beforeAdvance }: IntegrateContext): Promise<IntegrateResult> {
 		const { message, task } = opts;
 		const key = integrationKey(logicalFrom, source, message);
 		const recorded = findIntegration(store.state(), key);
@@ -147,6 +151,11 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 		}
 		// A launch that failed or stopped while the checks ran must not move the head afterwards.
 		signal?.throwIfAborted();
+		if (beforeAdvance) {
+			await beforeAdvance({ commit, from, source, task, checks }, signal ?? new AbortController().signal);
+			// Nor one that stopped during the review, whatever the review answered.
+			signal?.throwIfAborted();
+		}
 		faults.hit("before-ref-advance", key);
 		vcs.updateRef(ref, commit, from);
 		faults.hit("after-ref-advance", key);
@@ -178,7 +187,7 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 			const refused = gateFailedRefusal(store.state(), commit);
 			if (refused) throw refused;
 			const signal = deps.signal && ctx.signal ? AbortSignal.any([deps.signal, ctx.signal]) : ctx.signal ?? deps.signal;
-			return serialize(store.paths.dir, () => integrateLocked(commit, opts, specs, ctx.from ?? realHead(), signal, ctx.onCheck));
+			return serialize(store.paths.dir, () => integrateLocked(commit, opts, specs, ctx.from ?? realHead(), signal, ctx));
 		},
 	};
 }

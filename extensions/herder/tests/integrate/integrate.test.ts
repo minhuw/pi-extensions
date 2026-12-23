@@ -1,13 +1,13 @@
 import { existsSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { createIntegrator } from "../../src/integrate/integrate.ts";
+import { createIntegrator, type IntegrationCandidate } from "../../src/integrate/integrate.ts";
 import { integrationRef, runPaths } from "../../src/run/paths.ts";
 import { openRun } from "../../src/run/store.ts";
 import type { FaultPoint, Faults, StepResult } from "../../src/types.ts";
 import { hasHerderTrailer } from "../../src/vcs/git.ts";
 import { isolateGitConfig } from "../support/env.ts";
 import { withGitFixture } from "../support/git-fixture.ts";
-import { check, events, type Run, setupRun, show, stepCommit } from "../support/helpers.ts";
+import { check, type Deferred, deferred, events, type Run, setupRun, show, stepCommit, until } from "../support/helpers.ts";
 
 isolateGitConfig();
 
@@ -15,6 +15,18 @@ const step = (commit: string, key = "s-0"): StepResult => ({ status: "ok", key, 
 const integrator = (run: Run, faults?: Faults) => createIntegrator({ runId: run.runId, store: run.store, vcs: run.vcs, checks: run.checks, faults });
 const head = (run: Run) => run.vcs.readRef(integrationRef(run.runId))!;
 const worktreesGone = (run: Run) => !existsSync(runPaths(run.fixture.commonDir, run.runId).worktrees) || run.fixture.git("worktree", "list").split("\n").length === 1;
+const nothingJournaled = (run: Run) => expect([...events(run.store, "integrate.completed"), ...events(run.store, "integrate.failed")]).toEqual([]);
+
+/** A `beforeAdvance` hook that leaves every review pending until the test settles it. */
+function reviewer() {
+	const reviews: (Deferred & { candidate: IntegrationCandidate; signal: AbortSignal })[] = [];
+	const beforeAdvance = (candidate: IntegrationCandidate, signal: AbortSignal) => {
+		const review = { ...deferred(), candidate, signal };
+		reviews.push(review);
+		return review.promise;
+	};
+	return { reviews, beforeAdvance };
+}
 
 class Crash extends Error {}
 const crashAt = (point: FaultPoint): Faults => ({ hit(at) { if (at === point) throw new Crash(point); } });
@@ -204,9 +216,102 @@ describe("integrate", () => {
 		}
 	});
 
-	describe("cancellation", () => {
-		const nothingJournaled = (run: Run) => expect([...events(run.store, "integrate.completed"), ...events(run.store, "integrate.failed")]).toEqual([]);
+	describe("beforeAdvance", () => {
+		it("holds the head until the checked candidate is approved, with later integrations queued behind it", () => withGitFixture(async (fixture) => {
+			const run = setupRun(fixture, [check("ok", "true")]);
+			const a = stepCommit(run, run.base, { "a.txt": "a\n" });
+			const b = stepCommit(run, run.base, { "b.txt": "b\n" });
+			const { reviews, beforeAdvance } = reviewer();
+			const first = integrator(run).integrate(step(a), { message: "a", task: "T1" }, { beforeAdvance });
+			const second = integrator(run).integrate(step(b, "s-1"), { message: "b" }, { beforeAdvance });
+			await until(() => reviews.length === 1, "the first review");
+			const { candidate, signal } = reviews[0]!;
+			expect(candidate).toMatchObject({ from: run.base, source: a, task: "T1", checks: [{ id: "ok", commit: candidate.commit, passed: true }] });
+			expect(run.vcs.parentsOf(candidate.commit)).toEqual([run.base]);
+			expect(show(run, candidate.commit, "a.txt")).toBe("a");
+			expect(signal.aborted).toBe(false);
+			expect(head(run)).toBe(run.base);
+			nothingJournaled(run);
 
+			reviews[0]!.resolve();
+			expect(await first).toEqual({ status: "integrated", head: candidate.commit, checks: candidate.checks });
+			// The second merges onto the approved commit, so it cannot have run alongside the first review.
+			await until(() => reviews.length === 2, "the second review");
+			const next = reviews[1]!.candidate;
+			expect(next).toMatchObject({ from: candidate.commit, source: b });
+			expect(next.task).toBeUndefined();
+			expect(head(run)).toBe(candidate.commit);
+			reviews[1]!.resolve();
+			expect(await second).toMatchObject({ status: "integrated", head: next.commit });
+			expect(head(run)).toBe(next.commit);
+			expect(events(run.store, "integrate.completed")).toMatchObject([{ from: run.base, source: a, head: candidate.commit }, { from: candidate.commit, source: b, head: next.commit }]);
+		}));
+
+		it("propagates a rejection without advancing or recording, and reviews the retry again", () => withGitFixture(async (fixture) => {
+			const run = setupRun(fixture, [check("ok", "true")]);
+			const source = stepCommit(run, run.base, { "a.txt": "a\n" });
+			const { reviews, beforeAdvance } = reviewer();
+			const submit = () => integrator(run).integrate(step(source), { message: "a" }, { from: run.base, beforeAdvance });
+			const rejected = submit();
+			await until(() => reviews.length === 1, "the review");
+			const rejection = new Error("not approved");
+			reviews[0]!.reject(rejection);
+			await expect(rejected).rejects.toBe(rejection);
+			expect(head(run)).toBe(run.base);
+			nothingJournaled(run);
+			expect(worktreesGone(run)).toBe(true);
+
+			const retried = submit();
+			await until(() => reviews.length === 2, "the retry's review");
+			reviews[1]!.resolve();
+			expect(await retried).toMatchObject({ status: "integrated", head: reviews[1]!.candidate.commit });
+			expect(head(run)).toBe(reviews[1]!.candidate.commit);
+		}));
+
+		for (const origin of ["call", "integrator"] as const) {
+			it(`does not advance when the ${origin}'s signal aborts during a review that then approves`, () => withGitFixture(async (fixture) => {
+				const run = setupRun(fixture);
+				const controller = new AbortController();
+				const idle = new AbortController().signal;
+				const { reviews, beforeAdvance } = reviewer();
+				const integ = createIntegrator({ runId: run.runId, store: run.store, vcs: run.vcs, checks: run.checks, signal: origin === "integrator" ? controller.signal : idle });
+				const pending = integ.integrate(step(stepCommit(run, run.base, { "a.txt": "a\n" })), { message: "a" }, { signal: origin === "call" ? controller.signal : idle, beforeAdvance });
+				await until(() => reviews.length === 1, "the review");
+				controller.abort("stopped");
+				expect(reviews[0]!.signal.reason).toBe("stopped");
+				reviews[0]!.resolve();
+				await expect(pending).rejects.toBe("stopped");
+				expect(head(run)).toBe(run.base);
+				nothingJournaled(run);
+			}));
+		}
+
+		it("does not prompt for replays, adoptions, no-ops, conflicts, failed checks or gate refusals", () => withGitFixture(async (fixture) => {
+			const run = setupRun(fixture, [check("no-bad", "test ! -f bad.txt")]);
+			const integ = integrator(run);
+			const beforeAdvance = async () => { throw new Error("prompted"); };
+			const a = stepCommit(run, run.base, { "a.txt": "a\n" });
+			const first = await integ.integrate(step(a), { message: "a" }, { beforeAdvance: async () => {} });
+			const at = head(run);
+
+			expect(await integ.integrate(step(a), { message: "a" }, { from: run.base, beforeAdvance })).toEqual(first);
+			expect(await integ.integrate(step(a), { message: "a again" }, { beforeAdvance })).toEqual({ status: "integrated", head: at, checks: [] });
+			expect(await integ.integrate({ status: "no_changes", key: "s-1", reused: false }, { message: "none" }, { beforeAdvance })).toEqual({ status: "integrated", head: at });
+			const clash = stepCommit(run, run.base, { "a.txt": "other\n" });
+			expect(await integ.integrate(step(clash), { message: "clash" }, { beforeAdvance })).toEqual({ status: "conflict", conflicts: ["a.txt"] });
+			const bad = stepCommit(run, run.base, { "bad.txt": "x\n" });
+			expect(await integ.integrate(step(bad), { message: "bad" }, { beforeAdvance })).toMatchObject({ status: "checks_failed" });
+			await expect(integ.integrate({ status: "gate_failed", key: "s-2", commit: bad, reused: false }, { message: "gated" }, { beforeAdvance })).rejects.toThrow(/gate_failed/);
+			expect(head(run)).toBe(at);
+
+			const d = stepCommit(run, run.base, { "d.txt": "d\n" });
+			await expect(integrator(run, crashAt("after-ref-advance")).integrate(step(d), { message: "d" }, { from: at })).rejects.toBeInstanceOf(Crash);
+			const crashed = head(run);
+			expect(await integ.integrate(step(d), { message: "d" }, { from: at, beforeAdvance })).toEqual({ status: "integrated", head: crashed, checks: [] });
+		}));
+	});
+
+	describe("cancellation", () => {
 		it("stops the checks and keeps the head when the call's signal aborts", () => withGitFixture(async (fixture) => {
 			const run = setupRun(fixture, [check("slow", "sleep 20")]);
 			const controller = new AbortController();
