@@ -1,6 +1,7 @@
 //! Read API queries (spec "Read API"). Each function runs on a pooled read connection and returns a serializable
 //! response. Lists page with keyset cursors: an opaque base64url encoding of the last item's sort key.
 
+pub mod arena;
 pub mod entries;
 pub mod extension_usage;
 pub mod herder;

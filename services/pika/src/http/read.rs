@@ -77,6 +77,7 @@ pub fn routes() -> Router<AppState> {
         .route("/herder/runs", get(herder_runs))
         .route("/herder/runs/{id}", get(herder_run))
         .route("/extension-usage", get(extension_usage))
+        .route("/arena/matches", get(arena_matches))
         .layer(Extension(OWNER))
 }
 
@@ -317,6 +318,11 @@ async fn usage(State(state): State<AppState>, Extension(scope): Extension<Scope>
 /// Owner only: tool and command names of every session, hidden ones included.
 async fn extension_usage(State(state): State<AppState>, Query(params): QueryParams) -> Response {
     json(&state, move |store, conn| read::extension_usage::extension_usage(conn, &store.blobs, &Params(params))).await
+}
+
+/// Owner only: private Arena match summaries from coordinator journals.
+async fn arena_matches(State(state): State<AppState>, Query(params): QueryParams) -> Response {
+    json(&state, move |store, conn| read::arena::list(conn, &store.blobs, &Params(params))).await
 }
 
 async fn facets(State(state): State<AppState>, Extension(scope): Extension<Scope>) -> Response {
