@@ -11,7 +11,7 @@ import { claimDelegationMode, type DelegationMode, type ForemanPool } from "../s
 import { formatBoard, isConversation, isCoordinator, pruneSettled, swarmBoards, type SwarmBoard } from "./board.ts";
 import {
 	FOREMAN_PREFIX, FOREMAN_USAGE, SETUP, foremanPrompt, foremanStatus, isForemanPool, samePool, verifyPool,
-	type ForemanEntry, type WorkerVerifier,
+	WorkerVerifierUnavailableError, type ForemanEntry, type WorkerVerifier,
 } from "./foreman.ts";
 import { pickForemanWorkers } from "./worker-picker.ts";
 
@@ -436,6 +436,11 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 				}
 			} catch (error) {
 				if (branchCtx !== currentCtx) return;
+				if (error instanceof WorkerVerifierUnavailableError) {
+					const mode = active === NAME ? "Swarm remains on." : on ? "Foreman remains on." : "Swarm and Foreman remain off.";
+					ctx.ui.notify(`${error.message}\n${mode}`, "warning");
+					return;
+				}
 				const message = error instanceof Error ? error.message : String(error);
 				ctx.ui.notify(`${message}\nUse ${SETUP}.`, "warning");
 				return;

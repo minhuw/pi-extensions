@@ -11,6 +11,8 @@ export interface WorkerVerifier {
 	verifyWorker?(sessionId: string, models: string[], thinking?: string): ForemanPool;
 }
 
+export class WorkerVerifierUnavailableError extends Error {}
+
 /** Only command-time verification may resolve a slash-delimited name into a pair. */
 const modelName = ({ provider, modelId }: ForemanPool["workers"][number]) => `${provider}/${modelId}`;
 const token = (value: unknown) => typeof value === "string" && /^\S+$/.test(value);
@@ -35,7 +37,12 @@ export function verifyPool(hook: WorkerVerifier | undefined, sessionId: string, 
 	let thinking = reuse?.thinking;
 	if (!reuse && !models.at(-1)?.includes("/")) thinking = models.pop();
 	if (!models.length || models.some(model => !model.includes("/"))) throw new Error("Expected explicit worker models and an optional thinking level.");
-	if (!hook?.verifyWorker) throw new Error("Subagents must be active to verify workers.");
+	if (!hook) {
+		throw new WorkerVerifierUnavailableError("The Subagents hook is unavailable. Check that Subagents loaded and look for startup errors.");
+	}
+	if (typeof hook.verifyWorker !== "function") {
+		throw new WorkerVerifierUnavailableError("The loaded Subagents extension cannot verify Foreman workers. Run /reload or update Subagents to match Delegation.");
+	}
 	const pool = hook.verifyWorker(sessionId, models, thinking);
 	if (!isForemanPool(pool) || pool.workers.length !== models.length || pool.workers.some((pair, i) => modelName(pair) !== models[i])) {
 		throw new Error("Subagents did not verify the requested workers.");

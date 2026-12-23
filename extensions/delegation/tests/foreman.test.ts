@@ -11,6 +11,7 @@ const HOOK = Symbol.for("pi-extensions.subagent-model-overrides");
 const shared = globalThis as Record<symbol, unknown>;
 const SETUP = "/foreman <provider/model> [more provider/model ...] [thinking]";
 const START = "/foreman gateway/api/alpha local/beta high";
+const INCOMPATIBLE = "The loaded Subagents extension cannot verify Foreman workers. Run /reload or update Subagents to match Delegation.";
 const POOL = {
 	workers: [{ provider: "gateway/api", modelId: "alpha" }, { provider: "local", modelId: "beta" }],
 	thinking: "high",
@@ -54,13 +55,34 @@ it("requires a validated pool even when Swarm is already on and leaves rejected 
 		expect(await command(h, text)).toEqual({ type: "warning", message: expect.stringContaining(SETUP) });
 	}
 	expect(verifyWorker).not.toHaveBeenCalled();
+	const changed = vi.fn();
+	sessionModes().listeners.add(changed);
 	delete shared[HOOK];
-	expect((await command(h, START)).message).toContain("Subagents");
+	expect(await command(h, START)).toEqual({
+		type: "warning",
+		message: "The Subagents hook is unavailable. Check that Subagents loaded and look for startup errors.\nSwarm remains on.",
+	});
+	shared[HOOK] = {};
+	expect(await command(h, START)).toEqual({ type: "warning", message: `${INCOMPATIBLE}\nSwarm remains on.` });
+	expect(changed).not.toHaveBeenCalled();
 	expect((await command(h, "/foreman status")).message).toContain(SETUP);
 	expect(entries(h)).toEqual([]);
 	expect(h.requests).toEqual([]);
 	expect(sessionModes().modes.get(h.sessionId)).toEqual(new Set(["swarm"]));
 	expect(h.ui.statuses.get("swarm")).toBe("🐝 swarm");
+});
+
+it("keeps the current workers and mode when verifyWorker is not callable", async () => {
+	const h = await start();
+	await command(h, START);
+	shared[HOOK] = { verifyWorker: true };
+	expect(await command(h, "/foreman local/beta")).toEqual({ type: "warning", message: `${INCOMPATIBLE}\nForeman remains on.` });
+	expect(sessionModes().modes.get(h.sessionId)).toEqual(new Set(["foreman"]));
+	expect(sessionModes().foreman?.get(h.sessionId)).toEqual(POOL);
+	await command(h, "/foreman off");
+	expect(await command(h, "/foreman on")).toEqual({ type: "warning", message: `${INCOMPATIBLE}\nSwarm and Foreman remain off.` });
+	expect(sessionModes().modes.has(h.sessionId)).toBe(false);
+	expect(entries(h)).toEqual([{ active: true, pool: POOL }, { active: false }]);
 });
 
 it("does not fall back to Swarm or inherit a model from an invalid stored pool", async () => {
@@ -89,7 +111,7 @@ it("publishes one complete switch to existing listeners, keeps other modes and r
 	await command(h, "/swarm off");
 	await command(h, "/foreman on");
 	expect((await command(h, "/foreman status")).message).toContain("thinking high)\n1. gateway/api/alpha (provider gateway/api)\n2. local/beta");
-	expect((await command(h, "/foreman local/beta bad/missing")).message).toContain("Unknown worker");
+	expect((await command(h, "/foreman local/beta bad/missing")).message).toBe(`Unknown worker bad/missing.\nUse ${SETUP}.`);
 	expect(entries(h)).toEqual([{ active: true, pool: POOL }]);
 	expect(changes).toEqual([[["other", "foreman"], POOL]]);
 	await command(h, "/swarm");
