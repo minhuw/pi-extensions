@@ -13,6 +13,7 @@ import { recordToolNames } from "./activation.ts";
 import { warningLines } from "./background.ts";
 import { startRun, statusReport } from "./commands.ts";
 import { confirmLong, reviewGoal } from "./confirm.ts";
+import { foremanStepGuidance, isForemanActive, requireReviewSummary } from "./foreman-review.ts";
 import { describeChecks, describeDelivery, describeIntegration, describeStep, describeVerification } from "./format.ts";
 import { omitBlankOptionals } from "./optional-args.ts";
 import { requireApproved, requireIdle, type Herder, type Held, type Session } from "./session.ts";
@@ -34,11 +35,13 @@ const RunParameters = Type.Object({
 	answer: Type.Optional(text("record_decision: the user's answer")),
 });
 const WorkflowParameters = Type.Object({
-	mode: literals(["validate", "run", "stop"] as const),
+	mode: literals(["validate", "run", "stop", "review"] as const),
 	script: Type.Optional(Type.String({ minLength: 1, description: "Script source (or use scriptPath)" })),
 	scriptPath: Type.Optional(Type.String({ minLength: 1, description: "Path of a script file, relative to the cwd or absolute" })),
 	args: Type.Optional(Type.Unknown({ description: "JSON value the script reads as `args`" })),
 	resume: Type.Optional(Type.Integer({ minimum: 1, description: "run: replay this launch from its recorded start head; reuses its finished steps" })),
+	commit: Type.Optional(text("Full candidate commit SHA from the pending Foreman review")),
+	review: Type.Optional(text("Your own assessment of the pending diff and checks")),
 });
 const STEP_OPTIONS = {
 	id: Type.Optional(Type.String({ minLength: 1, description: "Stable step id (default: hash of role and prompt)" })),
@@ -61,6 +64,7 @@ const IntegrateParameters = Type.Object({
 	message: text("Commit message of the integrated task"),
 	task: Type.Optional(Type.String({ minLength: 1, description: "Plan task id" })),
 	checks: Type.Optional(CHECK_IDS("Check ids to run before advancing (default: checks marked integrate)")),
+	review: Type.Optional(text("Your own assessment of the diff and checks, required in Foreman mode")),
 });
 const CheckParameters = Type.Object({
 	checks: Type.Optional(CHECK_IDS("Check ids (default: all)")),
@@ -185,9 +189,9 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): string[] {
 
 	register({
 		name: "herder_workflow", label: "Herder Workflow", defaultActive: false, executionMode: "sequential",
-		description: "Herder workflow scripts. validate: compile and dry-run a script without agents. run: launch it in the background; returns the launch number at once and a follow-up message reports the result (do not poll). stop: stop the running launch. Requires an approved goal.",
+		description: "Use validate to dry-run a script without agents, run to launch it in the background, and stop to cancel it. A launch returns its number immediately and sends a follow-up when done. Do not poll. Use review to resume a pending Foreman integration after personally inspecting the exact commit and checks. All modes except stop require an approved goal.",
 		parameters: WorkflowParameters,
-		async execute(_id, params, _signal, _update, ctx) {
+		async execute(_id, params, signal, _update, ctx) {
 			const s = herder.session(ctx);
 			const held = herder.current(s);
 			// Stopping needs no approved goal: it must work even after goal.md changed.
@@ -201,6 +205,13 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): string[] {
 				return reply([summary, ...warningLines(outcome)].join("\n"), outcome);
 			}
 			const state = requireApproved(held);
+			if (params.mode === "review") {
+				signal?.throwIfAborted();
+				const info = herder.resolveForemanReview(s, held, params.commit, params.review);
+				return reply(`Review accepted for ${info.commit}. Launch ${info.launch} will send a follow-up. Do not poll.`, {
+					...info, action: "review", review: params.review?.trim(),
+				});
+			}
 			const source = scriptSource(ctx, params);
 			if (params.mode === "validate") {
 				const runtime = herder.runtime(s, held);
@@ -228,7 +239,10 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): string[] {
 			const opts = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== undefined)) as AgentOptions;
 			const result = await herder.op(s, held, signal, (combined) => herder.runtime(s, held).step(prompt, opts, combined));
 			herder.refresh(s);
-			return reply(describeStep(result), result);
+			const guidance = result.status === "ok" && result.commit && isForemanActive(s.id)
+				? `\n\n${foremanStepGuidance(state.integrationHead ?? state.base!, result.commit)}`
+				: "";
+			return reply(describeStep(result) + guidance, result);
 		},
 	});
 
@@ -255,6 +269,7 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): string[] {
 			const source = step?.completed?.commit ?? params.source;
 			const refused = gateFailedRefusal(state, source, (value) => held.vcs.resolve(value));
 			if (refused) throw refused;
+			if (isForemanActive(s.id)) requireReviewSummary(params.review, "herder_integrate");
 			const opts = { message: params.message, ...(params.task ? { task: params.task } : {}), ...(params.checks ? { checks: params.checks } : {}) };
 			const result = await herder.op(s, held, signal, (combined, report) => herder.runtime(s, held).integrate(source, opts, combined, report), false, `${params.task ? `${params.task} ` : ""}integrating`);
 			herder.refresh(s);

@@ -5,7 +5,9 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { createPiAgentRunner, modelRuntimeOf } from "../agents/session.ts";
 import { hashGoal } from "../artifacts/goal.ts";
 import { ACTIVITY_EVENT, ACTIVITY_REQUEST_EVENT, LOCK_HEARTBEAT_MS, LOCK_STALE_MS, RUN_EVENT, RUN_EVENT_DEBOUNCE_MS, STATUS_KEY } from "../config.ts";
+import type { IntegrationCandidate } from "../integrate/integrate.ts";
 import { acquireLock, type LockOptions, type RunLock } from "../run/lock.ts";
+import { integrationRef } from "../run/paths.ts";
 import { openRun, scanRuns, unfinishedRuns, type RunStore } from "../run/store.ts";
 import { releaseRunPoolWorktrees } from "../steps/worktrees.ts";
 import type { AgentRunner, Vcs } from "../types.ts";
@@ -14,6 +16,7 @@ import { ActivityBoard } from "./activity.ts";
 import { BackgroundLaunch, followUpText } from "./background.ts";
 import { confirmDelivery } from "./confirm.ts";
 import { StepAgents } from "./external-agents.ts";
+import { isForemanActive, pendingReviewInfo, pendingReviewLines, requireReviewSummary, type PendingForemanReview, type PendingReviewInfo } from "./foreman-review.ts";
 import { withForemanWorkers } from "./foreman-workers.ts";
 import type { RunState } from "../journal/fold.ts";
 import type { DeliveryOutcome, DeliveryRequest, HerderRuntime, LaunchRequest, LiveOperation, RuntimeFactory, StatusReport, StepActivity } from "./runtime.ts";
@@ -49,6 +52,8 @@ export interface Held {
 	runtime?: HerderRuntime; runner?: AgentRunner;
 	launch?: BackgroundLaunch; launching?: boolean;
 	workflow?: { accepting: boolean; stopping: boolean; phase?: string; log?: string };
+	/** A live Foreman launch integration parked until the main agent reviews it. */
+	foremanReview?: PendingForemanReview;
 	/** Stops announcing journal appends, first sending one that is still pending. */
 	unannounce?: () => void;
 }
@@ -223,7 +228,61 @@ export class Herder {
 			runner: () => held.runner ??= withForemanWorkers(this.pi, () => s.ctx, this.#runner(s, held.run)),
 			onActivity: (activity) => this.activity(s, held, activity),
 			onProgress: () => { if (s.held === held && !held.closing) this.refresh(s); },
+			foremanReview: {
+				active: () => isForemanActive(s.id),
+				beforeAdvance: (candidate, signal, launch) => this.beginForemanReview(s, held, launch, candidate, signal),
+			},
 		});
+	}
+
+	/** Parks a live Foreman launch integration until the main agent reviews it through herder_workflow. */
+	private async beginForemanReview(s: Session, held: Held, launch: number, candidate: IntegrationCandidate, signal: AbortSignal): Promise<void> {
+		signal.throwIfAborted();
+		if (s.closed || held.closing || s.held !== held) throw new Error(`This session no longer holds Herder run ${held.runId}.`);
+		if (held.foremanReview) throw new Error(`Herder run ${held.runId} already has a pending Foreman review.`);
+		const info = pendingReviewInfo(held.runId, launch, candidate);
+		return new Promise<void>((resolve, reject) => {
+			// Clear synchronously on review or cancellation. Late delivery errors must not cancel the next candidate.
+			const settle = (error?: Error) => {
+				if (held.foremanReview !== pending) return;
+				held.foremanReview = undefined;
+				signal.removeEventListener("abort", onAbort);
+				if (error) reject(error);
+				else resolve();
+			};
+			const onAbort = () => settle(new Error(`Foreman review for ${info.commit} was cancelled.`, { cause: signal.reason }));
+			const pending = { info, accept: () => settle(), cancel: settle };
+			held.foremanReview = pending;
+			signal.addEventListener("abort", onAbort, { once: true });
+			const notify = async () => this.pi.sendMessage(
+				{ customType: FOLLOW_UP_TYPE, display: true, content: pendingReviewLines(info).join("\n"), details: { runId: held.runId, launch, pendingReview: info } },
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+			void notify().catch((error: unknown) => settle(new Error(`Could not request a Foreman review. ${message(error)}`, { cause: error })));
+		});
+	}
+
+	/** Resumes only the pending Foreman launch integration, requiring its exact candidate commit and a nonblank review. */
+	resolveForemanReview(s: Session, held: Held, commit: string | undefined, review: string | undefined): PendingReviewInfo {
+		const pending = held.foremanReview;
+		if (!pending) throw new Error(`No Foreman review is pending for Herder run ${held.runId}.`);
+		const { info } = pending;
+		if (s.closed || held.closing || s.held !== held || held.launch?.launch !== info.launch) {
+			const error = new Error(`The pending Foreman review for Herder run ${held.runId} is no longer attached to the active launch.`);
+			pending.cancel(error);
+			throw error;
+		}
+		requireReviewSummary(review, "herder_workflow mode review");
+		if (!commit) throw new Error(`Review needs the pending candidate's full commit SHA (${info.commit}).`);
+		if (commit !== info.commit) throw new Error(`Commit ${commit} does not match the pending Foreman review candidate ${info.commit}.`);
+		const current = held.vcs.readRef(integrationRef(held.runId));
+		if (current !== info.parent) {
+			const error = new Error(`The review for ${info.commit} is stale. Expected integration head ${info.parent}, found ${current ?? "missing"}.`);
+			pending.cancel(error);
+			throw error;
+		}
+		pending.accept();
+		return info;
 	}
 
 	private activity(s: Session, held: Held, activity: StepActivity): void {
@@ -392,6 +451,7 @@ export class Herder {
 		s.timer = undefined;
 		s.held = undefined;
 		if (held) {
+			held.foremanReview?.cancel(new Error(`Herder run ${held.runId} was released before its Foreman review was answered.`));
 			this.board.clearRun(held.runId);
 			s.agents?.clear();
 		}

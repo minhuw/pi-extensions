@@ -5,7 +5,7 @@ import { parseGoal } from "../artifacts/goal.ts";
 import { runChecksInWorktree } from "../checks/runner.ts";
 import { LIMITS } from "../config.ts";
 import { cleanupRun, deliver, type DeliveryOutcome, type DeliveryRequest } from "../deliver/deliver.ts";
-import { createIntegrator } from "../integrate/integrate.ts";
+import { createIntegrator, type IntegrationCandidate } from "../integrate/integrate.ts";
 import { baseRef, integrationRef } from "../run/paths.ts";
 import type { RunStore } from "../run/store.ts";
 import { createStepExecutor, type StepActivity, type StepDeps } from "../steps/executor.ts";
@@ -16,6 +16,12 @@ import { planTasks } from "./status.ts";
 
 export type { DeliveryOutcome, DeliveryRequest, LaunchHandle, LaunchOutcome, LaunchRequest, StepActivity, VerifyOutcome };
 
+/** The host checks the live session mode at the integration boundary. */
+interface ForemanReviewHost {
+	active(): boolean;
+	beforeAdvance(candidate: IntegrationCandidate, signal: AbortSignal, launch: number): Promise<void>;
+}
+
 /** What only the adapter knows. `runner` is built on first use from the main session's model runtime. */
 export interface RuntimeEnv {
 	cwd: string; sessionId: string; vcs: Vcs; run: RunStore;
@@ -25,6 +31,8 @@ export interface RuntimeEnv {
 	onActivity: (activity: StepActivity) => void;
 	/** Called after the runtime journals something, so the footer can refresh. */
 	onProgress: () => void;
+	/** Optional Foreman review hook; live launch integrations park before advancing while `active()`. */
+	foremanReview?: ForemanReviewHost;
 }
 
 export interface CheckRequest { checks?: string[]; commit?: string }
@@ -141,18 +149,29 @@ export function createRuntimeFactory(options: RuntimeOptions = {}): RuntimeFacto
 			// Each launch owns its callbacks and integration status independently of direct calls.
 			launch(request, live) {
 				const base = integrator(env.signal);
-				return launchScript({
+				const review = env.foremanReview;
+				const handle: LaunchHandle = launchScript({
 					...stepDeps(env.signal),
 					onActivity: live?.activity ?? env.onActivity, onPhase: live?.phase, onLog: live?.log,
 					integrator: {
 						async integrate(source, opts, ctx) {
 							const op = live?.integrate(opts.task);
 							try {
-								return await base.integrate(source, opts, { ...ctx, onCheck: (id) => op?.update(`${opts.task ? `${opts.task} ` : ""}integrating · check ${id}`) });
+								const prefix = opts.task ? `${opts.task} ` : "";
+								return await base.integrate(source, opts, {
+									...ctx,
+									onCheck: (id) => op?.update(`${prefix}integrating · check ${id}`),
+									beforeAdvance: async (candidate, signal) => {
+										if (!review?.active()) return;
+										op?.update(`${prefix}awaiting main-agent review`);
+										await review.beforeAdvance(candidate, signal, handle.launch);
+									},
+								});
 							} finally { op?.end(); }
 						},
 					},
 				}, request);
+				return handle;
 			},
 			abandon(reason) {
 				run.journal.append({ t: "run.finished", status: "abandoned", reason });

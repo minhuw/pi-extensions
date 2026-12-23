@@ -9,6 +9,7 @@ import { isRunId, runPaths } from "../run/paths.ts";
 import { createRun, listRuns, openRun, scanRuns, type RunStore } from "../run/store.ts";
 import { DELIVERY_MODES, type DeliveryMode } from "../types.ts";
 import { activateHerderTools } from "./activation.ts";
+import { pendingReviewLines } from "./foreman-review.ts";
 import { describeDelivery } from "./format.ts";
 import { auditPrompt, auditSkillDir, PROMPT_TYPE, resumePrompt, skillText, startPrompt, type AuditInvocation, type AuditKind } from "./prompts.ts";
 import { busy, message, unreadableRunError, type Herder, type Held, type Session } from "./session.ts";
@@ -263,10 +264,12 @@ export function statusReport(herder: Herder, s: Session, runId: string | undefin
 	});
 	const lines = otherUnfinishedLines(others, (id) => readLock(runPaths(commonDir, id).lock), sessionId);
 	const otherUnfinished = others.map(({ runId, state }) => ({ runId, title: state.title, status: state.status }));
+	const pendingInfo = s.held && s.held.runId === run.runId && s.held.run.paths.journal === run.paths.journal ? s.held.foremanReview?.info : undefined;
 	return {
-		text: [summary, ...parkedLines(parked), ...lines].join("\n"),
+		text: [summary, ...(pendingInfo ? pendingReviewLines(pendingInfo) : []), ...parkedLines(parked), ...lines].join("\n"),
 		details: {
 			...runDetails(run, state, tasks),
+			...(pendingInfo ? { pendingReview: pendingInfo } : {}),
 			parked: parked.map(({ runId, state }) => ({ runId, title: state.title, head: state.verification!.head })),
 			...(otherUnfinished.length ? { otherUnfinished } : {}),
 		},

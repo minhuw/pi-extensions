@@ -51,11 +51,12 @@ describe("registration", () => {
 		expect(props(tool("herder_run"))).toEqual(["action", "answer", "goal", "question", "runId"]);
 		expect(tool("herder_run").parameters.required).toEqual(["action"]);
 		expect(tool("herder_run").parameters.properties.action.anyOf.map((item: any) => item.const)).toEqual(["start", "status", "approve_goal", "record_decision", "abort"]);
-		expect(props(tool("herder_workflow"))).toEqual(["args", "mode", "resume", "script", "scriptPath"]);
-		expect(tool("herder_workflow").parameters.properties.mode.anyOf.map((item: any) => item.const)).toEqual(["validate", "run", "stop"]);
+		expect(props(tool("herder_workflow"))).toEqual(["args", "commit", "mode", "resume", "review", "script", "scriptPath"]);
+		expect(tool("herder_workflow").parameters.properties.mode.anyOf.map((item: any) => item.const)).toEqual(["validate", "run", "stop", "review"]);
+		expect(tool("herder_workflow").parameters.required).toEqual(["mode"]);
 		expect(props(tool("herder_step"))).toEqual(["base", "effort", "fresh", "gate", "id", "label", "phase", "prompt", "role", "schema", "stallMs", "task", "timeoutMs", "write"]);
 		expect(tool("herder_step").parameters.required).toEqual(["prompt"]);
-		expect(props(tool("herder_integrate"))).toEqual(["checks", "message", "source", "task"]);
+		expect(props(tool("herder_integrate"))).toEqual(["checks", "message", "review", "source", "task"]);
 		expect(tool("herder_integrate").parameters.required.sort()).toEqual(["message", "source"]);
 		expect(props(tool("herder_check"))).toEqual(["checks", "commit"]);
 		expect(props(tool("herder_verify"))).toEqual([]);
