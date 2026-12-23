@@ -58,6 +58,8 @@ function hookState(): HookState {
 /** Make `owner` the owner of `sessionId` and publish the hook. Returns the previous owner. */
 export function claimSession(sessionId: string, owner: SessionOwner): SessionOwner | undefined {
   const state = hookState();
+  // The hook survives /reload. Refresh its methods in place for sessions that still hold it.
+  Object.assign(state.hook, createHook());
   const previous = state.owners.get(sessionId);
   state.owners.set(sessionId, owner);
   (globalThis as Record<PropertyKey, unknown>)[HOOK_KEY] = state.hook;

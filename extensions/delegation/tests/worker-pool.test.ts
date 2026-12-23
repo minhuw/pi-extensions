@@ -1,12 +1,22 @@
 import { expect, it, vi } from "vitest";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { foremanQuota } from "../../magpie-provider/quota-tool.ts";
+import { sessionModes } from "../../session-modes.ts";
 import { DEFAULT_AGENTS } from "../../subagents/src/default-agents.js";
-import { claimSession, releaseSession } from "../../subagents/src/session-override-hook.js";
 import { resolveSpawnModel } from "../../subagents/src/spawn-model.js";
 import { createDelegationSandbox, createDelegationSession } from "./support/session-harness.ts";
 
-it("resolves slot 2 as shown by magpie_quota and restores the parent model on /foreman off", async ({ onTestFinished }) => {
+it.for(["pre-upgrade", "fresh"])("switches Swarm to Foreman and resolves quota slot 2 with %s hook state", async (state, { onTestFinished }) => {
+	const key = "pi-extensions.subagent-model-overrides";
+	onTestFinished(() => { vi.unstubAllGlobals(); });
+	vi.stubGlobal(Symbol.for(key), undefined);
+	vi.stubGlobal(Symbol.for(`${key}.sessions`), undefined);
+	// After /reload the last owner has gone, but the old hook without verifyWorker survives.
+	vi.stubGlobal(Symbol.for(`${key}.hook-state`), state === "pre-upgrade" ? {
+		hook: { set: () => [], clear: () => [], get: () => ({}) },
+		owners: new Map(),
+	} : undefined);
+	const { claimSession, releaseSession } = await import("../../subagents/src/session-override-hook.js");
 	const sandbox = await createDelegationSandbox();
 	onTestFinished(() => sandbox.cleanup());
 
@@ -23,7 +33,7 @@ it("resolves slot 2 as shown by magpie_quota and restores the parent model on /f
 	}));
 	onTestFinished(() => fetchQuota.mockRestore());
 
-	const { session, sessionId, errors } = await createDelegationSession({
+	const { session, sessionId, ui, errors } = await createDelegationSession({
 		sandbox,
 		extensionFactories: [(pi) => pi.registerProvider({
 			...provider,
@@ -36,7 +46,10 @@ it("resolves slot 2 as shown by magpie_quota and restores the parent model on /f
 	onTestFinished(() => { releaseSession(sessionId, owner); });
 	const worker = { agentType: "worker", sessionId, cwd: ctx.cwd, modelRegistry: ctx.modelRegistry, parentModel: ctx.model };
 
+	expect(sessionModes().modes.get(sessionId)).toEqual(new Set(["swarm"]));
 	await session.prompt("/foreman magpie/west/test magpie/east/test high");
+	expect(ui.notes.at(-1)).toEqual({ type: "info", message: expect.stringContaining("2. magpie/east/test") });
+	expect(sessionModes().modes.get(sessionId)).toEqual(new Set(["foreman"]));
 	const quota = await foremanQuota(ctx, undefined, false);
 	expect(fetchQuota).toHaveBeenCalledExactlyOnceWith(`${auth.baseUrl}/v1/magpie/quotas`, expect.objectContaining({
 		headers: expect.objectContaining({ Authorization: `Bearer ${auth.apiKey}` }),
@@ -44,7 +57,7 @@ it("resolves slot 2 as shown by magpie_quota and restores the parent model on /f
 	expect(quota).toMatch(/^1\. magpie\/west\/test .*\b0% remaining/m);
 	expect(quota).toMatch(/^2\. magpie\/east\/test .*\b87% remaining/m);
 	expect(resolveSpawnModel({ ...worker, workerSlot: 2 })).toMatchObject({
-		ok: true, model: { provider: "magpie", id: "east/test" }, foremanThinking: "high",
+		ok: true, model: { provider: "magpie", id: "east/test" }, foremanThinking: "high", scope: { kind: "ok" },
 	});
 
 	await session.prompt("/foreman off");

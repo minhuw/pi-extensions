@@ -113,6 +113,37 @@ describe("the session-override hook", () => {
     expect(h.get(SESSION)).toEqual({});
   });
 
+  it("upgrades the pre-Foreman hook in place on claim and keeps the other live owner", () => {
+    const previous = owner(registry([["old", "one"]]));
+    const other = owner(registry([["gw", "private/one"]]));
+    claimSession(OTHER, other);
+    // Recreate the process-global state left by the old extension with its three real methods.
+    const { set, clear, get } = hook()!;
+    const legacy = { set, clear, get };
+    const owners = new Map([[SESSION, previous], [OTHER, other]]);
+    const slot = globalThis as Record<PropertyKey, unknown>;
+    slot[HOOK_STATE_KEY] = { hook: legacy, owners };
+    slot[HOOK_KEY] = legacy;
+    legacy.set(OTHER, { thinking: "low" }, "worker");
+
+    const current = owner(registry([["gw/private", "one"]]));
+    expect(claimSession(SESSION, current)).toBe(previous);
+    expect(releaseSession(SESSION, previous)).toBe(false);
+    expect(owners.get(SESSION)).toBe(current);
+    const h = hook()!;
+    expect(h).toBe(legacy);
+    expect(h.verifyWorker(SESSION, ["gw/private/one"])).toEqual({ workers: [{ provider: "gw/private", modelId: "one" }] });
+    expect(h.verifyWorker(OTHER, ["gw/private/one"])).toEqual({ workers: [{ provider: "gw", modelId: "private/one" }] });
+    expect(() => h.verifyWorker(SESSION, ["old/one"])).toThrow(/not registered/);
+    expect(h.get(OTHER)).toEqual({ worker: { thinking: "low" } });
+    expect(h.clear(OTHER, "worker")).toEqual(["worker"]);
+
+    expect(releaseSession(SESSION, current)).toBe(true);
+    expect(hook()).toBe(h);
+    expect(releaseSession(OTHER, other)).toBe(true);
+    expect(hook()).toBeUndefined();
+  });
+
   it("verifies ordered Foreman pairs once against the live owner without writing overrides", () => {
     const models = registry([["gw/private", "one"], ["faux", "two"]]);
     const lookup = vi.spyOn(models, "getAvailable");
