@@ -5661,11 +5661,10 @@ describe("statusline footer visual & live signal overhaul", () => {
 		}
 	});
 
-	describe("Foreman progress", () => {
-		async function start() {
-			const h = createHarness("shared-id", "tui", {
+	describe("Arena progress stays above the editor", () => {
+		async function start(sessionId: string) {
+			const h = createHarness(sessionId, "tui", {
 				extensionStatuses: [], keyedExtensionStatuses: { foreman: "👷 foreman" },
-				theme: { fg: (_, text) => `\x1b[36m${text}\x1b[39m`, bold: text => text },
 			});
 			const widget = vi.fn();
 			Object.assign(h.ctx.ui, { setWidget: widget });
@@ -5674,115 +5673,61 @@ describe("statusline footer visual & live signal overhaul", () => {
 			return { ...h, widget, lines: (width = 193) => h.getFooter()!.render(width).map(strip) };
 		}
 
-		it("keeps five live tasks in the last three rows and preserves metrics, width and anonymity", async () => {
-			const h = await start();
-			const base = h.lines();
-			const tasks = Array.from({ length: 5 }, (_, i) => {
-				const task = createArenaWidget(h.ctx, `Arena · Task ${i} 中文\x1b]0;hidden\x07`, `task-${i}`)!;
-				task.update("A", { activity: "reading", tokens: 2500, durationMs: 8000 });
-				task.update("B", { activity: "done", tokens: 800, durationMs: 3000 });
-				return task;
-			});
+		it("never expands or duplicates live progress in full, compact or phone", async () => {
+			const h = await start("arena-rows");
+			// Desk, laptop and phone tiers of the full layout.
+			const snapshot = () => [193, 120, 72, 71].flatMap(width => h.lines(width));
+			const base = snapshot();
+			await h.runCommand("footer", "compact");
+			const compactBase = snapshot();
+			await h.runCommand("footer", "full");
+			const tasks = Array.from({ length: 3 }, (_, i) => createArenaWidget(h.ctx, `Arena · Task ${i} 中文`)!);
 			try {
-				expect(h.widget).not.toHaveBeenCalled();
-				expect(h.requestRender).toHaveBeenCalled();
-				const rows = h.lines();
-				expect(rows.slice(0, -3)).toEqual(base);
-				expect(rows.at(-3)).toContain("Foreman");
-				expect(rows.at(-3)?.match(/Task \d 中文/g)).toHaveLength(5);
-				expect(rows.join(" ")).not.toMatch(/hidden|default #|alpha|beta/);
-				expect(rows.at(-2)?.match(/A . reading .*?2\.5k tok/g)).toHaveLength(5);
-				expect(rows.at(-1)?.match(/B ✓ done +0:03 800 tok/g)).toHaveLength(5);
-				for (const width of [72, 83, 85, 98, 120, 139, 174, 175, 193, 280]) {
-					const lines = h.getFooter()!.render(width);
-					expect(strip(lines.at(-3)!)).toContain("Foreman");
-					for (const line of lines.slice(-3)) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+				for (const task of tasks) {
+					task.update("A", { activity: "reading", tokens: 2500, durationMs: 8000 });
+					task.update("B", { activity: "editing", tokens: 800, durationMs: 3000 });
 				}
-				expect(h.lines(120).at(-2)?.match(/reading/g)).toHaveLength(5);
-				expect(h.lines(72).at(-2)).toContain("+1");
-				tasks[4]!.ready();
-				expect(h.lines(72).at(-3)).toContain("review");
-				expect(h.lines(71)).toHaveLength(1);
-				expect(h.lines(71)[0]).toContain("A/B ×5");
+				// The Foreman badge stays, and no tier grows or repeats a progress row.
+				expect(h.lines(193).join("\n")).toContain("foreman");
+				expect(snapshot()).toEqual(base);
+				expect(h.getFooter()!.render(71)).toHaveLength(1);
+				const fullText = snapshot().join("\n");
 				await h.runCommand("footer", "compact");
+				expect(snapshot()).toEqual(compactBase);
 				expect(h.lines()).toHaveLength(1);
-				expect(h.lines()[0]).toContain("A/B ×5");
-				await h.runCommand("footer", "full");
-				expect(h.lines().at(-3)).toContain("awaiting verdict");
-				expect(h.widget).not.toHaveBeenCalled();
+				expect([fullText, ...h.lines()].join("\n")).not.toMatch(/Foreman|A\/B|Task \d|中文|reading|editing/u);
 			} finally {
 				for (const task of tasks) task.dispose();
-				expect(h.lines()).toHaveLength(base.length);
 				h.disposeFooter();
 				await h.emit("session_shutdown", { reason: "quit" });
 			}
 		});
 
-		it("keeps review and reveal local to one TUI and clears the rows after four seconds", async () => {
-			vi.useFakeTimers();
-			const h = await start();
-			const sibling = await start();
-			try {
-				const original = h.lines().length;
-				const task = createArenaWidget({ ...h.ctx }, "Arena · Fix bounds")!;
-				task.update("A", { activity: "editing" });
-				vi.advanceTimersByTime(3000);
-				expect(h.lines().at(-2)).toContain("0:03");
-				task.ready(true);
-				expect(h.lines().at(-3)).toContain("queued for review");
-				task.ready();
-				expect(h.lines().at(-3)).toContain("awaiting verdict");
-				task.reveal({ A: "alpha", B: "beta" }, "Verdict · tie");
-				expect(h.lines().at(-3)).toContain("Verdict · tie");
-				expect(h.lines().at(-2)).toContain("alpha");
-				expect(h.lines().at(-1)).toContain("beta");
-				expect(sibling.lines().join(" ")).not.toMatch(/Fix bounds|alpha|beta/);
-				vi.advanceTimersByTime(4000);
-				expect(h.lines()).toHaveLength(original);
-				expect(h.widget).not.toHaveBeenCalled();
-			} finally {
-				for (const instance of [h, sibling]) {
-					instance.disposeFooter();
-					await instance.emit("session_shutdown", { reason: "quit" });
-				}
-				vi.useRealTimers();
-			}
-		});
-
-		it("does not remount progress above the editor between session shutdown handlers", async () => {
-			const h = await start();
-			const task = createArenaWidget(h.ctx, "Fix bounds", "demo")!;
-			try {
-				task.update("A", { activity: "running" });
-				// Pi awaits the footer's handler before Delegation disposes its live tasks.
-				await h.emit("session_shutdown", { reason: "reload" });
-				expect(h.widget).not.toHaveBeenCalled();
-			} finally {
-				task.dispose();
-				h.disposeFooter();
-			}
-		});
-
-		it("hands a running task to the standalone widget and back when the footer is toggled", async () => {
-			const h = await start();
-			let component: { dispose(): void } | undefined;
+		it("leaves the above-editor widget alone when the footer is toggled or torn down", async () => {
+			const h = await start("arena-toggle");
+			let component: { render(width: number): string[]; dispose?(): void } | undefined;
+			const tui = { requestRender: vi.fn(), terminal: { columns: 193, rows: 40 } };
+			const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text };
 			h.widget.mockImplementation((_key, factory) => {
-				component?.dispose();
-				component = factory?.({ requestRender: vi.fn() }, {});
+				component?.dispose?.();
+				component = typeof factory === "function" ? factory(tui, theme) : undefined;
 			});
-			const task = createArenaWidget(h.ctx, "Fix bounds", "demo")!;
+			const task = createArenaWidget(h.ctx, "Fix bounds")!;
 			try {
 				task.update("B", { activity: "editing", tokens: 987 });
-				await h.runCommand("footer", "off");
-				expect(component).toBeDefined();
-				await h.runCommand("footer", "full");
-				expect(component).toBeUndefined();
-				expect(h.lines().at(-1)).toMatch(/editing +\d+:\d+ 987 tok/);
-				expect(h.widget).toHaveBeenCalledTimes(2);
+				expect(h.widget).toHaveBeenCalledWith(expect.any(String), expect.any(Function), { placement: "aboveEditor" });
+				expect(component?.render(193).join(" ")).toContain("editing");
+				h.widget.mockClear();
+				for (const mode of ["off", "full", "compact", "full"]) await h.runCommand("footer", mode);
+				tui.requestRender.mockClear();
+				task.update("B", { activity: "reading" });
+				expect(tui.requestRender).toHaveBeenCalled();
+				expect(component?.render(193).join(" ")).toContain("reading");
+				await h.emit("session_shutdown", { reason: "quit" });
+				expect(h.widget).not.toHaveBeenCalled();
 			} finally {
 				task.dispose();
 				h.disposeFooter();
-				await h.emit("session_shutdown", { reason: "quit" });
 			}
 		});
 	});

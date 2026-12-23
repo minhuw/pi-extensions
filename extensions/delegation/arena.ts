@@ -295,21 +295,30 @@ export function registerArena(pi: ExtensionAPI): (ctx: ExtensionContext) => stri
 				clearTimeout(timer);
 				timer = setTimeout(() => finish({ failure: "timeout" }), MATCH_TIMEOUT);
 				timer.unref();
-				// Only the live Subagents owner emits progress, and only if widgets are enabled.
+				const settled = (side: "A" | "B", worker: WorkerRecord) => {
+					displays.get(matchId)?.widget.update(side, { activity: worker.failure ? "failed" : "done", tokens: worker.tokens, durationMs: worker.durationMs });
+				};
+				// Subagents emits progress only when widgets are enabled. Mount at most once per match.
+				let receivedProgress = false;
 				const onProgress = (side: "A" | "B") => (progress: ArenaProgress) => {
 					if (!current() || waiting.has(matchId)) return;
-					if (!displays.has(matchId)) {
-						const widget = createArenaWidget(ctx, `Arena · ${title}`, `foreman-arena-${matchId}`, () => displays.delete(matchId));
-						if (widget) displays.set(matchId, { pool, widget });
+					if (!receivedProgress) {
+						receivedProgress = true;
+						const widget = createArenaWidget(ctx, title, matchId, () => displays.delete(matchId));
+						if (widget) {
+							displays.set(matchId, { pool, widget });
+							for (const peer of ["A", "B"] as const) {
+								const worker = workers[peer];
+								if (worker.durationMs !== undefined || worker.failure) settled(peer, worker);
+							}
+						}
 					}
 					displays.get(matchId)?.widget.update(side, progress);
 				};
 				void compare(pi, cwd, baseSha, controller.signal, identities, slots, a, workers, (slot, side) => runner.runArenaWorker(id, {
 					slot, prompt, baseSha, matchId, parentToolCallId, signal: controller.signal,
 					...(ctx.mode === "tui" && ctx.hasUI && { onProgress: onProgress(side) }),
-				}), (side, worker) => {
-					displays.get(matchId)?.widget.update(side, { activity: worker.failure ? "failed" : "done", tokens: worker.tokens, durationMs: worker.durationMs });
-				}).then(completed, () => finish({ failure: "error" }));
+				}), settled).then(completed, () => finish({ failure: "error" }));
 				return reply(`Arena match_id ${matchId} dispatched. End your turn after the batch. Do not wait, poll or inspect workers. Anonymous reports arrive one at a time.`, matchId);
 			} catch {
 				if (preflightTimedOut) throw new Error("Arena preflight timed out. Check worker quota and Git status, then retry.");

@@ -1,6 +1,5 @@
-import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
-import { sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { foremanProgress, type ForemanDisplay } from "../session-modes.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
 
 const SESSION_MODES = Symbol.for("pi-extensions.session-modes");
 interface Pool {
@@ -139,61 +138,6 @@ export function createForemanPicker(sessionId: string, repaint: () => void) {
 				listeners?.delete(onModeChange);
 				listeners = undefined;
 			};
-		},
-	};
-}
-
-/** Prefer the task needing a decision when the terminal cannot fit every column. */
-const priority = { ready: 0, reveal: 1, live: 2, waiting: 3 } as const;
-
-function heading(display: ForemanDisplay, theme: Theme, width: number) {
-	const { title, status, phase } = display;
-	const label = (text: string) => theme.fg("accent", text);
-	if (!status) return label(truncateToWidth(title, width, "…"));
-	const short = phase === "ready" ? "review" : phase === "waiting" ? "queued" : status.replace(/^Verdict · /, "");
-	const tag = visibleWidth(status) + 10 <= width ? status : short;
-	const space = width - visibleWidth(tag) - 3;
-	const prefix = space > 0 ? label(truncateToWidth(title, space, "…")) + theme.fg("dim", " · ") : "";
-	return prefix + theme.fg(phase === "ready" ? "warning" : "muted", truncateToWidth(tag, width, "…"));
-}
-
-/** Each task occupies a column in the same three rows, regardless of completion order. */
-export function renderForemanRows(displays: Set<ForemanDisplay>, theme: Theme, width: number): string[] {
-	if (!displays.size) return [];
-	const gutter = 10;
-	const divider = theme.fg("dim", " │ ");
-	const room = width - gutter;
-	const count = Math.min(displays.size, Math.max(1, Math.floor((room + 3) / 14)));
-	const column = Math.min(48, Math.floor((room + 3) / count) - 3);
-	const extra = displays.size - count;
-	const tasks = [...displays];
-	if (extra) tasks.sort((a, b) => priority[a.phase] - priority[b.phase]);
-	const cells = tasks.slice(0, count).map(task => [heading(task, theme, column), ...task.rows(theme, column)]);
-	const prefixes = [theme.fg("accent", " Foreman"), theme.fg("dim", extra ? ` +${extra}` : "       ├"), theme.fg("dim", "       ╰")];
-	return prefixes.map((prefix, row) => {
-		const body = cells.map((cell, i) => {
-			const text = cell[row]!;
-			return i === count - 1 ? text : text + " ".repeat(column - visibleWidth(text));
-		}).join(divider);
-		return prefix + " ".repeat(gutter - visibleWidth(prefix)) + body;
-	});
-}
-
-export function attachForemanProgress(manager: object, repaint: () => void) {
-	const progress = foremanProgress(manager);
-	progress.repaint = repaint;
-	for (const display of progress.displays) display.useFooter(repaint);
-	return {
-		displays: progress.displays,
-		dispose(reason: "session" | "footer") {
-			if (progress.repaint !== repaint) return;
-			progress.repaint = undefined;
-			// Delegation disposes its tasks in its own shutdown handler.
-			if (reason === "session") return;
-			// Switching between full and compact replaces the footer synchronously.
-			queueMicrotask(() => {
-				if (!progress.repaint) for (const display of progress.displays) display.useFooter(undefined);
-			});
 		},
 	};
 }

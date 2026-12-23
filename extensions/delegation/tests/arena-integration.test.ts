@@ -2,14 +2,17 @@ import { execFileSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
+import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { Component, TUI } from "@earendil-works/pi-tui";
 import { expect, it, onTestFinished, vi } from "vitest";
 import magpie from "../../magpie-provider/index.ts";
-import { foremanProgress, sessionModes } from "../../session-modes.ts";
+import { sessionModes } from "../../session-modes.ts";
 import subagents from "../../subagents/src/index.js";
 import type { SubagentSessionOverridesHook } from "../../subagents/src/session-override-hook.js";
 import type { Sides, WorkerRecord } from "../arena-history.ts";
 import { captureRequest, createDelegationSandbox, createDelegationSession, textOf, type CapturedRequest } from "./support/session-harness.ts";
 
+const WIDGET = "foreman-arena";
 const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) =>
 	fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
 
@@ -53,12 +56,21 @@ async function arenaSession() {
 			provider: id.split("/")[0], kind: "subscription", windows: [{ remaining: patches.has(id) ? 80 : 0 }],
 		})),
 	}));
+	const tui = { terminal: { columns: 120 }, requestRender: vi.fn() } as unknown as TUI;
+	const theme = { fg: (_tone: string, text: string) => text } as Theme;
+	let widget: (Component & { dispose?(): void }) | undefined;
+	type WidgetArgs = Parameters<ExtensionUIContext["setWidget"]>;
+	const setWidget = vi.fn((key: string, content: WidgetArgs[1] | string[], _options?: WidgetArgs[2]) => {
+		if (key !== WIDGET) return;
+		widget?.dispose?.();
+		widget = typeof content === "function" ? content(tui, theme) : undefined;
+	});
 	const { session, sessionId, faux, errors, ui } = await createDelegationSession({
 		sandbox, mode: "tui",
 		// Keep Magpie's event listener and replace its model transport with the local faux provider.
 		extensionFactories: [magpie, pi => pi.registerProvider({
 			...workers.provider, auth: { apiKey: { name: "Faux", resolve: async () => ({ auth }) } },
-		}), subagents],
+		}), subagents, pi => pi.on("session_start", (_event, ctx) => { ctx.ui.setWidget = setWidget; })],
 	});
 	vi.stubEnv("PI_OFFLINE", undefined);
 	const hook = (globalThis as Record<symbol, unknown>)[Symbol.for("pi-extensions.subagent-model-overrides")] as SubagentSessionOverridesHook;
@@ -77,11 +89,14 @@ async function arenaSession() {
 		workers: pool.map(modelId => ({ provider: "magpie", modelId })), arena: true,
 	});
 	expect(session.getActiveToolNames()).toEqual(expect.arrayContaining(["foreman_arena", "foreman_verdict"]));
-	return { session, sessionId, faux, errors, workers, quota, auth, patches, git, baseSha, run, progress, ui };
+	return {
+		session, sessionId, faux, errors, workers, quota, auth, patches, git, baseSha, run, progress, ui, setWidget,
+		widgetLines: () => widget?.render(tui.terminal.columns) ?? [],
+	};
 }
 
 it("dispatches two tasks in one Pi turn and wakes the judge for each without overlapping ballots", { timeout: 30_000 }, async () => {
-	const { session, faux, errors, workers, run, git, baseSha, ui } = await arenaSession();
+	const { session, faux, errors, workers, run, git, baseSha, ui, setWidget, widgetLines } = await arenaSession();
 	let release!: () => void;
 	const gate = new Promise<void>(resolve => { release = resolve; });
 	// Keep all four worktrees open together, then let each worker inspect its own copy.
@@ -112,9 +127,13 @@ it("dispatches two tasks in one Pi turn and wakes the judge for each without ove
 		await session.prompt("Check both tasks in parallel.");
 		await vi.waitFor(() => expect(workers.state.callCount).toBe(4), { timeout: 10_000 });
 		expect(git("worktree", "list").split("\n")).toHaveLength(5);
-		// Tool contexts and the TUI must share the manager used to find the live rows.
-		const { displays } = foremanProgress(session.sessionManager);
-		expect([...displays].map(task => task.title).sort()).toEqual(["Check first", "Check second"]);
+		expect(setWidget.mock.calls.filter(([key]) => key.startsWith(WIDGET))).toEqual([
+			[WIDGET, expect.any(Function), { placement: "aboveEditor" }],
+		]);
+		const [header, ...rows] = widgetLines();
+		expect(header).toBe("Foreman · 2 in progress");
+		expect(rows.map(row => row.split(" │ ")[0].trim()).sort()).toEqual(["Check first", "Check second"]);
+		for (const row of rows) expect(row).toMatch(/│ A .*│ B /);
 		await session.prompt("/foreman concurrency 1");
 		await session.prompt("/foreman arena status");
 		expect(ui.notes.at(-1)?.message).toContain("limit: 1. 2 in progress, 0 queued for review, 0 awaiting verdict");

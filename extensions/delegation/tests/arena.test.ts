@@ -87,15 +87,23 @@ function start(manager = SessionManager.inMemory(), initial = pool, signal?: Abo
 }
 
 function attachTui(ctx: ExtensionContext) {
-	type View = { render(width: number): string[] };
-	const views = new Map<string, View>();
-	const setWidget = vi.fn((key: string, factory?: (tui: unknown, theme: unknown) => View) => {
-		expect(key).toMatch(/^foreman-arena-/);
-		if (factory) views.set(key, factory({ requestRender: vi.fn() }, { fg: (_: string, text: string) => text }));
-		else views.delete(key);
+	type View = { render(width: number): string[]; dispose(): void };
+	let view: View | undefined;
+	const setWidget = vi.fn((key: string, factory?: (tui: unknown, theme: unknown) => View, options?: unknown) => {
+		expect(key).toBe("foreman-arena");
+		expect(options).toEqual({ placement: "aboveEditor" });
+		view?.dispose();
+		view = factory?.({ requestRender: vi.fn() }, { fg: (_: string, text: string) => text });
 	});
 	Object.assign(ctx, { mode: "tui", hasUI: true, ui: { ...ctx.ui, setWidget } });
-	return { setWidget, lines: () => [...views.values()].flatMap(view => view.render(80)) };
+	return {
+		setWidget,
+		lines: () => view?.render(120) ?? [],
+		replace() {
+			view?.dispose();
+			view = { render: () => ["Replacement widget"], dispose: vi.fn() };
+		},
+	};
 }
 
 function holdWorkers(h: ReturnType<typeof start>) {
@@ -141,14 +149,17 @@ it("runs three matches, reserves before preflight and delivers one ballot at a t
 	await expect(h.launch()).rejects.toThrow(/limit reached \(3\)/);
 	const [first, second, third] = (await batch).map(r => r.details.match_id);
 	expect(h.run).toHaveBeenCalledTimes(6);
-	expect(ui.lines().filter(line => line.startsWith("Arena"))).toEqual(["Arena · First", "Arena · Second", "Arena · Third"]);
-	expect(ui.lines().filter(line => line.includes("editing"))).toHaveLength(6);
+	const taskRows = () => ui.lines().slice(1);
+	expect(ui.lines()[0]).toBe("Foreman · 3 in progress");
+	expect(taskRows().map(line => line.split(" │ ")[0].trim())).toEqual(["First", "Second", "Third"]);
+	expect(taskRows().every(line => /A . editing.*B . editing/.test(line))).toBe(true);
+	expect(ui.setWidget).toHaveBeenCalledTimes(1);
 	await complete(second);
 	await complete(third);
 	expect(h.activity()).toBe("1 in progress, 1 queued for review, 1 awaiting verdict.");
 	await complete(first);
-	expect(ui.lines().filter(line => line === "queued for review")).toHaveLength(2);
-	expect(ui.lines().filter(line => line === "awaiting verdict")).toHaveLength(1);
+	expect(taskRows().filter(line => line.endsWith("queued for review"))).toHaveLength(2);
+	expect(taskRows().filter(line => line.endsWith("awaiting verdict"))).toHaveLength(1);
 	expect(ui.lines().join(" ")).not.toMatch(/north|beta|child-|private-/);
 	expect(h.history().pending).toBe(second);
 	expect(h.history().matches.get(third)?.last.phase).toBe("dispatch");
@@ -165,8 +176,10 @@ it("runs three matches, reserves before preflight and delivers one ballot at a t
 	const phases = h.manager.getBranch().flatMap(e => e.type === "custom" && e.customType === "foreman-arena" ? [(e.data as { phase: string }).phase] : []);
 	expect(phases).toEqual(["dispatch", "dispatch", "dispatch", "ready", "verdict", "ready", "verdict", "ready", "verdict"]);
 	expect(JSON.stringify(h.manager.getBranch())).not.toMatch(/Private instructions|Implementation|fixed the boundary/);
+	expect(ui.setWidget).toHaveBeenCalledTimes(1);
 	h.emit("session_shutdown");
 	expect(ui.lines()).toEqual([]);
+	expect(ui.setWidget).toHaveBeenCalledTimes(2);
 });
 
 it("draws from current history after simultaneous Git checks and favors idle workers", async () => {
@@ -272,32 +285,82 @@ it("shows private progress on the assigned side, then reveals only after the ver
 	}));
 	const { match_id } = (await h.launch()).details;
 	const { mapping } = h.history().matches.get(match_id)!.dispatch;
-	const editingRow = mapping.A.modelId === pool.workers[0].modelId ? 1 : 2;
-	const readingRow = 3 - editingRow;
-	const lines = ui.lines();
-	expect(lines[0]).toContain(task.description);
-	expect(lines[1]).toMatch(/^A /);
-	expect(lines[2]).toMatch(/^B /);
-	expect(lines[editingRow]).toMatch(/editing.*111 tok/);
-	expect(lines[readingRow]).toMatch(/reading.*222 tok/);
+	const editing = mapping.A.modelId === pool.workers[0].modelId ? 1 : 2;
+	const reading = 3 - editing;
+	const cells = () => ui.lines()[0].split(" │ ");
+	expect(ui.lines()).toHaveLength(1);
+	expect(cells()[0]).toContain(`Foreman · ${task.description}`);
+	expect(cells()[1]).toMatch(/^A /);
+	expect(cells()[2]).toMatch(/^B /);
+	expect(cells()[editing]).toMatch(/editing.*111 tok/);
+	expect(cells()[reading]).toMatch(/reading.*222 tok/);
 	finish.get(2)!(worker(2));
 	await flush();
-	expect(ui.lines()[readingRow]).toContain("done");
-	expect(ui.lines()[editingRow]).toContain("editing");
+	expect(cells()[reading]).toContain("done");
+	expect(cells()[editing]).toContain("editing");
 	expect(h.sendMessage).not.toHaveBeenCalled();
 	finish.get(1)!(worker(1));
 	await flush();
-	expect(ui.lines().at(-1)).toBe("awaiting verdict");
+	expect(cells().at(-1)).toBe("awaiting verdict");
 	expect(ui.lines().join(" ")).not.toMatch(/north|beta|child-|private-/);
 	expect(JSON.stringify(h.sendMessage.mock.calls)).not.toMatch(/111 tok|editing|awaiting verdict/);
 	await expect(h.vote(match_id, { verdict: "tie" })).rejects.toThrow(/phase/);
 	expect(ui.lines().join(" ")).not.toContain("beta");
 	await h.vote(match_id, { verdict: "tie", reason: "Equivalent changes" });
-	expect(ui.lines()[1]).toContain(mapping.A.modelId);
-	expect(ui.lines()[2]).toContain(mapping.B.modelId);
-	expect(ui.lines()[3]).toContain("tie");
+	expect(cells()[1]).toContain(mapping.A.modelId);
+	expect(cells()[2]).toContain(mapping.B.modelId);
+	expect(cells()[3]).toContain("tie");
 	h.emit("session_shutdown");
 	expect(ui.lines()).toEqual([]);
+});
+
+it("shows a side that settled before its peer first emitted progress", async () => {
+	const h = start();
+	const ui = attachTui(h.ctx);
+	let finish!: (result: Result) => void;
+	h.run.mockImplementation(async (_id, req) => {
+		if (req.slot === 1) return worker(1);
+		return new Promise<Result>(resolve => { finish = resolve; });
+	});
+	const { match_id } = (await h.launch()).details;
+	await flush();
+	expect(ui.lines()).toEqual([]);
+	h.run.mock.calls.find(([, req]) => req.slot === 2)![1].onProgress!({ activity: "editing" });
+	const { mapping } = h.history().matches.get(match_id)!.dispatch;
+	const done = mapping.A.modelId === pool.workers[0].modelId ? 1 : 2;
+	const cells = ui.lines()[0].split(" │ ");
+	expect(cells[done]).toMatch(/✓ done\s+1:31\s+57k tok/);
+	expect(cells[3 - done]).toContain("editing");
+	finish(worker(2));
+	await flush();
+	h.emit("session_shutdown");
+});
+
+it("keeps a TUI silent when workers emit no widget progress", async () => {
+	const h = start();
+	const ui = attachTui(h.ctx);
+	const { match_id } = (await h.launch()).details;
+	await flush();
+	expect(h.history().pending).toBe(match_id);
+	await h.vote(match_id, { verdict: "tie", reason: "Equivalent changes" });
+	h.emit("session_shutdown");
+	expect(ui.setWidget).not.toHaveBeenCalled();
+});
+
+it("does not remount a replaced widget when the live workers report again", async () => {
+	const h = start();
+	const ui = attachTui(h.ctx);
+	const complete = holdWorkers(h);
+	const { match_id } = (await h.launch()).details;
+	expect(ui.setWidget).toHaveBeenCalledTimes(1);
+	ui.replace();
+	for (const [, req] of h.run.mock.calls) req.onProgress!({ activity: "reading" });
+	await complete(match_id);
+	expect(h.history().pending).toBe(match_id);
+	await h.vote(match_id, { verdict: "tie", reason: "Equivalent changes" });
+	h.emit("session_shutdown");
+	expect(ui.setWidget).toHaveBeenCalledTimes(1);
+	expect(ui.lines()).toEqual(["Replacement widget"]);
 });
 
 it("closes an undelivered ballot once and remembers its spent pair after reload", async () => {
@@ -430,7 +493,7 @@ it.each(["session_tree", "session_shutdown", "abort", "off", "replace"])("cancel
 	}));
 	const controller = new AbortController();
 	await h.launch(controller.signal);
-	expect(ui.lines()).toHaveLength(3);
+	expect(ui.lines()).toHaveLength(1);
 	if (change === "session_tree") { h.manager.branch(before); h.emit(change); }
 	else if (change === "off") h.mode.publish("off");
 	else if (change === "replace") start(h.manager, { ...pool });
