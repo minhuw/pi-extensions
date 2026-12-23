@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { KeybindingsManager as AppKeys, Theme } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, type TUI } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -12,6 +14,7 @@ const alpha = { provider: "gateway/api", modelId: "alpha" };
 const beta = { provider: "local", modelId: "beta" };
 const addAlpha = [..."alpha", " ", "\r"];
 let sandbox: DelegationSandbox;
+const savedChoices = async () => JSON.parse(await readFile(join(sandbox.agentDir, "foreman.json"), "utf8"));
 
 beforeEach(async () => { sandbox = await createDelegationSandbox("pi-foreman-picker-"); });
 afterEach(async () => {
@@ -68,6 +71,43 @@ it.each(["/foreman", "/foreman on", "/foreman models"])("opens %s on first use a
 	expect(h.errors).toEqual([]);
 });
 
+it("prefills a new session's picker and reuses its confirmed choices across sessions without prompting", async () => {
+	const first = await start("rpc");
+	await first.command("/foreman local/beta high");
+	await first.command("/foreman off");
+	const editor = await start();
+	expect(editor.pool()).toBeUndefined();
+	editor.input.mockResolvedValueOnce(addAlpha);
+	await editor.command("/foreman models");
+	const choices = { workers: [beta, alpha], thinking: "high" };
+	expect(editor.pool()).toEqual({ ...choices, arena: true });
+	await editor.command("/foreman arena off");
+	expect(await savedChoices()).toEqual(choices);
+
+	// Re-entering on the older branch neither takes nor overwrites the newer selection.
+	await first.command("/foreman on");
+	expect(first.pool()).toEqual({ workers: [beta], thinking: "high", arena: true });
+	const fresh = await start();
+	expect(fresh.pool()).toBeUndefined();
+	await fresh.command("/foreman");
+	expect(fresh.input).not.toHaveBeenCalled();
+	expect(fresh.pool()).toEqual({ ...choices, arena: true });
+	expect(fresh.h.errors).toEqual([]);
+});
+
+it("requires a new choice when a saved route now resolves to a different pair", async () => {
+	const first = await start();
+	first.input.mockResolvedValueOnce(addAlpha);
+	await first.command("/foreman");
+	const fresh = await start();
+	fresh.models[0] = { provider: "gateway", id: "api/alpha" };
+	await fresh.command("/foreman on"); // Escape
+	expect(fresh.h.ui.notes).toContainEqual({ type: "warning", message: expect.stringContaining("Choose again") });
+	expect(fresh.input).toHaveBeenCalledOnce();
+	expect(fresh.pool()).toBeUndefined();
+	expect(await savedChoices()).toEqual({ workers: [alpha] });
+});
+
 it("edits saved workers in order, enables once and keeps thinking and the cached prefix", async () => {
 	const { h, input, command, pool, entries } = await start();
 	expect(h.session.extensionRunner.getCommand("foreman")?.description).toContain("/foreman models");
@@ -112,6 +152,7 @@ it("leaves the active pool and bindings intact on cancel, invalid syntax and fai
 	delete shared[Symbol.for(HOOK)];
 	expect((await command("/foreman models")).message).toContain("Subagents");
 	expect(pool()).toEqual({ workers: [beta], thinking: "high", arena: true });
+	expect(await savedChoices()).toEqual({ workers: [beta], thinking: "high" });
 	expect(entries()).toHaveLength(1);
 	expect(h.errors).toEqual([]);
 });
@@ -128,6 +169,7 @@ it.each(["branch", "session"])("discards a picker result after a %s switch", asy
 	});
 	await command("/foreman models");
 	expect(input).toHaveBeenCalledOnce();
+	expect(await savedChoices()).toEqual({ workers: [beta], thinking: "high" });
 	expect(entries()).toEqual([]);
 	expect(pool()).toBeUndefined();
 	expect(sessionModes().modes.get(h.sessionId)).toEqual(new Set(["swarm"]));

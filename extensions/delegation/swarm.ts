@@ -460,25 +460,49 @@ export function registerSwarm(pi: ExtensionAPI, arenaActivity?: (ctx: ExtensionC
 				return;
 			}
 			const resume = rest.length === 0 && (keyword === "" || keyword === "on");
-			const pick = (keyword === "models" && rest.length === 0) || (resume && !pool);
+			const edit = keyword === "models" && rest.length === 0;
+			const canPick = ctx.mode === "tui" && ctx.hasUI;
 			const sessionId = ctx.sessionManager.getSessionId();
 			const branchCtx = currentCtx;
-			let next: ForemanPool;
+			// /tree and mode changes replace currentCtx. Shutdown clears it before Pi invalidates ctx.
+			const current = () => branchCtx === currentCtx && ctx.sessionManager.getSessionId() === sessionId;
+			const path = join(getAgentDir(), "foreman.json");
+			let saved = pool;
+			if (!saved && (resume || (edit && canPick))) {
+				saved = await readJsonDefault<ForemanPool | undefined>({
+					path,
+					parse: value => isForemanPool(value) ? value : undefined,
+					fallback: undefined,
+					onInvalid: () => { if (current()) ctx.ui.notify(`Ignoring invalid worker choices in ${path}.`, "warning"); },
+				});
+				if (!current()) return;
+			}
+
+			let next: ForemanPool | undefined;
+			let reused = false;
 			try {
-				if (pick) {
-					if (ctx.mode !== "tui" || !ctx.hasUI) {
+				if (!resume && !edit) {
+					next = verifyPool(overridesHook(), sessionId, tokens);
+				} else if (resume && saved) {
+					try {
+						next = verifyPool(overridesHook(), sessionId, [], saved);
+						reused = true;
+					} catch (error) {
+						if (pool || !canPick || error instanceof WorkerVerifierUnavailableError) throw error;
+						ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+					}
+				}
+				if (!next) {
+					if (!canPick) {
 						ctx.ui.notify(`The worker picker requires an interactive TUI. Use ${SETUP}.`, "warning");
 						return;
 					}
-					const selected = await pickForemanWorkers(ctx, pool);
-					// /tree and mode changes replace currentCtx. Shutdown clears it before Pi invalidates ctx.
-					if (!selected || branchCtx !== currentCtx || ctx.sessionManager.getSessionId() !== sessionId) return;
+					const selected = await pickForemanWorkers(ctx, saved);
+					if (!selected || !current()) return;
 					next = verifyPool(overridesHook(), sessionId, [], selected);
-				} else {
-					next = verifyPool(overridesHook(), sessionId, resume ? [] : tokens, pool);
 				}
 			} catch (error) {
-				if (branchCtx !== currentCtx) return;
+				if (!current()) return;
 				if (error instanceof WorkerVerifierUnavailableError) {
 					const mode = active === NAME ? "Swarm remains on." : on ? "Foreman remains on." : "Swarm and Foreman remain off.";
 					ctx.ui.notify(`${error.message}\n${mode}`, "warning");
@@ -492,6 +516,15 @@ export function registerSwarm(pi: ExtensionAPI, arenaActivity?: (ctx: ExtensionC
 			next = withArena(next, !on || active.arena === true);
 			activateForeman(ctx, active, next);
 			ctx.ui.notify(foremanStatus(true, next, arenaStatus(ctx)), "info");
+			// Re-enabling an older branch must not replace a more recent explicit selection.
+			if (reused) return;
+			try {
+				await writeJsonDefault(path, { workers: next.workers, thinking: next.thinking });
+			} catch (error) {
+				if (currentCtx?.sessionManager.getSessionId() === sessionId) {
+					currentCtx.ui.notify(`Could not save worker choices to ${path}. ${error}`, "warning");
+				}
+			}
 		},
 	});
 

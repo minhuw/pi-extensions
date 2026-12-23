@@ -1,3 +1,5 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { sessionModes, type ForemanPool, type SessionModesRegistry } from "../../session-modes.ts";
@@ -72,6 +74,29 @@ it("requires a validated pool even when Swarm is already on and leaves rejected 
 	expect(h.requests).toEqual([]);
 	expect(sessionModes().modes.get(h.sessionId)).toEqual(new Set(["swarm"]));
 	expect(h.ui.statuses.get("swarm")).toBe("🐝 swarm");
+});
+
+it("warns on malformed saved choices and leaves RPC in setup until given explicit workers", async () => {
+	await writeFile(join(sandbox.agentDir, "foreman.json"), JSON.stringify({ workers: [] }));
+	const h = await start();
+	expect((await command(h, "/foreman on")).message).toContain(SETUP);
+	expect(h.ui.notes).toContainEqual({ type: "warning", message: expect.stringContaining("foreman.json") });
+	expect(verifyWorker).not.toHaveBeenCalled();
+	expect(entries(h)).toEqual([]);
+	await command(h, START);
+	const fresh = await start();
+	await command(fresh, "/foreman on");
+	expect(verifyWorker).toHaveBeenLastCalledWith(fresh.sessionId, ["gateway/api/alpha", "local/beta"], "high");
+	expect(sessionModes().foreman?.get(fresh.sessionId)).toEqual(ARENA);
+});
+
+it("keeps verified workers active and warns when the preference cannot be written", async () => {
+	await mkdir(join(sandbox.agentDir, "foreman.json"));
+	const h = await start();
+	await command(h, START);
+	expect(h.ui.notes).toContainEqual({ type: "warning", message: expect.stringContaining("foreman.json") });
+	expect(sessionModes().foreman?.get(h.sessionId)).toEqual(ARENA);
+	expect(h.errors).toEqual([]);
 });
 
 it("keeps the current workers and mode when verifyWorker is not callable", async () => {
@@ -402,7 +427,9 @@ it("restores exact choices by branch on reload, tree and fork without resolving 
 	expect((await run(h, "restored")).messages).toEqual([]);
 	await h.session.navigateTree(before);
 	expect(registry.foreman?.has(original)).toBe(false);
-	expect((await command(h, "/foreman on")).message).toContain(SETUP);
+	expect(verifyWorker).toHaveBeenCalledTimes(2);
+	await command(h, "/foreman on");
+	expect(registry.foreman?.get(original)).toEqual({ workers: [POOL.workers[1]], arena: true });
 	await h.session.navigateTree(prompt.id);
 	expect(registry.foreman?.get(original)).toEqual(POOL);
 	expect((await run(h, "edited")).messages).toEqual(messages);
@@ -416,7 +443,7 @@ it("restores exact choices by branch on reload, tree and fork without resolving 
 	await h.runtime.newSession();
 	expect(registry.foreman?.has(fork)).toBe(false);
 	expect(registry.modes.get(h.sessionId)).toEqual(new Set(["swarm"]));
-	expect(verifyWorker).toHaveBeenCalledTimes(2);
+	expect(verifyWorker).toHaveBeenCalledTimes(3);
 	expect(h.errors).toEqual([]);
 });
 
