@@ -1,0 +1,113 @@
+{
+ "schema": "fpd-detection-v1",
+ "bank": {
+  "reference_sha256": "8375304eec4a7c98850684f1c6f011e3fba5d4d43aea40f94274130e9d3e3e17",
+  "models": 89
+ },
+ "cancelled": false,
+ "rounds": [
+  {
+   "index": 1,
+   "outputs": [
+    {
+     "text": "PRIVATE REPLY",
+     "expected_count": 300
+    },
+    {
+     "text": "PRIVATE REPLY",
+     "expected_count": 300
+    },
+    {
+     "text": "PRIVATE REPLY",
+     "expected_count": 300
+    }
+   ],
+   "samples": [
+    {
+     "state": "truncated",
+     "text": "PRIVATE REPLY",
+     "rawText": "PRIVATE REPLY",
+     "count": 300,
+     "expectedCount": 300
+    },
+    {
+     "state": "complete",
+     "text": "PRIVATE REPLY",
+     "rawText": "PRIVATE REPLY",
+     "count": 300,
+     "expectedCount": 300
+    },
+    {
+     "state": "truncated",
+     "text": "PRIVATE REPLY",
+     "rawText": "PRIVATE REPLY",
+     "count": 300,
+     "expectedCount": 300
+    }
+   ],
+   "analysis": {
+    "probability": 0.9999602506907964,
+    "probability_status": "reference_calibrated",
+    "prediction": "claude-opus-5.5",
+    "prediction_name": "claude-opus-5.5",
+    "evidence": {
+     "insufficient": true,
+     "label": "Calibrated ranking",
+     "reason": "Confidence is a closed-set probability within the reference bank.",
+     "threshold": null,
+     "method": "reference-calibrated-ranking"
+    },
+    "results": [
+     {
+      "model": "claude-opus-5.5",
+      "display_name": "claude-opus-5.5",
+      "score": 4.3820586579435705,
+      "probability": 0.9999602506907964
+     },
+     {
+      "model": "claude-opus-5.6",
+      "display_name": "claude-opus-5.6",
+      "score": 1.8830453024039582,
+      "probability": 2.1459861811754544e-05
+     },
+     {
+      "model": "claude-fable-5.1",
+      "display_name": "claude-fable-5.1",
+      "score": 1.4705379706490374,
+      "probability": 3.6394050942410773e-06
+     },
+     {
+      "model": "claude-fable-5.2",
+      "display_name": "claude-fable-5.2",
+      "score": 1.4357711104273256,
+      "probability": 3.133885587114977e-06
+     },
+     {
+      "model": "glm-5.4",
+      "display_name": "glm-5.4",
+      "score": 1.381783642426247,
+      "probability": 2.484449940977473e-06
+     },
+     {
+      "model": "kimi-k3.1-pro",
+      "display_name": "kimi-k3.1-pro",
+      "score": 1.3135188277581018,
+      "probability": 1.8522778970655792e-06
+     },
+     {
+      "model": "step-5-preview",
+      "display_name": "step-5-preview",
+      "score": 1.2908331484823319,
+      "probability": 1.6800704381516978e-06
+     },
+     {
+      "model": "kimi-k3.2-flash",
+      "display_name": "kimi-k3.2-flash",
+      "score": 1.2567168747885926,
+      "probability": 1.4507600107632266e-06
+     }
+    ]
+   }
+  }
+ ]
+}

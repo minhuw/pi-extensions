@@ -1,0 +1,18 @@
+{
+  "name": "magpie-plugin-model-verify",
+  "version": "0.8.1",
+  "private": true,
+  "description": "Run lmfpd model fingerprint checks on selected Magpie routes, on demand or once a day.",
+  "type": "module",
+  "main": "./index.mjs",
+  "keywords": ["magpie-plugin", "magpie-page", "opencode-plugin"],
+  "files": ["index.mjs", "src/", "web/"],
+  "scripts": { "test": "bun test" },
+  "magpie": {
+    "page": {
+      "title": "Model verification",
+      "file": "web/launch.html",
+      "service": { "port": 46783 }
+    }
+  }
+}
