@@ -53,6 +53,7 @@ import {
 	type CacheLensReloadSnapshot,
 } from "./cache-lens.ts";
 import { openCacheOverlay } from "./cache-overlay.ts";
+import { createForemanPicker } from "./foreman.ts";
 import { PROCESS_STATUS_KEY, type ReadyService, watchProcesses } from "./processes.ts";
 import {
 	compactionThreshold,
@@ -613,6 +614,7 @@ const STATUS_DESCRIPTORS: Record<string, StatusDescriptor> = {
 	language: { placement: "language", colorSlot: 6, icon: "\u{F05CA}" },
 	spokesman: { placement: "spokesman", colorSlot: 7, icon: "\u{F05CB}" },
 	swarm: { placement: "mode", colorSlot: 8, icon: "\u{F024B}" },
+	foreman: { placement: "mode", colorSlot: 9, icon: "\u{F096F}" }, // md-hard-hat
 	representative: { placement: "representative", colorSlot: 11, icon: "\u{F01A1}" },
 	"relay-rooms": { placement: "rooms" },
 };
@@ -704,8 +706,8 @@ export function statusHue(theme: Theme, key: string): ThemeToken {
 	return palette[slot % palette.length]!;
 }
 
-const STRIP_LEADING_EMOJI_KEYS = new Set(["swarm", "representative"]);
-const LEADING_COLOR_EMOJI = /^(?:🐝|📣)\s+/u;
+const STRIP_LEADING_EMOJI_KEYS = new Set(["swarm", "foreman", "representative"]);
+const LEADING_COLOR_EMOJI = /^(?:🐝|👷|📣)\s+/u;
 
 function normalizeStatusText(key: string, text: string): string {
 	if (text.includes("\x1b[") || !STRIP_LEADING_EMOJI_KEYS.has(key)) return text;
@@ -741,16 +743,21 @@ function renderSpokesman(theme: Theme, statuses: ReadonlyMap<string, string>): s
 	return spokesman ? renderStatus(theme, spokesman, "spokesman", hasNerdFonts()) : undefined;
 }
 
-/** Session modes for the bar, using monochrome Nerd Font icons when available. */
-function renderModes(theme: Theme, statuses: ReadonlyMap<string, string>, sessionId?: string): string | undefined {
-	return cluster(statusKeys("mode").map((key) => {
+/** Longest first, keeping the board intact when only the plain badge fits. */
+function renderModes(theme: Theme, statuses: ReadonlyMap<string, string>, sessionId: string, picker: SessionState["foreman"]): string[] {
+	const picks = picker?.read(sessionId) ?? [];
+	const badge = cluster(statusKeys("mode").map((key) => {
 		const raw = statuses.get(key);
 		if (!raw) return undefined;
-		const text = key === "swarm" && sessionId && !raw.includes("\x1b[")
-			? (summarizeSwarmBoard(sessionId)?.text ?? raw)
+		const text = (key === "swarm" || key === "foreman") && sessionId && !raw.includes("\x1b[")
+			? (summarizeSwarmBoard(sessionId, key)?.text ?? raw)
 			: raw;
 		return renderStatus(theme, text, key, hasNerdFonts());
-	}), "  ") || undefined;
+	}), "  ");
+	if (!badge) return [];
+	if (!statuses.get("foreman") || !picks.length) return [badge];
+	const prefix = badge + theme.fg("dim", " · ");
+	return [...picks.map(pick => prefix + theme.fg("muted", pick)), badge];
 }
 
 // ── model marks ─────────────────────────────────────────────────────
@@ -862,6 +869,7 @@ const MUTATING_TOOLS = new Set(["edit", "write", "bash"]);
 const EDIT_TOOLS = new Set(["edit", "write"]);
 
 interface SessionState {
+	foreman?: ReturnType<typeof createForemanPicker>;
 	statsCache?: StatsCache;
 	metrics: StreamMetrics;
 	cacheLens: CacheLensTracker;
@@ -1835,7 +1843,7 @@ function renderIdentityRow(
 	languageStatus?: string,
 	workflowStatus?: string | CompactStatus[],
 	spokesmanStatus?: string,
-	modeStatus?: string,
+	modeVariants?: string[],
 	collaborationStatus?: string,
 ): string {
 	const set = icons();
@@ -1875,7 +1883,7 @@ function renderIdentityRow(
 			...(collaborationStatus ? [collaborationStatus] : []),
 		] : [];
 		const statusRoom = identityRoom - visibleWidth(compactIdentity);
-		const modes = modeStatus && visibleWidth(modeStatus) + 2 <= statusRoom ? modeStatus : undefined;
+		const modes = modeVariants?.find(text => visibleWidth(text) + 2 <= statusRoom);
 		const modeWidth = modes ? visibleWidth(modes) + 2 : 0;
 		const fitsBeside = (status: string) => visibleWidth(status) + 2 <= statusRoom - modeWidth;
 		const workflow = Array.isArray(workflowStatus) ? fitCompactStatuses(workflowStatus, fitsBeside) : workflowStatus;
@@ -1987,7 +1995,7 @@ function renderCompact(
 		renderLanguage(theme, statuses),
 		workflow,
 		renderSpokesman(theme, statuses),
-		renderModes(theme, statuses, ctx.sessionManager.getSessionId()),
+		renderModes(theme, statuses, ctx.sessionManager.getSessionId(), state.foreman),
 		collaboration,
 	);
 }
@@ -2054,7 +2062,7 @@ function renderFull(
 		renderLanguage(theme, extensionStatuses),
 		undefined,
 		renderSpokesman(theme, extensionStatuses),
-		renderModes(theme, extensionStatuses, ctx.sessionManager.getSessionId()),
+		renderModes(theme, extensionStatuses, ctx.sessionManager.getSessionId(), state.foreman),
 	);
 
 	return [line1, ...renderDetailRows(ctx, theme, footerData, width, state, s, tier)];
@@ -2455,6 +2463,7 @@ export default function (pi: ExtensionAPI) {
 	let installedEditorFactory: Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0];
 	let stopWatchingProcesses: (() => void) | undefined;
 	let stopWatchingSwarm: (() => void) | undefined;
+	let stopWatchingForeman: (() => void) | undefined;
 
 	function installTitleEditor(ctx: ExtensionContext) {
 		if (typeof ctx.ui.setEditorComponent !== "function") return;
@@ -2492,7 +2501,17 @@ export default function (pi: ExtensionAPI) {
 		installedCtx = ctx;
 		installTitleEditor(ctx);
 
+		// Capture the picks before setFooter disposes the old component on a full/compact switch.
+		const picker = state.foreman ?? createForemanPicker(ctx.sessionManager.getSessionId(), () => state.requestRender?.());
 		ctx.ui.setFooter((tui, theme, footerData) => {
+			state.foreman = picker;
+			const unwatch = picker.watch(pi.events);
+			const stop = () => {
+				unwatch();
+				state.foreman = undefined;
+				stopWatchingForeman = undefined;
+			};
+			stopWatchingForeman = stop;
 			let disposed = false;
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			let scheduledDelay = 0;
@@ -2525,6 +2544,7 @@ export default function (pi: ExtensionAPI) {
 			return {
 				dispose() {
 					disposed = true;
+					if (stopWatchingForeman === stop) stop();
 					unsubBranch();
 					if (timer) {
 						clearTimeout(timer);
@@ -2551,6 +2571,7 @@ export default function (pi: ExtensionAPI) {
 		// must not collect provider events or touch the interactive session state.
 		if (ctx.mode !== "tui") return;
 
+		stopWatchingForeman?.();
 		installedCtx = undefined; // new session runtime → reinstall
 		const sessionId = ctx.sessionManager.getSessionId();
 		const entry = event.reason === "reload"
@@ -2767,6 +2788,7 @@ export default function (pi: ExtensionAPI) {
 		stopWatchingProcesses = undefined;
 		stopWatchingSwarm?.();
 		stopWatchingSwarm = undefined;
+		stopWatchingForeman?.();
 		ctx.ui.setStatus(PROCESS_STATUS_KEY, undefined);
 		uninstallTitleEditor(ctx);
 		installedCtx = undefined;

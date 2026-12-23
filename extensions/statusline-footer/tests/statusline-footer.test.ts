@@ -307,7 +307,7 @@ describe("statusline footer visual language", () => {
 		const palette = statusPalette(theme);
 		expect(statusHue(theme, "language")).toBe(palette[6 % palette.length]);
 		expect(statusHue(theme, "spokesman")).toBe(palette[7 % palette.length]);
-		const slots = { autoresearch: 0, herder: 1, goal: 2, [PROCESS_STATUS_KEY]: 3, subagents: 4, language: 6, spokesman: 7, swarm: 8, representative: 11, "magpie-quota": 12 };
+		const slots = { autoresearch: 0, herder: 1, goal: 2, [PROCESS_STATUS_KEY]: 3, subagents: 4, language: 6, spokesman: 7, swarm: 8, foreman: 9, representative: 11, "magpie-quota": 12 };
 		for (const [key, slot] of Object.entries(slots)) {
 			expect(statusHue(theme, key)).toBe(palette[slot % palette.length]);
 		}
@@ -5596,7 +5596,7 @@ describe("statusline footer visual & live signal overhaul", () => {
 		}
 	});
 
-	it("renders live swarm board progress counts instead of static swarm status and repaints on board updates", async () => {
+	it("repaints live board progress and changes its label when switching from Swarm to Foreman", async () => {
 		const sessionId = "swarm-live-board";
 		const harness = createHarness(sessionId, "tui", {
 			keyedExtensionStatuses: { swarm: "🐝 swarm" },
@@ -5632,6 +5632,22 @@ describe("statusline footer visual & live signal overhaul", () => {
 			board.cards[2] = { status: "blocked" };
 			expect(strip(harness.getFooter()!.render(160)[0]!)).toContain("swarm 2/5 · 1 blocked");
 
+			harness.setStatus("swarm");
+			harness.setStatus("foreman", "👷 foreman · 1 blocked");
+			const foreman = strip(harness.getFooter()!.render(160)[0]!);
+			expect(foreman).toContain("foreman 2/5 · 1 blocked");
+			expect(foreman).not.toMatch(/swarm|👷/u);
+
+			// Without a board the published status still belongs in the bar.
+			registry.boards.delete(sessionId);
+			vi.stubEnv("STATUSLINE_NERD_FONTS", "1");
+			await harness.runCommand("footer", "compact");
+			expect(strip(harness.getFooter()!.render(160)[0]!)).toContain("\u{F096F} foreman · 1 blocked");
+			harness.setStatus("foreman", "👷 foreman");
+			const idle = strip(harness.getFooter()!.render(160)[0]!);
+			expect(idle).toContain("\u{F096F} foreman");
+			expect(idle).not.toMatch(/👷|blocked/u);
+
 			// Cleanup on shutdown removes board listener
 			harness.disposeFooter();
 			await harness.emit("session_shutdown", { reason: "quit" });
@@ -5642,6 +5658,171 @@ describe("statusline footer visual & live signal overhaul", () => {
 			registry?.boards?.delete(sessionId);
 			vi.unstubAllEnvs();
 		}
+	});
+
+	describe("Foreman worker picks", () => {
+		const sessionId = "foreman-picker";
+		const pool = { workers: [
+			{ provider: "cloud", modelId: "team/small" },
+			{ provider: "codex", modelId: "small" },
+			{ provider: "cloud/team", modelId: "large" },
+		] };
+		const badge = "foreman 1/3 · 1 blocked";
+		const registry = () => ({
+			modes: new Map([[sessionId, new Set(["foreman"])]]),
+			foreman: new Map([[sessionId, pool]]),
+			listeners: new Set<(id: string) => void>(),
+		});
+		let modes: ReturnType<typeof registry>;
+		let harness: ReturnType<typeof createHarness>;
+		const bar = (width = 193) => strip(harness.getFooter()!.render(width)[0]!);
+		const worker = (event: Record<string, unknown> = {}) => harness.events.emit("subagents:telemetry", {
+			parentSessionId: sessionId, type: "worker", phase: "started", agentId: "a", startedAt: 100,
+			status: event.phase === "completed" ? "completed" : "running", model: "codex/small", ...event,
+		});
+
+		beforeEach(async () => {
+			vi.stubEnv("STATUSLINE_NERD_FONTS", "0");
+			const cards = ["done", "blocked", "todo"].map(status => ({ status }));
+			vi.stubGlobal(SWARM_BOARDS, { version: 1, boards: new Map([[sessionId, { sessionId, cards }]]), listeners: new Set() });
+			harness = createHarness(sessionId, "tui", { extensionStatuses: [], keyedExtensionStatuses: { foreman: "👷 foreman" } });
+			statuslineFooter(harness.pi);
+			await harness.emit("session_start", { reason: "startup" });
+			// Delegation can publish after the footer has already been installed.
+			modes = registry();
+			vi.stubGlobal(Symbol.for("pi-extensions.session-modes"), modes);
+		});
+		afterEach(async () => {
+			harness.disposeFooter();
+			await harness.emit("session_shutdown", { reason: "quit" });
+			vi.unstubAllGlobals();
+			vi.unstubAllEnvs();
+		});
+
+		it("distinguishes default, effective and last picks and ignores unrelated or repeated telemetry", async () => {
+			expect(bar()).toContain(`${badge} · default #1 cloud/team/small (3 slots)`);
+			harness.requestRender.mockClear();
+			for (const other of [
+				{ parentSessionId: "other" }, { type: "recon" }, { owner: "workflow" }, { parentAgentId: "nested" }, { phase: "completed" },
+			]) worker(other);
+			expect(harness.requestRender).not.toHaveBeenCalled();
+			worker({ model: undefined });
+			expect(bar()).not.toContain("#1");
+			worker({ phase: "updated", model: "other/small" });
+			expect(bar()).not.toMatch(/#\d/);
+			worker({ phase: "updated" });
+			expect(bar()).toContain(`${badge} · #2 codex/small`);
+			harness.requestRender.mockClear();
+			worker({ phase: "updated", responseText: "more tokens" });
+			expect(harness.requestRender).not.toHaveBeenCalled();
+			await harness.runCommand("footer", "compact");
+			expect(bar()).toContain(`${badge} · #2 codex/small`);
+			worker({ phase: "completed", model: undefined });
+			expect(harness.requestRender).toHaveBeenCalledTimes(1);
+			expect(bar()).toContain(`${badge} · last #2 codex/small`);
+		});
+
+		it("orders distinct live slots, caps names and keeps the latest pick when an older run finishes last", () => {
+			worker();
+			const second = { agentId: "b", startedAt: 200, model: "cloud/team/small" };
+			worker(second);
+			expect(bar()).toContain(`${badge} · #1 cloud/team/small, #2 codex/small (3 slots)`);
+			harness.requestRender.mockClear();
+			worker({ agentId: "duplicate" });
+			expect(harness.requestRender).not.toHaveBeenCalled();
+			const third = { agentId: "c", startedAt: 300, model: "cloud/team/large" };
+			worker(third);
+			expect(bar()).toContain("#1 cloud/team/small, #2 codex/small +1 (3 slots)");
+			// The manager can send a terminal status update before its completion callback.
+			worker({ ...third, phase: "updated", status: "completed" });
+			expect(bar()).toContain("#1 cloud/team/small, #2 codex/small (3 slots)");
+			worker({ ...third, phase: "completed" });
+			worker({ ...second, phase: "completed" });
+			worker({ phase: "completed" });
+			expect(bar()).toContain(`${badge} · #2 codex/small (3 slots)`);
+			worker({ agentId: "duplicate", phase: "completed" });
+			expect(bar()).toContain(`${badge} · last #3 cloud/team/large`);
+		});
+
+		it("forgets earlier runs on a pool or mode switch and ignores stale completions of a resumed worker", () => {
+			worker();
+			modes.foreman.set(sessionId, { workers: [...pool.workers].reverse() });
+			harness.requestRender.mockClear();
+			for (const listener of modes.listeners) listener(sessionId);
+			expect(harness.requestRender).toHaveBeenCalledTimes(1);
+			worker({ phase: "completed" });
+			expect(bar()).toContain("default #1 cloud/team/large");
+			worker({ startedAt: 200 });
+			worker({ startedAt: 300, model: "cloud/team/small" });
+			worker({ phase: "completed", startedAt: 200 });
+			expect(bar()).toContain(`${badge} · #3 cloud/team/small`);
+			modes.modes.set(sessionId, new Set(["swarm"]));
+			harness.setStatus("foreman");
+			harness.setStatus("swarm", "🐝 swarm");
+			expect(bar()).toContain("swarm 1/3 · 1 blocked");
+			expect(bar()).not.toMatch(/foreman|#3|slots/);
+			modes.modes.set(sessionId, new Set(["foreman"]));
+			harness.setStatus("swarm");
+			harness.setStatus("foreman", "👷 foreman");
+			worker({ phase: "updated", startedAt: 300, model: "cloud/team/small" });
+			expect(bar()).toContain("default #1 cloud/team/large");
+			modes.foreman.delete(sessionId);
+			expect(bar()).toContain(badge);
+			expect(bar()).not.toMatch(/default|last|#\d/);
+		});
+
+		it("isolates session switches and stops listening when the component is disposed", async () => {
+			worker();
+			await harness.emit("session_shutdown", { reason: "switch" });
+			expect(modes.listeners.size).toBe(0);
+			vi.spyOn(harness.ctx.sessionManager, "getSessionId").mockReturnValue("next");
+			modes.modes.set("next", new Set(["foreman"]));
+			modes.foreman.set("next", pool);
+			await harness.emit("session_start", { reason: "switch" });
+			worker();
+			expect(bar()).toContain("foreman · default #1 cloud/team/small");
+			worker({ parentSessionId: "next" });
+			expect(bar()).toContain("foreman · #2 codex/small");
+			harness.disposeFooter();
+			expect(modes.listeners.size).toBe(0);
+			harness.requestRender.mockClear();
+			worker({ parentSessionId: "next", phase: "completed" });
+			expect(harness.requestRender).not.toHaveBeenCalled();
+		});
+
+		it("shortens long names only for display and falls back to the badge for unsafe or ambiguous routes", () => {
+			const modelId = `org/${"very-long-".repeat(8)}model-2026`;
+			modes.foreman.set(sessionId, { workers: [{ provider: "cloud", modelId }] });
+			worker({ model: `cloud/${modelId}` });
+			expect(bar()).toMatch(/#1 cloud\/org\/.*….*model-2026/);
+			modes.foreman.set(sessionId, { workers: [{ provider: "cloud", modelId: "unsafe\x1b[2J\n\u202e" }] });
+			expect(bar()).toContain(badge);
+			expect(bar()).not.toMatch(/unsafe|\x1b\[2J|\n|\u202e|#1/u);
+			modes.foreman.set(sessionId, { workers: [pool.workers[0]!, { provider: "cloud/team", modelId: "small" }] });
+			worker({ model: "cloud/team/small" });
+			expect(bar()).not.toMatch(/#\d/);
+		});
+
+		it.each(["full", "compact"])("fits the %s bar through named, slot-only, board-only and hidden states", async mode => {
+			const parent = "k3-preview-with-a-much-longer-model-name-2026";
+			Object.assign(harness.ctx.model!, { id: parent });
+			await harness.runCommand("footer", mode);
+			worker();
+			const seen = new Set<string>();
+			for (const width of [193, 132, ...Array.from({ length: 49 }, (_, i) => 120 - i)]) {
+				const line = bar(width);
+				expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+				expect(line).toContain(parent);
+				expect(line).toContain("42.5%");
+				if (line.includes("foreman")) expect(line).toContain(badge);
+				seen.add(line.includes("codex/small") ? "name" : line.includes("#2") ? "slot" : line.includes(badge) ? "board" : "hidden");
+			}
+			expect([...seen]).toEqual(["name", "slot", "board", "hidden"]);
+			if (mode === "full") {
+				expect(harness.getFooter()!.render(71)).toHaveLength(1);
+				expect(bar(71)).not.toMatch(/foreman|#2|codex/);
+			}
+		});
 	});
 
 	it("refreshes git diff stats immediately after mutating tools finish", async () => {

@@ -41,7 +41,7 @@ function getOrCreateRegistry(): SwarmBoards {
 	});
 }
 
-export function summarizeSwarmBoard(sessionId: string): SwarmBoardSummary | undefined {
+export function summarizeSwarmBoard(sessionId: string, mode: "swarm" | "foreman" = "swarm"): SwarmBoardSummary | undefined {
 	const reg = globalRegistry[SWARM_BOARDS];
 	const board = reg?.boards?.get(sessionId);
 	if (!board || !Array.isArray(board.cards) || board.cards.length === 0) {
@@ -84,7 +84,7 @@ export function summarizeSwarmBoard(sessionId: string): SwarmBoardSummary | unde
 		return undefined;
 	}
 
-	let text = `swarm ${done}/${activeTotal}`;
+	let text = `${mode} ${done}/${activeTotal}`;
 	if (blocked > 0) text += ` · ${blocked} blocked`;
 	if (failed > 0) text += ` · ${failed} failed`;
 	else if (doing > 0 && blocked === 0) text += ` · ${doing} doing`;
