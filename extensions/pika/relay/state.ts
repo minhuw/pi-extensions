@@ -10,10 +10,9 @@ import { type Running, type SideAnswer, Transcript } from "./side.ts";
 /** At most this many sent messages are remembered for relay_status, and this many shown. */
 export const SENT_KEPT = 200;
 export const SENT_SHOWN = 50;
-/** The footer status keys, and the session mode a representative needs. */
+/** The footer status keys. */
 export const ROLE_STATUS = "representative";
 export const ROOMS_STATUS = "relay-rooms";
-export const SWARM = "swarm";
 
 /**
  * `failed`: the message never left this session; `unknown`: the server never answered (timeout,
@@ -98,7 +97,7 @@ export interface RelayState {
 	/** The footer's room statuses as last set, cached independently. */
 	roleShown: string | undefined;
 	roomsShown: string | undefined;
-	/** Swarm mode is off while this session represents a room: it stops representing once this fires. */
+	/** The session stops representing its rooms if neither coordinator mode returns before this fires. */
 	unrepresentTimer: ReturnType<typeof setTimeout> | undefined;
 }
 

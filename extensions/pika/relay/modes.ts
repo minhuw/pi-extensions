@@ -1,7 +1,4 @@
-/**
- * The session modes registry: the modes ("swarm") each top-level session's current branch has on, by session id.
- * Swarm mode publishes it and relay reads it; whoever reads it first creates it.
- */
+/** Delegation publishes each session's active modes here. Either extension can create the registry first. */
 const SESSION_MODES = Symbol.for("pi-extensions.session-modes");
 
 interface SessionModesRegistry {
@@ -18,3 +15,7 @@ export const sessionModes = (): SessionModesRegistry => global[SESSION_MODES] ??
 /** Whether the registry shows `mode` on for the session. */
 export const hasMode = (sessionId: string | undefined, mode: string): boolean =>
 	sessionId !== undefined && sessionModes().modes.get(sessionId)?.has(mode) === true;
+
+/** Both coordinator modes keep the representative free to respond while agents work. */
+export const hasCoordinatorMode = (sessionId: string | undefined): boolean =>
+	hasMode(sessionId, "swarm") || hasMode(sessionId, "foreman");

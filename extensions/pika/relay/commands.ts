@@ -1,11 +1,11 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { credentialsRegistry } from "../credentials.ts";
-import { hasMode } from "./modes.ts";
+import { hasCoordinatorMode } from "./modes.ts";
 import { deviceLabel, headerField, roomLine, sessionLine } from "./protocol.ts";
 import type { RoomManager } from "./rooms.ts";
 import type { SideScheduler } from "./side.ts";
 import {
-	blocked, errorText, guard, offlineReason, ownHandle, type RelayState, roomKey, type SendFn, sideSettings, SWARM,
+	blocked, errorText, guard, offlineReason, ownHandle, type RelayState, roomKey, type SendFn, sideSettings,
 } from "./state.ts";
 import { logItems, showRelayLog } from "./viewer.ts";
 import { commandArgs, recordCommand, subcommandCompletions } from "../usage.ts";
@@ -52,7 +52,7 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 		const id = state.sessionId ?? context.sessionManager.getSessionId();
 		try {
 			if (rest[0] !== "off") {
-				if (!hasMode(id, SWARM)) { context.ui.notify("Turn on /swarm first: a representative must stay responsive.", "warning"); return; }
+				if (!hasCoordinatorMode(id)) { context.ui.notify("Turn on /swarm or /foreman first so this session can stay responsive as a representative.", "warning"); return; }
 				const detail = await deps.rooms.updateRoomMembership(rest[0]!, "represent");
 				deps.rooms.learnRoom(detail.room);
 				const handle = ownHandle(state);

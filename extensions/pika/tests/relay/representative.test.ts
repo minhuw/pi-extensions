@@ -42,8 +42,8 @@ async function room(options: OpenOptions = {}): Promise<[Member, Member]> {
 	return [lead, other];
 }
 
-async function represent(member: Member, name = "auth"): Promise<void> {
-	setModes(member.id, "swarm");
+async function represent(member: Member, name = "auth", mode: "swarm" | "foreman" = "swarm"): Promise<void> {
+	setModes(member.id, mode);
 	await member.command(`/relay represent ${name}`);
 	expect(member.lastNote()).toBe(`This session now represents you in #${name}: the room's other members report to it.`);
 }
@@ -51,10 +51,10 @@ async function represent(member: Member, name = "auth"): Promise<void> {
 const roleTexts = (h: Harness) => h.session.sessionManager.getBranch().flatMap((entry) => entry.type === "custom_message" && entry.customType === ROLE_TYPE ? [entry.content] : []);
 const contentOf = (h: Harness, id: string) => h.sent.find((sent) => (sent.message.details as { id?: string } | undefined)?.id === id)?.message.content as string;
 
-it("refuses a representative without swarm mode, then tells every member which session represents the room", async () => {
+it("refuses a representative without a coordinator mode, then tells every member which session represents the room", async () => {
 	const [lead, other] = await room();
 	await lead.command("/relay represent auth");
-	expect(lead.notes.last).toEqual({ type: "warning", message: "Turn on /swarm first: a representative must stay responsive." });
+	expect(lead.notes.last).toEqual({ type: "warning", message: "Turn on /swarm or /foreman first so this session can stay responsive as a representative." });
 	expect(relay.rooms.get("auth")!.representative).toBeUndefined();
 	// Frame types the session does not know are ignored.
 	relay.send(other.id, { type: "future-frame", room: "auth" });
@@ -73,6 +73,32 @@ it("refuses a representative without swarm mode, then tells every member which s
 	await other.command("/relay");
 	expect(other.lastNote()!.split("\n")).toContain(`#auth is represented by pi session ${lead.id} ("Lead").`);
 	expect([...lead.h.errors, ...other.h.errors]).toEqual([]);
+});
+
+it("lets Foreman represent a room and keeps the role through switches to Swarm and back", async () => {
+	const lead = await onlineMember();
+	timing.modesGraceMs = 50;
+	await represent(lead, "auth", "foreman");
+	await waitFor(() => lead.status() === "📣 rep #auth", 5_000, "the representative's status");
+	const frames = relay.roomFrames.length;
+
+	setModes(lead.id, "swarm");
+	await sleep(2 * timing.modesGraceMs);
+	expect(relay.rooms.get("auth")!.representative).toBe(lead.id);
+
+	// Delegation may clear the old mode before publishing the new one.
+	setModes(lead.id);
+	setModes(lead.id, "foreman");
+	await sleep(2 * timing.modesGraceMs);
+	expect(relay.rooms.get("auth")!.representative).toBe(lead.id);
+	expect(relay.roomFrames).toHaveLength(frames);
+	expect(lead.status()).toBe("📣 rep #auth");
+
+	setModes(lead.id, "other");
+	await waitFor(() => relay.rooms.get("auth")!.representative === undefined, 5_000, "the unrepresent");
+	await waitFor(() => lead.status() === undefined, 5_000, "the cleared status");
+	expect(relay.routed).toHaveLength(0);
+	expect(lead.h.errors).toEqual([]);
 });
 
 it("tells each model its role once, again after a compaction drops it or /tree leaves it off the branch, and once that it ended", async () => {
@@ -108,7 +134,7 @@ it("tells each model its role once, again after a compaction drops it or /tree l
 	// Swarm mode goes off: the representative stops, says so, and every model hears it once.
 	setModes(lead.id);
 	await waitFor(() => relay.rooms.get("auth")!.representative === undefined, 5_000, "the unrepresent");
-	await waitFor(() => lead.notes.messages.includes("Swarm mode is off, so this session no longer represents you in #auth."), 5_000, "the note");
+	await waitFor(() => lead.notes.messages.includes("Swarm and Foreman are off, so this session no longer represents you in #auth."), 5_000, "the note");
 	await waitFor(() => lead.status() === undefined && other.status() === undefined, 5_000, "the statuses");
 	await lead.command("five");
 	await lead.command("six");
@@ -204,7 +230,7 @@ it("keeps representing through /reload and a quick return of swarm mode, and che
 	on = false;
 	await lead.h.session.reload();
 	await waitFor(() => relay.rooms.get("auth")!.representative === undefined, 5_000, "the unrepresent");
-	await waitFor(() => lead.notes.messages.includes("Swarm mode is off, so this session no longer represents you in #auth."), 5_000, "the note");
+	await waitFor(() => lead.notes.messages.includes("Swarm and Foreman are off, so this session no longer represents you in #auth."), 5_000, "the note");
 
 	// A session the server makes representative without swarm mode stops too.
 	setModes(other.id);

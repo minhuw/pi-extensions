@@ -1,10 +1,10 @@
 import { credentialsRegistry } from "../credentials.ts";
 import { relayHttpFetch } from "./connection.ts";
-import { hasMode } from "./modes.ts";
+import { hasCoordinatorMode } from "./modes.ts";
 import { headerField, type OnlineSession, type RelayRoom, type RelayRoomDetail, type RoomFrame, timing } from "./protocol.ts";
 import { representativeLabel, roleStatus } from "./roles.ts";
 import {
-	blocked, errorText, guard, isMember, learnHandle, ownHandle, type RelayState, represented, ROLE_STATUS, roomKey, ROOMS_STATUS, SWARM,
+	blocked, errorText, guard, isMember, learnHandle, ownHandle, type RelayState, represented, ROLE_STATUS, roomKey, ROOMS_STATUS,
 } from "./state.ts";
 
 export interface RoomManager {
@@ -124,11 +124,11 @@ export function createRoomManager(state: RelayState): RoomManager {
 	}
 
 	/**
-	 * A representative must keep swarm mode on: without it for `modesGraceMs`, this session stops representing.
-	 * The wait lets a shutdown, which also takes the mode out of the registry, cancel it first.
+	 * Stop representing only after `modesGraceMs` without either coordinator mode.
+	 * The wait lets a mode switch finish or a shutdown cancel the timer after clearing the registry.
 	 */
 	function checkRepresentation(): void {
-		if (!state.started || state.leaving || hasMode(state.sessionId, SWARM) || !represented(state).length) {
+		if (!state.started || state.leaving || hasCoordinatorMode(state.sessionId) || !represented(state).length) {
 			clearTimeout(state.unrepresentTimer);
 			state.unrepresentTimer = undefined;
 			return;
@@ -136,11 +136,11 @@ export function createRoomManager(state: RelayState): RoomManager {
 		if (state.unrepresentTimer) return;
 		state.unrepresentTimer = setTimeout(() => guard(() => {
 			state.unrepresentTimer = undefined;
-			if (!state.started || state.leaving || hasMode(state.sessionId, SWARM)) return;
+			if (!state.started || state.leaving || hasCoordinatorMode(state.sessionId)) return;
 			void stopRepresenting().then(({ done, failed }) => guard(() => {
 				if (!state.ctx?.hasUI) return;
-				if (done.length) state.ctx.ui.notify(`Swarm mode is off, so this session no longer represents you in ${done.join(", ")}.`, "info");
-				if (failed.length) state.ctx.ui.notify(`Swarm mode is off, but this session could not stop representing you in ${failed.join("; ")}.`, "error");
+				if (done.length) state.ctx.ui.notify(`Swarm and Foreman are off, so this session no longer represents you in ${done.join(", ")}.`, "info");
+				if (failed.length) state.ctx.ui.notify(`Swarm and Foreman are off, but this session could not stop representing you in ${failed.join("; ")}.`, "error");
 			}));
 		}), timing.modesGraceMs);
 		state.unrepresentTimer.unref?.();
