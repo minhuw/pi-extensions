@@ -4,7 +4,7 @@ import { Link, useSearchParams } from "react-router";
 import { ArenaRankings } from "../components/ArenaRankings";
 import { Icon } from "../components/icons";
 import { useScrollRoot } from "../components/Layout";
-import { ModelName } from "../components/ModelName";
+import { ModelMark, modelTextClass } from "../components/ModelName";
 import { Tag } from "../components/Tag";
 import { BUTTON, Callout, cx, EmptyState, ErrorState, Page, PageTitle, Pill, Skeleton } from "../components/ui";
 import { useApi } from "../lib/api";
@@ -13,6 +13,7 @@ import {
 	ARENA_PHASES,
 	arenaDisagreement,
 	arenaMatchesQuery,
+	arenaModelLabel,
 	arenaRevealed,
 	failureNote,
 	readArenaPage,
@@ -25,7 +26,6 @@ import {
 } from "../lib/arena";
 import { formatCount, formatDateTime, formatDuration, formatRelative, plural } from "../lib/format";
 import { useMediaQuery } from "../lib/hooks";
-import { bareModel } from "../lib/model";
 import type { ArenaCandidate, ArenaIdentity, ArenaPhase } from "../lib/types";
 
 /** From this width the list and the selected match sit side by side; below it they take turns. */
@@ -108,14 +108,17 @@ function MatchRow({ match, selected, onSelect }: { match: ArenaView; selected: b
 	);
 }
 
-/** A model with its maker's mark, the provider it ran through, and its thinking level. */
+/** Keep the original route in a single hover title over both the name and the mark. */
 function IdentityLine({ identity }: { identity: ArenaIdentity }) {
 	return (
 		<span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
-			<span className="min-w-0 max-w-full" title={`${identity.provider}/${identity.modelId}`}>
-				<ModelName model={bareModel(identity.modelId)} keepName className="text-[12.5px] font-medium [&>span]:whitespace-normal [&>span]:[overflow-wrap:anywhere] [overflow-wrap:anywhere]" />
+			<span
+				className={cx("flex min-w-0 max-w-full items-center gap-1", modelTextClass(identity.modelId))}
+				title={`${identity.provider}/${identity.modelId}`}
+			>
+				<span className="min-w-0 text-[12.5px] font-medium [overflow-wrap:anywhere]">{arenaModelLabel(identity.modelId)}</span>
+				<ModelMark model={identity.modelId} size={12} className="shrink-0" />
 			</span>
-			<span className="min-w-0 truncate text-[11.5px] text-muted" title={`Provider: ${identity.provider}`}>{identity.provider}</span>
 			{identity.thinking && <Tag title="Thinking level" mono>{identity.thinking}</Tag>}
 		</span>
 	);

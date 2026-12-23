@@ -250,6 +250,11 @@ export function arenaDisagreement(match: ArenaView): string | undefined {
 		: `The judge picked ${verdict}, but ${adopted} was adopted.`;
 }
 
+/** Display only. Distinct rated models can share a label. */
+export function arenaModelLabel(modelId: string): string {
+	return bareModel(modelId).toLowerCase();
+}
+
 /** Whether the match answers to a search of its task, project, and the models it names (only a revealed match names any). */
 export function arenaMatchesQuery(match: ArenaView, query: string): boolean {
 	const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);

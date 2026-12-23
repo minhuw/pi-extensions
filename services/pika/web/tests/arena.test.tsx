@@ -143,8 +143,8 @@ describe("Arena page", () => {
 			expect(screen.getByText("3 rated matches")).toBeTruthy();
 			expect(records()).toHaveLength(5);
 			expect(records().map((row) => row.children[0].textContent)).toEqual(["1", "1", "3", "3", "5"]);
-			expect(records()[0].textContent).toContain("one");
-			expect(records()[1].textContent).toContain("two");
+			expect(within(records()[0]).getByRole("rowheader").title).toBe("one/alpha");
+			expect(within(records()[1]).getByRole("rowheader").title).toBe("two/alpha");
 			expect([...records()[0].children].slice(2, 7).map((cell) => cell.textContent)).toEqual(["1516", "1", "1", "0", "0"]);
 			fireEvent.click(screen.getByRole("button", { name: "How Elo works" }));
 			expect(screen.getByText(/1500 Elo per provider/).hidden).toBe(false);
@@ -163,33 +163,86 @@ describe("Arena page", () => {
 		}
 	});
 
-	it("shows the model name followed by its mark and maker even through a gateway", async () => {
+	it("shows a model by its lower-case bare name and its mark, without the provider or the maker", async () => {
 		const models = [
-			["router/claude-sonnet-4-5", "claude", "Anthropic"],
-			["deepseek-v3@128k", "deepseek", "DeepSeek"],
+			["minimax-cn/DeepSeek-Flash", "deepseek-flash", "deepseek"],
+			["codex/gpt-6.2-sol", "gpt-6.2-sol", "openai"],
+			["magpie/codex/gpt-6-luna", "gpt-6-luna", "openai"],
+			["deepseek-v3@128k", "deepseek-v3", "deepseek"],
 		] as const;
 		renderApp("/arena", createFakeServer({
 			arenaMatches: [ADOPTED],
 			arenaRankings: models.map(([modelId]) => ({ provider: "magpie", modelId, elo: 1500, wins: 0, draws: 1, losses: 0 })),
 		}).fetch);
 		const table = await screen.findByRole("table", { name: "Overall rankings" });
-		for (const [modelId, mark, maker] of models) {
-			const header = within(table).getByRole("rowheader", { name: `${modelId} ${maker}` });
+		for (const [modelId, label, mark] of models) {
+			const header = within(table).getByRole("rowheader", { name: label });
 			expect(header.title).toBe(`magpie/${modelId}`);
+			expect(header.textContent).toBe(label);
 			const icon = header.querySelector(`[data-model-mark="${mark}"]`)!;
-			expect(within(header).getByText(modelId).compareDocumentPosition(icon) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-			expect(icon.compareDocumentPosition(within(header).getByText(maker)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+			expect(within(header).getByText(label).compareDocumentPosition(icon) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 		}
 	});
 
-	it("distinguishes ratings when the same model ran through different providers", async () => {
-		renderApp("/arena", createFakeServer({
-			arenaMatches: [ADOPTED],
-			arenaRankings: ["anthropic", "magpie"].map(provider => ({ provider, modelId: "claude-sonnet", elo: 1500, wins: 0, draws: 1, losses: 0 })),
-		}).fetch);
+	it("keeps separate ratings when different providers and model ids share a label", async () => {
+		const rankings = [
+			{ provider: "anthropic", modelId: "claude-sonnet", elo: 1532, wins: 2, draws: 0, losses: 0 },
+			{ provider: "magpie", modelId: "claude-sonnet", elo: 1516, wins: 1, draws: 0, losses: 1 },
+			{ provider: "magpie", modelId: "claude-sonnet@500k", elo: 1500, wins: 0, draws: 2, losses: 0 },
+		];
+		renderApp("/arena", createFakeServer({ arenaMatches: [ADOPTED], arenaRankings: rankings }).fetch);
 		const table = await screen.findByRole("table", { name: "Overall rankings" });
-		expect(within(table).getByRole("rowheader", { name: "claude-sonnet Anthropic" }).title).toBe("anthropic/claude-sonnet");
-		expect(within(table).getByRole("rowheader", { name: "claude-sonnet Anthropic via magpie" }).title).toBe("magpie/claude-sonnet");
+		const records = within(table).getAllByRole("row").slice(1);
+		expect(within(table).getAllByRole("rowheader", { name: "claude-sonnet" }).map((header) => header.title)).toEqual([
+			"anthropic/claude-sonnet",
+			"magpie/claude-sonnet",
+			"magpie/claude-sonnet@500k",
+		]);
+		expect(records.map((row) => row.children[2].textContent)).toEqual(["1532", "1516", "1500"]);
+		expect(records.map((row) => row.children[3].textContent)).toEqual(["2", "2", "2"]);
+		expect(screen.getByText("3 rated matches")).toBeTruthy();
+	});
+
+	it("shows a revealed candidate and judge by their bare model, with the whole id in the title", async () => {
+		const revealed = arenaMatch("m-routed", {
+			description: "Route a worker through a gateway",
+			phase: "verdict",
+			verdict: "A",
+			reason: "A kept the focus ring.",
+			judge: { provider: "minimax-cn", modelId: "DeepSeek-Flash", thinking: "high" },
+			workers: {
+				A: { provider: "openai", modelId: "codex/gpt-6.2-sol", thinking: "medium", durationMs: 60_000, tokens: 1_000 },
+				B: { provider: "magpie", modelId: "vertex/anthropic/Claude-Opus-4-1@500k", sessionId: "s-worker-b" },
+			},
+		});
+		const view = renderWide("/arena", createFakeServer({ arenaMatches: [revealed, READY] }).fetch);
+		try {
+			const open = await screen.findByRole("region", { name: "Route a worker through a gateway" });
+			const table = within(open).getByRole("table", { name: "Candidates" });
+			const headA = table.querySelector<HTMLElement>('[data-arena-side="A"]')!;
+			const headB = table.querySelector<HTMLElement>('[data-arena-side="B"]')!;
+
+			const verdict = within(open).getByRole("region", { name: "Blind verdict" });
+			for (const [area, title, label, mark, thinking] of [
+				[headA, "openai/codex/gpt-6.2-sol", "gpt-6.2-sol", "openai", "medium"],
+				[headB, "magpie/vertex/anthropic/Claude-Opus-4-1@500k", "claude-opus-4-1", "claude", undefined],
+				[verdict, "minimax-cn/DeepSeek-Flash", "deepseek-flash", "deepseek", "high"],
+			] as const) {
+				const model = within(area).getByTitle(title);
+				expect(model.textContent).toBe(label);
+				expect(model.querySelector("[title]")).toBeNull();
+				expect(model.querySelector(`[data-model-mark="${mark}"]`)).toBeTruthy();
+				expect(within(area).queryByTitle("Thinking level")?.textContent).toBe(thinking);
+			}
+			expect(open.textContent).not.toMatch(/openai|magpie|minimax-cn|vertex|codex/);
+
+			for (const term of ["vertex/anthropic/Claude-Opus-4-1@500k", "deepseek-flash", "gpt-6.2-sol"]) {
+				fireEvent.change(searchField(), { target: { value: term } });
+				await waitFor(() => expect(rowIds()).toEqual(["m-routed"]));
+			}
+		} finally {
+			view.restore();
+		}
 	});
 
 	it("keeps the rankings on the mobile list and out of the selected detail", async () => {

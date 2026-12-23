@@ -116,12 +116,6 @@ const MAKERS: Record<ModelMaker, { maker: string; text: string; mark: (id: strin
 	},
 };
 
-/** The maker of the model, independent of the gateway that served it. */
-export function modelMakerName(model: string): string | undefined {
-	const known = modelMaker(model);
-	return known && MAKERS[known].maker;
-}
-
 /** The class that sets a model's name in its maker's colour, or undefined for a model pika doesn't know. */
 export function modelTextClass(model: string): string | undefined {
 	const known = modelMaker(model);
