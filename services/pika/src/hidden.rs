@@ -1,38 +1,45 @@
 //! Sessions hidden from the public view (spec "Project publishing"). The owner's flags live in `hidden_sessions`, by
-//! session id, outside the derived tables. A dream's own session (session-link `agentType` `memory-dream`) hides
-//! itself, without a flag. `session_hidden` derives from both and the parent links: it holds the sid of every session
-//! that is flagged or a dream's, or has such a recorded ancestor, so the public namespace filters hidden sessions in
-//! SQL (`crate::read::publishing::SESSION_FILTER`). Derivation keeps it current when a session is recorded, its parent
-//! changes, or its link is recorded; `set` when the owner hides or unhides one. A dream's family is never searched:
-//! refreshing it also removes the search documents its sessions had before the link arrived.
+//! session id, outside the derived tables. Dreams and Foreman Arena workers hide themselves without a flag.
+//! `session_hidden` includes their recorded descendants and those of flagged sessions, so the public namespace can
+//! filter them in SQL (`crate::read::publishing::SESSION_FILTER`). Derivation refreshes it when a session or its
+//! link is recorded or its parent changes, and `set` when the owner hides or unhides one. Refresh also removes the
+//! search documents a dream or arena family had before the link arrived. Agents may still read dreams.
 
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::derive::ARENA_TYPE;
 use crate::memory::dream::AGENT_TYPE as DREAM;
 
-/// Whether any session is flagged or derived as hidden, or `id` is a dream's; without either, nothing needs
-/// refreshing.
+/// Whether anything is already hidden or this link itself starts a hidden family.
 fn any(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
     let any: bool = conn
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM hidden_sessions) OR EXISTS(SELECT 1 FROM session_hidden)")?
         .query_row([], |r| r.get(0))?;
-    Ok(any || dream(conn, id)?)
+    Ok(any || private_root(conn, id)?)
 }
 
 fn flagged(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
     Ok(conn.prepare_cached("SELECT 1 FROM hidden_sessions WHERE id = ?1")?.query_row([id], |_| Ok(())).optional()?.is_some())
 }
 
-/// Whether the recorded session is a dream's own session, by its derived link.
-fn dream(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+/// Recognized from the recorded session link, even if the parent has not been uploaded yet.
+pub(crate) fn private_agent(agent_type: &str) -> bool {
+    matches!(agent_type, DREAM | ARENA_TYPE)
+}
+
+fn agent_type(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
     Ok(conn
-        .prepare_cached("SELECT 1 FROM sessions s JOIN session_links l ON l.sid = s.sid WHERE s.id = ?1 AND l.agent_type = ?2")?
-        .query_row(params![id, DREAM], |_| Ok(()))
+        .prepare_cached("SELECT l.agent_type FROM sessions s JOIN session_links l USING (sid) WHERE s.id = ?1")?
+        .query_row([id], |r| r.get::<_, Option<String>>(0))
         .optional()?
-        .is_some())
+        .flatten())
+}
+
+fn private_root(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    Ok(agent_type(conn, id)?.as_deref().is_some_and(private_agent))
 }
 
 /// The session's sid and its recorded parent's id, when the session is recorded.
@@ -63,67 +70,79 @@ fn nearest(
     Ok(None)
 }
 
-/// The nearest session among `id` and its recorded ancestors that hides itself: flagged, or a dream's.
+/// The nearest session among `id` and its recorded ancestors that hides itself.
 pub fn hidden_by(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
-    nearest(conn, id, |conn, id| Ok(flagged(conn, id)? || dream(conn, id)?))
+    nearest(conn, id, |conn, id| Ok(flagged(conn, id)? || private_root(conn, id)?))
 }
 
-/// Whether `id` is a dream's session or a recorded descendant of one, which search never indexes. Only a session in
-/// `session_hidden`, kept current by derivation, can be.
-pub fn in_dream(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+/// Only sessions in `session_hidden` can have an ancestor that hides itself. A nearer owner flag need not be
+/// the reason the session is private, so check the entire path for the requested kind of link.
+fn in_family(conn: &Connection, id: &str, matches: fn(&str) -> bool) -> rusqlite::Result<bool> {
     let hidden = conn
         .prepare_cached("SELECT 1 FROM sessions s JOIN session_hidden h ON h.sid = s.sid WHERE s.id = ?1")?
         .query_row([id], |_| Ok(()))
         .optional()?;
-    Ok(hidden.is_some() && nearest(conn, id, dream)?.is_some())
+    let private = |conn: &Connection, id: &str| Ok(agent_type(conn, id)?.as_deref().is_some_and(matches));
+    Ok(hidden.is_some() && nearest(conn, id, private)?.is_some())
 }
 
-/// Recomputes `session_hidden` for `id` and its recorded descendants, after `id` was recorded, changed its parent,
-/// recorded its link, or was hidden or unhidden, and removes the search documents of those in a dream's family.
-/// Cycle-safe.
+pub fn in_dream(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    in_family(conn, id, |ty| ty == DREAM)
+}
+
+pub(crate) fn in_arena(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    in_family(conn, id, |ty| ty == ARENA_TYPE)
+}
+
+pub(crate) fn unsearchable(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    in_family(conn, id, private_agent)
+}
+
+/// Recomputes `session_hidden` for `id` and its recorded descendants, and removes the search documents of those in
+/// a dream or arena family. Cycle-safe.
 pub fn refresh(conn: &Connection, id: &str) -> Result<()> {
     if !any(conn, id)? {
         return Ok(());
     }
     let Some((_, parent)) = node(conn, id)? else { return Ok(()) };
-    let (inherited, in_dream) = match parent {
-        Some(parent) if parent != id => (hidden_by(conn, &parent)?.is_some(), nearest(conn, &parent, dream)?.is_some()),
+    let (inherited, private) = match parent {
+        Some(parent) if parent != id => (hidden_by(conn, &parent)?.is_some(), nearest(conn, &parent, private_root)?.is_some()),
         _ => (false, false),
     };
     let mut seen = HashSet::new();
-    let mut stack = vec![(id.to_owned(), inherited, in_dream)];
+    let mut stack = vec![(id.to_owned(), inherited, private)];
     let mut children = conn.prepare_cached("SELECT id FROM sessions WHERE parent_session_id = ?1")?;
-    while let Some((id, inherited, in_dream)) = stack.pop() {
+    while let Some((id, inherited, private)) = stack.pop() {
         if !seen.insert(id.clone()) {
             continue;
         }
         let Some((sid, _)) = node(conn, &id)? else { continue };
-        let in_dream = in_dream || dream(conn, &id)?;
-        let hidden = inherited || in_dream || flagged(conn, &id)?;
+        let private = private || private_root(conn, &id)?;
+        let hidden = inherited || private || flagged(conn, &id)?;
         if hidden {
             conn.prepare_cached("INSERT OR IGNORE INTO session_hidden (sid) VALUES (?1)")?.execute([sid])?;
         } else {
             conn.prepare_cached("DELETE FROM session_hidden WHERE sid = ?1")?.execute([sid])?;
         }
-        if in_dream {
+        if private {
             crate::derive::search::remove(conn, sid)?;
         }
         for child in children.query_map([&id], |r| r.get::<_, String>(0))? {
-            stack.push((child?, hidden, in_dream));
+            stack.push((child?, hidden, private));
         }
     }
     Ok(())
 }
 
-/// Rebuilds `session_hidden` from the flags and the dreams' links, as `pika reindex` does after deriving every stream.
+/// Rebuilds `session_hidden` from flags and private links, as `pika reindex` does after deriving every stream.
 pub fn rebuild(conn: &Connection) -> Result<()> {
     conn.execute("DELETE FROM session_hidden", [])?;
     let roots: Vec<String> = conn
         .prepare(
             "SELECT id FROM hidden_sessions
-             UNION SELECT s.id FROM session_links l JOIN sessions s ON s.sid = l.sid WHERE l.agent_type = ?1",
+             UNION SELECT s.id FROM session_links l JOIN sessions s ON s.sid = l.sid WHERE l.agent_type IN (?1, ?2)",
         )?
-        .query_map([DREAM], |r| r.get(0))?
+        .query_map(params![DREAM, ARENA_TYPE], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for id in roots {
         refresh(conn, &id)?;
@@ -143,6 +162,25 @@ pub fn set(conn: &Connection, id: &str, hidden: bool, now: i64) -> Result<bool> 
     }
     refresh(conn, id)?;
     Ok(true)
+}
+
+/// Sessions excluded from agent lists and facets. Start at the small hidden table, then walk descendants via the
+/// parent index. UNION handles cycles. Direct reads instead check just the requested session's path (`in_arena`).
+pub(crate) const AGENT_FILTER: &str = "s.sid NOT IN (
+    WITH RECURSIVE arena(sid, id) AS (
+        SELECT s.sid, s.id FROM session_hidden h CROSS JOIN session_links l USING (sid) JOIN sessions s USING (sid)
+        WHERE l.agent_type = 'foreman-arena'
+        UNION SELECT c.sid, c.id FROM arena a JOIN sessions c ON c.parent_session_id = a.id
+    ) SELECT sid FROM arena
+)";
+
+/// Only an arena root can be an invisible direct child of a session an agent can read.
+pub(crate) fn arena_children(conn: &Connection, id: &str) -> rusqlite::Result<i64> {
+    conn.prepare_cached(
+        "SELECT COUNT(*) FROM sessions s JOIN session_links l USING (sid)
+         WHERE s.parent_session_id = ?1 AND l.agent_type = ?2",
+    )?
+    .query_row(params![id, ARENA_TYPE], |r| r.get(0))
 }
 
 /// The owner's view of which sessions are hidden, loaded once per request from the two small tables and applied in
@@ -173,5 +211,49 @@ impl Marks {
             summary.hidden_by = self.by[&summary.id].clone();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_arena_link_hides_descendants_even_with_a_nearer_owner_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        store.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO sessions (sid, id, device, parent_session_id) VALUES
+                    (1, 'parent', 'd', NULL), (2, 'worker', 'd', 'parent'), (3, 'fork', 'd', 'worker'),
+                    (4, 'child', 'd', 'fork'), (5, 'dream', 'd', 'parent');
+                 INSERT INTO session_links (sid, source, agent_type) VALUES (5, 'entry', 'memory-dream')",
+            )?;
+            refresh(tx, "dream")?;
+            tx.execute("UPDATE sessions SET project = 'p', entry_count = 1 WHERE id IN ('parent', 'fork')", [])?;
+            set(tx, "fork", true, 1)?;
+            assert_eq!(crate::memory::dream::scope_sessions(tx, "local:p@d")?.len(), 2);
+            assert!(!in_arena(tx, "child")?);
+            crate::derive::search::index(tx, 4, 0, 0, 10, crate::derive::search::Kind::User, "private")?;
+            tx.execute("INSERT INTO session_links (sid, source, agent_type) VALUES (2, 'entry', ?1)", [ARENA_TYPE])?;
+            refresh(tx, "worker")?;
+            for pass in 0..2 {
+                if pass == 1 {
+                    rebuild(tx)?;
+                }
+                assert_eq!(hidden_by(tx, "child")?.as_deref(), Some("fork"));
+                assert!(in_arena(tx, "child")? && unsearchable(tx, "child")?);
+                assert!(in_dream(tx, "dream")? && !in_arena(tx, "dream")?);
+                assert_eq!(arena_children(tx, "parent")?, 1);
+                let sql = format!("SELECT s.id FROM sessions s WHERE {AGENT_FILTER} ORDER BY s.sid");
+                let visible = tx.prepare(&sql)?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(visible, ["parent", "dream"]);
+                let lease = crate::memory::dream::scope_sessions(tx, "local:p@d")?;
+                assert_eq!(lease.len(), 1);
+                assert_eq!(lease[0].id, "parent");
+                assert_eq!(tx.query_row("SELECT COUNT(*) FROM search_docs", [], |r| r.get::<_, i64>(0))?, 0);
+            }
+            Ok::<_, anyhow::Error>(())
+        }).unwrap();
     }
 }

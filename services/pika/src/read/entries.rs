@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -92,9 +90,8 @@ pub(crate) const LIST_SQL: &str = "SELECT e.seq, e.offset, e.entry_id, e.parent_
 
 /// Entries for a namespace: `images` is the API namespace (`v1`, `public/v1`) whose image route each image's `src`
 /// names, or `None` for one without that route (the agent namespace), whose images have no `src`. `prefix` is the base
-/// path prefix for image URLs (empty for `/`). A `redact`ed list, public or agent, has no agent memory
-/// (`redaction::omit_memory`, also of calls that are memory through results outside the page), is scrubbed, and has no
-/// `requestId`.
+/// path prefix for image URLs (empty for `/`). A `redact`ed list, public or agent, omits private payloads
+/// (`redaction::omit_private`, also for calls with results outside the page), is scrubbed, and has no `requestId`.
 pub fn list_scoped(
     conn: &Connection,
     blobs: &BlobStore,
@@ -129,16 +126,16 @@ pub fn list_scoped(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let images = images.map(|namespace| format!("{prefix}/api/{namespace}/sessions/{}/entries", encode_path_segment(id)));
-    let memory_calls = match (rows.first(), rows.last()) {
-        (Some((first, ..)), Some((last, ..))) if redact => crate::derive::memory_calls(conn, sid, first.seq, last.seq)?,
-        _ => HashSet::new(),
+    let calls = match (rows.first(), rows.last()) {
+        (Some((first, ..)), Some((last, ..))) if redact => crate::derive::private_calls(conn, sid, first.seq, last.seq)?,
+        _ => Default::default(),
     };
     let mut items = Vec::with_capacity(rows.len());
     for (mut entry, data, blob) in rows {
         let mut raw = parse(line_text(blobs, data, blob)?);
         if redact {
-            // First, so that `truncated` tells nothing of the memory left out.
-            super::redaction::omit_memory(&mut raw, &memory_calls);
+            // First, so that `truncated` tells nothing of the payloads left out.
+            super::redaction::omit_private(&mut raw, &calls.memory, &calls.arena);
         }
         let seq = entry.seq;
         for_each_image(&mut raw, &mut 0, &mut |index, image| {
@@ -164,15 +161,15 @@ pub fn list_scoped(
     Ok(Entries { items })
 }
 
-/// The line of entry `seq` for a namespace: verbatim, or when `redact`ed (public or agent) without agent memory and
-/// scrubbed (`redaction::raw`).
+/// The line of entry `seq` for a namespace: verbatim, or scrubbed and without private payloads when `redact`ed.
 pub fn raw_scoped(conn: &Connection, blobs: &BlobStore, id: &str, seq: i64, redact: bool) -> ReadResult<String> {
     let sid = session_sid(conn, id)?;
     let line = raw_by_sid(conn, blobs, sid, seq)?;
     if !redact {
         return Ok(line);
     }
-    Ok(super::redaction::raw(line, &crate::derive::memory_calls(conn, sid, seq, seq)?))
+    let calls = crate::derive::private_calls(conn, sid, seq, seq)?;
+    Ok(super::redaction::raw_private(line, &calls.memory, &calls.arena))
 }
 
 /// The verbatim line by derived session id, shared with the search rewrite so blob-backed entries read the same way.
@@ -202,8 +199,8 @@ fn image_type(mime: Option<&str>) -> &str {
     }
 }
 
-/// The decoded bytes and content type of image `index` of entry `seq` for a namespace: when `redact`ed, agent memory
-/// is omitted (`redaction::omit_memory`) before images are numbered, matching `list_scoped`.
+/// The decoded bytes and content type of image `index` of entry `seq` for a namespace: when `redact`ed, private
+/// payloads are omitted before images are numbered, matching `list_scoped`.
 pub fn image_scoped(
     conn: &Connection,
     blobs: &BlobStore,
@@ -215,8 +212,8 @@ pub fn image_scoped(
     let sid = session_sid(conn, id)?;
     let mut raw = parse(raw_by_sid(conn, blobs, sid, seq)?);
     if redact {
-        let memory_calls = crate::derive::memory_calls(conn, sid, seq, seq)?;
-        super::redaction::omit_memory(&mut raw, &memory_calls);
+        let calls = crate::derive::private_calls(conn, sid, seq, seq)?;
+        super::redaction::omit_private(&mut raw, &calls.memory, &calls.arena);
     }
     let mut found = None;
     for_each_image(&mut raw, &mut 0, &mut |i, image| {

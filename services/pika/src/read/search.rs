@@ -439,11 +439,15 @@ struct Group {
 /// `redact` as for [`search_scoped`].
 pub fn sessions_at(conn: &Connection, p: &Params, public: bool, redact: bool, now: i64) -> ReadResult<Page<SessionMatches>> {
     let empty = Page { items: Vec::new(), next_cursor: None };
-    let Some(grouped) = Grouped::new(p)? else { return Ok(empty) };
-    // One snapshot for every statement. The public HTTP scope may already hold one for authorization.
+    let Some(mut grouped) = Grouped::new(p)? else { return Ok(empty) };
+    // One snapshot for every statement. The HTTP scope may already hold one for authorization.
     let _tx = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
     if redact && !crate::store::search_rules_current(conn)? {
         return Ok(empty);
+    }
+    // An excluded worker must behave like an unknown id, or its parent's disappearance discloses the relationship.
+    if redact && !public && let Some(id) = &grouped.exclude && crate::hidden::in_arena(conn, id)? {
+        grouped.exclude = None;
     }
     let (any, wide_sids) = sessions_for_filters(conn, p, public)?;
     if !any {

@@ -9,34 +9,90 @@ use super::{Line, StreamInfo, Usage, int_field, str_field, string_field, time_fi
 use crate::util::{basename, cut_chars, parse_json_lenient, valid_project, valid_repository, worktree_project};
 
 pub const LINK_CUSTOM_TYPE: &str = "pi-extensions.session-link";
-/// The `custom_type` of the entry of a tool result whose tool called a memory tool (`nested_memory`), such as a codemode
-/// script's: that result and its call are memory, for scrubbing (`crate::read::redaction::omit_memory`) and search, though
-/// their own tool is not a memory tool. Every other tool result's entry has none.
-pub const MEMORY_CALLS_TYPE: &str = "pika-memory-calls";
+pub(crate) const ARENA_TYPE: &str = "foreman-arena";
+pub(crate) const ARENA_READY_TYPE: &str = "foreman-arena-ready";
 
-/// Whether a tool result records a memory tool among the calls its tool made: Pi keeps the calls a tool runs through
-/// `ctx.executeTool()`, as a codemode script's are, on the tool's result as `nestedCalls: { calls: [{ name, arguments,
-/// ... }] }`. A result's own memory tool is `toolName`, which this does not look at.
-pub fn nested_memory(message: &Value) -> bool {
-    message
-        .get("nestedCalls")
-        .and_then(|nested| nested.get("calls"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|call| str_field(call, "name").is_some_and(crate::memory::is_tool))
+/// Mark a result's derived `custom_type` when its nested calls make the enclosing call private. This also lets
+/// reads omit the call's arguments when the result is outside the page, without reading the result's line.
+pub const MEMORY_CALLS_TYPE: &str = "pika-memory-calls";
+const ARENA_CALLS_TYPE: &str = "foreman-arena-calls";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrivateTool {
+    Memory,
+    Arena,
 }
 
-/// The ids of the tool calls made at seqs `?2..=?3` whose results' entries are `MEMORY_CALLS_TYPE` (`?4`).
-pub(crate) const MEMORY_CALLS_SQL: &str = "SELECT t.call_id FROM tool_calls t
+impl PrivateTool {
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        match name {
+            "foreman_arena" | "foreman_verdict" => Some(Self::Arena),
+            _ if crate::memory::is_tool(name) => Some(Self::Memory),
+            _ => None,
+        }
+    }
+
+    /// Pi records calls made through `ctx.executeTool()` on the result, including a codemode script's calls.
+    /// Keep the memory marker for a mixed script. Each nested call gets its own marker on read.
+    pub(crate) fn nested(message: &Value) -> Option<Self> {
+        let calls = message.get("nestedCalls")?.get("calls")?.as_array()?;
+        let mut private = None;
+        for call in calls {
+            if let Some(kind) = str_field(call, "name").and_then(Self::named) {
+                if kind == Self::Memory {
+                    return Some(kind);
+                }
+                private = Some(kind);
+            }
+        }
+        private
+    }
+
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Memory => MEMORY_CALLS_TYPE,
+            Self::Arena => ARENA_CALLS_TYPE,
+        }
+    }
+}
+
+/// Whether a result records a nested memory tool, independent of its own `toolName`.
+pub fn nested_memory(message: &Value) -> bool {
+    PrivateTool::nested(message) == Some(PrivateTool::Memory)
+}
+
+pub(crate) const PRIVATE_CALLS_SQL: &str = "SELECT t.call_id, e.custom_type = ?4 FROM tool_calls t
      JOIN entries e ON e.sid = t.sid AND e.seq = t.result_seq
-     WHERE t.sid = ?1 AND t.call_seq >= ?2 AND t.call_seq <= ?3 AND e.custom_type = ?4";
+     WHERE t.sid = ?1 AND t.call_seq >= ?2 AND t.call_seq <= ?3 AND e.custom_type IN (?4, ?5)";
+
+#[derive(Default)]
+pub(crate) struct PrivateCalls {
+    pub(crate) memory: HashSet<String>,
+    pub(crate) arena: HashSet<String>,
+}
+
+impl PrivateCalls {
+    pub(crate) fn ids(mut self) -> HashSet<String> {
+        self.memory.extend(self.arena);
+        self.memory
+    }
+}
+
+/// Calls made at seqs `from..=to` that are private through their results' nested calls.
+pub(crate) fn private_calls(conn: &Connection, sid: i64, from: i64, to: i64) -> rusqlite::Result<PrivateCalls> {
+    let mut calls = PrivateCalls::default();
+    let mut stmt = conn.prepare_cached(PRIVATE_CALLS_SQL)?;
+    let mut rows = stmt.query(params![sid, from, to, MEMORY_CALLS_TYPE, ARENA_CALLS_TYPE])?;
+    while let Some(row) = rows.next()? {
+        let ids = if row.get::<_, bool>(1)? { &mut calls.memory } else { &mut calls.arena };
+        ids.insert(row.get(0)?);
+    }
+    Ok(calls)
+}
 
 /// The ids of the session's tool calls made at seqs `from..=to` that are memory through their results' nested calls.
 pub fn memory_calls(conn: &Connection, sid: i64, from: i64, to: i64) -> rusqlite::Result<HashSet<String>> {
-    conn.prepare_cached(MEMORY_CALLS_SQL)?
-        .query_map(params![sid, from, to, MEMORY_CALLS_TYPE], |r| r.get(0))?
-        .collect()
+    Ok(private_calls(conn, sid, from, to)?.memory)
 }
 
 pub(crate) const TITLE_CHARS: usize = 120;
@@ -270,17 +326,17 @@ fn content_size(content: Option<&Value>) -> i64 {
     }
 }
 
-/// Whether the link names a dream's own session (`crate::memory::dream::AGENT_TYPE`).
-fn dream_link(link: Option<&Value>) -> bool {
-    link.and_then(|l| str_field(l, "agentType")) == Some(crate::memory::dream::AGENT_TYPE)
+/// Whether the session's own link makes its family private, independent of its ancestors.
+fn private_link(link: Option<&Value>) -> bool {
+    link.and_then(|l| str_field(l, "agentType")).is_some_and(crate::hidden::private_agent)
 }
 
 struct Deriver<'a> {
     tx: &'a Transaction<'a>,
     s: SessionRow,
     turn: Option<TurnRow>,
-    /// Whether the session is a dream's or a recorded descendant of one, whose text search never indexes.
-    dream: bool,
+    /// Search skips dreams, arena workers and their recorded descendants.
+    unsearchable: bool,
 }
 
 impl Deriver<'_> {
@@ -325,11 +381,11 @@ impl Deriver<'_> {
         Ok(())
     }
 
-    /// Recomputes `dream` from the session's link and its parent, once either may have changed.
-    fn update_dream(&mut self) -> Result<()> {
-        self.dream = dream_link(self.s.link.as_ref())
+    /// Recompute from the session's link and its parent once either may have changed.
+    fn update_search_visibility(&mut self) -> Result<()> {
+        self.unsearchable = private_link(self.s.link.as_ref())
             || match &self.s.parent_session_id {
-                Some(parent) if *parent != self.s.id => crate::hidden::in_dream(self.tx, parent)?,
+                Some(parent) if *parent != self.s.id => crate::hidden::unsearchable(self.tx, parent)?,
                 _ => false,
             };
         Ok(())
@@ -350,7 +406,7 @@ impl Deriver<'_> {
             }
         }
         self.set_parent()?;
-        self.update_dream()
+        self.update_search_visibility()
     }
 
     fn link(&mut self, seq: i64, data: &Value) -> Result<()> {
@@ -392,7 +448,7 @@ impl Deriver<'_> {
         self.s.herder_run_id = h("runId");
         self.s.link = Some(data.clone());
         self.set_parent()?;
-        self.update_dream()
+        self.update_search_visibility()
     }
 
     fn user(&mut self, seq: i64, ts: Option<i64>, message: &Value) -> Result<()> {
@@ -599,8 +655,7 @@ impl Deriver<'_> {
     }
 
     fn index_search(&self, seq: i64, ty: &str, v: &Value, at: i64) -> Result<()> {
-        // A dream reads the user's sessions and memory; its family is the owner's alone and never searched.
-        if self.dream {
+        if self.unsearchable {
             return Ok(());
         }
         let sid = self.s.sid;
@@ -616,20 +671,20 @@ impl Deriver<'_> {
                 match str_field(message, "role") {
                     Some("user") => search::index(self.tx, sid, seq, 0, at, Kind::User, &content_text(content))?,
                     Some("assistant") => {
-                        // A call whose result came first and is memory gets no document, as when it comes after.
+                        // A call whose result came first and is private gets no document, as when it comes after.
                         let blocks = content.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
                         let exclude = if blocks.iter().any(|block| str_field(block, "type") == Some("toolCall")) {
-                            memory_calls(self.tx, sid, seq, seq)?
+                            private_calls(self.tx, sid, seq, seq)?.ids()
                         } else {
                             HashSet::new()
                         };
                         search::index_assistant(self.tx, sid, seq, at, content, &exclude)?;
                     }
-                    // A memory tool's result is memory, which search never indexes.
-                    Some("toolResult") if str_field(message, "toolName").is_some_and(crate::memory::is_tool) => {}
-                    // So is the result of a tool that called one; its call was indexed with its assistant message,
-                    // before this result showed what it called, and leaves the index now.
-                    Some("toolResult") if nested_memory(message) => {
+                    // Search never indexes a private tool's result.
+                    Some("toolResult") if str_field(message, "toolName").and_then(PrivateTool::named).is_some() => {}
+                    // A tool that called one was indexed with its assistant message, before the result showed what
+                    // it called. Remove that document now.
+                    Some("toolResult") if PrivateTool::nested(message).is_some() => {
                         let Some(call_id) = string_field(message, "toolCallId") else { return Ok(()) };
                         let call_seq: Option<i64> = self
                             .tx
@@ -639,7 +694,7 @@ impl Deriver<'_> {
                             .flatten();
                         if let Some(call_seq) = call_seq {
                             // This result's entry is recorded after this, so its call is not among those marked yet.
-                            let mut exclude = memory_calls(self.tx, sid, call_seq, call_seq)?;
+                            let mut exclude = private_calls(self.tx, sid, call_seq, call_seq)?.ids();
                             exclude.insert(call_id);
                             search::forget_calls(self.tx, sid, call_seq, &exclude)?;
                         }
@@ -679,9 +734,7 @@ impl Deriver<'_> {
                     Some("assistant") => call_ids = self.assistant(line.seq, v, ts, message)?,
                     Some("toolResult") => {
                         call_ids = self.tool_result(line.seq, ts, message)?;
-                        if nested_memory(message) {
-                            custom_type = Some(MEMORY_CALLS_TYPE);
-                        }
+                        custom_type = PrivateTool::nested(message).map(PrivateTool::marker);
                     }
                     _ => {}
                 }
@@ -699,9 +752,9 @@ impl Deriver<'_> {
                 }
                 // A displayed extension message that starts a run, such as the prompt of `/herder <goal>`, is the
                 // prompt of its turn. One delivered during a run, such as a steered subagent notice, stays inside it.
-                // Rooms' memory never is one, as turns show their prompts in every namespace.
+                // Private messages never start turns, as turns show their prompts in every namespace.
                 if ty == "custom_message"
-                    && custom_type != Some(crate::memory::ROOM_CUSTOM_TYPE)
+                    && !matches!(custom_type, Some(crate::memory::ROOM_CUSTOM_TYPE | ARENA_READY_TYPE))
                     && v.get("display").and_then(Value::as_bool) == Some(true)
                     && !self.run_in_progress()?
                 {
@@ -747,10 +800,10 @@ impl Deriver<'_> {
 pub fn apply(tx: &Transaction, info: &StreamInfo, lines: &[Line]) -> Result<()> {
     let s = load_session(tx, info.id)?;
     let parent = s.parent_session_id.clone();
-    let was_dream = dream_link(s.link.as_ref());
+    let was_private = private_link(s.link.as_ref());
     let turn = if s.turn_count > 0 { load_turn(tx, info.id, s.turn_count - 1)? } else { None };
-    let dream = was_dream || crate::hidden::in_dream(tx, &s.id)?;
-    let mut deriver = Deriver { tx, s, turn, dream };
+    let unsearchable = was_private || crate::hidden::unsearchable(tx, &s.id)?;
+    let mut deriver = Deriver { tx, s, turn, unsearchable };
     for line in lines {
         deriver.line(line)?;
     }
@@ -758,8 +811,8 @@ pub fn apply(tx: &Transaction, info: &StreamInfo, lines: &[Line]) -> Result<()> 
         save_turn(tx, info.id, turn)?;
     }
     save_session(tx, &deriver.s)?;
-    // A new parent may hide the session and its subtree, or stop hiding them; a dream's link hides them.
-    if deriver.s.parent_session_id != parent || dream_link(deriver.s.link.as_ref()) != was_dream {
+    // A new parent or the session's own link can change the visibility of the whole subtree.
+    if deriver.s.parent_session_id != parent || private_link(deriver.s.link.as_ref()) != was_private {
         crate::hidden::refresh(tx, &deriver.s.id)?;
     }
     Ok(())

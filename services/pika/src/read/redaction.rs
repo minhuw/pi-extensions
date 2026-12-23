@@ -16,7 +16,7 @@ use super::entries::Entry;
 use super::herder::{RunDetail, RunSummary};
 use super::sessions::{SessionDetail, SessionSummary, SessionTree, Turn, Updates};
 use super::trace::{Record, Trace};
-use crate::derive::{TITLE_CHARS, USER_TEXT_CHARS};
+use crate::derive::{ARENA_READY_TYPE, ARENA_TYPE, PrivateTool, TITLE_CHARS, USER_TEXT_CHARS};
 use crate::memory;
 use crate::redact::{Scope, scrub_content, scrub_text};
 use crate::util::parse_json_lenient;
@@ -143,11 +143,13 @@ pub fn run(detail: &mut RunDetail) {
     scope.finish();
 }
 
-/// What stands for omitted memory: a memory tool call's arguments (also a nested one's), a memory tool result's
-/// `details`, a `pika-memory` entry's `data`, a `pika-room-memory` entry's `details`, and a system message's `memory`
-/// section.
-fn omitted() -> Value {
-    json!({ "omitted": "memory" })
+/// Placeholder for private arguments, details, custom data and the system prompt's memory section.
+fn omitted(kind: PrivateTool) -> Value {
+    let label = match kind {
+        PrivateTool::Memory => "memory",
+        PrivateTool::Arena => ARENA_TYPE,
+    };
+    json!({ "omitted": label })
 }
 
 /// The one text block of a memory tool result's `content`.
@@ -162,14 +164,14 @@ pub const OMITTED_SECTION: &str = "[memory omitted]";
 
 /// A copy of `call` with only `keep` of its fields, and the omitted marker as its `arguments`: rebuilt rather than
 /// edited, so no other field of the call can carry its arguments.
-fn omitted_call(call: &Value, keep: &[&str]) -> Value {
+fn omitted_call(call: &Value, keep: &[&str], kind: PrivateTool) -> Value {
     let mut omitted_call = Map::new();
     for &key in keep {
         if let Some(value) = call.get(key) {
             omitted_call.insert(key.into(), value.clone());
         }
     }
-    omitted_call.insert("arguments".into(), omitted());
+    omitted_call.insert("arguments".into(), omitted(kind));
     Value::Object(omitted_call)
 }
 
@@ -180,7 +182,7 @@ fn omitted_call(call: &Value, keep: &[&str]) -> Value {
 fn omit_section(message: &mut Map<String, Value>) {
     let Some(sections) = message.get_mut("sections").and_then(Value::as_object_mut) else { return };
     let Some(section) = sections.get_mut(MEMORY_SECTION).filter(|section| !section.is_null()) else { return };
-    let Value::String(text) = std::mem::replace(section, omitted()) else { return };
+    let Value::String(text) = std::mem::replace(section, omitted(PrivateTool::Memory)) else { return };
     if text.is_empty() {
         return;
     }
@@ -200,55 +202,78 @@ fn omit_section(message: &mut Map<String, Value>) {
     }
 }
 
-/// Omits agent memory from an entry's parsed line, for the public and agent namespaces: a `pika-memory` custom
-/// entry's `data`; a `pika-room-memory` custom message's `content` and `details`; the `memory` section of system messages, also a compaction's (`omit_section`); the arguments of
-/// memory tool calls and the content and details of their results; and the same of a tool result whose tool called
-/// a memory tool (`crate::derive::nested_memory`), as a codemode script does, with the arguments of those nested
-/// calls, and of its call, which is one of `memory_calls`: the ids of the calls the line makes that are memory through
-/// their results (`crate::derive::memory_calls`). Ids, names, and the rest of the line stay, so the entry tree still
-/// links and an assistant message keeps its other blocks.
+/// Omits memory from a line with the ids of calls that are memory through their results.
 pub fn omit_memory(line: &mut Value, memory_calls: &HashSet<String>) {
+    omit_private(line, memory_calls, &HashSet::new());
+}
+
+/// Omits private payloads before scrubbing, cutting or numbering images. Keep the entry tree, unrelated assistant
+/// blocks and other nested calls intact. Both sets include calls whose results fall outside the requested page.
+pub(super) fn omit_private(line: &mut Value, memory_calls: &HashSet<String>, arena_calls: &HashSet<String>) {
     let Some(entry) = line.as_object_mut() else { return };
     let custom_type = entry.get("customType").and_then(Value::as_str);
-    let (index, rooms) = (custom_type == Some(memory::CUSTOM_TYPE), custom_type == Some(memory::ROOM_CUSTOM_TYPE));
-    match entry.get("type").and_then(Value::as_str) {
-        Some("custom") if index => {
-            entry.insert("data".into(), omitted());
+    match (entry.get("type").and_then(Value::as_str), custom_type) {
+        (Some("custom"), Some(memory::CUSTOM_TYPE)) => {
+            entry.insert("data".into(), omitted(PrivateTool::Memory));
         }
-        Some("custom_message") if rooms => {
+        (Some("custom"), Some(ARENA_TYPE)) => {
+            entry.insert("data".into(), omitted(PrivateTool::Arena));
+        }
+        (Some("custom_message"), Some(memory::ROOM_CUSTOM_TYPE)) => {
             entry.insert("content".into(), OMITTED_SECTION.into());
-            entry.insert("details".into(), omitted());
+            entry.insert("details".into(), omitted(PrivateTool::Memory));
         }
-        Some("compaction") => {
+        (Some("custom_message"), Some(ARENA_READY_TYPE)) => {
+            entry.insert("content".into(), "[foreman-arena omitted]".into());
+            entry.insert("details".into(), omitted(PrivateTool::Arena));
+        }
+        (Some("compaction"), _) => {
             if let Some(system) = entry.get_mut("systemMessage").and_then(Value::as_object_mut) {
                 omit_section(system);
             }
         }
-        Some("message") => {
+        (Some("message"), _) => {
             let Some(message) = entry.get_mut("message") else { return };
-            let nested = crate::derive::nested_memory(message);
+            let private = message
+                .get("toolName")
+                .and_then(Value::as_str)
+                .and_then(PrivateTool::named)
+                .or_else(|| PrivateTool::nested(message));
             let Some(message) = message.as_object_mut() else { return };
-            let own = message.get("toolName").and_then(Value::as_str).is_some_and(memory::is_tool);
             match message.get("role").and_then(Value::as_str) {
                 Some("system") => omit_section(message),
                 Some("assistant") => {
                     for block in message.get_mut("content").and_then(Value::as_array_mut).into_iter().flatten() {
-                        let memory = block["name"].as_str().is_some_and(memory::is_tool)
-                            || block["id"].as_str().is_some_and(|id| memory_calls.contains(id));
-                        if block["type"] == "toolCall" && memory {
-                            *block = omitted_call(block, &["type", "id", "name"]);
+                        if block["type"] != "toolCall" {
+                            continue;
+                        }
+                        let kind = block["name"].as_str().and_then(PrivateTool::named).or_else(|| {
+                            let id = block["id"].as_str()?;
+                            if memory_calls.contains(id) {
+                                Some(PrivateTool::Memory)
+                            } else {
+                                arena_calls.contains(id).then_some(PrivateTool::Arena)
+                            }
+                        });
+                        if let Some(kind) = kind {
+                            *block = omitted_call(block, &["type", "id", "name"], kind);
                         }
                     }
                 }
-                Some("toolResult") if own || nested => {
-                    message.insert("content".into(), json!([{ "type": "text", "text": OMITTED_RESULT }]));
+                Some("toolResult") => {
+                    let Some(kind) = private else { return };
+                    let text = match kind {
+                        PrivateTool::Memory => OMITTED_RESULT,
+                        PrivateTool::Arena => "[foreman-arena tool result omitted]",
+                    };
+                    message.insert("content".into(), json!([{ "type": "text", "text": text }]));
                     if message.contains_key("details") {
-                        message.insert("details".into(), omitted());
+                        message.insert("details".into(), omitted(kind));
                     }
                     let calls = message.get_mut("nestedCalls").and_then(|nested| nested.get_mut("calls"));
                     for call in calls.and_then(Value::as_array_mut).into_iter().flatten() {
-                        if call["name"].as_str().is_some_and(memory::is_tool) {
-                            *call = omitted_call(call, &["id", "name", "status", "durationMs"]);
+                        if let Some(kind) = call["name"].as_str().and_then(PrivateTool::named) {
+                            *call = omitted_call(call, &["id", "name", "status", "durationMs"], kind);
                         }
                     }
                 }
@@ -266,17 +291,21 @@ pub fn entries(entries: &mut [Entry]) {
     scope.finish();
 }
 
-/// An entry's verbatim line without its memory (`omit_memory`, with the ids of the calls it makes that are memory
-/// through their results), scrubbed as session content and written back as one line of JSON. Malformed text becomes a
-/// JSON string; repaired JSON must be serialized even if it contains no credentials.
+/// Scrubs a raw line with the ids of calls that are memory through their results.
 pub fn raw(line: String, memory_calls: &HashSet<String>) -> String {
+    raw_private(line, memory_calls, &HashSet::new())
+}
+
+/// Omit private data, scrub session content and write one line of JSON. Malformed text becomes a JSON string.
+/// Repaired JSON must be serialized even if it contains no credentials.
+pub(super) fn raw_private(line: String, memory_calls: &HashSet<String>, arena_calls: &HashSet<String>) -> String {
     let strict = serde_json::from_str::<serde_json::Value>(&line);
     let unchanged_bytes = strict.is_ok() && !line.contains(['\n', '\r']);
     let Ok(parsed) = strict.or_else(|_| parse_json_lenient(&line)) else {
         return serde_json::to_string(scrub_text(&line).as_ref()).expect("a JSON string serializes");
     };
     let mut value = parsed.clone();
-    omit_memory(&mut value, memory_calls);
+    omit_private(&mut value, memory_calls, arena_calls);
     scrub_content(&mut value);
     if unchanged_bytes && value == parsed { line } else { serde_json::to_string(&value).expect("a JSON value serializes") }
 }
@@ -338,6 +367,24 @@ mod tests {
             omit_memory(&mut line, &HashSet::new());
             assert_eq!(line, unchanged);
         }
+    }
+
+    #[test]
+    fn arena_and_memory_calls_keep_distinct_markers() {
+        let mut line = json!({ "type": "message", "message": { "role": "toolResult", "toolName": "codemode",
+            "content": "private", "details": { "output": "private" }, "nestedCalls": { "calls": [
+                { "name": "foreman_arena", "arguments": { "prompt": "private" }, "error": "private" },
+                { "name": "memory_read", "arguments": { "query": "private" } },
+                { "name": "read", "arguments": { "path": "src/main.rs" } }
+            ] } } });
+        assert!(crate::derive::nested_memory(&line["message"]));
+        omit_private(&mut line, &HashSet::new(), &HashSet::new());
+        assert!(!line.to_string().contains("private"));
+        assert_eq!(line["message"]["details"], json!({ "omitted": "memory" }));
+        let calls = &line["message"]["nestedCalls"]["calls"];
+        assert_eq!(calls[0]["arguments"], json!({ "omitted": "foreman-arena" }));
+        assert_eq!(calls[1]["arguments"], json!({ "omitted": "memory" }));
+        assert_eq!(calls[2]["arguments"], json!({ "path": "src/main.rs" }));
     }
 
     /// A call is memory by its name, or by its id when its result shows it called a memory tool; a result is memory by

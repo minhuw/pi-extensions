@@ -354,9 +354,31 @@ fn dream_session_row(r: &rusqlite::Row) -> rusqlite::Result<DreamSession> {
 /// for a `repo:` scope the sessions whose repository normalizes to its URL, for a `local:` scope the sessions of its
 /// project recorded from its device. Child sessions, whose session link names their parent (subagents, Herder steps,
 /// tickets), are not scope sessions: their parent's transcript holds their reports. Forks, whose parent only their
-/// header names, are. Nor are dream sessions (session-link `agentType` `memory-dream`) and their descendants.
+/// header names, are. Dreams, arena workers and their descendants are never candidates.
 pub fn scope_sessions(conn: &Connection, key: &str) -> rusqlite::Result<Vec<DreamSession>> {
-    let limit = DREAM_SESSION_LIMIT as i64;
+    // A fork with only a header can still descend from an arena worker. Its title may quote the worker's prompt.
+    // Check just the candidates and widen the window only when omitted forks could displace eligible sessions.
+    let mut limit = DREAM_SESSION_LIMIT;
+    loop {
+        let candidates = scope_candidates(conn, key, limit as i64)?;
+        let full = candidates.len() == limit;
+        let mut sessions = Vec::new();
+        for session in candidates {
+            if !crate::hidden::in_arena(conn, &session.id)? {
+                sessions.push(session);
+                if sessions.len() == DREAM_SESSION_LIMIT {
+                    return Ok(sessions);
+                }
+            }
+        }
+        if !full {
+            return Ok(sessions);
+        }
+        limit *= 2;
+    }
+}
+
+fn scope_candidates(conn: &Connection, key: &str, limit: i64) -> rusqlite::Result<Vec<DreamSession>> {
     if let Some(url) = key.strip_prefix("repo:") {
         let mut repos_stmt = conn.prepare_cached(SCOPE_REPOSITORIES_SQL)?;
         let raw_repos = repos_stmt.query_map([], |r| r.get::<_, String>(0))?;

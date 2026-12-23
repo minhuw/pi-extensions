@@ -11,8 +11,8 @@ use serde_json::Value;
 
 pub use session::{LINK_CUSTOM_TYPE, MEMORY_CALLS_TYPE, memory_calls, nested_memory};
 #[cfg(test)]
-pub(crate) use session::MEMORY_CALLS_SQL;
-pub(crate) use session::{TITLE_CHARS, USER_TEXT_CHARS};
+pub(crate) use session::PRIVATE_CALLS_SQL;
+pub(crate) use session::{ARENA_READY_TYPE, ARENA_TYPE, PrivateTool, TITLE_CHARS, USER_TEXT_CHARS, private_calls};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamKind {
@@ -248,7 +248,7 @@ pub fn repair_memory_calls(tx: &Transaction, blobs: &crate::blobs::BlobStore) ->
     }
     // Once every result is marked, so each assistant entry is indexed again once, without all its memory calls.
     for (sid, seq) in calls {
-        search::forget_calls(tx, sid, seq, &memory_calls(tx, sid, seq, seq)?)?;
+        search::forget_calls(tx, sid, seq, &private_calls(tx, sid, seq, seq)?.ids())?;
     }
     Ok(())
 }

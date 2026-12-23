@@ -1,5 +1,5 @@
 //! The agent read API, `{base}/api/agent/v1/`: device tokens with read access, a per-device switch that is on by
-//! default, read every recorded session, published or not, hidden or not, scrubbed as public responses are. Also the
+//! default, read scrubbed sessions, including unpublished and hidden sessions except Arena families. Also the
 //! grant itself (devices routes, pairing, CLI) and `group=session` search's `exclude`, `project`, and `lastAt`. Every
 //! credential here is made up.
 
@@ -455,6 +455,196 @@ async fn agents_read_unpublished_and_hidden_sessions() {
 
     let r = app.get_as("/api/agent/v1/sessions/nope", Some(&reader)).await;
     assert_eq!((r.status, r.json()), (StatusCode::NOT_FOUND, json!({ "error": "not_found" })));
+}
+
+// Every private text marker starts with the same searchable prefix, including the decoded image bytes.
+const ARENA_IMAGE: &str = "cXVva2th"; // quokka
+
+fn arena_parent() -> Vec<String> {
+    let image = json!({ "type": "image", "mimeType": "image/png", "data": ARENA_IMAGE });
+    let code = concat!(
+        "const match = await tools.foreman_arena({description: 'test', prompt: 'quokkascript', category: 'bugfix'});\n",
+        "return await tools.foreman_verdict({match_id: match.details.match_id, verdict: 'B', reason: 'quokkanested'})"
+    );
+    lines(&[
+        header_line(SESSION, "2026-10-20T09:00:00.000Z", "/home/me/code/widgets"),
+        message("e1", None, "2026-10-20T09:00:01.000Z", json!({ "role": "user", "content": "Fix the wombat parser", "timestamp": 1792486801000_i64 })),
+        message("e2", Some("e1"), "2026-10-20T09:00:02.000Z", assistant(json!([
+            { "type": "text", "text": "Checking the wombat parser." },
+            { "type": "toolCall", "id": "dispatch", "name": "foreman_arena", "thoughtSignature": "quokkasignature",
+              "arguments": { "description": "quokkadescription", "prompt": "quokkatask", "category": "bugfix" } },
+        ]), "toolUse", 1792486802000)),
+        json!({ "type": "custom", "id": "e3", "parentId": "e2", "timestamp": "2026-10-20T09:00:03.000Z", "customType": "foreman-arena",
+                "data": { "version": 1, "matchId": "quokkamatch", "phase": "dispatch", "pairKey": "quokkapair", "reset": false,
+                          "description": "quokkadescription", "category": "bugfix", "baseSha": "quokkabase", "preview": image,
+                          "mapping": { "A": { "provider": "fake", "modelId": "quokkamodela" }, "B": { "provider": "fake", "modelId": "quokkamodelb" } } } }),
+        message("e4", Some("e3"), "2026-10-20T09:00:04.000Z", json!({ "role": "toolResult", "toolCallId": "dispatch", "toolName": "foreman_arena",
+            "isError": false, "timestamp": 1792486804000_i64, "content": [{ "type": "text", "text": "quokkareceipt match_id quokkamatch" }, image],
+            "details": { "match_id": "quokkamatch" } })),
+        json!({ "type": "custom", "id": "e5", "parentId": "e4", "timestamp": "2026-10-20T09:00:05.000Z", "customType": "foreman-arena",
+                "data": { "version": 1, "matchId": "quokkamatch", "phase": "ready",
+                          "workers": { "A": { "sessionId": CHILD, "branch": "quokkabranch" }, "B": { "tree": "quokkatree" } } } }),
+        json!({ "type": "custom_message", "id": "e6", "parentId": "e5", "timestamp": "2026-10-20T09:00:06.000Z",
+                "customType": "foreman-arena-ready", "display": false, "content": "Arena match_id quokkamatch\nCandidate A\nquokkaevidencea\nCandidate B\nquokkaevidenceb",
+                "details": { "matchId": "quokkamatch", "patch": "quokkapatch", "preview": image } }),
+        message("e7", Some("e6"), "2026-10-20T09:00:07.000Z", assistant(json!([
+            { "type": "toolCall", "id": "judge", "name": "foreman_verdict",
+              "arguments": { "reason": "quokkareason", "match_id": "quokkamatch", "verdict": "A" } },
+        ]), "toolUse", 1792486807000)),
+        json!({ "type": "custom", "id": "e8", "parentId": "e7", "timestamp": "2026-10-20T09:00:08.000Z", "customType": "foreman-arena",
+                "data": { "version": 1, "matchId": "quokkamatch", "phase": "verdict", "verdict": "A", "reason": "quokkaverdict",
+                          "judge": { "provider": "fake", "modelId": "quokkajudge" } } }),
+        message("e9", Some("e8"), "2026-10-20T09:00:09.000Z", json!({ "role": "toolResult", "toolCallId": "judge", "toolName": "foreman_verdict",
+            "isError": false, "timestamp": 1792486809000_i64, "content": [{ "type": "text", "text": "quokkareveal" }, image],
+            "details": { "match_id": "quokkamatch", "commit": "quokkacommit" } })),
+        message("e10", Some("e9"), "2026-10-20T09:00:10.000Z", assistant(json!([
+            { "type": "toolCall", "id": "cm", "name": "codemode", "arguments": { "code": code, "preview": image } },
+            { "type": "toolCall", "id": "read", "name": "read", "arguments": { "path": "src/wombat.rs" } },
+        ]), "toolUse", 1792486810000)),
+        message("e11", Some("e10"), "2026-10-20T09:00:11.000Z", json!({ "role": "toolResult", "toolCallId": "cm", "toolName": "codemode",
+            "isError": true, "timestamp": 1792486811000_i64, "content": [{ "type": "text", "text": "quokkaoutput" }, image],
+            "details": { "output": "quokkadetails" }, "nestedCalls": { "complete": true, "calls": [
+                { "id": "cm/1", "name": "foreman_arena", "status": "ok",
+                  "arguments": { "description": "test", "prompt": "quokkascript", "category": "bugfix" } },
+                { "id": "cm/2", "name": "foreman_verdict", "status": "error", "error": "quokkaerror",
+                  "arguments": { "match_id": "quokkanestedmatch", "verdict": "B", "reason": "quokkanested", "preview": image } }
+            ] } })),
+        message("e12", Some("e11"), "2026-10-20T09:00:12.000Z", json!({ "role": "toolResult", "toolCallId": "read", "toolName": "read",
+            "isError": false, "timestamp": 1792486812000_i64, "content": [{ "type": "text", "text": "fn wombat() {}" },
+                { "type": "image", "mimeType": "image/png", "data": "aGVsbG8=" }] })),
+        message("e13", Some("e12"), "2026-10-20T09:00:13.000Z", assistant(json!([{ "type": "text", "text": "Fixed the wombat parser." }]), "stop", 1792486813000)),
+    ])
+}
+
+fn arena_child() -> Vec<String> {
+    lines(&[
+        header_line(CHILD, "2026-10-20T09:00:03.000Z", "/home/me/code/widgets"),
+        json!({ "type": "custom", "id": "c1", "parentId": null, "timestamp": "2026-10-20T09:00:03.100Z", "customType": "pi-extensions.session-link",
+                "data": { "kind": "subagent", "agentType": "foreman-arena", "foremanArena": true, "parentSessionId": SESSION, "parentToolCallId": "dispatch" } }),
+        message("c2", Some("c1"), "2026-10-20T09:00:03.200Z", json!({ "role": "user", "timestamp": 1792486803200_i64, "content": [
+            { "type": "text", "text": "Inspect quokkachildprompt" }, { "type": "image", "mimeType": "image/png", "data": ARENA_IMAGE },
+        ] })),
+        message("c3", Some("c2"), "2026-10-20T09:00:04.000Z", assistant(json!([{ "type": "text", "text": "quokkachildreply" }]), "stop", 1792486804000)),
+    ])
+}
+
+/// Publishing the project leaves Arena evidence and the child's transcript accessible only to the logged-in owner.
+#[tokio::test]
+async fn foreman_arena_stays_private_in_a_published_project() {
+    let app = App::new(AuthMode::Password);
+    let reader = app.reader("reader");
+    let parent = arena_parent();
+    let child = arena_child();
+    // The next batch identifies the nested tools and adds a reply to an already private child.
+    let (calls, results) = parent.split_at(11);
+    let (prompt, reply) = child.split_at(3);
+    app.upload(SESSION, calls).await;
+    app.upload(CHILD, prompt).await;
+    app.ingest(json!({ "streams": [
+        stream(&format!("session:{SESSION}"), "session", byte_len(calls), results),
+        stream(&format!("session:{CHILD}"), "session", byte_len(prompt), reply),
+    ] })).await;
+    let cookie = login(&app.app, PASSWORD).await;
+    let publish = Request::patch("/api/v1/settings/publishing")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "project": "widgets", "published": true }).to_string()))
+        .unwrap();
+    let r = app.send(publish).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let owner = async |path: &str| {
+        let request = Request::get(format!("/api/v1/{path}")).header(header::COOKIE, &cookie).body(Body::empty()).unwrap();
+        let r = app.send(request).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
+        r
+    };
+    let images = [
+        (SESSION, 3, 0), (SESSION, 4, 0), (SESSION, 6, 0), (SESSION, 9, 0),
+        (SESSION, 10, 0), (SESSION, 11, 0), (SESSION, 11, 1), (CHILD, 2, 0),
+    ].map(|(id, seq, index)| format!("sessions/{id}/entries/{seq}/image/{index}"));
+    for reindexed in [false, true] {
+        if reindexed {
+            pika::reindex::reindex(&app.env.store).unwrap();
+        }
+        let detail = owner(&format!("sessions/{CHILD}")).await.json();
+        assert_eq!((&detail["parentSessionId"], &detail["hidden"], &detail["hiddenBy"]), (&json!(SESSION), &json!(true), &json!(CHILD)));
+        let entries = owner(&format!("sessions/{SESSION}/entries")).await.text();
+        for mark in [
+            "quokkamodela", "quokkamodelb", "quokkabranch", "quokkaevidencea", "quokkaevidenceb", "quokkapatch", "quokkaverdict",
+            "quokkatask", "quokkareceipt", "quokkareason", "quokkareveal", "quokkascript", "quokkanestedmatch", "quokkaoutput",
+        ] {
+            assert!(entries.contains(mark), "owner missing {mark}: {entries}");
+        }
+        let transcript = owner(&format!("sessions/{CHILD}/entries")).await.text();
+        assert!(transcript.contains("quokkachildprompt") && transcript.contains("quokkachildreply"), "{transcript}");
+        let trace = owner(&format!("sessions/{SESSION}/trace")).await.text();
+        for mark in ["quokkadescription", "quokkareason", "quokkascript"] {
+            assert!(trace.contains(mark), "owner trace missing {mark}: {trace}");
+        }
+        for (id, lines) in [(SESSION, &parent), (CHILD, &child)] {
+            for (seq, line) in lines.iter().enumerate() {
+                let path = format!("sessions/{id}/entries/{seq}/raw");
+                assert_eq!(&owner(&path).await.text(), line, "owner {path}");
+            }
+        }
+        for path in &images {
+            assert_eq!(owner(path).await.body, b"quokka", "owner {path}");
+        }
+
+        for (namespace, token) in [("public/v1", None), ("agent/v1", Some(reader.as_str()))] {
+            let read = async |path: &str| {
+                let url = format!("/api/{namespace}/{path}");
+                let r = app.get_as(&url, token).await;
+                let text = r.text();
+                assert!(matches!(r.status, StatusCode::OK | StatusCode::NOT_FOUND | StatusCode::FORBIDDEN), "{url} {}: {text}", r.status);
+                assert!(!text.contains("quokka") && !text.contains(ARENA_IMAGE) && !text.contains(CHILD), "{url} reindexed={reindexed}: {text}");
+                r
+            };
+            let list = read("sessions").await;
+            assert!(list.text().contains(SESSION), "{namespace}: {}", list.text());
+            for (suffix, visible) in [
+                ("", "Fix the wombat parser"), ("/tree", "Fix the wombat parser"), ("/turns", "Fixed the wombat parser."),
+                ("/trace", "src/wombat.rs"), ("/entries", "fn wombat() {}"),
+            ] {
+                let path = format!("sessions/{SESSION}{suffix}");
+                let r = read(&path).await;
+                assert_eq!(r.status, StatusCode::OK, "{namespace} {path}");
+                assert!(r.text().contains(visible), "{namespace} {path}: {}", r.text());
+            }
+            // The nested call's result is outside this page.
+            read(&format!("sessions/{SESSION}/entries?from=10&to=10")).await;
+            for suffix in ["", "/tree", "/turns", "/trace", "/entries", "/updates", "/entries/2/raw", "/entries/3/raw"] {
+                let path = format!("sessions/{CHILD}{suffix}");
+                assert_eq!(read(&path).await.status, StatusCode::NOT_FOUND, "{namespace} {path}");
+            }
+            for seq in 0..parent.len() {
+                let raw = read(&format!("sessions/{SESSION}/entries/{seq}/raw")).await;
+                if namespace == "public/v1" && seq == 1 {
+                    assert!(raw.text().contains("Fix the wombat parser"));
+                }
+            }
+            for path in &images {
+                read(path).await;
+            }
+            if namespace == "public/v1" {
+                assert!(read(&format!("sessions/{SESSION}/updates")).await.text().contains("Fixed the wombat parser."));
+                assert_eq!(read(&format!("sessions/{SESSION}/entries/12/image/0")).await.body, b"hello");
+            }
+            for group in ["entry", "session"] {
+                let private = read(&format!("search?q=quokka&prefix=true&group={group}")).await.json();
+                assert_eq!(private["items"], json!([]), "{namespace} {group} reindexed={reindexed}");
+                let visible = read(&format!("search?q=wom&prefix=true&group={group}")).await.json();
+                assert_eq!(visible["items"][0]["sessionId"], SESSION, "{namespace} {group}: {visible}");
+                if group == "entry" {
+                    let hits = visible["items"].as_array().unwrap();
+                    for kind in ["user", "assistant", "tool-call", "tool-result"] {
+                        assert!(hits.iter().any(|h| h["kind"] == kind), "{namespace} missing {kind}: {visible}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Asserts that `agent` is `owner` with only credentials replaced, bar the fields the agent namespace leaves out.

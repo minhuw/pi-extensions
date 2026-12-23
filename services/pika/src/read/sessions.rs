@@ -76,8 +76,7 @@ pub struct SessionSummary {
     /// public view. Public responses never set it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
-    /// Owner responses only: the hidden session that hides this one, its own id when the owner hid it or it is a
-    /// dream's.
+    /// The session that hides this one, its own id when the owner hid it or its link hides it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden_by: Option<String>,
     /// The raw sort key, for cursors.
@@ -233,15 +232,27 @@ fn distinct(conn: &Connection, sql: &str) -> ReadResult<Vec<String>> {
 }
 
 impl SessionSummary {
+    pub(crate) fn arena_worker(&self) -> bool {
+        self.link.as_ref().and_then(|link| link.get("agentType")).and_then(Value::as_str) == Some(crate::derive::ARENA_TYPE)
+    }
+
     fn named(mut self, names: &DeviceNames) -> SessionSummary {
         self.device_name = names.of(&self.device);
         self
     }
 }
 
+fn session_filter(public: bool, agent: bool) -> Option<&'static str> {
+    if public { Some(super::publishing::SESSION_FILTER) } else if agent { Some(crate::hidden::AGENT_FILTER) } else { None }
+}
+
 /// The devices of recorded sessions, by name case-insensitively, then id.
 pub fn facets_scoped(conn: &Connection, public: bool) -> ReadResult<Facets> {
-    let scope = if public { format!(" WHERE {}", super::publishing::SESSION_FILTER) } else { String::new() };
+    facets_for(conn, public, false)
+}
+
+pub(crate) fn facets_for(conn: &Connection, public: bool, agent: bool) -> ReadResult<Facets> {
+    let scope = session_filter(public, agent).map(|filter| format!(" WHERE {filter}")).unwrap_or_default();
     let names = DeviceNames::load(conn)?;
     let mut devices: Vec<FacetDevice> = distinct(conn, &format!("SELECT DISTINCT s.device FROM sessions s{scope} ORDER BY s.device"))?
         .into_iter()
@@ -252,7 +263,7 @@ pub fn facets_scoped(conn: &Connection, public: bool) -> ReadResult<Facets> {
         devices,
         projects: distinct(conn, &format!(
             "SELECT DISTINCT s.project FROM sessions s{scope}{} s.project IS NOT NULL ORDER BY s.project",
-            if public { " AND" } else { " WHERE" },
+            if scope.is_empty() { " WHERE" } else { " AND" },
         ))?,
         models: distinct(conn, &format!(
             "SELECT DISTINCT m.model FROM session_models m JOIN sessions s USING (sid){scope} ORDER BY m.model",
@@ -262,14 +273,14 @@ pub fn facets_scoped(conn: &Connection, public: bool) -> ReadResult<Facets> {
 
 #[cfg(test)]
 pub(crate) fn list_query(p: &Params, limit: i64) -> ReadResult<(String, Vec<Sql>)> {
-    list_query_scoped(p, limit, false)
+    list_query_scoped(p, limit, false, false)
 }
 
 /// The session list statement and its arguments. `from` and `to` bound `lastAt` (inclusive). Each combination of the
 /// device and project filters walks an index in `lastAt` order; `root`, `model`, and the time bounds filter along it.
 /// `root` looks each session's parent up by id, so it also lists a child whose parent is not recorded (or, in public,
 /// not published): stepping over the children between root sessions costs a lookup each.
-fn list_query_scoped(p: &Params, limit: i64, public: bool) -> ReadResult<(String, Vec<Sql>)> {
+fn list_query_scoped(p: &Params, limit: i64, public: bool, agent: bool) -> ReadResult<(String, Vec<Sql>)> {
     let (root, device, project) = (p.bool("root")?, p.get("device"), p.get("project"));
     // Without statistics SQLite may prefer sessions_parent for `root` and then sort, so name the index.
     let index = match (device.is_some(), project.is_some()) {
@@ -280,8 +291,8 @@ fn list_query_scoped(p: &Params, limit: i64, public: bool) -> ReadResult<(String
     };
     let mut sql = format!("SELECT {SUMMARY_COLUMNS} FROM sessions s INDEXED BY {index} WHERE 1");
     let mut args: Vec<Sql> = Vec::new();
-    if public {
-        sql.push_str(&format!(" AND {}", super::publishing::SESSION_FILTER));
+    if let Some(filter) = session_filter(public, agent) {
+        sql.push_str(&format!(" AND {filter}"));
     }
     if root {
         sql.push_str(" AND NOT EXISTS (SELECT 1 FROM sessions parent WHERE parent.id = s.parent_session_id");
@@ -327,10 +338,14 @@ fn list_query_scoped(p: &Params, limit: i64, public: bool) -> ReadResult<(String
 
 /// The session list, newest `lastAt` first.
 pub fn list_scoped(conn: &Connection, p: &Params, public: bool) -> ReadResult<Page<SessionSummary>> {
+    list_for(conn, p, public, false)
+}
+
+pub(crate) fn list_for(conn: &Connection, p: &Params, public: bool, agent: bool) -> ReadResult<Page<SessionSummary>> {
     // One snapshot for the page query and public summary enrichment when called outside scoped_query.
     let _tx = (public && conn.is_autocommit()).then(|| conn.unchecked_transaction()).transpose()?;
     let limit = p.limit(LIST_LIMIT, MAX_LIST_LIMIT)?;
-    let (sql, args) = list_query_scoped(p, limit, public)?;
+    let (sql, args) = list_query_scoped(p, limit, public, agent)?;
     let items = conn
         .prepare_cached(&sql)?
         .query_map(params_from_iter(args), summary)?
@@ -410,12 +425,20 @@ fn tree_node(r: &Row, depth: usize) -> rusqlite::Result<TreeNode> {
 }
 
 pub fn tree_scoped(conn: &Connection, id: &str, public: bool) -> ReadResult<SessionTree> {
-    tree_limited(conn, id, public, MAX_TREE_NODES, MAX_TREE_DEPTH)
+    tree_for(conn, id, public, false)
+}
+
+pub(crate) fn tree_for(conn: &Connection, id: &str, public: bool, agent: bool) -> ReadResult<SessionTree> {
+    walk_tree(conn, id, public, agent, MAX_TREE_NODES, MAX_TREE_DEPTH)
 }
 
 /// `tree` with its limits as parameters. The path from the root to `id` is always listed, even past `max_nodes`.
 pub fn tree_limited(conn: &Connection, id: &str, public: bool, max_nodes: usize, max_depth: usize) -> ReadResult<SessionTree> {
-    // One snapshot for the whole walk. The public HTTP scope may already hold one for authorization.
+    walk_tree(conn, id, public, false, max_nodes, max_depth)
+}
+
+fn walk_tree(conn: &Connection, id: &str, public: bool, agent: bool, max_nodes: usize, max_depth: usize) -> ReadResult<SessionTree> {
+    // One snapshot for the whole walk. The HTTP scope may already hold one for authorization.
     let _tx = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
     let mut stmt = conn.prepare_cached(&tree_node_sql(public))?;
     let mut root = stmt.query_row([id], |r| tree_node(r, 0)).map_err(not_found)?;
@@ -439,6 +462,7 @@ pub fn tree_limited(conn: &Connection, id: &str, public: bool, max_nodes: usize,
     let mut walk = TreeWalk {
         conn,
         public,
+        agent,
         names: DeviceNames::load(conn)?,
         path,
         visited: HashSet::new(),
@@ -472,6 +496,7 @@ pub fn tree_limited(conn: &Connection, id: &str, public: bool, max_nodes: usize,
 struct TreeWalk<'a> {
     conn: &'a Connection,
     public: bool,
+    agent: bool,
     names: DeviceNames,
     /// The sessions from the root to the requested one, listed whatever the node limit.
     path: HashSet<String>,
@@ -490,12 +515,17 @@ impl TreeWalk<'_> {
         node.summary.device_name = self.names.of(&node.summary.device);
         let idx = self.nodes.len();
         self.nodes.push(node);
-        let children = self
+        let mut children = self
             .conn
             .prepare_cached(&tree_children_sql(self.public))?
             .query_map([&id], |r| tree_node(r, depth + 1))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if self.public {
+        if self.agent {
+            // The requested session and its ancestors have passed the arena check. Prune the whole worker branch
+            // before it can consume the node limit or expose a title derived from a prompt.
+            children.retain(|child| !child.summary.arena_worker());
+        }
+        if self.public || self.agent {
             self.nodes[idx].summary.child_count = children.len() as i64;
         }
         for child in children {
@@ -642,7 +672,7 @@ mod tests {
                     set(3, "model", "m");
                     set(4, "from", "1000");
                     set(5, "cursor", &crate::read::encode_cursor(&[json!(5), json!("x")]));
-                    let (sql, args) = list_query_scoped(&p, 50, false).unwrap();
+                    let (sql, args) = list_query_scoped(&p, 50, false, false).unwrap();
                     let plan: Vec<String> = conn
                         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
                         .query_map(params_from_iter(args), |r| r.get::<_, String>(3))?

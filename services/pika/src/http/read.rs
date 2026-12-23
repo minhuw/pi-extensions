@@ -23,8 +23,7 @@ use crate::store::Store;
 struct Scope {
     /// Only published sessions, without owner-only metadata.
     public: bool,
-    /// Session text scrubbed of credentials, as "Redaction" in the spec describes, and without agent memory, as
-    /// "Scrubbing" under "Memory" does: the public and agent namespaces.
+    /// Scrub credentials and omit memory and arena data in the public and agent namespaces.
     redact: bool,
     /// The namespace whose image route entries' images link to; the agent namespace has none.
     images: Option<&'static str>,
@@ -32,8 +31,22 @@ struct Scope {
 
 const OWNER: Scope = Scope { public: false, redact: false, images: Some("v1") };
 const PUBLIC: Scope = Scope { public: true, redact: true, images: Some("public/v1") };
-/// The owner's visibility, with the public namespace's scrubbing.
+/// Includes unpublished and hidden sessions except arena workers and their descendants.
 const AGENT: Scope = Scope { public: false, redact: true, images: None };
+
+impl Scope {
+    fn agent(self) -> bool {
+        self.redact && !self.public
+    }
+
+    fn mark(self, conn: &rusqlite::Connection, marks: &mut Marks, session: &mut read::sessions::SessionSummary) -> ReadResult<()> {
+        marks.mark(conn, session)?;
+        if self.agent() && session.child_count > 0 {
+            session.child_count -= crate::hidden::arena_children(conn, &session.id)?;
+        }
+        Ok(())
+    }
+}
 
 /// Anonymous aggregates: usage totals without session identifiers or contents.
 fn aggregate_routes() -> Router<AppState> {
@@ -77,8 +90,8 @@ pub fn public_routes() -> Router<AppState> {
         .layer(middleware::from_fn(no_store))
 }
 
-/// `{base}/api/agent/v1/`: every recorded session, scrubbed as public responses are, for pi agents on a device with
-/// read access. An explicit allowlist like the public one; unknown paths are 404 without authentication.
+/// `{base}/api/agent/v1/`: scrubbed session reads for pi agents on a device with read access. An explicit
+/// allowlist like the public one. Unknown paths are 404 without authentication.
 pub fn agent_routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/facets", get(facets))
@@ -158,7 +171,7 @@ async fn publish(State(state): State<AppState>, Json(body): Json<Publish>) -> Re
     }
 }
 
-/// Public authorization and the resource read share a SQLite snapshot, including blob lookups.
+/// Public and agent authorization share a SQLite snapshot with the resource read, including blob lookups.
 async fn scoped_query<T: Send + 'static>(
     state: &AppState,
     scope: Scope,
@@ -166,10 +179,14 @@ async fn scoped_query<T: Send + 'static>(
     f: impl FnOnce(&Store, &rusqlite::Connection) -> ReadResult<T> + Send + 'static,
 ) -> ReadResult<T> {
     query(state, move |store, conn| {
-        if scope.public {
+        if scope.redact {
             let tx = conn.unchecked_transaction()?;
             if let Some(id) = id {
-                read::publishing::require(&tx, &id)?;
+                if scope.public {
+                    read::publishing::require(&tx, &id)?;
+                } else if crate::hidden::in_arena(&tx, &id)? {
+                    return Err(ReadError::NotFound);
+                }
             }
             f(store, &tx)
         } else {
@@ -303,16 +320,16 @@ async fn extension_usage(State(state): State<AppState>, Query(params): QueryPara
 }
 
 async fn facets(State(state): State<AppState>, Extension(scope): Extension<Scope>) -> Response {
-    scoped_json(&state, scope, None, move |_, conn| read::sessions::facets_scoped(conn, scope.public)).await
+    scoped_json(&state, scope, None, move |_, conn| read::sessions::facets_for(conn, scope.public, scope.agent())).await
 }
 
 async fn sessions(State(state): State<AppState>, Extension(scope): Extension<Scope>, Query(params): QueryParams) -> Response {
     scoped_json(&state, scope, None, move |_, conn| {
-        let mut page = read::sessions::list_scoped(conn, &Params(params), scope.public)?;
+        let mut page = read::sessions::list_for(conn, &Params(params), scope.public, scope.agent())?;
         if !scope.public {
             let mut marks = Marks::load(conn)?;
             for session in &mut page.items {
-                marks.mark(conn, session)?;
+                scope.mark(conn, &mut marks, session)?;
             }
         }
         if scope.redact {
@@ -329,10 +346,13 @@ async fn session(State(state): State<AppState>, Extension(scope): Extension<Scop
         if scope.public {
             read::publishing::detail(conn, &mut detail)?;
         } else {
+            if scope.agent() {
+                detail.children.retain(|child| !child.summary.arena_worker());
+            }
             let mut marks = Marks::load(conn)?;
-            marks.mark(conn, &mut detail.summary)?;
+            scope.mark(conn, &mut marks, &mut detail.summary)?;
             for child in &mut detail.children {
-                marks.mark(conn, &mut child.summary)?;
+                scope.mark(conn, &mut marks, &mut child.summary)?;
             }
         }
         if scope.redact {
@@ -345,7 +365,7 @@ async fn session(State(state): State<AppState>, Extension(scope): Extension<Scop
 
 async fn tree(State(state): State<AppState>, Extension(scope): Extension<Scope>, Path(id): Path<String>) -> Response {
     scoped_json(&state, scope, Some(id.clone()), move |_, conn| {
-        let mut tree = read::sessions::tree_scoped(conn, &id, scope.public)?;
+        let mut tree = read::sessions::tree_for(conn, &id, scope.public, scope.agent())?;
         if !scope.public {
             let mut marks = Marks::load(conn)?;
             for node in &mut tree.nodes {

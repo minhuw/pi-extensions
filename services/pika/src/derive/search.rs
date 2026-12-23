@@ -9,12 +9,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
 use crate::blobs::BlobStore;
-use crate::memory;
 use crate::redact::{Scope, scrub_cut_text, scrub_text};
 use crate::util::{cut_bytes, parse_json_lenient};
 
 use super::session::content_text;
-use super::{str_field, time_field};
+use super::{PrivateTool, str_field, time_field};
 
 /// Marks the start and end of a match in snippets; stripped from indexed text so they cannot occur in it.
 pub const MARK_START: char = '\u{2}';
@@ -95,8 +94,8 @@ struct AssistantText {
 /// Discover across one assistant entry before replacing or capping any document. Copy only searchable text,
 /// names and arguments, not image blocks or call metadata. A later call can explain an earlier bare echo,
 /// even when its secret field lies beyond the index cap or only one sibling is requested by a rewrite batch.
-/// A memory tool call is never indexed, like an empty one, and its arguments take no part in discovery. A call in
-/// `exclude`, which is memory through its result's nested calls (`super::nested_memory`), is not indexed either, but
+/// A private tool call is never indexed, like an empty one, and its arguments take no part in discovery. A call in
+/// `exclude`, which is private through its result's nested calls, is not indexed either, but
 /// its arguments take part in discovery: they did when the entry was indexed before its result showed what the call
 /// was, and its siblings' documents keep the text they were indexed with.
 fn assistant_text(content: Option<&Value>, exclude: &HashSet<String>) -> AssistantText {
@@ -106,7 +105,7 @@ fn assistant_text(content: Option<&Value>, exclude: &HashSet<String>) -> Assista
     let mut arguments: Vec<_> = calls.iter()
         .map(|block| {
             let name = str_field(block, "name").unwrap_or("");
-            (!memory::is_tool(name)).then(|| (name.to_owned(), block.get("arguments").cloned().unwrap_or(Value::Null)))
+            PrivateTool::named(name).is_none().then(|| (name.to_owned(), block.get("arguments").cloned().unwrap_or(Value::Null)))
         })
         .collect();
     let mut scope = Scope::new();
@@ -173,8 +172,8 @@ fn insert_calls(tx: &Transaction, sid: i64, seq: i64, at: i64, calls: Vec<Option
 }
 
 /// Removes the call documents of the assistant entry at `seq` and indexes its calls again from its line, at the time,
-/// part numbers, and text they had, except those in `exclude`: calls that its results show are memory
-/// (`super::nested_memory`). The entry's own text keeps its document. An entry whose line is in the blob store (over
+/// part numbers, and text they had, except those in `exclude` that its results show are private.
+/// The entry's own text keeps its document. An entry whose line is in the blob store (over
 /// 1 MiB), which derive cannot read, keeps no call document; so does one whose line is not an assistant message.
 pub(super) fn forget_calls(tx: &Transaction, sid: i64, seq: i64, exclude: &HashSet<String>) -> Result<()> {
     let at: Option<i64> = tx
@@ -234,7 +233,7 @@ fn insert_text(tx: &Transaction, sid: i64, seq: i64, part: i64, at: i64, kind: K
     Ok(())
 }
 
-/// Removes the session's documents, as for a dream's session indexed before its link arrived (`crate::hidden`).
+/// Removes a private session's documents indexed before its link arrived (`crate::hidden`).
 pub fn remove(conn: &Connection, sid: i64) -> rusqlite::Result<()> {
     remove_where(conn, "sid = ?1", [sid])
 }
@@ -320,8 +319,8 @@ impl Sources {
         let assistant = match value.get("message")
             .filter(|message| str_field(&value, "type") == Some("message") && str_field(message, "role") == Some("assistant"))
         {
-            // Calls that are memory through their results have no document, so they take no part in the probe below.
-            Some(message) => Some(assistant_text(message.get("content"), &super::memory_calls(tx, sid, seq, seq).ok()?)),
+            // Calls that are private through their results have no document and take no part in the probe below.
+            Some(message) => Some(assistant_text(message.get("content"), &super::private_calls(tx, sid, seq, seq).ok()?.ids())),
             None => None,
         };
         #[cfg(test)]

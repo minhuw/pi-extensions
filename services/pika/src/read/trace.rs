@@ -766,8 +766,7 @@ pub fn trace_if_changed(
 
 /// The trace; one to `redact` (public or agent) keeps original text and structured arguments for `redaction::trace` to
 /// scrub in one scope after any publication filtering, then select, format and cut summaries, and has no `ticket`. Its
-/// memory tool calls, and calls that are memory through their results' nested calls (`crate::derive::memory_calls`),
-/// keep no arguments, so their `summary` is empty.
+/// private tool calls, including calls with private nested calls, keep no arguments, so their `summary` is empty.
 pub fn trace_scoped(conn: &Connection, blobs: &BlobStore, id: &str, redact: bool) -> ReadResult<Trace> {
     // One snapshot for every table.
     // Reuse the caller's snapshot when publication was checked in it.
@@ -792,6 +791,8 @@ fn build(tx: &Connection, blobs: &BlobStore, id: &str, redact: bool) -> ReadResu
     let mut children =
         tx.prepare_cached(CHILDREN_SQL)?.query_map([id], child_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     if redact {
+        // Remove arena workers before linking their parent's tool calls to them. The child title may be its prompt.
+        children.retain(|child| child.agent_type.as_deref() != Some(crate::derive::ARENA_TYPE));
         // A ticket's branch and title are link data, which is not scrubbed: owner-only, like `SessionSummary.link`.
         children.iter_mut().for_each(|child| child.ticket = None);
     }
@@ -803,9 +804,9 @@ fn build(tx: &Connection, blobs: &BlobStore, id: &str, redact: bool) -> ReadResu
         }
     }
 
-    // Calls that are memory through their results' nested calls, as memory tools' calls are by name.
-    let memory_calls =
-        if redact { crate::derive::memory_calls(tx, sid, i64::MIN, i64::MAX)? } else { Default::default() };
+    // Calls that are private through their results' nested calls.
+    let private_calls =
+        if redact { crate::derive::private_calls(tx, sid, i64::MIN, i64::MAX)?.ids() } else { Default::default() };
     let mut records = Vec::new();
     let mut calls_per_seq: HashMap<i64, i64> = HashMap::new();
     let mut stmt = tx.prepare_cached(TOOL_CALLS_SQL)?;
@@ -826,9 +827,9 @@ fn build(tx: &Connection, blobs: &BlobStore, id: &str, redact: bool) -> ReadResu
         } else {
             arguments.map(|args| arguments_summary(name.as_deref().unwrap_or(""), args)).unwrap_or_default()
         };
-        let memory = name.as_deref().is_some_and(crate::memory::is_tool) || memory_calls.contains(&call_id);
+        let private = name.as_deref().and_then(crate::derive::PrivateTool::named).is_some() || private_calls.contains(&call_id);
         let arguments =
-            if redact && !memory { arguments.and_then(|args| parse_json_lenient(args).ok()) } else { None };
+            if redact && !private { arguments.and_then(|args| parse_json_lenient(args).ok()) } else { None };
         let started: Option<i64> = r.get(7)?;
         records.push(Record::Tool(ToolRecord {
             seq,
