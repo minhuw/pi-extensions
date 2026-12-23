@@ -315,6 +315,10 @@ it("appends only Arena tool changes and hidden guidance after the cached prefix"
 	expect(arena.messages).toHaveLength(1);
 	const [message] = arena.messages;
 	const reportGuidance = "instruct both workers to omit model, provider, branch, and timing details from their reports";
+	for (const prompt of [ordinary.messages[0], message]) {
+		expect(prompt).toContain("For Herder runs, use herder_step or herder_workflow");
+		expect(prompt).toContain("Personally review the diff and check results before allowing integration");
+	}
 	expect(ordinary.messages[0]).not.toContain(reportGuidance);
 	expect(h.session.sessionManager.getBranch()).toContainEqual(expect.objectContaining({
 		type: "custom_message", customType: "swarm", display: false, content: message,
