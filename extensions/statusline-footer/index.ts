@@ -53,7 +53,7 @@ import {
 	type CacheLensReloadSnapshot,
 } from "./cache-lens.ts";
 import { openCacheOverlay } from "./cache-overlay.ts";
-import { createForemanPicker } from "./foreman.ts";
+import { attachForemanProgress, createForemanPicker, renderForemanRows } from "./foreman.ts";
 import { PROCESS_STATUS_KEY, type ReadyService, watchProcesses } from "./processes.ts";
 import {
 	compactionThreshold,
@@ -744,8 +744,9 @@ function renderSpokesman(theme: Theme, statuses: ReadonlyMap<string, string>): s
 }
 
 /** Longest first, keeping the board intact when only the plain badge fits. */
-function renderModes(theme: Theme, statuses: ReadonlyMap<string, string>, sessionId: string, picker: SessionState["foreman"]): string[] {
-	const picks = picker?.read(sessionId) ?? [];
+function renderModes(theme: Theme, statuses: ReadonlyMap<string, string>, sessionId: string, state: SessionState, compact = false): string[] {
+	const count = state.progress?.displays.size;
+	const picks = count ? (compact ? [`A/B ×${count}`] : []) : state.foreman?.read(sessionId) ?? [];
 	const badge = cluster(statusKeys("mode").map((key) => {
 		const raw = statuses.get(key);
 		if (!raw) return undefined;
@@ -870,6 +871,7 @@ const EDIT_TOOLS = new Set(["edit", "write"]);
 
 interface SessionState {
 	foreman?: ReturnType<typeof createForemanPicker>;
+	progress?: ReturnType<typeof attachForemanProgress>;
 	statsCache?: StatsCache;
 	metrics: StreamMetrics;
 	cacheLens: CacheLensTracker;
@@ -1995,7 +1997,7 @@ function renderCompact(
 		renderLanguage(theme, statuses),
 		workflow,
 		renderSpokesman(theme, statuses),
-		renderModes(theme, statuses, ctx.sessionManager.getSessionId(), state.foreman),
+		renderModes(theme, statuses, ctx.sessionManager.getSessionId(), state, true),
 		collaboration,
 	);
 }
@@ -2062,10 +2064,12 @@ function renderFull(
 		renderLanguage(theme, extensionStatuses),
 		undefined,
 		renderSpokesman(theme, extensionStatuses),
-		renderModes(theme, extensionStatuses, ctx.sessionManager.getSessionId(), state.foreman),
+		renderModes(theme, extensionStatuses, ctx.sessionManager.getSessionId(), state),
 	);
 
-	return [line1, ...renderDetailRows(ctx, theme, footerData, width, state, s, tier)];
+	const rows = [line1, ...renderDetailRows(ctx, theme, footerData, width, state, s, tier)];
+	if (state.progress) rows.push(...renderForemanRows(state.progress.displays, theme, width));
+	return rows;
 }
 
 /** A model id without its vendor prefix, keeping the version: `claude-opus-5-5` reads `opus-5-5`. */
@@ -2125,7 +2129,8 @@ function renderPhone(
 			return alert ? [renderStatus(theme, alert, key)] : [];
 		});
 	const room = Math.max(0, width - 1);
-	const tail = [cost, ...alerts];
+	const count = state.progress?.displays.size;
+	const tail = [cost, ...alerts, ...(count ? [theme.fg("accent", `A/B ×${count}`)] : [])];
 	const line = (head: string) => cluster([liveMark, queuedMark, head, thinking, context, ...tail], sep);
 	while (tail.length && visibleWidth(line(name)) > room) tail.pop();
 	if (visibleWidth(line(name)) > room) thinking = undefined;
@@ -2505,9 +2510,13 @@ export default function (pi: ExtensionAPI) {
 		const picker = state.foreman ?? createForemanPicker(ctx.sessionManager.getSessionId(), () => state.requestRender?.());
 		ctx.ui.setFooter((tui, theme, footerData) => {
 			state.foreman = picker;
+			const progress = attachForemanProgress(ctx.sessionManager, () => tui.requestRender());
+			state.progress = progress;
 			const unwatch = picker.watch(pi.events);
-			const stop = () => {
+			const stop = (reason: "session" | "footer" = "session") => {
 				unwatch();
+				progress.dispose(reason);
+				state.progress = undefined;
 				state.foreman = undefined;
 				stopWatchingForeman = undefined;
 			};
@@ -2544,7 +2553,7 @@ export default function (pi: ExtensionAPI) {
 			return {
 				dispose() {
 					disposed = true;
-					if (stopWatchingForeman === stop) stop();
+					if (stopWatchingForeman === stop) stop("footer");
 					unsubBranch();
 					if (timer) {
 						clearTimeout(timer);

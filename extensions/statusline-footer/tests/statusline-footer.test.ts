@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CacheLensTracker } from "../cache-lens.ts";
 import type { CacheOverlay } from "../cache-overlay.ts";
 import { SWARM_BOARDS } from "../swarm-board.ts";
+import { createArenaWidget } from "../../delegation/arena-widget.ts";
 import statuslineFooter, {
 	DESK_RANKS,
 	FOOTER_TIERS,
@@ -5660,6 +5661,132 @@ describe("statusline footer visual & live signal overhaul", () => {
 		}
 	});
 
+	describe("Foreman progress", () => {
+		async function start() {
+			const h = createHarness("shared-id", "tui", {
+				extensionStatuses: [], keyedExtensionStatuses: { foreman: "👷 foreman" },
+				theme: { fg: (_, text) => `\x1b[36m${text}\x1b[39m`, bold: text => text },
+			});
+			const widget = vi.fn();
+			Object.assign(h.ctx.ui, { setWidget: widget });
+			statuslineFooter(h.pi);
+			await h.emit("session_start", { reason: "startup" });
+			return { ...h, widget, lines: (width = 193) => h.getFooter()!.render(width).map(strip) };
+		}
+
+		it("keeps five live tasks in the last three rows and preserves metrics, width and anonymity", async () => {
+			const h = await start();
+			const base = h.lines();
+			const tasks = Array.from({ length: 5 }, (_, i) => {
+				const task = createArenaWidget(h.ctx, `Arena · Task ${i} 中文\x1b]0;hidden\x07`, `task-${i}`)!;
+				task.update("A", { activity: "reading", tokens: 2500, durationMs: 8000 });
+				task.update("B", { activity: "done", tokens: 800, durationMs: 3000 });
+				return task;
+			});
+			try {
+				expect(h.widget).not.toHaveBeenCalled();
+				expect(h.requestRender).toHaveBeenCalled();
+				const rows = h.lines();
+				expect(rows.slice(0, -3)).toEqual(base);
+				expect(rows.at(-3)).toContain("Foreman");
+				expect(rows.at(-3)?.match(/Task \d 中文/g)).toHaveLength(5);
+				expect(rows.join(" ")).not.toMatch(/hidden|default #|alpha|beta/);
+				expect(rows.at(-2)?.match(/A . reading .*?2\.5k tok/g)).toHaveLength(5);
+				expect(rows.at(-1)?.match(/B ✓ done +0:03 800 tok/g)).toHaveLength(5);
+				for (const width of [72, 83, 85, 98, 120, 139, 174, 175, 193, 280]) {
+					const lines = h.getFooter()!.render(width);
+					expect(strip(lines.at(-3)!)).toContain("Foreman");
+					for (const line of lines.slice(-3)) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+				}
+				expect(h.lines(120).at(-2)?.match(/reading/g)).toHaveLength(5);
+				expect(h.lines(72).at(-2)).toContain("+1");
+				tasks[4]!.ready();
+				expect(h.lines(72).at(-3)).toContain("review");
+				expect(h.lines(71)).toHaveLength(1);
+				expect(h.lines(71)[0]).toContain("A/B ×5");
+				await h.runCommand("footer", "compact");
+				expect(h.lines()).toHaveLength(1);
+				expect(h.lines()[0]).toContain("A/B ×5");
+				await h.runCommand("footer", "full");
+				expect(h.lines().at(-3)).toContain("awaiting verdict");
+				expect(h.widget).not.toHaveBeenCalled();
+			} finally {
+				for (const task of tasks) task.dispose();
+				expect(h.lines()).toHaveLength(base.length);
+				h.disposeFooter();
+				await h.emit("session_shutdown", { reason: "quit" });
+			}
+		});
+
+		it("keeps review and reveal local to one TUI and clears the rows after four seconds", async () => {
+			vi.useFakeTimers();
+			const h = await start();
+			const sibling = await start();
+			try {
+				const original = h.lines().length;
+				const task = createArenaWidget({ ...h.ctx }, "Arena · Fix bounds")!;
+				task.update("A", { activity: "editing" });
+				vi.advanceTimersByTime(3000);
+				expect(h.lines().at(-2)).toContain("0:03");
+				task.ready(true);
+				expect(h.lines().at(-3)).toContain("queued for review");
+				task.ready();
+				expect(h.lines().at(-3)).toContain("awaiting verdict");
+				task.reveal({ A: "alpha", B: "beta" }, "Verdict · tie");
+				expect(h.lines().at(-3)).toContain("Verdict · tie");
+				expect(h.lines().at(-2)).toContain("alpha");
+				expect(h.lines().at(-1)).toContain("beta");
+				expect(sibling.lines().join(" ")).not.toMatch(/Fix bounds|alpha|beta/);
+				vi.advanceTimersByTime(4000);
+				expect(h.lines()).toHaveLength(original);
+				expect(h.widget).not.toHaveBeenCalled();
+			} finally {
+				for (const instance of [h, sibling]) {
+					instance.disposeFooter();
+					await instance.emit("session_shutdown", { reason: "quit" });
+				}
+				vi.useRealTimers();
+			}
+		});
+
+		it("does not remount progress above the editor between session shutdown handlers", async () => {
+			const h = await start();
+			const task = createArenaWidget(h.ctx, "Fix bounds", "demo")!;
+			try {
+				task.update("A", { activity: "running" });
+				// Pi awaits the footer's handler before Delegation disposes its live tasks.
+				await h.emit("session_shutdown", { reason: "reload" });
+				expect(h.widget).not.toHaveBeenCalled();
+			} finally {
+				task.dispose();
+				h.disposeFooter();
+			}
+		});
+
+		it("hands a running task to the standalone widget and back when the footer is toggled", async () => {
+			const h = await start();
+			let component: { dispose(): void } | undefined;
+			h.widget.mockImplementation((_key, factory) => {
+				component?.dispose();
+				component = factory?.({ requestRender: vi.fn() }, {});
+			});
+			const task = createArenaWidget(h.ctx, "Fix bounds", "demo")!;
+			try {
+				task.update("B", { activity: "editing", tokens: 987 });
+				await h.runCommand("footer", "off");
+				expect(component).toBeDefined();
+				await h.runCommand("footer", "full");
+				expect(component).toBeUndefined();
+				expect(h.lines().at(-1)).toMatch(/editing +\d+:\d+ 987 tok/);
+				expect(h.widget).toHaveBeenCalledTimes(2);
+			} finally {
+				task.dispose();
+				h.disposeFooter();
+				await h.emit("session_shutdown", { reason: "quit" });
+			}
+		});
+	});
+
 	describe("Foreman worker picks", () => {
 		const sessionId = "foreman-picker";
 		const pool = { workers: [
@@ -5697,6 +5824,15 @@ describe("statusline footer visual & live signal overhaul", () => {
 			await harness.emit("session_shutdown", { reason: "quit" });
 			vi.unstubAllGlobals();
 			vi.unstubAllEnvs();
+		});
+
+		it("does not claim a default pick while Arena chooses the workers", () => {
+			const automatic = { ...pool, arena: true };
+			modes.foreman.set(sessionId, automatic);
+			expect(bar()).toContain(badge);
+			expect(bar()).not.toMatch(/default #|cloud\/team/);
+			worker();
+			expect(bar()).toContain("#2 codex/small");
 		});
 
 		it("distinguishes default, effective and last picks and ignores unrelated or repeated telemetry", async () => {

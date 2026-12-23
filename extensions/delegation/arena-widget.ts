@@ -1,5 +1,6 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { replaceControlCharacters, stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
+import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { replaceControlCharacters, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { foremanProgress, type ForemanDisplay } from "../session-modes.ts";
 
 export type ArenaProgress = {
 	activity: "queued" | "working" | "reading" | "editing" | "running" | "done" | "failed";
@@ -8,7 +9,7 @@ export type ArenaProgress = {
 };
 
 type Side = "A" | "B";
-type Phase = "live" | "ready" | "reveal";
+type Phase = ForemanDisplay["phase"];
 type Row = ArenaProgress & { startedAt?: number };
 
 const KEY = "foreman-arena";
@@ -41,16 +42,14 @@ function freeze(row: Row, now: number) {
 	row.startedAt = undefined;
 }
 
-/**
- * A two-row Arena progress widget above the editor: title, side A, side B, and a status line.
- * The widget registers once, repaints through `requestRender`, and keeps one unref'd interval
- * only while a side is live. Nothing here talks to the session, so it is safe to drop at any time.
- */
-export function createArenaWidget(ctx: ExtensionContext, title: string) {
+/** One progress source per task. Use a standalone widget only while no footer is attached. */
+export function createArenaWidget(ctx: ExtensionContext, title: string, key = KEY, onDispose?: () => void) {
 	if (ctx.mode !== "tui" || !ctx.hasUI) return undefined;
 
 	const rows: Record<Side, Row> = { A: { activity: "queued" }, B: { activity: "queued" } };
 	const heading = truncateToWidth(clean(title) || "Arena", TITLE_WIDTH, "…");
+	const progress = ctx.sessionManager && foremanProgress(ctx.sessionManager);
+	let standalone = false;
 	let phase: Phase = "live";
 	let ended = false;
 	let frame = 0;
@@ -76,7 +75,11 @@ export function createArenaWidget(ctx: ExtensionContext, title: string) {
 	};
 	// Pi may dispose this component itself on replacement. Never unregister the new one.
 	const detach = () => {
+		if (ended) return;
 		ended = true;
+		progress?.displays.delete(display);
+		progress?.repaint?.();
+		onDispose?.();
 		requestRender = undefined;
 		stopTicking();
 		if (revealTimer !== undefined) {
@@ -86,7 +89,7 @@ export function createArenaWidget(ctx: ExtensionContext, title: string) {
 	};
 	const setWidget = (content: Parameters<typeof ctx.ui.setWidget>[1]) => {
 		try {
-			ctx.ui.setWidget(KEY, content, { placement: "aboveEditor" });
+			ctx.ui.setWidget(key, content, { placement: "aboveEditor" });
 		} catch {
 			// A stale UI must not abort the workers or prevent delivery of their report.
 			detach();
@@ -96,39 +99,65 @@ export function createArenaWidget(ctx: ExtensionContext, title: string) {
 	const end = () => {
 		if (ended) return;
 		detach();
-		setWidget(undefined);
+		if (standalone) setWidget(undefined);
 	};
 
-	setWidget((tui, theme) => {
-		requestRender = () => tui.requestRender();
-		return {
-			dispose: detach,
-			render(width?: number): string[] {
-				if (ended) return [];
-				const columns = Math.floor(width ?? tui.terminal?.columns ?? 80);
-				if (!Number.isFinite(columns) || columns < 1) return [];
-				const now = Date.now();
-				const lines = [theme.fg("accent", heading)];
-				for (const side of SIDES) {
-					const row = rows[side];
-					const running = row.startedAt !== undefined;
-					const tone = row.activity === "failed" ? "error" : row.activity === "done" ? "success" : running ? "accent" : "muted";
-					const mark = row.activity === "failed" ? "✗" : row.activity === "done" ? "✓" : running ? SPINNER[frame] : "·";
-					const head = theme.fg("accent", `${side} `) + theme.fg(tone, `${mark} `);
-					lines.push(identity
-						? head + theme.fg("text", identity[side])
-						: head + theme.fg(tone, `${row.activity.padEnd(ACTIVITY_WIDTH)} `)
-							+ theme.fg("dim", `${elapsed(rowElapsed(row, now))} ${tokens(row.tokens)} tok`));
-				}
-				if (phase === "reveal") {
-					if (shownVerdict) lines.push(theme.fg("text", shownVerdict));
-				} else if (phase === "ready") lines.push(theme.fg("muted", "awaiting verdict"));
-				return lines.map(line => truncateToWidth(line, columns, "…"));
-			},
-			invalidate() { /* Nothing is cached, so a theme change needs no reset. */ },
-		};
-	});
+	function renderSide(side: Side, theme: Theme, width: number, now: number): string {
+		const row = rows[side];
+		const running = row.startedAt !== undefined;
+		const tone = row.activity === "failed" ? "error" : row.activity === "done" ? "success" : running ? "accent" : "muted";
+		const mark = row.activity === "failed" ? "✗" : row.activity === "done" ? "✓" : running ? SPINNER[frame] : "·";
+		const head = theme.fg("accent", `${side} `) + theme.fg(tone, `${mark} `);
+		if (identity) return truncateToWidth(head + theme.fg("text", identity[side]), width, "…");
+		const time = elapsed(rowElapsed(row, now));
+		const usage = `${time} ${tokens(row.tokens)}`;
+		const room = width - visibleWidth(head) - ACTIVITY_WIDTH - 1;
+		const detail = [`${usage} tok`, usage, time].find(text => text.length <= room);
+		return detail ? head + theme.fg(tone, row.activity.padEnd(ACTIVITY_WIDTH)) + theme.fg("dim", ` ${detail}`)
+			: truncateToWidth(head + theme.fg(tone, row.activity), width, "…");
+	}
 
+	const display: ForemanDisplay = {
+		title: heading.replace(/^Arena · /, ""),
+		get phase() { return phase; },
+		get status() {
+			return phase === "ready" ? "awaiting verdict" : phase === "waiting" ? "queued for review" : shownVerdict;
+		},
+		rows(theme, width) {
+			const now = Date.now();
+			return [renderSide("A", theme, width, now), renderSide("B", theme, width, now)];
+		},
+		useFooter(repaint) {
+			if (ended) return;
+			if (repaint) {
+				requestRender = repaint;
+				if (standalone) {
+					standalone = false;
+					setWidget(undefined);
+				}
+				return;
+			}
+			if (standalone) return;
+			standalone = true;
+			setWidget((tui, theme) => {
+				requestRender = () => tui.requestRender();
+				return {
+					dispose() { if (standalone) detach(); },
+					render(width = tui.terminal?.columns ?? 80) {
+						if (ended || !standalone || !Number.isFinite(width) || width < 1) return [];
+						const lines = [theme.fg("accent", heading), ...display.rows(theme, width)];
+						if (display.status) lines.push(theme.fg(phase === "reveal" ? "text" : "muted", display.status));
+						return lines.map(line => truncateToWidth(line, width, "…"));
+					},
+					invalidate() {},
+				};
+			});
+		},
+	};
+	progress?.displays.add(display);
+	display.useFooter(progress?.repaint);
+
+	if (ended) return undefined;
 	return {
 		update(side: Side, progress: ArenaProgress): void {
 			const row = rows[side];
@@ -142,9 +171,9 @@ export function createArenaWidget(ctx: ExtensionContext, title: string) {
 			syncTicker();
 			requestRender?.();
 		},
-		ready(): void {
-			if (ended || phase !== "live") return;
-			phase = "ready";
+		ready(waiting = false): void {
+			if (ended || (phase !== "live" && phase !== "waiting")) return;
+			phase = waiting ? "waiting" : "ready";
 			for (const side of SIDES) freeze(rows[side], Date.now());
 			stopTicking();
 			requestRender?.();

@@ -1,3 +1,5 @@
+import type { Theme } from "@earendil-works/pi-coding-agent";
+
 const SESSION_MODES = Symbol.for("pi-extensions.session-modes");
 
 export interface ForemanPool {
@@ -10,12 +12,28 @@ export interface ForemanPool {
 /** Foreman is active only with an explicit pool. */
 export type DelegationMode = "off" | "swarm" | ForemanPool;
 
+/** Only presentation data crosses into the TUI. The worker mapping stays in Delegation. */
+export interface ForemanDisplay {
+	readonly phase: "live" | "waiting" | "ready" | "reveal";
+	readonly title: string;
+	readonly status: string;
+	rows(theme: Theme, width: number): [string, string];
+	useFooter(repaint: (() => void) | undefined): void;
+}
+
+interface ForemanProgress {
+	displays: Set<ForemanDisplay>;
+	repaint?: () => void;
+}
+
 /** The modes active on each session's current branch, shared across extensions in this process. */
 export interface SessionModesRegistry {
 	modes: Map<string, Set<string>>;
 	/** Called with a session id whenever its set or active Foreman pool changes. */
 	listeners: Set<(sessionId: string) => void>;
 	foreman?: Map<string, ForemanPool>;
+	/** Two TUIs may have the same saved session open under different session managers. */
+	progress?: WeakMap<object, ForemanProgress>;
 	/** Pi can load multiple copies of Delegation against the same session id. */
 	delegationOwners?: Map<string, symbol>;
 }
@@ -25,6 +43,16 @@ const shared = globalThis as { [SESSION_MODES]?: SessionModesRegistry };
 /** Reuse the registry if a consumer created it first. */
 export function sessionModes(): SessionModesRegistry {
 	return shared[SESSION_MODES] ??= { modes: new Map(), listeners: new Set() };
+}
+
+export function foremanProgress(manager: object): ForemanProgress {
+	const sessions = sessionModes().progress ??= new WeakMap<object, ForemanProgress>();
+	let progress = sessions.get(manager);
+	if (!progress) {
+		progress = { displays: new Set() };
+		sessions.set(manager, progress);
+	}
+	return progress;
 }
 
 /** A session that never subscribed can tear down without creating the registry. */
