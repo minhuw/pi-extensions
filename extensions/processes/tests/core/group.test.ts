@@ -1,6 +1,5 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { groupAlive, pidAlive, terminateGroup } from "../../src/core/group.ts";
 import { isLive } from "../../src/format.ts";
@@ -50,14 +49,32 @@ describe("pidAlive and groupAlive", () => {
 });
 
 describe("terminateGroup", () => {
-	/** A group whose only member has exited but stays unreaped until `end` stops its parent. */
+	/** A group whose only member has exited but stays unreaped until `end` unblocks its parent. */
 	async function zombieGroup() {
-		// Replacing the shell leaves a parent that never waits for the job.
-		const parent = spawn("/bin/sh", ["-c", "set -m; sleep 0.5 & echo $!; exec sleep 30"], { stdio: ["ignore", "pipe", "ignore"] });
+		// Noninteractive dash cannot enable job control. Give the child its own group explicitly,
+		// then block libuv from reaping it until the test closes the parent's stdin.
+		const parent = spawn(process.execPath, ["-e", `
+			const fs = require("node:fs");
+			const child = require("node:child_process").spawn("/bin/sh", ["-c", "exit 0"], { detached: true, stdio: "ignore" });
+			fs.writeSync(1, String(child.pid));
+			fs.readFileSync(0);
+		`], { stdio: ["pipe", "pipe", "inherit"] });
 		const exit = once(parent, "exit");
-		const pgid = Number(String((await once(parent.stdout, "data"))[0]).trim());
-		await delay(1000);
-		return { pgid, end: async () => { parent.kill("SIGKILL"); await exit; } };
+		const end = async () => {
+			if (!parent.stdin.writableEnded) parent.stdin.end();
+			await exit;
+		};
+		try {
+			const pgid = Number(String((await once(parent.stdout, "data"))[0]).trim());
+			await vi.waitFor(() => {
+				const status = execFileSync("ps", ["-o", "pgid=,stat=", "-p", String(pgid)], { encoding: "utf8" });
+				expect(status.trim()).toMatch(new RegExp(`^${pgid}\\s+Z`));
+			});
+			return { pgid, end };
+		} catch (error) {
+			await end();
+			throw error;
+		}
 	}
 
 	it("keeps polling a group that only has unreaped members, which macOS refuses to signal", async () => {
