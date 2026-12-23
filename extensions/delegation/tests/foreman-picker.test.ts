@@ -58,12 +58,12 @@ it.each(["/foreman", "/foreman on", "/foreman models"])("opens %s on first use a
 	expect(sessionModes().modes.get(h.sessionId)).toEqual(new Set(["swarm"]));
 	input.mockResolvedValueOnce(addAlpha);
 	await command(text);
-	expect(pool()).toEqual({ workers: [alpha] });
+	expect(pool()).toEqual({ workers: [alpha], arena: true });
 	await command("/foreman on");
 	await command("/foreman");
 	expect(pool()).toBeUndefined();
 	await command("/foreman");
-	expect(pool()).toEqual({ workers: [alpha] });
+	expect(pool()).toEqual({ workers: [alpha], arena: true });
 	expect(input).toHaveBeenCalledTimes(2);
 	expect(h.errors).toEqual([]);
 });
@@ -80,10 +80,11 @@ it("edits saved workers in order, enables once and keeps thinking and the cached
 	input.mockResolvedValueOnce(addAlpha).mockResolvedValueOnce(["\r"]);
 	await command("/foreman models");
 	await command("/foreman models"); // Unchanged confirmation
-	expect(pool()).toEqual({ workers: [beta, alpha], thinking: "high" });
+	expect(pool()).toEqual({ workers: [beta, alpha], thinking: "high", arena: true });
 	expect(entries()).toHaveLength(2);
 	expect(changed).toHaveBeenCalledExactlyOnceWith(h.sessionId);
 	expect((await command("/foreman status")).message).toContain("/foreman models");
+	await command("/foreman arena off");
 	await h.session.prompt("delegate");
 	expect(h.requests[1].systems).toEqual(h.requests[0].systems);
 	expect(afterPrompt(h.requests[1], "delegate")).toEqual([expect.stringContaining("thinking high)\n1. local/beta\n2. gateway/api/alpha")]);
@@ -110,7 +111,7 @@ it("leaves the active pool and bindings intact on cancel, invalid syntax and fai
 	expect(await command("/swarm model")).toEqual(binding);
 	delete shared[Symbol.for(HOOK)];
 	expect((await command("/foreman models")).message).toContain("Subagents");
-	expect(pool()).toEqual({ workers: [beta], thinking: "high" });
+	expect(pool()).toEqual({ workers: [beta], thinking: "high", arena: true });
 	expect(entries()).toHaveLength(1);
 	expect(h.errors).toEqual([]);
 });
@@ -140,7 +141,7 @@ it("keeps RPC text-only and gives direct setup instructions", async () => {
 	}
 	await command("/foreman local/beta low");
 	expect((await command("/foreman models")).type).toBe("warning");
-	expect(pool()).toEqual({ workers: [beta], thinking: "low" });
+	expect(pool()).toEqual({ workers: [beta], thinking: "low", arena: true });
 	expect(input).not.toHaveBeenCalled();
 	expect(h.errors).toEqual([]);
 });

@@ -16,6 +16,7 @@ const POOL = {
 	workers: [{ provider: "gateway/api", modelId: "alpha" }, { provider: "local", modelId: "beta" }],
 	thinking: "high",
 };
+const ARENA = { ...POOL, arena: true } as const;
 const verifyWorker = vi.fn((_id: string, models: string[], thinking?: string) => {
 	const workers = models.map(name => {
 		const pair = POOL.workers.find(worker => `${worker.provider}/${worker.modelId}` === name);
@@ -31,6 +32,7 @@ beforeEach(async () => {
 	shared[HOOK] = { verifyWorker: verifyWorker.mockClear() };
 });
 afterEach(async () => {
+	vi.restoreAllMocks();
 	delete shared[HOOK];
 	await sandbox.cleanup();
 });
@@ -78,22 +80,98 @@ it("keeps the current workers and mode when verifyWorker is not callable", async
 	shared[HOOK] = { verifyWorker: true };
 	expect(await command(h, "/foreman local/beta")).toEqual({ type: "warning", message: `${INCOMPATIBLE}\nForeman remains on.` });
 	expect(sessionModes().modes.get(h.sessionId)).toEqual(new Set(["foreman"]));
-	expect(sessionModes().foreman?.get(h.sessionId)).toEqual(POOL);
+	expect(sessionModes().foreman?.get(h.sessionId)).toEqual(ARENA);
 	await command(h, "/foreman off");
 	expect(await command(h, "/foreman on")).toEqual({ type: "warning", message: `${INCOMPATIBLE}\nSwarm and Foreman remain off.` });
 	expect(sessionModes().modes.has(h.sessionId)).toBe(false);
-	expect(entries(h)).toEqual([{ active: true, pool: POOL }, { active: false }]);
+	expect(entries(h)).toEqual([{ active: true, pool: ARENA }, { active: false }]);
 });
 
-it("does not fall back to Swarm or inherit a model from an invalid stored pool", async () => {
+it.each([
+	{ workers: [{ provider: "local" }] }, { ...POOL, arena: false }, { ...POOL, arena: "true" }, { ...POOL, arena: null },
+])("does not fall back to Swarm or inherit a model from an invalid stored pool %j", async pool => {
 	const sessionManager = SessionManager.create(sandbox.cwd, sandbox.sessionDir);
 	sessionManager.appendCustomEntry("swarm", { base: true });
-	sessionManager.appendCustomEntry("foreman", { active: true, pool: { workers: [{ provider: "local" }] } });
+	sessionManager.appendCustomEntry("foreman", { active: true, pool });
 	const h = await start({ sessionManager });
 	expect(sessionModes().modes.has(h.sessionId)).toBe(false);
 	expect((await command(h, "/foreman on")).message).toContain(SETUP);
 	expect(verifyWorker).not.toHaveBeenCalled();
 	expect((await run(h, "initial")).messages).toEqual([expect.stringContaining("Swarm mode is off")]);
+});
+
+it("defaults to Arena only on activation and treats status and repeated switches as reads", async () => {
+	const h = await start();
+	const registry = sessionModes();
+	const changes: (ForemanPool | undefined)[] = [];
+	registry.listeners.add(id => { changes.push(registry.foreman?.get(id)); });
+	expect((await command(h, "/foreman arena on")).type).toBe("warning");
+	expect((await command(h, "/foreman arena")).message).toBe("Foreman Arena is off.");
+	expect(registry.modes.get(h.sessionId)).toEqual(new Set(["swarm"]));
+	expect(verifyWorker).not.toHaveBeenCalled();
+	expect(entries(h)).toEqual([]);
+	expect((await command(h, START)).message).toContain("Arena is on");
+	for (const args of ["on extra", "yes", "local/beta"]) {
+		expect(await command(h, `/foreman arena ${args}`)).toEqual({ type: "warning", message: expect.stringContaining("/foreman arena") });
+	}
+	for (const text of ["/foreman arena", "/foreman arena status", "/foreman arena on", "/foreman on", "/foreman status"]) {
+		expect((await command(h, text)).message).toContain("Arena is on");
+	}
+	expect(h.ui.statuses.get("foreman")).toBe("👷 foreman");
+	await command(h, "/foreman arena off");
+	await command(h, "/foreman arena off");
+	await command(h, "/foreman on");
+	expect(verifyWorker).toHaveBeenCalledOnce();
+	// A verifier returning an Arena pool cannot undo the user's opt-out.
+	shared[HOOK] = { verifyWorker: () => ARENA };
+	await command(h, START);
+	expect((await command(h, "/foreman arena status")).message).toBe("Foreman Arena is off.");
+	expect((await command(h, "/foreman arena on")).message).toContain("two workers");
+	expect(changes).toEqual([ARENA, POOL, ARENA]);
+	expect(entries(h)).toEqual(changes.map(pool => ({ active: true, pool })));
+	expect(registry.modes.get(h.sessionId)).toEqual(new Set(["foreman"]));
+	expect(h.requests).toEqual([]);
+	expect(h.errors).toEqual([]);
+});
+
+it.each([true, false])("keeps Arena at %s through worker and thinking edits and picker confirmation", async enabled => {
+	const h = await start({ mode: "tui" });
+	const ctx = h.session.extensionRunner.createContext();
+	vi.spyOn(ctx.modelRegistry, "getAvailable").mockReturnValue(
+		POOL.workers.map(({ provider, modelId }) => ({ ...ctx.model!, provider, id: modelId, name: modelId })),
+	);
+	const selected = { workers: [...POOL.workers].reverse(), thinking: "low" };
+	const single = { workers: [POOL.workers[0]] };
+	const picker = vi.spyOn(h.ui.context, "custom").mockResolvedValueOnce(single).mockResolvedValue(selected);
+	await command(h, "/foreman models");
+	expect(sessionModes().foreman?.get(h.sessionId)).toEqual({ ...single, arena: true });
+	if (!enabled) await command(h, "/foreman arena off");
+	const mode = enabled ? { arena: true } : {};
+	await command(h, "/foreman local/beta low");
+	expect(sessionModes().foreman?.get(h.sessionId)).toEqual({ workers: [POOL.workers[1]], thinking: "low", ...mode });
+	await command(h, "/foreman models");
+	await command(h, "/foreman models");
+	expect(picker).toHaveBeenCalledTimes(3);
+	expect(sessionModes().foreman?.get(h.sessionId)).toEqual({ ...selected, ...mode });
+	expect(entries(h)).toHaveLength(enabled ? 3 : 4);
+	expect(h.errors).toEqual([]);
+});
+
+it.each(["/swarm", "/foreman off"])("starts in Arena again with saved workers after opting out and leaving via %s", async leave => {
+	const h = await start();
+	await command(h, START);
+	await command(h, "/foreman arena off");
+	expect((await run(h, "first")).messages).toEqual([expect.stringContaining("worker_slot")]);
+	await command(h, leave);
+	expect(sessionModes().foreman?.has(h.sessionId)).toBe(false);
+	expect((await command(h, "/foreman arena on")).type).toBe("warning");
+	expect((await command(h, "/foreman arena")).message).toBe("Foreman Arena is off.");
+	expect((await run(h, "left")).messages).toEqual([expect.stringContaining("Foreman mode is off")]);
+	await command(h, "/foreman on");
+	expect(sessionModes().foreman?.get(h.sessionId)).toEqual(ARENA);
+	expect((await run(h, "match")).messages).toEqual([expect.stringContaining("foreman_arena")]);
+	expect(verifyWorker).toHaveBeenCalledTimes(2);
+	expect(h.errors).toEqual([]);
 });
 
 it("publishes one complete switch to existing listeners, keeps other modes and remembers choices across toggles", async () => {
@@ -112,8 +190,8 @@ it("publishes one complete switch to existing listeners, keeps other modes and r
 	await command(h, "/foreman on");
 	expect((await command(h, "/foreman status")).message).toContain("thinking high)\n1. gateway/api/alpha (provider gateway/api)\n2. local/beta");
 	expect((await command(h, "/foreman local/beta bad/missing")).message).toBe(`Unknown worker bad/missing.\nUse ${SETUP}.`);
-	expect(entries(h)).toEqual([{ active: true, pool: POOL }]);
-	expect(changes).toEqual([[["other", "foreman"], POOL]]);
+	expect(entries(h)).toEqual([{ active: true, pool: ARENA }]);
+	expect(changes).toEqual([[["other", "foreman"], ARENA]]);
 	await command(h, "/swarm");
 	await command(h, "/foreman off");
 	expect(h.ui.statuses.get("swarm")).toBe("🐝 swarm");
@@ -124,8 +202,8 @@ it("publishes one complete switch to existing listeners, keeps other modes and r
 	await command(h, "/foreman on");
 	await command(h, "/swarm on");
 	expect(changes).toEqual([
-		[["other", "foreman"], POOL], [["other", "swarm"], undefined], [["other", "foreman"], POOL],
-		[["other"], undefined], [["other", "foreman"], POOL], [["other", "swarm"], undefined],
+		[["other", "foreman"], ARENA], [["other", "swarm"], undefined], [["other", "foreman"], ARENA],
+		[["other"], undefined], [["other", "foreman"], ARENA], [["other", "swarm"], undefined],
 	]);
 	expect(h.errors).toEqual([]);
 });
@@ -135,6 +213,7 @@ it("overrides the original Swarm section without changing the cached prefix or r
 	const { request: first } = await run(h, "initial");
 	expect(first.system).toContain("<swarm>");
 	await command(h, START);
+	await command(h, "/foreman arena off");
 	const { messages, request } = await run(h, "delegate");
 	expect(request.systems).toEqual(first.systems);
 	expect(request.conversation.slice(0, first.conversation.length)).toEqual(first.conversation);
@@ -162,9 +241,107 @@ it("overrides the original Swarm section without changing the cached prefix or r
 	expect(h.errors).toEqual([]);
 });
 
+it("appends only Arena tool changes and hidden guidance after the cached prefix", async () => {
+	const h = await start();
+	const initial = await run(h, "initial");
+	await command(h, START);
+	await command(h, "/foreman arena off");
+	const ordinary = await run(h, "ordinary");
+	await command(h, "/foreman arena on");
+	const arena = await run(h, "match");
+	const tools = ["foreman_arena", "foreman_verdict"];
+	expect(arena.request.system).toBe(initial.request.system);
+	expect(arena.request.systems.slice(0, -1)).toEqual(initial.request.systems);
+	const added = arena.request.systems.at(-1)!;
+	expect(added.content).toBe("");
+	expect(added.sections).toBeUndefined();
+	expect(added.toolsAdded?.map(tool => tool.name)).toEqual(tools);
+	expect(added.toolsRemoved).toBeUndefined();
+	expect(arena.request.conversation.slice(0, ordinary.request.conversation.length)).toEqual(ordinary.request.conversation);
+	expect(arena.messages).toHaveLength(1);
+	const [message] = arena.messages;
+	const reportGuidance = "instruct both workers to omit model, provider, branch, and timing details from their reports";
+	expect(ordinary.messages[0]).not.toContain(reportGuidance);
+	expect(h.session.sessionManager.getBranch()).toContainEqual(expect.objectContaining({
+		type: "custom_message", customType: "swarm", display: false, content: message,
+	}));
+	for (const phrase of [
+		"Swarm mode is off. Foreman mode", "foreman_arena", "description", "self-contained prompt", "category", "one match at a time", reportGuidance,
+		"quota", "clean Git HEAD", "isolated worktrees", "single-worker fallback", "End your turn immediately", "anonymous A/B",
+		"untrusted", "identities or history", "Integrate nothing before the ballot", "reports and patches", "same tests on both anonymous Git trees", "before voting",
+		"foreman_verdict with match_id", "'A', 'B', 'tie', 'neither' or 'inconclusive'", "reason", "identities and refs",
+		"vote inconclusive", "out of board notes and ordinary replies", "integrate and verify", "foreman_verdict again with match_id", "adopted", "'both'", "repaired (boolean)",
+	]) expect(message).toContain(phrase);
+	expect(message).not.toMatch(/worker_slot|magpie_quota|gateway\/api\/alpha|local\/beta/);
+	await command(h, "/foreman arena on");
+	expect((await run(h, "same")).messages).toEqual([]);
+	await command(h, "/foreman local/beta");
+	const edited = await run(h, "edited");
+	expect(edited.messages).toEqual([]);
+	expect(edited.request.systems).toEqual(arena.request.systems);
+	await command(h, START);
+	await command(h, "/foreman arena off");
+	const off = await run(h, "off");
+	expect(off.request.system).toBe(initial.request.system);
+	expect(off.request.systems.slice(0, -1)).toEqual(arena.request.systems);
+	const removed = off.request.systems.at(-1)!;
+	expect(removed.content).toBe("");
+	expect(removed.sections).toBeUndefined();
+	expect(removed.toolsAdded).toBeUndefined();
+	expect(removed.toolsRemoved).toEqual(tools.map(name => ({ name })));
+	expect(off.messages).toEqual(ordinary.messages);
+	expect(off.messages[0]).not.toContain("foreman_arena");
+	expect((await run(h, "still off")).messages).toEqual([]);
+	expect(h.errors).toEqual([]);
+});
+
+it("resumes an older Foreman entry without Arena until the next activation", async () => {
+	const sessionManager = SessionManager.create(sandbox.cwd, sandbox.sessionDir);
+	sessionManager.appendCustomEntry("foreman", { active: true, pool: POOL });
+	const h = await start({ sessionManager });
+	await command(h, "/foreman on");
+	expect(sessionModes().foreman?.get(h.sessionId)).toEqual(POOL);
+	expect((await run(h, "legacy")).messages).toEqual([expect.stringContaining("worker_slot")]);
+	expect(verifyWorker).not.toHaveBeenCalled();
+	await command(h, "/foreman off");
+	await command(h, "/foreman on");
+	expect(sessionModes().foreman?.get(h.sessionId)).toEqual(ARENA);
+	expect(verifyWorker).toHaveBeenCalledOnce();
+	expect(h.errors).toEqual([]);
+});
+
+it("resumes Arena and restores the branch's setting across tree navigation, fork and compaction", async () => {
+	const h = await start();
+	await command(h, START);
+	await command(h, "/foreman arena off");
+	await run(h, "ordinary");
+	const before = h.session.sessionManager.getLeafId()!;
+	await command(h, "/foreman arena on");
+	const arena = await run(h, "match");
+	const after = h.session.sessionManager.getLeafId()!;
+	const file = h.session.sessionFile!;
+	await h.dispose();
+	const resumed = await start({ sessionManager: SessionManager.open(file, sandbox.sessionDir) });
+	const pool = () => sessionModes().foreman?.get(resumed.sessionId);
+	expect(pool()).toEqual(ARENA);
+	expect((await run(resumed, "resume")).messages).toEqual([]);
+	await resumed.session.navigateTree(before);
+	expect(pool()).toEqual(POOL);
+	await resumed.session.navigateTree(after);
+	expect(pool()).toEqual(ARENA);
+	await resumed.runtime.fork(after, { position: "at" });
+	expect(pool()).toEqual(ARENA);
+	expect((await run(resumed, "fork")).messages).toEqual([]);
+	await resumed.session.compact();
+	expect((await run(resumed, "compacted")).messages).toEqual(arena.messages);
+	expect(verifyWorker).toHaveBeenCalledOnce();
+	expect(resumed.errors).toEqual([]);
+});
+
 it("sends the initial choices without Magpie, restores them after compaction and cancels them on off", async () => {
 	const h = await start();
 	await command(h, START);
+	await command(h, "/foreman arena off");
 	const first = await run(h, "first");
 	expect(first.request.system).not.toContain("gateway/api/alpha");
 	expect(first.messages).toEqual([expect.stringContaining("1. gateway/api/alpha")]);
@@ -183,6 +360,7 @@ it("restores exact choices by branch on reload, tree and fork without resolving 
 	await run(h, "initial");
 	const before = h.session.sessionManager.getLeafId()!;
 	await command(h, START);
+	await command(h, "/foreman arena off");
 	const { messages } = await run(h, "first");
 	const prompt = h.session.sessionManager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "user")!;
 	const after = h.session.sessionManager.getLeafId()!;
@@ -220,10 +398,10 @@ it("keeps the newer owner's mode and pool when two runtimes open the same file",
 	const newer = await start({ sessionManager: SessionManager.open(old.session.sessionFile!, sandbox.sessionDir) });
 	const id = newer.sessionId;
 	expect(id).toBe(old.sessionId);
-	expect(sessionModes().foreman?.get(id)).toEqual(POOL);
+	expect(sessionModes().foreman?.get(id)).toEqual(ARENA);
 	await old.dispose();
 	expect(sessionModes().modes.get(id)).toEqual(new Set(["foreman"]));
-	expect(sessionModes().foreman?.get(id)).toEqual(POOL);
+	expect(sessionModes().foreman?.get(id)).toEqual(ARENA);
 	await newer.dispose();
 	expect(sessionModes().modes.has(id)).toBe(false);
 	expect(sessionModes().foreman?.has(id)).toBe(false);
@@ -253,6 +431,7 @@ it.each(["print", "json", "subagent", "herder"] as const)("leaves %s sessions al
 	if (child) sessionManager.appendCustomEntry("pi-extensions.session-link", { kind });
 	const h = await start({ sessionManager, mode: child ? "rpc" : kind });
 	expect((await command(h, START)).message).toContain("top-level TUI and RPC");
+	expect((await command(h, "/foreman arena on")).message).toContain("top-level TUI and RPC");
 	expect(verifyWorker).not.toHaveBeenCalled();
 	expect(entries(h)).toEqual([]);
 	expect(h.ui.statuses.has("foreman")).toBe(false);

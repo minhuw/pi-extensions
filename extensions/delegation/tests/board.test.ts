@@ -415,6 +415,43 @@ describe("Foreman review", () => {
 		return h;
 	}
 
+	it("ignores Arena starts and completions even when a card already links the agent", async () => {
+		const h = await startForeman();
+		await h.call({ action: "add", title: "Planned", agentId: "a2" });
+		const before = h.board;
+		for (const agentId of ["a1", "a2"]) {
+			h.telemetry({ phase: "started", agentId, owner: "foreman-arena" });
+			h.telemetry({ phase: "completed", agentId, owner: "foreman-arena", status: "completed" });
+		}
+		expect(h.board).toBe(before);
+		h.telemetry({ phase: "started", agentId: "a3", owner: "workflow" });
+		expect(h.board?.cards).toMatchObject([{ agentId: "a2", status: "todo" }, { agentId: "a3", status: "doing" }]);
+	});
+
+	it("keeps Arena workers and their descendants off the board even with the child hook active", async () => {
+		const h = await startForeman();
+		await h.run();
+		const before = h.board;
+		expect(before?.cards).toEqual([]);
+		expect(boardHook()).toBeDefined();
+		const candidate = await startChild(h, { agentId: "a1", foremanArena: true });
+		const nested = await startChild(candidate, { agentId: "n1", parentAgentId: "a1" });
+		for (const child of [candidate, nested]) {
+			expect(child.tools()).not.toContain("swarm_board");
+			expect((await child.run()).system).not.toContain("<swarm-board>");
+			expect(registry().members?.get(child.sessionId)).toBeUndefined();
+		}
+		h.telemetry({ phase: "started", agentId: "n1", parentSessionId: candidate.sessionId });
+
+		// Delegation itself registers a tool in every session. It must refuse both reads and writes here.
+		const other = await startChild(h, { agentId: "a2", foremanArena: true }, { delegation: true });
+		const refused = { text: "This session has no swarm board.", isError: true };
+		expect(await other.call({ action: "list" })).toEqual(refused);
+		expect(await other.call({ action: "add", title: "Progress" })).toEqual(refused);
+		expect(registry().members?.get(other.sessionId)).toBeUndefined();
+		expect(h.board).toBe(before);
+	});
+
 	it("keeps the linked card open with the worker's progress through restore until the coordinator marks it done", async () => {
 		const h = await startForeman();
 		await h.call({ action: "add", title: "Parser", agentId: "a1" });

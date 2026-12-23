@@ -22,11 +22,11 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType } from "./agent-types.js";
+import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType, isModelVisible } from "./agent-types.js";
 import { forwardAbortSignal } from "./abort-signal.js";
 import { runInChildSessionContext } from "./child-context.js";
 import {
-  buildSubagentSessionLink, childSessionHookFactories, getChildSessionHooks, latestSessionLink,
+  buildSubagentSessionLink, childSessionHookFactories, FOREMAN_ARENA, getChildSessionHooks, latestSessionLink,
   parentSession, type ParentSession, sameParent, SESSION_LINK_CUSTOM_TYPE,
 } from "./child-session-hooks.js";
 import { buildParentContext, extractText } from "./context.js";
@@ -507,6 +507,8 @@ export interface RunOptions {
   thinkingLevel?: ThinkingLevel;
   /** A launcher already selected an approved worker model with this thinking pin. */
   foremanThinking?: ThinkingLevel;
+  /** Set only by the manager for a pinned, session-owned Arena run. */
+  foremanArena?: boolean;
   /** Pin OpenAI-style service tier on every request of this session. */
   serviceTier?: ServiceTierInput;
   /**
@@ -879,6 +881,11 @@ export async function runAgent(
   const continuesConversation = options.resumeSessionFile !== undefined;
   const sessionId = continuesConversation ? undefined : options.rootSessionId;
   const agentConfig = getAgentConfig(type, sessionId);
+  // The registry may have reloaded while this worker queued or Git copied it.
+  if (options.foremanArena && (!isModelVisible(agentConfig) || agentConfig?.isolated === false
+    || agentConfig?.isolation === "off" || !options.worktreeBase || !options.cwd)) {
+    throw new Error("Foreman Arena requires an enabled, visible, isolated worker in a worktree.");
+  }
 
   // Resolve working directory: worktree override > parent cwd
   const effectiveCwd = normalizeOptionalString(options.cwd) ?? ctx.cwd;
@@ -1470,11 +1477,13 @@ export async function runAgent(
       sessionManager.appendCustomEntry(SESSION_LINK_CUSTOM_TYPE, buildSubagentSessionLink({
         ...parent,
         parentToolCallId: options.parentToolCallId,
-        agentId: options.agentId,
-        parentAgentId: options.parentAgentId,
-        workflowId: options.workflowId,
-        agentType: type,
-        description: options.description,
+        ...(options.foremanArena ? { agentType: FOREMAN_ARENA } : {
+          agentId: options.agentId,
+          parentAgentId: options.parentAgentId,
+          workflowId: options.workflowId,
+          agentType: type,
+          description: options.description,
+        }),
       }, options.linkData));
     }
 
@@ -1488,7 +1497,7 @@ export async function runAgent(
 
     const baseSessionName = agentConfig?.name ?? type;
     session.setSessionName(
-      options.agentId ? `${baseSessionName}#${options.agentId.slice(0, 8)}` : baseSessionName,
+      options.foremanArena ? FOREMAN_ARENA : options.agentId ? `${baseSessionName}#${options.agentId.slice(0, 8)}` : baseSessionName,
     );
 
     // Pi reports session_start failures to onError but still resolves the bind.

@@ -22,7 +22,7 @@ import { AgentManager, assertValidSpawnCwd, isTopLevelAgent } from "./agent-mana
 import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, closedAgentRecordEntryData, findAgentRecordEntry, reopenTarget, worktreeLost } from "./agent-record-entry.js";
 import { resolveChildSessionRoot } from "./agent-runner.js";
 import { validateReopenSessionFile } from "./reopen.js";
-import { validateLinkData } from "./child-session-hooks.js";
+import { FOREMAN_ARENA, validateLinkData } from "./child-session-hooks.js";
 import { getDefaultMaxTurns, getGraceTurns, getRememberAgents, normalizeMaxTurns, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, steerAgent } from "./agent-runner.js";
 import { getRecordConversation, openViewerSession } from "./session-transcript.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAgentRegistrySnapshot, getAllTypes, getAvailableTypes, getConfig, getEnabledTypes, getFallbackSubagent, isDefaultsDisabled, isModelVisible, NO_FALLBACK, registerAgents, resolveEnabledType, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
@@ -59,7 +59,7 @@ import {
   writeSessionOverride,
 } from "./model-overrides.js";
 import { describeModel, type ModelRegistry, resolveModel, verifySessionModel } from "./model-resolver.js";
-import { claimSession, releaseSession, type SessionOwner, sessionOwner } from "./session-override-hook.js";
+import { type ArenaWorkerResult, claimSession, releaseSession, type SessionOwner, sessionOwner } from "./session-override-hook.js";
 import { isScopeModelsEnabled, setScopeModelsEnabled } from "./model-scope.js";
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { awaitAgentStartup, startupWaiterFor, waitForAgent } from "./wait-for-agent.js";
@@ -67,7 +67,7 @@ import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, ses
 import { getPackageAgentsGate, getPackageWorkflowsGate, invalidatePackageCache, seedProjectTrust, setPackageAgentsGate, setPackageWorkflowsGate, setProjectTrusted } from "./package-resources.js";
 import { hasSavedTrust, projectTrustOf, startedElsewhere, trustsChildProject, trustsProject } from "./project-trust.js";
 import { SubagentScheduler } from "./schedule.js";
-import { delegationMode, resolveSpawnModel } from "./spawn-model.js";
+import { delegationMode, isForemanArena, resolveSpawnModel } from "./spawn-model.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import {
   applyAndEmitLoaded,
@@ -139,6 +139,42 @@ import { isWorktreeIsolationEnabled, setWorktreeIsolationEnabled } from "./workt
 import { escapeXml } from "./xml.js";
 
 // ---- Shared helpers ----
+
+/** Only the contestant's own prose goes into output. Git and failure details
+ * are consumed separately by the trusted coordinator. */
+function arenaWorkerResult(record: AgentRecord, signal: AbortSignal): ArenaWorkerResult {
+  if (record.status === "queued" || record.status === "running" || record.completedAt === undefined) {
+    throw new Error("Foreman Arena worker did not settle.");
+  }
+  const result: ArenaWorkerResult = {
+    status: record.status,
+    output: record.result ?? "",
+    durationMs: Math.max(0, record.completedAt - record.startedAt),
+    tokens: getLifetimeTotal(record.lifetimeUsage),
+    ...(record.sessionId && { sessionId: record.sessionId }),
+  };
+  const saved = record.worktreeResult;
+  if (saved?.error !== undefined || (record.worktree && !saved) || (saved?.hasChanges && (!saved.branch || !saved.commit))) {
+    return { ...result, status: "error", failure: "error", recoveryPath: saved?.path ?? record.worktree?.path };
+  }
+  if (saved?.hasChanges) {
+    result.branch = saved.branch;
+    result.commit = saved.commit;
+  }
+  // A cancellation can land during preservation, after the manager detached
+  // the run's abort listener. Keep any saved work but never score that run.
+  if (signal.aborted || record.status === "stopped") {
+    result.status = "stopped";
+    result.failure = signal.reason?.name === "TimeoutError" ? "timeout" : "cancelled";
+  } else if (record.status === "aborted") {
+    result.failure = "timeout";
+  } else if (record.status === "error") {
+    const error = (record.error ?? "").replace(/[_-]+/g, " ");
+    result.failure = /\b(?:429|quota|rate ?limit(?:ed)?|too many requests)\b/i.test(error) ? "quota"
+      : /\b(?:timeout|timed out|ETIMEDOUT)\b/i.test(error) ? "timeout" : "error";
+  }
+  return result;
+}
 
 /** Tool execute return value for a text response. */
 function textResult(msg: string, details?: AgentDetails) {
@@ -499,6 +535,50 @@ export default function (pi: ExtensionAPI) {
   const sessionOverrideOwner: SessionOwner = {
     types: () => getAgentRegistrySnapshot(),
     modelRegistry: () => currentCtx?.modelRegistry,
+    async runArenaWorker(sessionId, req) {
+      const ctx = currentCtx;
+      if (shuttingDown || !ctx || claimedSessionId !== sessionId || sessionIdOf(ctx) !== sessionId
+        || sessionOwner(sessionId) !== sessionOverrideOwner) {
+        throw new Error("Foreman Arena requires the current live session owner.");
+      }
+      if (!isForemanArena(sessionId)) throw new Error("Foreman Arena is not active in this session.");
+      reloadCustomAgents();
+      const worker = resolveEnabledType("worker");
+      const config = worker && getAgentConfig(worker, sessionId);
+      if (!worker || !config) throw new Error("Foreman Arena requires an enabled, visible worker.");
+      if (!isWorktreeIsolationEnabled() || config.isolation === "off" || config.isolated === false) {
+        throw new Error("Foreman Arena requires worktree isolation and isolated worker sessions.");
+      }
+      const resolution = resolveSpawnModel({
+        agentType: worker, sessionId, workerSlot: req.slot, config,
+        parentModel: ctx.model, modelRegistry: ctx.modelRegistry, cwd: ctx.cwd,
+      });
+      if (!resolution.ok) throw new Error(resolution.message);
+      if (!resolution.model) throw new Error("Foreman Arena worker model is unavailable.");
+      if (resolution.scope.kind === "error") throw new Error(resolution.scope.message);
+      if (resolution.scope.kind === "warn") ctx.ui.notify("Foreman Arena worker uses an out-of-scope model.", "warning");
+
+      // Use this activation's manager. The shared host may belong to an
+      // unrelated session, and must never accept these internal options.
+      const { record } = await manager.spawnAndWait(pi, ctx, worker, req.prompt, {
+        description: "Foreman Arena",
+        metadata: { owner: FOREMAN_ARENA, rootActionId: req.matchId },
+        rootSessionId: sessionId,
+        parentToolCallId: req.parentToolCallId,
+        linkData: { foremanArena: true },
+        notifyParent: false,
+        model: resolution.model,
+        foremanThinking: resolution.foremanThinking,
+        thinkingLevel: resolution.foremanThinking ?? config.thinking,
+        isolated: true,
+        inheritContext: false,
+        isolation: "worktree",
+        arenaBaseSha: req.baseSha,
+        cwd: ctx.cwd,
+        signal: req.signal,
+      });
+      return arenaWorkerResult(record, req.signal);
+    },
   };
   const sessionIdOf = (ctx: { sessionManager?: { getSessionId?: () => string | undefined } } | undefined): string | undefined =>
     ctx?.sessionManager?.getSessionId?.();
@@ -721,6 +801,7 @@ export default function (pi: ExtensionAPI) {
 
   // Background completion: route through group join or send individual nudge
   const emitTelemetry = (record: AgentRecord, phase: SubagentTelemetry["phase"]) => {
+    if (record.owner === FOREMAN_ARENA) return;
     updateActivity();
     const activeTools = [...record.activeTools];
     const activityMap = new Map(activeTools.map((name, index) => [`${index}:${name}`, name]));
@@ -847,6 +928,8 @@ export default function (pi: ExtensionAPI) {
       compactionCount: record.compactionCount,
     });
   }, (record) => emitTelemetry(record, "updated"), (record, usage) => {
+    // Arena usage stays on the private record and goes back through the hook.
+    if (record.owner === FOREMAN_ARENA) return;
     // Every assistant message from every agent — nested included, exactly once.
     // Parked here until a tool result can carry it back to the parent session;
     // see `PendingUsagePool`. Skipped entirely when the feature is off, so no
@@ -924,6 +1007,7 @@ export default function (pi: ExtensionAPI) {
     resolveType: descriptorFor,
     async spawnAndWait(piRef, ctx, request) {
       if (request.isolated !== true) throw new Error("Subagent host foreground delegation requires isolated: true.");
+      if (request.metadata?.owner === FOREMAN_ARENA) throw new Error("Foreman Arena requires the session-owned hook.");
       reloadCustomAgents();
       const sessionId = sessionIdOf(ctx);
       const descriptor = descriptorFor(request.type, sessionId);
@@ -1105,6 +1189,7 @@ export default function (pi: ExtensionAPI) {
     // be a path-traversal primitive.
     delete safeOptions.rootSessionId;
     delete safeOptions.foremanThinking;
+    delete safeOptions.arenaBaseSha;
     // Worse than rootSessionId: this one names a file to OPEN and replay as a
     // conversation. Only the mention dispatcher may set it, and only from a
     // path this extension itself recorded — never from anything a caller sent.

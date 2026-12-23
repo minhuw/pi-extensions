@@ -10,7 +10,7 @@ import { readJsonDefault, writeJsonDefault } from "../json-default.ts";
 import { claimDelegationMode, type DelegationMode, type ForemanPool } from "../session-modes.ts";
 import { formatBoard, isConversation, isCoordinator, pruneSettled, swarmBoards, type SwarmBoard } from "./board.ts";
 import {
-	FOREMAN_PREFIX, FOREMAN_USAGE, SETUP, foremanPrompt, foremanStatus, isForemanPool, samePool, verifyPool,
+	ARENA_USAGE, FOREMAN_PREFIX, FOREMAN_USAGE, SETUP, foremanPrompt, foremanStatus, isForemanPool, samePool, verifyPool, withArena,
 	WorkerVerifierUnavailableError, type ForemanEntry, type WorkerVerifier,
 } from "./foreman.ts";
 import { pickForemanWorkers } from "./worker-picker.ts";
@@ -137,7 +137,7 @@ const isPin = (entry: SessionEntry): entry is CustomEntry<{ base: boolean }> =>
 
 const hidden = (content: string) => ({ message: { customType: NAME, content, display: false } });
 
-/** Read the actual message since a run can land its message after a later switch. Foreman's text includes its pool. */
+/** A run can land its message after a later switch. Only ordinary Foreman messages include worker choices. */
 const stateOf = (content: unknown) => typeof content !== "string" ? undefined
 	: content.startsWith(FOREMAN_PREFIX) ? content
 	: content.startsWith(ON_PREFIX) ? ON_TEXT : content.startsWith(OFF_PREFIX) ? OFF_TEXT : undefined;
@@ -394,6 +394,12 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 		},
 	});
 
+	function activateForeman(ctx: ExtensionContext, active: DelegationMode, next: ForemanPool): void {
+		if (typeof active === "object" && samePool(active, next)) return;
+		pi.appendEntry<ForemanEntry>(FOREMAN, { active: true, pool: next });
+		applyState(ctx, next);
+	}
+
 	pi.registerCommand(FOREMAN, {
 		description: `Coordinate background workers and review their changes. ${FOREMAN_USAGE}`,
 		handler: async (args, ctx) => {
@@ -404,6 +410,27 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 			const { active, pool } = readBranch(ctx);
 			const on = typeof active === "object";
 			if (keyword === "board") return handleBoard(rest.join(" ").toLowerCase(), ctx, active, FOREMAN);
+			if (keyword === "arena") {
+				const action = rest[0]?.toLowerCase() ?? "status";
+				if (rest.length > 1 || !["on", "off", "status"].includes(action)) {
+					ctx.ui.notify(`Usage: ${ARENA_USAGE}`, "warning");
+					return;
+				}
+				if (!on && action === "on") {
+					ctx.ui.notify(`Activate Foreman with a worker pool before turning on Arena. Use ${pool ? "/foreman on" : SETUP}.`, "warning");
+					return;
+				}
+				const enabled = on && active.arena === true;
+				if (!on || action === "status" || enabled === (action === "on")) {
+					ctx.ui.notify(`Foreman Arena is ${enabled ? "on" : "off"}.`, "info");
+					return;
+				}
+				activateForeman(ctx, active, withArena(active, action === "on"));
+				ctx.ui.notify(action === "on"
+					? "Foreman Arena is on. Each match runs two workers and may increase usage. Takes effect with the next prompt."
+					: "Foreman Arena is off. Takes effect with the next prompt.", "info");
+				return;
+			}
 			if (rest.length === 0 && (keyword === "status" || (keyword === "on" && on))) {
 				ctx.ui.notify(foremanStatus(on, pool), "info");
 				return;
@@ -445,10 +472,9 @@ export function registerSwarm(pi: ExtensionAPI): (ctx: ExtensionContext) => bool
 				ctx.ui.notify(`${message}\nUse ${SETUP}.`, "warning");
 				return;
 			}
-			if (!on || !samePool(active, next)) {
-				pi.appendEntry<ForemanEntry>(FOREMAN, { active: true, pool: next });
-				applyState(ctx, next);
-			}
+			// Each new activation starts in Arena. Edits preserve the branch's setting, including older pools without Arena.
+			next = withArena(next, !on || active.arena === true);
+			activateForeman(ctx, active, next);
 			ctx.ui.notify(foremanStatus(true, next), "info");
 		},
 	});

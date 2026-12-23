@@ -18,7 +18,7 @@ import { assertNativeCatalog } from "./models-config.ts";
 import { selectMagpiePickerModels } from "./model-picker.ts";
 import { hasConfiguredModelScope } from "./picker-scope.ts";
 import { loadQuotaReport } from "./quota-report.ts";
-import { foremanQuota } from "./quota-tool.ts";
+import { foremanQuota, respondForemanQuota } from "./quota-tool.ts";
 import { openQuotaView } from "./quota-view.ts";
 import { MAGPIE_SEARCH_SERVER, magpieSearchConfig, type MagpieSearchConnection } from "./mcp.ts";
 import { createMagpieStreams, type MagpieApi } from "./streams.ts";
@@ -327,6 +327,7 @@ export default async function magpie(pi: ExtensionAPI): Promise<void> {
 		// Optional gateway may be stopped. /model retries and reports discovery errors.
 	}
 	pi.registerProvider(provider);
+	pi.events?.on("pi-extensions.foreman-quota", payload => respondForemanQuota(payload, offline));
 	pi.registerTool({
 		name: "magpie_quota", label: "Magpie quota",
 		description: "Read provider-level subscription quota and reset times for this session's numbered /foreman worker candidates. Availability is not guaranteed.",

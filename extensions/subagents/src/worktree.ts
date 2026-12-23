@@ -13,7 +13,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export interface WorktreeInfo {
@@ -23,6 +23,8 @@ export interface WorktreeInfo {
   branch: string;
   /** Commit SHA that the worktree was created from. */
   baseSha: string;
+  /** A pinned run also verifies the preserved commit against its baseline. */
+  pinned?: true;
   /**
    * Where the agent should work inside the worktree: the equivalent of the
    * cwd the worktree was created from. Equals `path` when that cwd was the
@@ -60,6 +62,8 @@ export interface WorktreeCleanupResult {
   hasChanges: boolean;
   /** Branch name if changes were committed. */
   branch?: string;
+  /** Verified branch tip for a pinned worktree. */
+  commit?: string;
   /** Worktree path; when `error` is set, the worktree is still on disk here. */
   path?: string;
   /**
@@ -88,26 +92,38 @@ async function git(pi: ExtensionAPI, cwd: string, args: string[], timeout: numbe
 
 /**
  * Create a temporary git worktree for an agent.
- * Returns the worktree path, or undefined if not in a git repo.
+ * Ordinary spawns receive undefined on failure. A pinned spawn must start at
+ * the exact full HEAD supplied by the caller or fail before the agent runs.
  */
 export async function createWorktree(
   pi: ExtensionAPI,
   cwd: string,
   agentId: string,
+  pinnedBaseSha?: string,
 ): Promise<WorktreeInfo | undefined> {
+  if (pinnedBaseSha !== undefined && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(pinnedBaseSha)) {
+    throw new Error("Foreman Arena requires the full Git HEAD hash as baseSha.");
+  }
   // Verify we're in a git repo with at least one commit (HEAD must exist)
   let baseSha: string;
   let subdir: string;
   try {
     await git(pi, cwd, ["rev-parse", "--is-inside-work-tree"], 5000);
     baseSha = await git(pi, cwd, ["rev-parse", "HEAD"], 5000);
+    if (pinnedBaseSha !== undefined && baseSha !== pinnedBaseSha) {
+      throw new Error("Foreman Arena baseSha no longer matches Git HEAD.");
+    }
     // Where cwd sits inside the repo ("" at the root): the agent must work at
     // the same subdirectory inside the copy, or a monorepo-package cwd would
     // silently widen to the whole repo. realpath both sides — git emits
     // resolved paths while cwd may arrive through a symlink (macOS /tmp).
     const topLevel = await git(pi, cwd, ["rev-parse", "--show-toplevel"], 5000);
     subdir = relative(realpathSync(topLevel), realpathSync(cwd));
-  } catch {
+    if (pinnedBaseSha !== undefined && (isAbsolute(subdir) || subdir === ".." || subdir.startsWith(`..${sep}`))) {
+      throw new Error("Foreman Arena requires a working directory inside the pinned repository.");
+    }
+  } catch (err) {
+    if (pinnedBaseSha !== undefined) throw err;
     return undefined;
   }
 
@@ -116,13 +132,33 @@ export async function createWorktree(
   const worktreePath = join(tmpdir(), `pi-agent-${agentId}-${suffix}`);
 
   try {
-    // Create detached worktree at HEAD
-    await git(pi, cwd, ["worktree", "add", "--detach", worktreePath, "HEAD"], 30000);
-    return { path: worktreePath, branch, baseSha, workPath: subdir ? join(worktreePath, subdir) : worktreePath };
-  } catch {
-    // If worktree creation fails, return undefined (agent runs in normal cwd)
+    // HEAD can move while a sibling is starting. Resolve a pin only once.
+    const args = ["worktree", "add", "--detach", worktreePath, pinnedBaseSha ?? "HEAD"];
+    if (pinnedBaseSha !== undefined) args.unshift("--no-replace-objects");
+    await git(pi, cwd, args, 30000);
+  } catch (err) {
+    if (pinnedBaseSha !== undefined) throw err;
     return undefined;
   }
+  const workPath = subdir ? join(worktreePath, subdir) : worktreePath;
+  const worktree: WorktreeInfo = { path: worktreePath, branch, baseSha, workPath };
+  if (pinnedBaseSha !== undefined) {
+    try {
+      // A missing package directory or a symlink back out of the checkout
+      // must never redirect the child's tools into the original project.
+      const root = realpathSync(worktreePath);
+      if (relative(root, realpathSync(workPath)) !== subdir
+        || realpathSync(await git(pi, workPath, ["rev-parse", "--show-toplevel"], 5000)) !== root
+        || await git(pi, workPath, ["rev-parse", "--verify", "HEAD^{commit}"], 5000) !== pinnedBaseSha) {
+        throw new Error("Foreman Arena worktree does not match the pinned checkout.");
+      }
+      worktree.pinned = true;
+    } catch (err) {
+      await removeWorktree(pi, cwd, worktreePath);
+      throw err;
+    }
+  }
+  return worktree;
 }
 
 /**
@@ -138,6 +174,7 @@ export async function cleanupWorktree(
   agentDescription: string,
 ): Promise<WorktreeCleanupResult> {
   if (!existsSync(worktree.path)) {
+    if (worktree.pinned) return { hasChanges: true, path: worktree.path, error: "Pinned worktree disappeared." };
     return { hasChanges: false };
   }
 
@@ -165,6 +202,15 @@ export async function cleanupWorktree(
     }
 
     const head = await git(pi, worktree.path, ["rev-parse", "HEAD"], 5000);
+    if (worktree.pinned) {
+      await git(pi, worktree.path, ["--no-replace-objects", "merge-base", "--is-ancestor", worktree.baseSha, head], 5000);
+      // A worker can make an empty commit or revert its own edits.
+      const tree = (sha: string) => git(pi, worktree.path, ["--no-replace-objects", "rev-parse", "--verify", `${sha}^{tree}`], 5000);
+      if (await tree(worktree.baseSha) === await tree(head)) {
+        await removeWorktree(pi, cwd, worktree.path);
+        return { hasChanges: false };
+      }
+    }
 
     // Create a branch pointing to the worktree's HEAD.
     // If the branch already exists, append a suffix to avoid overwriting previous work.
@@ -176,7 +222,7 @@ export async function cleanupWorktree(
       branchName = `${worktree.branch}-${Date.now()}`;
       await git(pi, worktree.path, ["branch", branchName], 5000);
     }
-    const branchSha = await git(pi, worktree.path, ["rev-parse", "--verify", `refs/heads/${branchName}^{commit}`], 5000);
+    const branchSha = await git(pi, worktree.pinned ? cwd : worktree.path, ["rev-parse", "--verify", `refs/heads/${branchName}^{commit}`], 5000);
     if (branchSha !== head) {
       throw new Error(`branch ${branchName} points at ${branchSha}, not the worktree's commit ${head}`);
     }
@@ -189,6 +235,7 @@ export async function cleanupWorktree(
     return {
       hasChanges: true,
       branch: worktree.branch,
+      ...(worktree.pinned && { commit: branchSha }),
       path: worktree.path,
     };
   } catch (err) {

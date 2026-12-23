@@ -771,7 +771,7 @@ describe("the session modes registry", () => {
 		await h.command("/swarm on");
 		await h.session.reload();
 		expect(sessionModes()).toBe(registry);
-		expect(registry.listeners.size).toBe(before + 1);
+		expect(registry.listeners.size).toBe(before + 2); // Board and Arena each subscribe once.
 		expect(registry.modes.get(id)).toBe(modes);
 		expect(h.modes).toEqual(["other", "swarm"]);
 		await close(h);

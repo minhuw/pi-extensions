@@ -274,7 +274,7 @@ export function pruneSettled(sessionId: string): { removed: number; board: Swarm
 	return { removed, board };
 }
 
-interface SessionLink { kind?: string; parentSessionId?: string; agentId?: string; agentType?: string; description?: string }
+interface SessionLink { kind?: string; parentSessionId?: string; agentId?: string; agentType?: string; description?: string; foremanArena?: boolean }
 
 /** The session's link to its spawner, written by Subagents and Herder before the child's extensions bind. */
 function sessionLink(ctx: ExtensionContext): SessionLink | undefined {
@@ -299,6 +299,8 @@ interface ChildRole { boardId: string; agentId: string; link: SessionLink }
 function childRole(ctx: ExtensionContext): ChildRole | undefined {
 	const link = sessionLink(ctx);
 	if (link?.kind !== "subagent" || !link.agentId || !link.parentSessionId) return undefined;
+	// Keep Arena candidates out of members so their descendants cannot inherit the board either.
+	if (link.foremanArena === true) return undefined;
 	const registry = swarmBoards();
 	const sessionId = ctx.sessionManager.getSessionId();
 	const parent = link.parentSessionId;
@@ -575,6 +577,7 @@ function syncChildHook(): void {
 
 interface Telemetry {
 	phase: string;
+	owner?: string;
 	agentId: string;
 	status: string;
 	type: string;
@@ -725,6 +728,8 @@ export function registerBoard(pi: ExtensionAPI, isOn: (ctx: ExtensionContext) =>
 		const ctx = current;
 		const telemetry = data as Telemetry;
 		if (!ctx || sessionId === undefined || (telemetry.phase !== "started" && telemetry.phase !== "completed")) return;
+		// Arena cards would reveal candidate IDs and launch order to the judge.
+		if (telemetry.owner === "foreman-arena") return;
 		// Only this session's agents and their nested children: other sessions in the process have their own boards.
 		const parent = telemetry.parentSessionId;
 		if (!parent || (parent !== sessionId && members().get(parent) !== sessionId)) return;

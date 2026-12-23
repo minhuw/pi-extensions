@@ -22,7 +22,30 @@ import { type AgentConfig, THINKING_LEVELS, type ThinkingLevel } from "./types.j
 const HOOK_KEY = Symbol.for("pi-extensions.subagent-model-overrides");
 const HOOK_STATE_KEY = Symbol.for("pi-extensions.subagent-model-overrides.hook-state");
 
+/** The trusted Delegation hook carries an approved slot only. */
+export type ArenaWorkerRequest = {
+  slot: number;
+  prompt: string;
+  baseSha: string;
+  matchId: string;
+  parentToolCallId: string;
+  signal: AbortSignal;
+};
+
+export type ArenaWorkerResult = {
+  status: "completed" | "steered" | "aborted" | "stopped" | "error";
+  output: string;
+  sessionId?: string;
+  durationMs: number;
+  tokens: number;
+  branch?: string;
+  commit?: string;
+  recoveryPath?: string;
+  failure?: "quota" | "timeout" | "cancelled" | "error";
+};
+
 export interface SubagentSessionOverridesHook {
+  runArenaWorker(sessionId: string, req: ArenaWorkerRequest): Promise<ArenaWorkerResult>;
   /** Validate the user-selected Foreman pool without changing any overrides. */
   verifyWorker(sessionId: string, models: string[], thinking?: string): { workers: ModelPair[]; thinking?: string };
   /** Bind agent types in `sessionId`; an omitted field clears that half. `agent` omitted = every model-visible, non-council type. Returns canonical names changed. */
@@ -41,12 +64,15 @@ export interface SubagentSessionOverridesHook {
 export interface SessionOwner {
   types(): Map<string, AgentConfig>;
   modelRegistry(): SessionModelRegistry | undefined;
+  runArenaWorker?(sessionId: string, req: ArenaWorkerRequest): Promise<ArenaWorkerResult>;
 }
 
 interface HookState {
   hook: SubagentSessionOverridesHook;
   /** Root session id → the activation that runs it. */
   owners: Map<string, SessionOwner>;
+  /** Lazily added for pre-Arena hook state that survived a reload. */
+  arena?: Map<string, AbortController>;
 }
 
 function hookState(): HookState {
@@ -62,6 +88,7 @@ export function claimSession(sessionId: string, owner: SessionOwner): SessionOwn
   Object.assign(state.hook, createHook());
   const previous = state.owners.get(sessionId);
   state.owners.set(sessionId, owner);
+  if (previous !== owner) cancelArena(state, sessionId);
   (globalThis as Record<PropertyKey, unknown>)[HOOK_KEY] = state.hook;
   return previous;
 }
@@ -71,12 +98,19 @@ export function releaseSession(sessionId: string, owner: SessionOwner): boolean 
   const state = hookState();
   if (state.owners.get(sessionId) !== owner) return false;
   state.owners.delete(sessionId);
+  cancelArena(state, sessionId);
   unpublishIfUnowned(state);
   return true;
 }
 
 export function sessionOwner(sessionId: string): SessionOwner | undefined {
   return hookState().owners.get(sessionId);
+}
+
+function cancelArena(state: HookState, sessionId: string): void {
+  const controller = state.arena?.get(sessionId);
+  state.arena?.delete(sessionId);
+  controller?.abort();
 }
 
 function unpublishIfUnowned(state: HookState): void {
@@ -91,9 +125,8 @@ function readOwner<T>(owner: SessionOwner, read: (owner: SessionOwner) => T): T 
   } catch {
     const state = hookState();
     for (const [id, held] of [...state.owners]) {
-      if (held === owner) state.owners.delete(id);
+      if (held === owner) releaseSession(id, owner);
     }
-    unpublishIfUnowned(state);
     return undefined;
   }
 }
@@ -173,6 +206,33 @@ function requireOwner(id: string) {
 
 function createHook(): SubagentSessionOverridesHook {
   return {
+    async runArenaWorker(sessionId, req) {
+      const id = requireSessionId(sessionId);
+      const { owner } = requireOwner(id);
+      if (!owner.runArenaWorker || !readOwner(owner, o => o.modelRegistry())) {
+        throw new Error("Foreman Arena is unavailable in this session.");
+      }
+      if (!req) throw new Error("Missing Foreman Arena worker request.");
+      const { slot, prompt, baseSha, matchId, parentToolCallId, signal } = req;
+      if (!Number.isSafeInteger(slot) || slot < 1) throw new Error("Foreman Arena requires a 1-based worker_slot.");
+      if ([prompt, baseSha, matchId, parentToolCallId].some(value => typeof value !== "string" || !value.trim())
+        || !(signal instanceof AbortSignal)
+        || Object.keys(req).some(key => !["slot", "prompt", "baseSha", "matchId", "parentToolCallId", "signal"].includes(key))) {
+        throw new Error("Invalid Foreman Arena worker request. Only an approved slot can select a model.");
+      }
+      // The same saved session can be claimed by a new activation before the
+      // previous one shuts down. Stop both queued and running workers then.
+      const arena = hookState().arena ??= new Map<string, AbortController>();
+      let lifetime = arena.get(id);
+      if (!lifetime) {
+        lifetime = new AbortController();
+        arena.set(id, lifetime);
+      }
+      return owner.runArenaWorker(id, {
+        slot, prompt, baseSha, matchId, parentToolCallId, signal: AbortSignal.any([signal, lifetime.signal]),
+      });
+    },
+
     verifyWorker(sessionId, models, thinking) {
       const { owner, types } = requireOwner(requireSessionId(sessionId));
       resolveTargets("worker", types);

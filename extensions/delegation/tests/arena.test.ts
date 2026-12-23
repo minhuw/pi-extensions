@@ -1,0 +1,375 @@
+import { createEventBus, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { afterEach, expect, it, vi } from "vitest";
+import { claimDelegationMode, sessionModes, type ForemanPool } from "../../session-modes.ts";
+import { arenaHistory } from "../arena-history.ts";
+import type { ArenaQuota } from "../arena-pairs.ts";
+import { registerArena, type ArenaRunner } from "../arena.ts";
+
+const shared = globalThis as Record<symbol, unknown>;
+const HOOK = Symbol.for("pi-extensions.subagent-model-overrides");
+const SESSION = Symbol.for("pi-extensions.session-modes");
+const pool: ForemanPool = {
+	workers: [{ provider: "magpie", modelId: "north/alpha" }, { provider: "south", modelId: "beta" }],
+	thinking: "high", arena: true,
+};
+const task = { description: "Fix bounds", category: "bugfix", prompt: "Private instructions with acceptance checks" };
+const base = "a".repeat(40);
+const commit = (slot: number) => String(slot).repeat(40);
+const tree = (slot: number) => String(slot + 4).repeat(40);
+const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+type Result = Awaited<ReturnType<ArenaRunner["runArenaWorker"]>>;
+const worker = (slot: number): Result => ({
+	status: "completed", sessionId: `child-${slot}`, durationMs: 91234, tokens: 56789,
+	branch: `private-branch-${slot}`, commit: commit(slot),
+	output: `Implementation ${slot}. magpie/north/alpha south/beta alias-name child-1 child-2 private-branch-1 private-branch-2`,
+});
+
+interface Tool {
+	name: string;
+	parameters: { properties: object; additionalProperties: boolean };
+	prepareArguments?: (raw: unknown) => unknown;
+	execute(id: string, args: unknown, signal: AbortSignal | undefined, update: undefined, ctx: ExtensionContext):
+		Promise<{ content: { text: string }[]; details: { match_id: string } }>;
+}
+
+/** Real in-memory Pi branch and event bus, no Git checkout or live models. */
+function start(manager = SessionManager.inMemory(), initial = pool, signal?: AbortSignal) {
+	const id = manager.getSessionId();
+	const mode = claimDelegationMode(id);
+	mode.publish(initial);
+	const notify = vi.fn();
+	const ctx = {
+		mode: "rpc", sessionManager: manager, cwd: "/private/project", thinkingLevel: "medium", signal, ui: { notify },
+		model: { id: "judge", provider: "parent", apiKey: "private-key" },
+		modelRegistry: { getAvailable: () => initial.workers.map(({ provider, modelId }) => ({ provider, id: modelId })) },
+	} as unknown as ExtensionContext;
+	const events = createEventBus();
+	const tools = new Map<string, Tool>();
+	const handlers = new Map<string, (event: { type: string }, ctx: ExtensionContext) => void>();
+	const emit = (type: string) => handlers.get(type)!({ type }, ctx);
+	let active = ["read", "foreman_verdict", "other"];
+	const sendMessage = vi.fn<ExtensionAPI["sendMessage"]>();
+	const exec = vi.fn<ExtensionAPI["exec"]>(async (_command, args) => {
+		const ref = args.at(-1)!;
+		const stdout = args.includes("status") ? `# branch.oid ${base}\n# branch.head private-main\n`
+			: args.includes("show-ref") ? commit(Number(ref.at(-1)))
+			: args.includes("rev-parse") ? tree(ref.startsWith(base) ? 0 : Number(ref[0]))
+			: args.includes("diff") ? "+fixed the boundary" : "";
+		return { stdout, stderr: "", code: 0, killed: false, truncated: false };
+	});
+	const pi = {
+		events, exec, sendMessage,
+		registerTool: (tool: Tool) => tools.set(tool.name, tool),
+		on: handlers.set.bind(handlers),
+		appendEntry: manager.appendCustomEntry.bind(manager),
+		getActiveTools: () => [...active], setActiveTools: (next: string[]) => { active = next; },
+	} as unknown as ExtensionAPI;
+	const run = vi.fn<ArenaRunner["runArenaWorker"]>(async (_id, { slot }) => worker(slot));
+	shared[HOOK] = { runArenaWorker: run };
+	registerArena(pi);
+	emit("session_start");
+	const call = (name: string, raw: unknown, signal?: AbortSignal) => {
+		const tool = tools.get(name)!;
+		return tool.execute("call", tool.prepareArguments ? tool.prepareArguments(raw) : raw, signal, undefined, ctx);
+	};
+	return {
+		manager, id, mode, emit, tools, exec, run, sendMessage, notify, active: () => active,
+		history: () => arenaHistory(ctx),
+		quota: (rows: Promise<readonly ArenaQuota[]>, onAbort?: () => void) => events.on("pi-extensions.foreman-quota", raw => {
+			const { signal, respond } = raw as { signal: AbortSignal; respond: (value: typeof rows) => void };
+			if (onAbort) signal.addEventListener("abort", onAbort, { once: true });
+			respond(rows);
+		}),
+		launch: (signal?: AbortSignal) => call("foreman_arena", task, signal),
+		vote: (match_id: string, fields: object, signal?: AbortSignal) => call("foreman_verdict", { match_id, ...fields }, signal),
+	};
+}
+
+afterEach(() => {
+	vi.useRealTimers();
+	delete shared[HOOK];
+	delete shared[SESSION];
+});
+
+it("reserves before quota, launches together and produces exactly one anonymous, independently testable report", async () => {
+	const h = start();
+	h.quota(Promise.resolve([{ slot: 1, status: "available", canonicalId: "alias-name" }]));
+	let complete!: (result: Result) => void;
+	h.run.mockImplementationOnce(() => new Promise<Result>(resolve => { complete = resolve; }));
+	const first = h.launch();
+	await expect(h.launch()).rejects.toThrow(/already/);
+	const receipt = await first;
+	const matchId = receipt.details.match_id;
+	expect(receipt.content[0].text).toContain(`match_id ${matchId}`);
+	expect(receipt.content[0].text).toContain("End your turn");
+	expect(h.run).toHaveBeenCalledTimes(2);
+	for (const [index, [id, request]] of h.run.mock.calls.entries()) {
+		expect(id).toBe(h.id);
+		expect(request).toEqual({ slot: index + 1, prompt: task.prompt, baseSha: base, matchId, parentToolCallId: "call", signal: expect.any(AbortSignal) });
+	}
+	await expect(h.vote(matchId, { verdict: "A", reason: "premature" })).rejects.toThrow(/phase/);
+	expect(h.sendMessage).not.toHaveBeenCalled();
+	complete(worker(1));
+	await flush();
+	expect(h.sendMessage).toHaveBeenCalledTimes(1);
+	const [message, options] = h.sendMessage.mock.calls[0];
+	expect(message).toMatchObject({ customType: "foreman-arena-ready", display: false });
+	expect(options).toEqual({ triggerTurn: true, deliverAs: "followUp" });
+	for (const expected of [matchId, base, tree(1), tree(2), "Independently", "Candidate A", "Candidate B", "fixed the boundary"]) {
+		expect(message.content).toContain(expected);
+	}
+	const blind = JSON.stringify([receipt, message]).replaceAll(matchId, "");
+	expect(blind).not.toMatch(/magpie|north|alpha|south|beta|alias-name|child-|private-|91234|56789|worker_slot/i);
+	const match = h.history().matches.get(matchId)!;
+	expect(match.dispatch).toMatchObject({
+		category: task.category, description: task.description, baseSha: base, reset: false,
+		judge: { provider: "parent", modelId: "judge", thinking: "medium" },
+	});
+	expect(match.last.phase).toBe("ready");
+	for (const side of ["A", "B"] as const) {
+		const slot = match.dispatch.mapping[side].modelId === "beta" ? 2 : 1;
+		expect(match.dispatch.mapping[side]).toEqual({ ...pool.workers[slot - 1], thinking: "high" });
+		expect(match.last).toMatchObject({ workers: { [side]: { sessionId: `child-${slot}`, durationMs: 91234, tokens: 56789, tree: tree(slot) } } });
+		expect(message.content).toContain(`Candidate ${side} (tree ${tree(slot)})`);
+	}
+	expect(JSON.stringify(h.manager.getBranch())).not.toMatch(/private-key|Private instructions|Implementation|fixed the boundary/);
+	await expect(h.launch()).rejects.toThrow(/awaiting a verdict/);
+});
+
+it("closes an undelivered ballot once and remembers its spent pair after reload", async () => {
+	const three = { ...pool, workers: [...pool.workers, { provider: "third", modelId: "gamma" }] };
+	const h = start(undefined, three);
+	let pendingAtSend: string | undefined;
+	h.sendMessage.mockImplementationOnce(() => {
+		pendingAtSend = h.history().pending;
+		throw new Error("private delivery exception from magpie/north/alpha");
+	});
+	const { match_id } = (await h.launch()).details;
+	await flush();
+	expect(pendingAtSend).toBe(match_id);
+	expect(h.sendMessage).toHaveBeenCalledTimes(1);
+	expect(h.notify).toHaveBeenCalledExactlyOnceWith("Arena could not deliver the match report. No verdict is due. Start a new match to retry.", "error");
+	const failed = h.history().matches.get(match_id)!;
+	expect(failed.last).toMatchObject({ phase: "failed", failure: "error" });
+	expect(JSON.stringify(h.manager.getBranch())).not.toContain("private delivery exception");
+	expect(h.history().pending).toBeUndefined();
+	h.emit("session_shutdown");
+	const again = start(h.manager, three);
+	expect(again.history().pending).toBeUndefined();
+	expect(again.history().used).toEqual([failed.dispatch.pairKey]);
+	await expect(again.vote(match_id, { verdict: "A", reason: "missing report" })).rejects.toThrow(/phase/);
+	expect(again.sendMessage).not.toHaveBeenCalled();
+	const next = (await again.launch()).details.match_id;
+	await flush();
+	expect(again.history().matches.get(next)?.dispatch.pairKey).not.toBe(failed.dispatch.pairKey);
+	expect(again.history().pending).toBe(next);
+	expect(again.sendMessage).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a verdict recorded synchronously during a send that then throws", async () => {
+	const h = start();
+	let vote: Promise<unknown> | undefined;
+	h.sendMessage.mockImplementationOnce(() => {
+		vote = h.vote(h.history().pending!, { verdict: "tie", reason: "Equivalent fixes" });
+		throw new Error("late delivery exception");
+	});
+	const { match_id } = (await h.launch()).details;
+	await flush();
+	await vote;
+	expect(h.history().matches.get(match_id)?.last).toMatchObject({ phase: "verdict", verdict: "tie" });
+	expect(h.sendMessage).toHaveBeenCalledTimes(1);
+	expect(h.notify).not.toHaveBeenCalled();
+});
+
+it("restores the exact ballot phase on reload, rejects duplicate or mixed ballots, and records actual use separately", async () => {
+	const h = start();
+	const { match_id } = (await h.launch()).details;
+	await flush();
+	h.emit("session_shutdown");
+	const again = start(h.manager);
+	await expect(again.launch()).rejects.toThrow(/awaiting/);
+	const vote = { verdict: "A", reason: "Passes edge cases" };
+	const adoption = { adopted: "B", repaired: false };
+	for (const invalid of [adoption, { ...vote, ...adoption }, { ...vote, reason: " " }, { ...vote, verdict: "C" }]) {
+		await expect(again.vote(match_id, invalid)).rejects.toThrow(/phase/);
+	}
+	await expect(again.vote(match_id, vote, AbortSignal.abort())).rejects.toThrow(/cancelled/);
+	const raw = { ...vote, adopted: " ", repaired: 0 };
+	const result = await again.vote(match_id, raw);
+	expect(raw).toEqual({ ...vote, adopted: " ", repaired: 0 });
+	for (const slot of [1, 2]) {
+		const model = pool.workers[slot - 1];
+		expect(result.content[0].text).toContain(`${model.provider}/${model.modelId} (branch private-branch-${slot}, commit ${commit(slot)})`);
+	}
+	await expect(again.vote(match_id, vote)).rejects.toThrow(/phase/);
+	expect(again.history().matches.get(match_id)?.last).toMatchObject({ phase: "verdict", ...vote });
+	again.emit("session_shutdown");
+	const latest = start(h.manager);
+	await expect(latest.vote(match_id, { adopted: "both", repaired: 0 })).rejects.toThrow(/phase/);
+	const next = await latest.launch(); // Adoption can follow a later dispatch.
+	expect(latest.history().matches.get(next.details.match_id)?.dispatch.reset).toBe(true);
+	expect(latest.history().used).toHaveLength(1);
+	await latest.vote(match_id, { ...adoption, verdict: " ", reason: 0 });
+	expect(latest.history().matches.get(match_id)?.last).toMatchObject({ phase: "adoption", ...adoption });
+	await expect(latest.vote(match_id, adoption)).rejects.toThrow(/phase/);
+	await flush();
+	expect(latest.history().pending).toBe(next.details.match_id);
+});
+
+it("uses only the current branch for the pair cycle, pending ballot and adoption", async () => {
+	const h = start();
+	const origin = h.manager.appendSessionInfo("origin");
+	const { match_id } = (await h.launch()).details;
+	await flush();
+	const ready = h.manager.getLeafId()!;
+	await h.vote(match_id, { verdict: "tie", reason: "Both satisfy the tests" });
+	const use = { adopted: "both", repaired: true };
+	h.manager.branch(ready);
+	h.emit("session_tree");
+	expect(h.history().pending).toBe(match_id);
+	await expect(h.vote(match_id, use)).rejects.toThrow(/phase/);
+	h.manager.branch(origin);
+	h.emit("session_tree");
+	expect(h.history().used).toEqual([]);
+	await expect(h.vote(match_id, { verdict: "B", reason: "stale" })).rejects.toThrow(/phase/);
+	const next = (await h.launch()).details.match_id;
+	await flush();
+	expect(h.history().matches.get(next)?.dispatch.reset).toBe(false);
+	expect(h.history().matches.has(match_id)).toBe(false);
+});
+
+it.each(["quota", "timeout", "cancelled", "error"] as const)("makes a %s failure non-scoring and suppresses both outputs", async failure => {
+	const h = start();
+	if (failure === "error") h.run.mockRejectedValueOnce(new Error("secret error from magpie"));
+	else h.run.mockResolvedValueOnce({ ...worker(1), status: failure === "cancelled" ? "stopped" : "error", failure });
+	const { match_id } = (await h.launch()).details;
+	await flush();
+	expect(h.sendMessage).toHaveBeenCalledTimes(1);
+	const messages = JSON.stringify(h.sendMessage.mock.calls);
+	expect(messages).toContain(failure);
+	expect(messages).toContain("No score");
+	expect(messages).not.toMatch(/secret|magpie|beta|private|child-|Implementation/);
+	expect(h.history().matches.get(match_id)?.last).toMatchObject({ phase: "failed", failure });
+	expect(h.history().pending).toBeUndefined();
+	await expect(h.vote(match_id, { verdict: "B", reason: "other failed" })).rejects.toThrow(/phase/);
+});
+
+it.each(["session_tree", "session_shutdown", "abort", "off", "replace"])("cancels and ignores late completions on %s", async change => {
+	const h = start();
+	const before = h.manager.appendSessionInfo("before");
+	let finish!: (result: Result) => void;
+	h.run.mockImplementationOnce(() => new Promise<Result>(resolve => { finish = resolve; }));
+	const controller = new AbortController();
+	await h.launch(controller.signal);
+	if (change === "session_tree") { h.manager.branch(before); h.emit(change); }
+	else if (change === "off") h.mode.publish("off");
+	else if (change === "replace") start(h.manager, { ...pool });
+	else if (change === "abort") controller.abort("raw reason");
+	else h.emit(change);
+	expect(h.run.mock.calls.every(([, request]) => request.signal.aborted)).toBe(true);
+	finish(worker(1));
+	await flush();
+	expect(h.sendMessage).not.toHaveBeenCalled();
+	if (change === "session_tree") expect(h.history().used).toEqual([]);
+	else if (change !== "replace") expect([...h.history().matches.values()][0].last).toMatchObject({ phase: "failed", failure: "cancelled" });
+	if (change === "session_shutdown") expect(sessionModes().listeners.size).toBe(0);
+	if (["session_shutdown", "off", "replace"].includes(change)) await expect(h.launch()).rejects.toThrow(/top-level/);
+});
+
+it("aborts a hung quota lookup without spending a pair and releases the reservation for a retry", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const h = start();
+	const aborted = vi.fn();
+	const off = h.quota(new Promise(() => {}), aborted);
+	const expired = expect(h.launch()).rejects.toThrow(/^Arena preflight timed out\. Check worker quota and Git status, then retry\.$/);
+	vi.advanceTimersByTime(25_000);
+	await expect(h.launch()).rejects.toThrow(/already/);
+	vi.advanceTimersByTime(5_000);
+	await expired;
+	expect(aborted).toHaveBeenCalledTimes(1);
+	expect(h.exec).not.toHaveBeenCalled();
+	expect(h.run).not.toHaveBeenCalled();
+	expect(h.sendMessage).not.toHaveBeenCalled();
+	expect(h.manager.getBranch()).toEqual([]);
+	expect(vi.getTimerCount()).toBe(0);
+
+	off();
+	const { match_id } = (await h.launch()).details;
+	expect(h.run).toHaveBeenCalledTimes(2);
+	await flush();
+	expect(h.history().pending).toBe(match_id);
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+it("expires a stuck worker once even if the runner ignores cancellation", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const h = start();
+	h.run.mockImplementationOnce(() => new Promise<Result>(() => {}));
+	const { match_id } = (await h.launch()).details;
+	vi.advanceTimersByTime(30 * 60_000 - 1);
+	expect(h.run.mock.calls[0][1].signal.aborted).toBe(false);
+	vi.advanceTimersByTime(1);
+	expect(h.run.mock.calls[0][1].signal.aborted).toBe(true);
+	expect(h.history().matches.get(match_id)?.last).toMatchObject({ phase: "failed", failure: "timeout" });
+	expect(h.sendMessage).toHaveBeenCalledTimes(1);
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+it("activates tools only when Arena is on, preserves unrelated tools and refuses a linked child", async () => {
+	const h = start(undefined, { workers: pool.workers });
+	expect(h.active()).toEqual(["read", "other"]);
+	for (const tool of h.tools.values()) {
+		expect(tool).toMatchObject({ defaultActive: false, exposure: "model-only" });
+		expect(tool.parameters.additionalProperties).toBe(false);
+		expect(Object.keys(tool.parameters.properties)).toEqual(tool.name === "foreman_arena"
+			? ["description", "prompt", "category"] : ["match_id", "verdict", "reason", "adopted", "repaired"]);
+	}
+	await expect(h.launch()).rejects.toThrow(/top-level/);
+	h.mode.publish(pool);
+	expect(h.active()).toEqual(["read", "other", "foreman_arena", "foreman_verdict"]);
+	h.mode.publish("off");
+	expect(h.active()).toEqual(["read", "other"]);
+	const manager = SessionManager.inMemory();
+	manager.appendCustomEntry("pi-extensions.session-link", { kind: "subagent" });
+	const child = start(manager);
+	expect(child.active()).toEqual(["read", "other"]);
+	await expect(child.launch()).rejects.toThrow(/top-level/);
+	await expect(child.vote("id", { verdict: "tie", reason: "same" })).rejects.toThrow(/top-level/);
+});
+
+it("does not spend a pair on a preflight error or expose Git diagnostics", async () => {
+	const h = start();
+	h.exec.mockRejectedValueOnce(new Error("private path and credentials"));
+	await expect(h.launch()).rejects.toThrow(/^Arena could not start\..*clean, committed Git checkout\.$/);
+	expect(h.run).not.toHaveBeenCalled();
+	expect(h.manager.getBranch()).toEqual([]);
+	delete shared[HOOK];
+	expect((await h.launch()).content[0].text).toContain("unavailable");
+	expect(h.manager.getBranch()).toEqual([]);
+});
+
+it("skips Git and workers when quota leaves only a single ordinary Agent slot or none", async () => {
+	const h = start();
+	const off = h.quota(Promise.resolve([{ slot: 1, status: "exhausted" }]));
+	expect((await h.launch()).content[0].text).toMatch(/ordinary Agent.*worker_slot: 2/);
+	off();
+	h.quota(Promise.resolve([{ slot: 1, status: "exhausted" }, { slot: 2, status: "exhausted" }]));
+	expect((await h.launch()).content[0].text).toContain("unavailable");
+	expect(h.exec).not.toHaveBeenCalled();
+	expect(h.run).not.toHaveBeenCalled();
+	expect(h.manager.getBranch()).toEqual([]);
+});
+
+it.each(["pool", "signal"])("stops on a preflight %s change without dispatching on unknown quota", async change => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const controller = new AbortController();
+	const h = start(undefined, pool, controller.signal);
+	h.quota(new Promise(() => {}));
+	const pending = h.launch(new AbortController().signal);
+	if (change === "signal") controller.abort("raw reason");
+	else h.mode.publish({ ...pool, thinking: "low" });
+	await expect(pending).rejects.toThrow(/cancelled/);
+	expect(vi.getTimerCount()).toBe(0);
+	expect(h.exec).not.toHaveBeenCalled();
+	expect(h.manager.getBranch()).toEqual([]);
+});

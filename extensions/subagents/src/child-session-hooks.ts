@@ -34,6 +34,8 @@ export function childSessionHookFactories(hooks: ChildSessionHook[]): { name: st
 }
 
 export const SESSION_LINK_CUSTOM_TYPE = "pi-extensions.session-link";
+/** Also identifies Arena-owned records. Pika uses this link type to hide contestants. */
+export const FOREMAN_ARENA = "foreman-arena";
 
 export interface SubagentSessionLink {
   kind: "subagent";

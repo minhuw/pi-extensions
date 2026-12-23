@@ -6,7 +6,7 @@ import { DEFAULT_AGENTS } from "../../subagents/src/default-agents.js";
 import { resolveSpawnModel } from "../../subagents/src/spawn-model.js";
 import { createDelegationSandbox, createDelegationSession } from "./support/session-harness.ts";
 
-it.for(["pre-upgrade", "fresh"])("switches Swarm to Foreman and resolves quota slot 2 with %s hook state", async (state, { onTestFinished }) => {
+it.for(["pre-upgrade", "fresh"])("defaults Foreman to Arena and preserves quota slot 2 across opt-out with %s hook state", async (state, { onTestFinished }) => {
 	const key = "pi-extensions.subagent-model-overrides";
 	onTestFinished(() => { vi.unstubAllGlobals(); });
 	vi.stubGlobal(Symbol.for(key), undefined);
@@ -50,6 +50,16 @@ it.for(["pre-upgrade", "fresh"])("switches Swarm to Foreman and resolves quota s
 	await session.prompt("/foreman magpie/west/test magpie/east/test high");
 	expect(ui.notes.at(-1)).toEqual({ type: "info", message: expect.stringContaining("2. magpie/east/test") });
 	expect(sessionModes().modes.get(sessionId)).toEqual(new Set(["foreman"]));
+	const approved = {
+		workers: [{ provider: "magpie", modelId: "west/test" }, { provider: "magpie", modelId: "east/test" }],
+		thinking: "high",
+	};
+	const pool = () => sessionModes().foreman?.get(sessionId);
+	expect(pool()).toEqual({ ...approved, arena: true });
+
+	// Ordinary Foreman exposes the numbered quota report for manual slot selection.
+	await session.prompt("/foreman arena off");
+	expect(pool()).toEqual(approved);
 	const quota = await foremanQuota(ctx, undefined, false);
 	expect(fetchQuota).toHaveBeenCalledExactlyOnceWith(`${auth.baseUrl}/v1/magpie/quotas`, expect.objectContaining({
 		headers: expect.objectContaining({ Authorization: `Bearer ${auth.apiKey}` }),
@@ -62,5 +72,7 @@ it.for(["pre-upgrade", "fresh"])("switches Swarm to Foreman and resolves quota s
 
 	await session.prompt("/foreman off");
 	expect(resolveSpawnModel(worker)).toMatchObject({ ok: true, model: worker.parentModel });
+	await session.prompt("/foreman on");
+	expect(pool()).toEqual({ ...approved, arena: true });
 	expect(errors).toEqual([]);
 });

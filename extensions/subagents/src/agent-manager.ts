@@ -262,6 +262,8 @@ interface SpawnOptions {
   structuredOutput?: CompiledSchema;
   /** Isolation mode — "worktree" creates a temp git worktree for the agent. */
   isolation?: IsolationMode;
+  /** Session-owned Arena spawns require a detached worktree at this exact HEAD. */
+  arenaBaseSha?: string;
   /**
    * Working directory for the agent (absolute path). Default: parent session
    * cwd. The agent's tools operate here, but .pi config (extensions, skills,
@@ -974,15 +976,28 @@ export class AgentManager {
       : options.workflowId !== undefined
         ? options.isolation
         : getAgentConfig(type)?.isolation ?? options.isolation;
+    const arena = options.arenaBaseSha !== undefined;
+    const useWorktree = isolation === "worktree" && isWorktreeIsolationEnabled();
+    if (arena && !useWorktree) {
+      this.chargePool(record.chargedPool, -1);
+      throw new Error("Foreman Arena requires worktree isolation. Check worktreeIsolation and worker isolation.");
+    }
     let worktreeCwd: string | undefined;
-    if (isolation === "worktree" && isWorktreeIsolationEnabled()) {
-      const wt = await createWorktree(pi, baseCwd, id);
-      if (!wt) {
+    if (useWorktree) {
+      let wt;
+      try {
+        wt = arena
+          ? await createWorktree(pi, baseCwd, id, options.arenaBaseSha)
+          : await createWorktree(pi, baseCwd, id);
+        if (!wt) {
+          throw new Error(
+            'Cannot run with isolation: "worktree" — not a git repo, no commits yet, or `git worktree add` failed. ' +
+            'Initialize git and commit at least once, or omit `isolation`.',
+          );
+        }
+      } catch (error) {
         this.chargePool(record.chargedPool, -1);
-        throw new Error(
-          'Cannot run with isolation: "worktree" — not a git repo, no commits yet, or `git worktree add` failed. ' +
-          'Initialize git and commit at least once, or omit `isolation`.',
-        );
+        throw error;
       }
       record.worktree = wt;
       // workPath preserves subdirectory scoping for caller-supplied cwds: a
@@ -1007,7 +1022,7 @@ export class AgentManager {
         this.chargePool(record.chargedPool, -1);
         detach();
         record.worktreeResult = await cleanupWorktree(pi, baseCwd, wt, options.description);
-        const note = worktreeResultNote(record.worktreeResult, customCwd !== undefined ? baseCwd : undefined);
+        const note = !arena && worktreeResultNote(record.worktreeResult, customCwd !== undefined ? baseCwd : undefined);
         if (note) record.result = (record.result ?? "") + `\n\n---\n${note}`;
         this.drainQueue();
         return;
@@ -1025,6 +1040,7 @@ export class AgentManager {
       inheritContext: options.inheritContext,
       thinkingLevel: options.thinkingLevel,
       foremanThinking: options.foremanThinking,
+      ...(arena && { foremanArena: true }),
       serviceTier: getAgentConfig(type)?.serviceTier ?? options.serviceTier,
       structuredOutput: options.structuredOutput,
       resumeSessionFile: options.resumeSessionFile,
@@ -1042,7 +1058,8 @@ export class AgentManager {
       // Set iff a worktree was created (see above) — names the directory the
       // copy came from, so the prompt can tell the agent not to work there.
       worktreeBase: worktreeCwd ? baseCwd : undefined,
-      configCwd: options.configCwd ?? (customCwd !== undefined ? ctx.cwd : undefined),
+      // Arena's project-local memory and configuration belong to the copy too.
+      configCwd: arena ? worktreeCwd : options.configCwd ?? (customCwd !== undefined ? ctx.cwd : undefined),
       signal: record.abortController!.signal,
       ...this.runCallbacks(record, options, (delta, fullText) => options.onTextDelta?.(delta, fullText)),
       nestedRuntime: {
@@ -1134,7 +1151,7 @@ export class AgentManager {
           // Appended to the prose only. A structured child's caller parses
           // `structuredJson`, which stays untouched — but `result` is also
           // what a human reads, so the note still belongs on it.
-          const note = worktreeResultNote(wtResult, customCwd !== undefined ? baseCwd : undefined);
+          const note = !arena && worktreeResultNote(wtResult, customCwd !== undefined ? baseCwd : undefined);
           if (note) record.result = (record.result ?? "") + `\n\n---\n${note}`;
         }
 
@@ -1169,7 +1186,7 @@ export class AgentManager {
             record.worktreeResult = wtResult;
             // record.error is the failed run's headline; the branch or
             // preservation failure must reach the parent with it.
-            const note = worktreeResultNote(wtResult, customCwd !== undefined ? baseCwd : undefined);
+            const note = !arena && worktreeResultNote(wtResult, customCwd !== undefined ? baseCwd : undefined);
             if (note) record.error = `${record.error}\n\n${note}`;
           } catch { /* ignore cleanup errors */ }
         }
@@ -1343,6 +1360,9 @@ export class AgentManager {
     // never ran — the record is already terminal with a completedAt, which is
     // what the caller renders.
     if (record.promise) await record.promise;
+    // Only the trusted caller consumes this record. Drop the live session and
+    // lookup entry immediately, including for in-memory and cancelled workers.
+    if (options.arenaBaseSha !== undefined) this.removeRecord(id, record);
 
     // A record that ended "error" without ever getting a promise never ran: the
     // same startup failure spawn() rethrows on the immediate path (#179). Keep

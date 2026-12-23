@@ -3,6 +3,8 @@ const SESSION_MODES = Symbol.for("pi-extensions.session-modes");
 export interface ForemanPool {
 	workers: readonly { provider: string; modelId: string }[];
 	thinking?: string;
+	/** Arena defaults to on for each new Foreman activation. An absent flag means off. */
+	arena?: true;
 }
 
 /** Foreman is active only with an explicit pool. */

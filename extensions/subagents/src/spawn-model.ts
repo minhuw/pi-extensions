@@ -48,7 +48,7 @@ const SESSION_MODES_KEY = Symbol.for("pi-extensions.session-modes");
 const shared = globalThis as {
   [SESSION_MODES_KEY]?: {
     modes: Map<string, Set<string>>;
-    foreman?: Map<string, { workers: readonly ModelPair[]; thinking?: string }>;
+    foreman?: Map<string, { workers: readonly ModelPair[]; thinking?: string; arena?: boolean }>;
   };
 };
 
@@ -58,6 +58,11 @@ export function delegationMode(sessionId?: string): "foreman" | "swarm" | undefi
   const modes = shared[SESSION_MODES_KEY]?.modes?.get?.(sessionId);
   if (modes?.has?.("foreman")) return "foreman";
   return modes?.has?.("swarm") ? "swarm" : undefined;
+}
+
+/** Whether Arena is enabled on the current Foreman pool. */
+export function isForemanArena(sessionId: string): boolean {
+  return delegationMode(sessionId) === "foreman" && shared[SESSION_MODES_KEY]?.foreman?.get(sessionId)?.arena === true;
 }
 
 /**

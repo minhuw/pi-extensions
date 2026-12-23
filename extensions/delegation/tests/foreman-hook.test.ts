@@ -44,6 +44,7 @@ it("uses the session's actual worker verifier, preserves Swarm bindings and refu
 	const expected = {
 		workers: [{ provider: "magpie/codex", modelId: "small" }, { provider: "local", modelId: "family/beta" }],
 		thinking: "high",
+		arena: true,
 	};
 	expect(pool()).toEqual(expected);
 	for (const args of ["local/family/beta missing/model", "local/family/beta wrong-level", "local/family/beta local/family/beta"]) {
