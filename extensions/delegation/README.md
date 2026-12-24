@@ -11,9 +11,12 @@ The collection loads this extension automatically; use `/reload` after installin
 /swarm model                 show this session's model and thinking overrides
 /swarm [<agent>] <provider/model> [thinking]   set a model for one or all agent types
 /swarm [<agent>] inherit [thinking]            restore the usual model for one or all types
-/foreman [on | off | status]  toggle, set, or show Foreman mode for this session
-/foreman models               choose allowed worker models in the TUI
-/foreman arena [on | off | status]   control blind comparisons, enabled when entering Foreman
+/foreman [on | off | status | board [clear]]   toggle, set, or show Foreman mode
+/foreman models               edit the ordered worker pool in the TUI
+/foreman <provider/model> [more provider/model ...] [thinking]
+                              set and activate an exact worker pool
+/foreman arena [on | off | status]   control blind comparisons, enabled on entry
+/foreman concurrency [positive integer]   show or set outstanding Arena matches (default 5)
 ```
 
 ## Swarm mode
@@ -50,6 +53,18 @@ Here `worker` uses the specified model with `high` thinking, and `recon` uses it
 `inherit` restores the model from the persistent override, agent definition, or parent session, in that order. You can specify `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` after either a model or `inherit`. Omitting the level clears the thinking override. `/swarm model` and `/swarm status` show current overrides, including changes made with `/agents model … --session`.
 
 Subagents validates the agent, model and thinking level through its hook (`Symbol.for("pi-extensions.subagent-model-overrides")`). A refusal shows a warning and changes nothing. Overrides stay in memory until the session ends and apply to newly spawned agents at any depth. Running and resumed agents keep their original model and thinking level. Prompt text stays unchanged so Magpie's cached prefix holds.
+
+## Foreman mode
+
+In Foreman mode the main session designs and reviews, and only the workers you approve write code. It uses the same board, coach, and cache-safe mode messages as Swarm.
+
+`/foreman models` opens the picker in the TUI: type to filter, ↑↓ to move, Space to select or remove, Enter to save and enable, Esc to cancel. The order of selection numbers the worker slots. Without the TUI, name the models: `/foreman <provider/model> [more provider/model ...] [thinking]`.
+
+The choice is saved in `<agentDir>/foreman.json`, and `/foreman` reuses it in later sessions. A branch that already has a pool keeps its own. Reuse needs every saved provider and model to be available still; otherwise, choose again. An unreadable file is ignored with a warning.
+
+Entering Foreman turns Arena on: `foreman_arena` gives two workers the same coding task and compares the results blind. `/foreman arena off` returns to one worker per task, and `/foreman concurrency` limits the open matches. The Arena setting belongs to the branch and is not saved in the file.
+
+Herder picks one approved worker per writing attempt and starts no Arena match. See [Foreman and Herder](../herder/README.md#foreman-and-herder).
 
 ## Coach
 

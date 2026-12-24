@@ -34,7 +34,7 @@ Agents work in disposable git worktrees, and writing steps produce commits on hi
 2. **Clarify.** The model reads the code and asks at most five questions, each with a recommended answer.
 3. **Goal.** The model completes `goal.md` and calls `herder_run { action: "approve_goal" }`. Herder validates the file and asks you to confirm it. In the TUI, `goal.md` scrolls as styled Markdown inside the dialog (↑↓, PgUp/PgDn, Home/End) above `Approve`, `Reject`, and `Reject with a note` (`y`/`a`, `n`/`r`, `e`), so a rejection can hand revision notes straight back to the model; Esc closes the dialog without an answer, which Herder reports separately from a rejection. Once approved, the goal is frozen: its hash is journaled, and Herder's tools refuse to work if `goal.md` changes afterwards. A different goal needs a new run.
 4. **Plan.** The model writes `plan.md` with task lines linked to acceptance criteria.
-5. **Orchestrate.** The model runs direct steps (`herder_step`, then `herder_integrate`) or launches a workflow script in the background. A writing step's commit is integrated as one commit per task on the run's integration line. A step whose gate failed is refused; a fix step built on its commit is integrated once it passes. The integration checks must pass before the line advances.
+5. **Orchestrate.** The model runs direct steps (`herder_step`, then `herder_integrate`) or launches a workflow script in the background. A writing step's commit is integrated as one commit per task on the run's integration line. A step whose gate failed is refused; a fix step built on its commit is integrated once it passes. The integration checks must pass before the line advances. In [Foreman mode](#foreman-and-herder) the main agent must also review each change first.
 6. **Verify.** `herder_verify` runs every check at the integration head. A fresh, read-only verifier also runs when any of these hold:
    - more than one task was integrated;
    - the diff exceeds 200 changed lines;
@@ -54,7 +54,7 @@ Agents work in disposable git worktrees, and writing steps produce commits on hi
 | --- | --- |
 | `/herder <goal>` | Start a run. A goal whose first word is a subcommand name needs a leading `--`, for example `/herder -- status page shows uptime`. |
 | `/herder` or `/herder help` | Show usage. |
-| `/herder status [runId]` | Show the run: status, tasks, launches, verdict, and lock holder, plus any parked runs and other unfinished runs. Without an id, it shows the held, active, or latest run. |
+| `/herder status [runId]` | Show the run: status, tasks, launches, verdict, and lock holder, plus any pending Foreman review, parked runs, and other unfinished runs. Without an id, it shows the held, active, or latest run. |
 | `/herder resume [runId]` | Take the run in this session. The main model receives the goal, plan, progress, recorded decisions, and the next action. Without an id, it takes the held run or the only unfinished run. |
 | `/herder deliver [runId] [series\|branch\|squash\|uncommitted] [--curate]` | Deliver the verified run. With an id, this session takes that run first (refused while another live session holds it). Without one, it delivers the held run or the only unfinished run. The mode defaults to `series`. |
 | `/herder abort [runId]` | Stop the run's launch and tool calls, journal it as abandoned, and remove its refs and worktrees. The run directory stays. |
@@ -69,9 +69,9 @@ The main model drives a run with these tools. All except `herder_run`, `herder_p
 | Tool | Purpose |
 | --- | --- |
 | `herder_run` | `action: "start"` creates a run for `goal` as `/herder <goal>` does and returns the instructions as its result. `"status"` shows the run, parked runs, and any other unfinished runs. `"approve_goal"` validates `goal.md` and asks you to approve it (interactive only). `"record_decision"` journals a question and your answer, given between launches. `"abort"` stops and abandons the run after your confirmation (interactive only). |
-| `herder_workflow` | `mode: "validate"` compiles a script and dry-runs it without agents. `"run"` launches `script` or `scriptPath` with `args` in the background and returns the launch number; a follow-up message reports the result. `resume: n` replays launch `n`. `"stop"` stops the running launch. |
+| `herder_workflow` | `mode: "validate"` compiles a script and dry-runs it without agents. `"run"` launches `script` or `scriptPath` with `args` in the background and returns the launch number; a follow-up message reports the result. `resume: n` replays launch `n`. `"review"` approves the pending [Foreman review](#foreman-and-herder). `"stop"` stops the running launch. |
 | `herder_step` | Run one agent step directly. It takes the same options as a script's `agent()`. |
-| `herder_integrate` | Integrate a step key or commit with a commit `message`, an optional `task`, and optional `checks`. A `gate_failed` step is refused, by key or by its commit. |
+| `herder_integrate` | Integrate a step key or commit with a commit `message`, an optional `task`, optional `checks`, and in Foreman mode a `review`. A `gate_failed` step is refused, by key or by its commit. |
 | `herder_check` | Run checks (default: all) at the integration head or at a given commit. |
 | `herder_verify` | Verify the run and compute the verdict. |
 | `herder_deliver` | Deliver after your confirmation (interactive only). It takes `runId`, `mode`, and `curate`. |
@@ -154,6 +154,16 @@ max_fix_attempts: 3
 Checks and agents run in fresh Herder worktrees checked out at a commit. Ignored files such as installed dependencies and build output are not there, so a check must prepare what it needs.
 
 `plan.md` is free-form, but task lines must match `- [ ] T<n> (AC-<n>[, AC-<n>]) <text>`. Task status comes from the journal and is rendered in `progress.md`.
+
+## Foreman and Herder
+
+While [Foreman mode](../delegation/README.md#foreman-mode) is on, an approved worker runs each writing attempt, and the main agent must review each change before it is integrated. Read-only roles, the verifier, and the curator keep their own models.
+
+- **Worker choice:** Herder skips unavailable and exhausted workers, prefers confirmed quota, then the worker used least in the run. A failed lookup stops the attempt.
+- **Direct steps:** the main agent inspects `git diff <integration-head>...<commit>`, runs the relevant checks with `herder_check`, and passes its findings as `review` to `herder_integrate`, which refuses the change without them.
+- **Workflows:** when a candidate passes the integration checks, the launch pauses before the line advances. A message names the candidate, its parent, the check results, and the commands to run; `/herder status` shows the same. `herder_workflow { mode: "review", commit: "<full candidate SHA>", review: "<findings>" }` approves exactly that candidate. To reject it, stop the launch, fix the issue, and relaunch.
+
+The review asks you nothing. Approving the goal, an abort the model starts, and delivery still need your confirmation.
 
 ## Delivery
 
@@ -268,7 +278,7 @@ Frontmatter fields:
 
 Unknown fields are rejected. A read-only role (`write: false`) may list only `read`, `grep`, `find`, `ls`, and `bash`. If a read-only step changes files anyway, Herder discards the changes and reports a warning.
 
-The role’s `model` selects the step’s model; step calls and workflow scripts cannot override it. With `inherit`, steps use the main session’s model or thinking level. A step’s `effort` option can override the role’s `thinking`.
+The role’s `model` selects the step’s model; step calls and workflow scripts cannot override it. With `inherit`, steps use the main session’s model or thinking level. A step’s `effort` option can override the role’s `thinking`. In [Foreman mode](#foreman-and-herder), writing steps use the approved workers and their thinking level instead.
 
 Agents with `bash` share the repository's refs. The built-in roles forbid commands that change refs, but Herder cannot enforce that.
 
