@@ -1,6 +1,7 @@
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getCurrentSystemPrompt, InMemoryCredentialStore, type Message } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
@@ -253,24 +254,103 @@ it("reports bwrap on Linux and installs it itself, without involving the agent",
 	command.mockReturnValue(["/usr/bin/sudo", "-n", "install-bwrap"]);
 	exec.mockResolvedValueOnce({ ...success, code: 1, stderr: "sudo: a password is required\n" });
 	await prompt("/deps install bwrap");
-	expect(exec).toHaveBeenLastCalledWith("/usr/bin/sudo", ["-n", "install-bwrap"]);
-	expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/password is required.*sudo apt install bubblewrap/), "error");
+	expect(exec).toHaveBeenLastCalledWith("/usr/bin/sudo", ["-n", "install-bwrap"], undefined);
+	expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/password is required.*sudo apt install bubblewrap.*\/deps install bwrap again/), "error");
+
+	exec.mockResolvedValueOnce(success);
+	await prompt("/deps install bwrap");
+	expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("did not create /usr/bin/bwrap"), "error");
 
 	exec.mockImplementation(async (file) => {
 		bwrap.mockReturnValue(true);
 		return { ...success, stdout: file === "/usr/bin/bwrap" ? "bubblewrap 0.6.1\n" : "" };
 	});
 	await prompt("/deps install");
-	expect(notify).toHaveBeenCalledWith(expect.stringMatching(/^Installed bubblewrap 0\.6\.1\./), "info");
+	expect(notify).toHaveBeenCalledWith(expect.stringMatching(/^bubblewrap 0\.6\.1 works\./), "info");
 	await prompt("/deps");
 	expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/\nbwrap: bubblewrap 0\.6\.1$/), "info");
 	exec.mockClear();
 	await prompt("/deps install bwrap");
-	expect(exec).not.toHaveBeenCalled();
+	expect(exec.mock.calls.map(([file, args]) => [file, ...args])).toEqual([catalog.BWRAP_PROBE, ["/usr/bin/bwrap", "--version"]]);
 
 	await prompt("work");
 	expect(requests.map(userText)).toEqual([["work"]]);
 	expect(hidden()).toEqual([]);
+});
+
+it.skipIf(process.platform === "win32")("loads only Ubuntu's bwrap profile when AppArmor blocks user namespaces", async () => {
+	await add(...catalog.COMMON);
+	const { prompt, exec, notify } = await start();
+	vi.mocked(catalog.bwrapInstalled).mockReturnValue(true);
+	vi.spyOn(catalog, "asRoot").mockImplementation((command) => ["sudo", ...command]);
+	const restricted = vi.spyOn(catalog, "usernsRestricted").mockReturnValue(false);
+	const installed = vi.spyOn(catalog, "bwrapProfileInstalled").mockReturnValue(false);
+
+	const denied = { ...success, code: 1, stderr: "bwrap: setting up uid map: Permission denied\n" };
+	const dirs = new Set<string>();
+	let loaded = false;
+	let packaged = false;
+	let sudo: typeof success = { ...success, code: 1, stderr: "sudo: no terminal\n" };
+	exec.mockImplementation(async (file, args, options) => {
+		if (file === "/bin/sh") {
+			dirs.add(options!.cwd!);
+			const profile = join(options!.cwd!, catalog.BWRAP_PROFILE_SOURCE);
+			if (packaged) {
+				await mkdir(dirname(profile), { recursive: true });
+				await writeFile(profile, "profile bwrap");
+			}
+		}
+		if (file === "sudo") {
+			loaded ||= sudo.code === 0 && args[0] === "/usr/sbin/apparmor_parser";
+			return sudo;
+		}
+		if (file !== catalog.BWRAP) return success;
+		return args[0] === "--version" ? { ...success, stdout: "bubblewrap 0.9.0\n" } : loaded ? success : denied;
+	});
+	const rootCommands = () => exec.mock.calls.filter(([file]) => file === "sudo").map(([, args]) => args);
+
+	try {
+		await prompt("/deps");
+		expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/\nbwrap: bubblewrap 0\.9\.0, but .*uid map: Permission denied.*\/deps install bwrap/), "info");
+
+		// Some other cause: leave AppArmor alone.
+		await prompt("/deps install bwrap");
+		expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/cannot create a sandbox .*uid map/), "error");
+		expect(dirs.size).toBe(0);
+
+		restricted.mockReturnValue(true);
+		await prompt("/deps install bwrap");
+		expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/does not contain it.*sudo apt update/), "error");
+		expect([...dirs].filter((dir) => existsSync(dir))).toEqual([]);
+		expect(rootCommands()).toEqual([]);
+
+		// Without passwordless sudo, the printed commands must still find the downloaded profile.
+		packaged = true;
+		await prompt("/deps install bwrap");
+		const kept = [...dirs].at(-1)!;
+		const profile = join(kept, catalog.BWRAP_PROFILE_SOURCE);
+		const steps = [["/usr/bin/install", "-m", "644", profile, catalog.BWRAP_PROFILE], ["/usr/sbin/apparmor_parser", "-r", catalog.BWRAP_PROFILE]];
+		expect(notify).toHaveBeenLastCalledWith(expect.stringContaining(`\nsudo ${steps[0].join(" ")} && sudo ${steps[1].join(" ")}`), "error");
+		expect(existsSync(profile)).toBe(true);
+		expect(rootCommands()).toEqual([steps[0]]);
+
+		exec.mockClear();
+		sudo = success;
+		await prompt("/deps install bwrap");
+		expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/^bubblewrap 0\.9\.0 works\./), "info");
+		expect(rootCommands().map(([command]) => command)).toEqual(["/usr/bin/install", "/usr/sbin/apparmor_parser"]);
+		expect([...dirs].filter((dir) => existsSync(dir))).toEqual([kept]);
+
+		// An existing profile is only reloaded.
+		loaded = false;
+		installed.mockReturnValue(true);
+		exec.mockClear();
+		await prompt("/deps install bwrap");
+		expect(rootCommands()).toEqual([steps[1]]);
+		expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/works\./), "info");
+	} finally {
+		for (const dir of dirs) await rm(dir, { recursive: true, force: true });
+	}
 });
 
 it("refreshes status without widening pending setup or rearming it after use", async () => {

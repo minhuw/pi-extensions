@@ -121,7 +121,7 @@ export async function probe(): Promise<void> {
 		const { code, signal, stderr } = error as { code?: string | number; signal?: string; stderr?: string };
 		// Never echo the execFile error's command line. Only the probe runs with a controlled environment.
 		const reason = stderr?.match(/^bwrap: .{1,300}/m)?.[0] ?? signal ?? (code !== undefined ? `status ${code}` : "unexpected write permissions");
-		throw new Error(`Linux Bubblewrap failed its write protection probe (${reason}). Check unprivileged user and PID namespaces and bind mount support.`, { cause: error });
+		throw new Error(`Linux Bubblewrap failed its write protection probe (${reason}). Check unprivileged user and PID namespaces and bind mount support. If Ubuntu's AppArmor blocks them, the user can run /deps install bwrap.`, { cause: error });
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}
