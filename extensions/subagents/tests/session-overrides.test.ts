@@ -161,6 +161,23 @@ describe("the session-override hook", () => {
     expect(() => h.verifyWorker(SESSION, ["faux/two"])).toThrow(/no live session/);
   });
 
+  it("checks exact Foreman pairs without splitting them and refuses missing, unavailable or repeated ones", () => {
+    const pair = (provider: string, modelId: string) => ({ provider, modelId });
+    const lookalikes = [pair("gw/private", "one"), pair("gw", "private/one")];
+    claimSession(SESSION, owner(registry([["gw/private", "one"], ["gw", "private/one"], ["faux", "two"]])));
+    const h = hook()!;
+    expect(h.verifyWorker(SESSION, lookalikes)).toEqual({ workers: lookalikes });
+    expect(() => h.verifyWorker(SESSION, [lookalikes[0], { ...lookalikes[0] }])).toThrow(/duplicate.*"gw\/private\/one"/i);
+    expect(() => h.verifyWorker(SESSION, [pair("faux", "two"), "faux/two"])).toThrow(/duplicate/i);
+    for (const malformed of [null, {}, pair("faux", ""), pair(" faux", "two")]) {
+      expect(() => h.verifyWorker(SESSION, [malformed as any])).toThrow(/explicit|not registered/);
+    }
+    // The other reading of the joined name must never stand in for the chosen pair.
+    claimSession(SESSION, owner(registry([["gw/private", "one"], ["faux", "two"]], [["gw/private", "one"]])));
+    expect(() => h.verifyWorker(SESSION, [lookalikes[1]])).toThrow(/not registered/);
+    expect(() => h.verifyWorker(SESSION, [pair("faux", "two")])).toThrow(/not available/);
+  });
+
   it("refuses invalid Foreman pools and disabled or hidden workers", () => {
     claimSession(SESSION, owner(registry([["gw/private", "one"], ["gw", "private/one"], ["faux", "two"]])));
     const h = hook()!;

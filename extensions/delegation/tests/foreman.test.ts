@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -19,8 +19,9 @@ const POOL = {
 	thinking: "high",
 };
 const ARENA = { ...POOL, arena: true } as const;
-const verifyWorker = vi.fn((_id: string, models: string[], thinking?: string) => {
-	const workers = models.map(name => {
+const verifyWorker = vi.fn((_id: string, models: (string | ForemanPool["workers"][number])[], thinking?: string) => {
+	const workers = models.map(model => {
+		const name = typeof model === "string" ? model : `${model.provider}/${model.modelId}`;
 		const pair = POOL.workers.find(worker => `${worker.provider}/${worker.modelId}` === name);
 		if (!pair) throw new Error(`Unknown worker ${name}.`);
 		return pair;
@@ -86,7 +87,7 @@ it("warns on malformed saved choices and leaves RPC in setup until given explici
 	await command(h, START);
 	const fresh = await start();
 	await command(fresh, "/foreman on");
-	expect(verifyWorker).toHaveBeenLastCalledWith(fresh.sessionId, ["gateway/api/alpha", "local/beta"], "high");
+	expect(verifyWorker).toHaveBeenLastCalledWith(fresh.sessionId, POOL.workers, "high");
 	expect(sessionModes().foreman?.get(fresh.sessionId)).toEqual(ARENA);
 });
 
@@ -465,6 +466,34 @@ it("keeps the newer owner's mode and pool when two runtimes open the same file",
 	await newer.dispose();
 	expect(sessionModes().modes.has(id)).toBe(false);
 	expect(sessionModes().foreman?.has(id)).toBe(false);
+});
+
+it("ignores a picker confirmed after a newer runtime took over the session", async () => {
+	const old = await start({ mode: "tui" });
+	await command(old, START);
+	await run(old, "persist");
+	let confirm!: (pool: ForemanPool) => void;
+	const opened = new Promise<void>(resolve => {
+		vi.spyOn(old.ui.context, "custom").mockImplementationOnce(() => {
+			resolve();
+			return new Promise<any>(done => { confirm = done; });
+		});
+	});
+	const picking = old.session.prompt("/foreman models");
+	await opened;
+	const newer = await start({ sessionManager: SessionManager.open(old.session.sessionFile!, sandbox.sessionDir) });
+	await command(newer, "/foreman local/beta low");
+	const notes = [...old.ui.notes];
+
+	confirm({ workers: [POOL.workers[0]] });
+	await picking;
+	const chosen = { workers: [POOL.workers[1]], thinking: "low" };
+	expect(sessionModes().foreman?.get(newer.sessionId)).toEqual({ ...chosen, arena: true });
+	expect(JSON.parse(await readFile(join(sandbox.agentDir, "foreman.json"), "utf8"))).toEqual(chosen);
+	expect(entries(old)).toEqual([{ active: true, pool: ARENA }]);
+	expect(old.ui.notes).toEqual(notes);
+	await old.dispose();
+	await newer.dispose();
 });
 
 it("shares board commands and updates only the active footer with live blockers", async () => {

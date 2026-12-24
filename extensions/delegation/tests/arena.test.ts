@@ -39,10 +39,14 @@ function start(manager = SessionManager.inMemory(), initial = pool, signal?: Abo
 	const mode = claimDelegationMode(id);
 	mode.publish(initial);
 	const notify = vi.fn();
+	const aliases = new Map<string, string>();
 	const ctx = {
 		mode: "rpc", sessionManager: manager, cwd: "/private/project", thinkingLevel: "medium", signal, ui: { notify },
 		model: { id: "judge", provider: "parent", apiKey: "private-key" },
-		modelRegistry: { getAvailable: () => initial.workers.map(({ provider, modelId }) => ({ provider, id: modelId })) },
+		modelRegistry: {
+			getAvailable: () => initial.workers.map(({ provider, modelId }) => ({ provider, id: modelId })),
+			find: (provider: string, id: string) => ({ provider, id, magpieAliasTarget: aliases.get(id) }),
+		},
 	} as unknown as ExtensionContext;
 	const events = createEventBus();
 	const tools = new Map<string, Tool>();
@@ -74,7 +78,7 @@ function start(manager = SessionManager.inMemory(), initial = pool, signal?: Abo
 		return tool.execute("call", tool.prepareArguments ? tool.prepareArguments(raw) : raw, signal, undefined, ctx);
 	};
 	return {
-		ctx, manager, id, mode, emit, tools, exec, run, sendMessage, notify, active: () => active,
+		ctx, aliases, manager, id, mode, emit, tools, exec, run, sendMessage, notify, active: () => active,
 		history: () => arenaHistory(ctx), activity: () => activity(ctx),
 		quota: (rows: Promise<readonly ArenaQuota[]>, onAbort?: () => void) => events.on("pi-extensions.foreman-quota", raw => {
 			const { signal, respond } = raw as { signal: AbortSignal; respond: (value: typeof rows) => void };
@@ -593,6 +597,24 @@ it("skips Git and workers when quota leaves only a single ordinary Agent slot or
 	h.quota(Promise.resolve([{ slot: 1, status: "exhausted" }, { slot: 2, status: "exhausted" }]));
 	expect((await h.launch()).content[0].text).toContain("unavailable");
 	expect(h.exec).not.toHaveBeenCalled();
+	expect(h.run).not.toHaveBeenCalled();
+	expect(h.manager.getBranch()).toEqual([]);
+});
+
+it.each(["quota lookup", "Git preflight"])("neither records nor dispatches a pair whose alias was repointed during the %s", async stage => {
+	const h = start();
+	const id = pool.workers[0].modelId;
+	h.aliases.set(id, "north/alpha");
+	const repoint = () => { h.aliases.set(id, "west/alpha"); };
+	h.quota(new Promise(resolve => setImmediate(() => {
+		if (stage === "quota lookup") repoint();
+		resolve([{ slot: 1, status: "available", canonicalId: "north/alpha" }]);
+	})));
+	h.exec.mockImplementationOnce(async () => {
+		if (stage === "Git preflight") repoint();
+		return { stdout: `# branch.oid ${base}\n# branch.head main\n`, stderr: "", code: 0, killed: false, truncated: false };
+	});
+	await expect(h.launch()).rejects.toThrow(/^Arena could not start\./);
 	expect(h.run).not.toHaveBeenCalled();
 	expect(h.manager.getBranch()).toEqual([]);
 });

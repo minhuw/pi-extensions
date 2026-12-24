@@ -465,7 +465,8 @@ export function registerSwarm(pi: ExtensionAPI, arenaActivity?: (ctx: ExtensionC
 			const sessionId = ctx.sessionManager.getSessionId();
 			const branchCtx = currentCtx;
 			// /tree and mode changes replace currentCtx. Shutdown clears it before Pi invalidates ctx.
-			const current = () => branchCtx === currentCtx && ctx.sessionManager.getSessionId() === sessionId;
+			// A newer runtime on the same session file takes over ownership.
+			const current = () => branchCtx === currentCtx && ctx.sessionManager.getSessionId() === sessionId && publication?.isOwner() === true;
 			const path = join(getAgentDir(), "foreman.json");
 			let saved = pool;
 			if (!saved && (resume || (edit && canPick))) {

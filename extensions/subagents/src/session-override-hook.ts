@@ -51,8 +51,8 @@ export type ArenaWorkerResult = {
 
 export interface SubagentSessionOverridesHook {
   runArenaWorker(sessionId: string, req: ArenaWorkerRequest): Promise<ArenaWorkerResult>;
-  /** Validate the user-selected Foreman pool without changing any overrides. */
-  verifyWorker(sessionId: string, models: string[], thinking?: string): { workers: ModelPair[]; thinking?: string };
+  /** Validate the user-selected Foreman pool, as typed routes or exact pairs, without changing any overrides. */
+  verifyWorker(sessionId: string, models: readonly (string | ModelPair)[], thinking?: string): { workers: ModelPair[]; thinking?: string };
   /** Bind agent types in `sessionId`; an omitted field clears that half. `agent` omitted = every model-visible, non-council type. Returns canonical names changed. */
   set(sessionId: string, binding: { model?: string; thinking?: string }, agent?: string): string[];
   /** Remove `sessionId`'s overrides for `agent`, or for every type when omitted. Returns canonical names changed. */
@@ -248,12 +248,13 @@ function createHook(): SubagentSessionOverridesHook {
       const registry = readOwner(owner, o => o.modelRegistry());
       const workers: ModelPair[] = [];
       for (const model of models) {
-        if (typeof model !== "string" || !model.trim() || model.trim().toLowerCase() === "inherit") {
+        const choice = typeof model === "string" ? model.trim() : model;
+        if (!choice || (typeof choice === "string" && choice.toLowerCase() === "inherit")) {
           throw new Error('Foreman requires an explicit "provider/model" for each worker.');
         }
-        const pair = verifySessionModel(model.trim(), registry, "worker");
+        const pair = verifySessionModel(choice, registry, "worker");
         if (workers.some(w => w.provider === pair.provider && w.modelId === pair.modelId)) {
-          throw new Error(`Duplicate Foreman worker model "${model}".`);
+          throw new Error(`Duplicate Foreman worker model "${pair.provider}/${pair.modelId}".`);
         }
         workers.push(pair);
       }

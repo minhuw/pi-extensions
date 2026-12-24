@@ -66,8 +66,12 @@ export function claimDelegationMode(sessionId: string) {
 	const owner = Symbol();
 	owners.set(sessionId, owner);
 
+	function isOwner(): boolean {
+		return owners.get(sessionId) === owner;
+	}
+
 	function update(mode: DelegationMode | undefined): boolean {
-		if (owners.get(sessionId) !== owner) return false;
+		if (!isOwner()) return false;
 		if (mode === undefined) owners.delete(sessionId);
 		// Relay, Board and Subagents must see the whole switch in one notification.
 		const pool = typeof mode === "object" ? mode : undefined;
@@ -78,5 +82,5 @@ export function claimDelegationMode(sessionId: string) {
 		return true;
 	}
 
-	return { publish: (mode: DelegationMode) => update(mode), release: () => update(undefined) };
+	return { isOwner, publish: (mode: DelegationMode) => update(mode), release: () => update(undefined) };
 }

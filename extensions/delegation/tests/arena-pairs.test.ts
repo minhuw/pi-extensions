@@ -132,9 +132,10 @@ function request(signal?: AbortSignal) {
 	vi.stubGlobal(Symbol.for("pi-extensions.session-modes"), { foreman });
 	const catalog = pool.workers.map(({ provider, modelId }) => ({ provider, id: modelId }));
 	const ctx = {
-		signal, sessionManager: { getSessionId: () => "session" }, modelRegistry: { getAvailable: () => catalog },
+		signal, sessionManager: { getSessionId: () => "session" },
+		modelRegistry: { getAvailable: () => catalog, find: () => undefined },
 	} as unknown as ExtensionContext;
-	const read = () => readArenaQuota(pi, ctx, controller.signal);
+	const read = async () => (await readArenaQuota(pi, ctx, controller.signal)).rows;
 	const listen = (response: Promise<readonly ArenaQuota[]>) => {
 		const listener = vi.fn((data: unknown) => {
 			(data as { respond: (result: typeof response) => void }).respond(response);

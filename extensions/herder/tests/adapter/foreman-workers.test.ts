@@ -44,9 +44,13 @@ function setup(options: SetupOptions = {}) {
 	const events = createEventBus();
 	const pi = { events } as unknown as ExtensionAPI;
 	let available = options.catalog ?? options.pool?.workers ?? [];
+	const aliases = new Map<string, string>();
 	const modelRegistry = "modelRegistry" in options
 		? options.modelRegistry
-		: { getAvailable: () => available.map(({ provider, modelId }) => ({ provider, id: modelId })) };
+		: {
+			getAvailable: () => available.map(({ provider, modelId }) => ({ provider, id: modelId })),
+			find: (provider: string, id: string) => ({ provider, id, magpieAliasTarget: aliases.get(id) }),
+		};
 	const ctx = {
 		sessionManager: { getSessionId: () => sessionId },
 		modelRegistry,
@@ -62,7 +66,7 @@ function setup(options: SetupOptions = {}) {
 	};
 	const wrapped = withForemanWorkers(pi, () => activeCtx, runner);
 	return {
-		id: sessionId, claim, events, ctx, calls, wrapped,
+		id: sessionId, claim, events, ctx, calls, wrapped, aliases,
 		setCatalog: (next: readonly WorkerBinding[]) => { available = next; },
 		setContext: (next: ExtensionContext) => { activeCtx = next; },
 	};
@@ -296,6 +300,21 @@ describe("withForemanWorkers", () => {
 		await expectFatal(pending, /changed|invalid|cancelled/i);
 		expect(sessionModes().listeners.size).toBe(0);
 		expect(fx.calls).toHaveLength(0);
+	});
+
+	it("fails closed when a Magpie alias leads elsewhere once its quota arrives", async () => {
+		const workers: WorkerBinding[] = [{ provider: "magpie", modelId: "alpha" }, { provider: "local", modelId: "beta" }];
+		const fx = setup({ pool: { workers }, catalog: workers });
+		fx.aliases.set("alpha", "east/alpha");
+		serveQuota(fx.events, async () => {
+			await Promise.resolve();
+			if (fx.calls.length) fx.aliases.set("alpha", "west/alpha"); // The catalog refreshes during the second lookup.
+			return [{ slot: 1, status: "available", canonicalId: "east/alpha" }];
+		});
+		await fx.wrapped.run(baseRequest());
+		expect(fx.calls.map(call => call.worker)).toEqual([workers[0]]);
+		await expectFatal(fx.wrapped.run(baseRequest()), /route changed/);
+		expect(fx.calls).toHaveLength(1);
 	});
 
 	it.each([

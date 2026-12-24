@@ -42,9 +42,9 @@ export function withForemanWorkers(pi: ExtensionAPI, context: () => ExtensionCon
 			const changed = new AbortController();
 			const onChange = (changedSession: string) => { if (changedSession === sessionId) changed.abort(); };
 			registry.listeners.add(onChange);
-			let rows: Awaited<ReturnType<typeof readForemanQuota>>;
+			let quota: Awaited<ReturnType<typeof readForemanQuota>>;
 			try {
-				rows = await readForemanQuota(pi, ctx, AbortSignal.any([signal, changed.signal]));
+				quota = await readForemanQuota(pi, ctx, AbortSignal.any([signal, changed.signal]));
 			} catch (error) {
 				if (signal.aborted || ctx.signal?.aborted) throw aborted();
 				throw fatal("the worker model catalog or quota is unavailable.", error);
@@ -59,10 +59,11 @@ export function withForemanWorkers(pi: ExtensionAPI, context: () => ExtensionCon
 				sessionModes().foreman?.get(sessionId) !== pool || snapshot(pool) !== before) {
 				throw fatal("the session or worker pool changed during lookup.");
 			}
-			// `readForemanQuota` returns [] for cancellation or a replaced pool; never read that as all eligible.
-			if (rows.length === 0) throw fatal("the worker quota or catalog lookup was cancelled or invalidated.");
+			// `readForemanQuota` returns no rows for cancellation or a replaced pool; never read that as all eligible.
+			if (quota.rows.length === 0) throw fatal("the worker quota or catalog lookup was cancelled or invalidated.");
+			if (!quota.isCurrent()) throw fatal("a worker route changed during lookup.");
 
-			const eligible = [...foremanCandidates(pool, rows).values()];
+			const eligible = [...foremanCandidates(pool, quota.rows).values()];
 			// Prefer confirmed headroom, then the least-used route, preserving slot order on ties.
 			const [chosen] = eligible.sort((a, b) => Number(b.verified) - Number(a.verified) || (counts.get(a.id) ?? 0) - (counts.get(b.id) ?? 0));
 			if (!chosen) throw fatal("no approved worker is eligible.");

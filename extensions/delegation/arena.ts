@@ -263,7 +263,7 @@ export function registerArena(pi: ExtensionAPI): (ctx: ExtensionContext) => stri
 			}
 
 			try {
-				const rows = await readArenaQuota(pi, ctx, controller.signal);
+				const { rows, isCurrent } = await readArenaQuota(pi, ctx, controller.signal);
 				if (!current()) throw new Error();
 				const choice = prepareArenaPair(pool, rows);
 				if (choice.kind === "none") return reply("Arena unavailable. No eligible workers. Skip dispatch.");
@@ -272,7 +272,7 @@ export function registerArena(pi: ExtensionAPI): (ctx: ExtensionContext) => stri
 				if (typeof runner?.runArenaWorker !== "function") return reply("Arena unavailable. Check that the Subagents extension supports Arena.");
 				const { cwd } = ctx;
 				const baseSha = await arenaBase(pi, cwd, controller.signal);
-				if (!current()) throw new Error();
+				if (!current() || !isCurrent()) throw new Error();
 				// A parallel preflight may have spent a pair during either await. Draw and record atomically.
 				const running = [...runs.values()].flatMap(other => other.pairKey ? [other.pairKey] : []);
 				const { slots, key: pairKey, reset } = choice.draw(arenaHistory(ctx).used, running);

@@ -47,6 +47,13 @@ it("uses the session's actual worker verifier, preserves Swarm bindings and refu
 		arena: true,
 	};
 	expect(pool()).toEqual(expected);
+	// Another reading of a saved name makes the typed route ambiguous, not the saved pair.
+	models.push({ provider: "local/family", id: "beta" });
+	expect((await command("/foreman local/family/beta")).message).toContain("ambiguous");
+	await command("/foreman off");
+	expect((await command("/foreman on")).type).toBe("info");
+	expect(pool()).toEqual(expected);
+	models.pop();
 	for (const args of ["local/family/beta missing/model", "local/family/beta wrong-level", "local/family/beta local/family/beta"]) {
 		expect((await command(`/foreman ${args}`)).type).toBe("warning");
 		expect(pool()).toEqual(expected);

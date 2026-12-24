@@ -21,7 +21,7 @@ export const FOREMAN_PREFIX = "Swarm mode is off. Foreman mode 👷 is on.";
 export type ForemanEntry = { active: true; pool: ForemanPool } | { active: false };
 
 export interface WorkerVerifier {
-	verifyWorker?(sessionId: string, models: string[], thinking?: string): ForemanPool;
+	verifyWorker?(sessionId: string, models: readonly (string | ForemanPool["workers"][number])[], thinking?: string): ForemanPool;
 }
 
 export class WorkerVerifierUnavailableError extends Error {}
@@ -66,7 +66,13 @@ export function verifyPool(hook: WorkerVerifier | undefined, sessionId: string, 
 	if (typeof hook.verifyWorker !== "function") {
 		throw new WorkerVerifierUnavailableError("The loaded Subagents extension cannot verify Foreman workers. Run /reload or update Subagents to match Delegation.");
 	}
-	const pool = hook.verifyWorker(sessionId, models, thinking);
+	let pool: ForemanPool;
+	try {
+		// A saved or picker choice is already an exact pair. Only a typed route may be split.
+		pool = hook.verifyWorker(sessionId, reuse?.workers ?? models, thinking);
+	} catch (error) {
+		throw reuse ? new Error(`${error instanceof Error ? error.message : error}\nChoose again.`, { cause: error }) : error;
+	}
 	if (!isForemanPool(pool) || pool.workers.length !== models.length || pool.workers.some((pair, i) => modelName(pair) !== models[i])) {
 		throw new Error("Subagents did not verify the requested workers.");
 	}

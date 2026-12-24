@@ -45,23 +45,30 @@ function bindingSubject(input: string, label?: string): string {
   return `Session model binding "${input}"${label ? ` for agent "${label}"` : ""}`;
 }
 
+/** Every "provider/model" reading of a route. Provider ids and model ids may both contain `/`. */
+function splitRoute(route: string): ModelPair[] {
+  const splits: ModelPair[] = [];
+  for (let i = route.indexOf("/"); i > 0; i = route.indexOf("/", i + 1)) {
+    const provider = route.slice(0, i).trim();
+    const modelId = route.slice(i + 1).trim();
+    if (provider && modelId) splits.push({ provider, modelId });
+  }
+  return splits;
+}
+
 /**
  * The one registered, available pair `input` names, or a thrown Error saying why
- * there is none.
+ * there is none. A pair is checked as it is, never split.
  *
  * Unlike `resolveModel`, no fuzzy match and no cross-provider retry: a session
  * binding is an explicit choice. Provider ids may contain `/` (a gateway such as
- * `magpie/codex`), so every split of `input` is a candidate, and more than one
+ * `magpie/codex`), so every split of a string is a candidate, and more than one
  * usable split is refused rather than guessed.
  */
-export function verifySessionModel(input: string, registry: SessionModelRegistry | undefined, label?: string): ModelPair {
-  const subject = bindingSubject(input, label);
-  const splits: ModelPair[] = [];
-  for (let i = input.indexOf("/"); i > 0; i = input.indexOf("/", i + 1)) {
-    const provider = input.slice(0, i).trim();
-    const modelId = input.slice(i + 1).trim();
-    if (provider && modelId) splits.push({ provider, modelId });
-  }
+export function verifySessionModel(input: string | ModelPair, registry: SessionModelRegistry | undefined, label?: string): ModelPair {
+  const typed = typeof input === "string";
+  const subject = bindingSubject(typed ? input : `${input.provider}/${input.modelId}`, label);
+  const splits = typed ? splitRoute(input) : [{ provider: input.provider, modelId: input.modelId }];
   if (splits.length === 0) throw new Error(`${subject} is not a "provider/model" pair.`);
   if (!registry || typeof registry.find !== "function") {
     throw new Error(`${subject} cannot be verified: the model registry is unavailable.`);

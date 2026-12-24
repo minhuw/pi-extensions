@@ -108,6 +108,19 @@ it("requires a new choice when a saved route now resolves to a different pair", 
 	expect(await savedChoices()).toEqual({ workers: [alpha] });
 });
 
+it("keeps both picked pairs when their joined names are equal", async () => {
+	const { h, input, command, pool, models, catalog } = await start();
+	const lookalike = { provider: "gateway", modelId: "api/alpha" };
+	models.push({ provider: lookalike.provider, id: lookalike.modelId });
+	const { model } = h.session.extensionRunner.createContext();
+	catalog.mockReturnValue(models.map(m => ({ ...model!, ...m, name: m.id })));
+	input.mockResolvedValueOnce([" ", "\x1b[B", "\x1b[B", " ", "\r"]);
+	await command("/foreman models");
+	expect(pool()).toEqual({ workers: [alpha, lookalike], arena: true });
+	expect(await savedChoices()).toEqual({ workers: [alpha, lookalike] });
+	expect(h.errors).toEqual([]);
+});
+
 it("edits saved workers in order, enables once and keeps thinking and the cached prefix", async () => {
 	const { h, input, command, pool, entries } = await start();
 	expect(h.session.extensionRunner.getCommand("foreman")?.description).toContain("/foreman models");
