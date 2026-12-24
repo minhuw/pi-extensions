@@ -96,7 +96,7 @@ export function launchScript(deps: LaunchDeps, request: LaunchRequest): LaunchHa
 	};
 	const script = runScript({
 		source: request.source, args: request.args, bridge, limits: deps.limits ?? LIMITS,
-		writes: (role, write) => write ?? deps.roles.get(role ?? DEFAULT_ROLE)?.write ?? false,
+		writes: (role, write) => !(write ?? deps.roles.get(role ?? DEFAULT_ROLE)?.write) ? 0 : deps.arena?.() ? 2 : 1,
 		// Calls the script left running (not awaited, or siblings of a failure) stop the moment the outcome is decided; an
 		// integration among them stops its checks and leaves the head where it was.
 		onSettle: () => controller.abort("the script settled"),

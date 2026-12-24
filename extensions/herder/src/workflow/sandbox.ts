@@ -12,8 +12,8 @@ export interface ScriptOutcome { status: "completed" | "failed" | "stopped"; val
 interface ScriptHandle { readonly done: Promise<ScriptOutcome>; stop(reason?: string): void }
 interface ScriptOptions {
 	source: string; args: unknown; bridge: WorkflowBridge; limits: Limits;
-	/** Resolves whether a call writes (role default unless `write` is given); used for the writer cap. */
-	writes(role: string | undefined, write: boolean | undefined): boolean;
+	/** How many writers a call starts (role default unless `write` is given): none, one, or an Arena pair. */
+	writes(role: string | undefined, write: boolean | undefined): number;
 	filename?: string;
 	/** Runs synchronously when the outcome is decided, before the worker is down. */
 	onSettle?(): void;
@@ -196,7 +196,8 @@ export function startSandbox(options: SandboxOptions): ScriptHandle {
 
 /**
  * Runs a script against a `WorkflowBridge`, holding `agent()` calls in FIFO order (per class) while
- * `limits.concurrentAgents` calls, or `limits.concurrentWriters` writing calls, are in flight.
+ * `limits.concurrentAgents` agents, or `limits.concurrentWriters` writers, are in flight. A pair takes both its slots
+ * at once, or the whole limit when that is smaller.
  */
 export function runScript(options: ScriptOptions): ScriptHandle {
 	const { bridge, limits } = options;
@@ -223,33 +224,35 @@ export function runScript(options: ScriptOptions): ScriptHandle {
 
 function agentSlots(limits: Limits) {
 	let agents = 0, writers = 0, closed = false;
-	const waiting: { write: boolean; start(release: () => void): void; cancel(error: Error): void }[] = [];
-	const fits = (write: boolean) => agents < limits.concurrentAgents && (!write || writers < limits.concurrentWriters);
-	const take = (write: boolean) => {
-		agents++;
-		if (write) writers++;
+	const waiting: { count: number; start(release: () => void): void; cancel(error: Error): void }[] = [];
+	const agentsOf = (count: number) => Math.min(Math.max(count, 1), limits.concurrentAgents);
+	const writersOf = (count: number) => Math.min(count, limits.concurrentWriters);
+	const fits = (count: number) => agents + agentsOf(count) <= limits.concurrentAgents && writers + writersOf(count) <= limits.concurrentWriters;
+	const take = (count: number) => {
+		agents += agentsOf(count);
+		writers += writersOf(count);
 		let released = false;
 		return () => {
 			if (released) return;
 			released = true;
-			agents--;
-			if (write) writers--;
+			agents -= agentsOf(count);
+			writers -= writersOf(count);
 			pump();
 		};
 	};
 	const pump = () => {
 		for (let i = 0; i < waiting.length && !closed;) {
 			const entry = waiting[i]!;
-			if (!fits(entry.write)) { i++; continue; }
+			if (!fits(entry.count)) { i++; continue; }
 			waiting.splice(i, 1);
-			entry.start(take(entry.write));
+			entry.start(take(entry.count));
 		}
 	};
 	return {
-		acquire(write: boolean): Promise<() => void> {
+		acquire(count: number): Promise<() => void> {
 			if (closed) return Promise.reject(new Error("The script has settled."));
-			if (waiting.length === 0 && fits(write)) return Promise.resolve(take(write));
-			return new Promise((start, cancel) => { waiting.push({ write, start, cancel }); pump(); });
+			if (waiting.length === 0 && fits(count)) return Promise.resolve(take(count));
+			return new Promise((start, cancel) => { waiting.push({ count, start, cancel }); pump(); });
 		},
 		close() {
 			closed = true;

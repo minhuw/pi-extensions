@@ -18,8 +18,8 @@ export interface CheckSpec { id: string; command: string; timeoutMs: number; int
 export interface CheckResult { id: string; commit: string; exitCode: number | null; timedOut: boolean; durationMs: number; tail: string; logRef: string; passed: boolean }
 export interface RoleDefinition { name: string; description: string; write: boolean; tools: string[]; model: string; thinking: string; prompt: string; sha256: string }
 
-/** Which Herder step an agent session belongs to; recorded in the session's link entry. */
-export interface StepIdentityInfo { key: string; id: string; task?: string; attempt: number; launch?: number }
+/** Which Herder step an agent session belongs to; recorded in the session's link entry. `arena`: it is one side of a blind match. */
+export interface StepIdentityInfo { key: string; id: string; task?: string; attempt: number; launch?: number; arena?: true }
 /** A step's agent session; `file` is absent for in-memory sessions. */
 export interface StepSessionInfo { id: string; file?: string }
 /**
@@ -125,7 +125,7 @@ export interface StepResult {
 	checks?: CheckResult[];        // gate results; a failing gate makes status "gate_failed"
 	error?: { class: ErrorClass; message: string };
 	reused: boolean;
-	/** A read-only step changed files; the changes were discarded. */
+	/** A read-only step changed files, which were discarded, or a writing step ran without its Foreman Arena vote. */
 	warning?: string;
 }
 export interface IntegrateResult {
@@ -179,6 +179,7 @@ export interface PlanUpdatedEvent extends EventBase { t: "plan.updated"; sha256:
 /** `head` is the integration head the launch starts from; `resumes` names the launch it replays (§6, deviation). */
 export interface ScriptLaunchedEvent extends EventBase { t: "script.launched"; launch: number; scriptSha256: string; args: unknown; head: string; resumes?: number }
 export interface ScriptSettledEvent extends EventBase { t: "script.settled"; launch: number; status: LaunchStatus; reused: number; changed: number; new: number; resultRef?: string; error?: string }
+/** `attempt` 0 opens a Foreman Arena match: its two agents start under keys of their own. */
 export interface StepStartedEvent extends EventBase { t: "step.started"; key: string; id: string; occurrence: number; fingerprint: string; attempt: number; role: string; write: boolean; base: string; task?: string; launch?: number; label?: string; phase?: string; sessionId?: string; sessionFile?: string }
 /** `sessionId` and `sessionFile` name the attempt's Pi session once it exists. */
 export interface StepCompletedEvent extends EventBase { t: "step.completed"; key: string; fingerprint: string; status: StepCompletedStatus; text?: string; textRef?: string; data?: unknown; commit?: string; ref?: string; checks?: CheckResult[]; usage?: Usage; warning?: string; transcriptRef?: string; sessionId?: string; sessionFile?: string }

@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { loadRoles } from "../agents/roles.ts";
 import { parseGoal } from "../artifacts/goal.ts";
+import type { ArenaHost } from "../../../session-modes.ts";
 import { runChecksInWorktree } from "../checks/runner.ts";
 import { LIMITS } from "../config.ts";
 import { cleanupRun, deliver, type DeliveryOutcome, type DeliveryRequest } from "../deliver/deliver.ts";
@@ -33,6 +34,8 @@ export interface RuntimeEnv {
 	onProgress: () => void;
 	/** Optional Foreman review hook; live launch integrations park before advancing while `active()`. */
 	foremanReview?: ForemanReviewHost;
+	/** The session's Foreman Arena while it is on. Only launches use it: a direct step would block the vote. */
+	arena?: () => ArenaHost | undefined;
 }
 
 export interface CheckRequest { checks?: string[]; commit?: string }
@@ -151,7 +154,7 @@ export function createRuntimeFactory(options: RuntimeOptions = {}): RuntimeFacto
 				const base = integrator(env.signal);
 				const review = env.foremanReview;
 				const handle: LaunchHandle = launchScript({
-					...stepDeps(env.signal),
+					...stepDeps(env.signal), arena: env.arena,
 					onActivity: live?.activity ?? env.onActivity, onPhase: live?.phase, onLog: live?.log,
 					integrator: {
 						async integrate(source, opts, ctx) {

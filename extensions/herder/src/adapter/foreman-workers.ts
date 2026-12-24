@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { foremanCandidates, readForemanQuota } from "../../../foreman-quota.ts";
-import { sessionModes, type ForemanPool } from "../../../session-modes.ts";
+import { sessionModes, type ArenaHost, type ForemanPool } from "../../../session-modes.ts";
 import { AgentError, type AgentRunner } from "../types.ts";
 
 const fatal = (message: string, cause?: unknown) =>
@@ -10,17 +10,23 @@ const aborted = () => new AgentError("fatal", "aborted");
 // A quota row refers to a slot. Even an in-place edit must invalidate that mapping.
 const snapshot = (pool: ForemanPool) => JSON.stringify([pool.workers, pool.thinking, pool.arena]);
 
+/** Delegation's host for blind matches, while the session's Foreman Arena is on. */
+export function arenaHost(sessionId: string): ArenaHost | undefined {
+	const { modes, foreman, arenaHosts } = sessionModes();
+	return foreman?.get(sessionId)?.arena === true && !modes.get(sessionId)?.has("swarm") ? arenaHosts?.get(sessionId) : undefined;
+}
+
 /**
  * Wraps a step runner with Herder's Foreman worker binding: eligible writing agent steps in an active
- * Foreman session are pinned to one approved, catalog-available worker per attempt. Everything else
- * passes through unchanged.
+ * Foreman session are pinned to one approved, catalog-available worker per attempt. Everything else,
+ * including an Arena candidate with its drawn worker, passes through unchanged.
  */
 export function withForemanWorkers(pi: ExtensionAPI, context: () => ExtensionContext, runner: AgentRunner): AgentRunner {
 	// One runner per held run. Count canonical routes so aliases don't buy extra turns.
 	const counts = new Map<string, number>();
 	return {
 		async run(request) {
-			if (!request.step || !request.role.write) return runner.run(request);
+			if (!request.step || !request.role.write || request.worker) return runner.run(request);
 			const ctx = context();
 			const sessionId = ctx.sessionManager.getSessionId();
 

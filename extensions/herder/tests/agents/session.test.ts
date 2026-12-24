@@ -398,6 +398,14 @@ describe("Pi agent runner", () => {
 		expect(link.data).toEqual({ kind: "herder-step", agentType: "verifier", herder: { runId: "20260101-000000-abcd", stepKey: "verifier", stepId: "verifier", role: "verifier", attempt: 1, repo: "r" } });
 	});
 
+	it("links an Arena candidate under the type Pika keeps private", async () => {
+		faux.setResponses([fauxAssistantMessage("ok")]);
+		const sessions = join(dir, "sessions");
+		await runner({ sessions: { dir: sessions, runId: "20260101-000000-abcd", repo: "r" } }).run(request({ step: { key: "impl-0-arena-1", id: "impl", attempt: 1, arena: true } }));
+		const link = readFileSync(join(sessions, readdirSync(sessions)[0]!), "utf8").trim().split("\n").map((line) => JSON.parse(line)).find((entry) => entry.customType === "pi-extensions.session-link");
+		expect(link.data).toMatchObject({ kind: "herder-step", agentType: "foreman-arena", herder: { stepKey: "impl-0-arena-1", role: "worker" } });
+	});
+
 	it("loads registered child-session hooks last, binds them, and shuts them down", async () => {
 		const key = Symbol.for("pi-extensions.child-session-hooks");
 		const global = globalThis as Record<symbol, unknown>;

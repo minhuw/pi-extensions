@@ -1,14 +1,16 @@
 // The host side of agent(): identity, cache, adoption, and the step transaction (§6, §8).
 import { existsSync } from "node:fs";
+import type { ArenaFailure, ArenaHost } from "../../../session-modes.ts";
 import { runChecks } from "../checks/runner.ts";
 import { INLINE_TEXT_LIMIT, LIMITS } from "../config.ts";
+import { findCompletion } from "../journal/fold.ts";
 import { stepKey, type Occurrences } from "../journal/keys.ts";
 import { LockLostError } from "../run/guard.ts";
 import { integrationRef, stepRef, worktreePath } from "../run/paths.ts";
 import type { RunStore } from "../run/store.ts";
 import { AgentError, noFaults } from "../types.ts";
 import type {
-	AgentOptions, AgentRunner, AgentRunResult, CheckResult, CheckSpec, ErrorClass, FaultPoint, Faults, Limits, RoleDefinition,
+	AgentOptions, AgentRunner, AgentRunRequest, AgentRunResult, CheckResult, CheckSpec, ErrorClass, FaultPoint, Faults, Limits, RoleDefinition,
 	StepCompletedEvent, StepResult, StepSessionInfo, Vcs,
 } from "../types.ts";
 import { lookupStep, resolveIdentity, stepMessage, TRAILER_REPLY, type StepIdentity } from "./cache.ts";
@@ -33,6 +35,8 @@ export interface StepDeps {
 	limits?: Limits; faults?: Faults;
 	/** Per-run cap on live agent starts; the effective cap is also bounded by `limits.agentsPerRun`. */
 	maxAgents?: number;
+	/** The session's Foreman Arena while it is on: a writing step then runs as a blind match of two workers. */
+	arena?: () => ArenaHost | undefined;
 	signal?: AbortSignal;
 	sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 	/** Runs after each journaled settled event; default `store.renderProgress()`. */
@@ -55,18 +59,24 @@ interface StepContext {
 	signal?: AbortSignal;
 }
 
+/** An Arena candidate runs under its own key, pinned to its drawn worker, and commits for the step `key`. */
+interface LiveOptions { warning?: string; candidate?: { key: string; worker: AgentRunRequest["worker"]; thinking?: string } }
+
 interface StepExecutor { run(prompt: string, opts?: AgentOptions, ctx?: StepContext): Promise<StepResult> }
 
 const ADOPTED_TEXT = "Adopted from the step's commit after an interrupted run; the agent's reply was not recorded.";
 const READ_ONLY_WARNING = "The read-only step changed files; the changes were discarded.";
 const USAGE_LIMITED = "a usage limit was reached earlier in this launch; no new agents start";
 const ACTIVITY_INTERVAL_MS = 1_000;
+const BLIND_REPORT = "\n\nLeave your model, provider, branch, and timing out of your report.";
 
 /** Wraps an exception thrown by `faults.hit`: a simulated crash propagates unchanged, never journaled or retried. */
 class Crash {
 	readonly error: unknown;
 	constructor(error: unknown) { this.error = error; }
 }
+
+const ARENA_FAILURES: Partial<Record<ErrorClass, ArenaFailure>> = { timeout: "timeout", stall: "timeout", usage_limit: "quota", rate_limit: "quota" };
 
 interface Failure { errorClass: ErrorClass | "stopped"; message: string; transcriptRef?: string; session?: StepSessionInfo }
 
@@ -92,6 +102,7 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 	const faults = deps.faults ?? noFaults;
 	const sleep = deps.sleep ?? defaultSleep;
 	const cap = Math.min(deps.maxAgents ?? Infinity, limits.agentsPerRun);
+	const capReached = `agent cap reached: this run has started ${cap} agents`;
 	const inflight = new Map<string, { fingerprint: string; promise: Promise<StepResult> }>();
 	const launchIds = new WeakMap<Occurrences, Map<string, string>>();
 	const usageLimited = new Set<number>();
@@ -174,7 +185,7 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 		return fromCompletion(event, true, text);
 	}
 
-	async function live(prompt: string, opts: AgentOptions, ctx: StepContext, identity: StepIdentity, key: string, occurrence: number, signal: AbortSignal): Promise<StepResult> {
+	async function live(prompt: string, opts: AgentOptions, ctx: StepContext, identity: StepIdentity, key: string, occurrence: number, signal: AbortSignal, { warning: initialWarning, candidate }: LiveOptions = {}): Promise<StepResult> {
 		const { fingerprint, role, write, base, gates } = identity;
 		const ref = stepRef(runId, key);
 		const useWriteSlot = write || gates.length > 0;
@@ -188,7 +199,7 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 			if (current?.attempt !== attempt) current = { attempt, startedAt: Date.now() };
 			if (update) current = { attempt, startedAt: current.startedAt, ...(update.session && { session: update.session }) };
 			const { startedAt, session } = current;
-			activity({ key, label, phase, ...(phaseIsGlobal && { phaseIsGlobal }), ...(stage && { stage }), task: opts.task, state: "running", role: role.name, prompt, attempt, startedAt, ...(session && { session }) });
+			activity({ key, label, phase, ...(phaseIsGlobal && { phaseIsGlobal }), ...(stage && { stage }), task: opts.task, state: "running", role: role.name, prompt, attempt, startedAt, ...(session && !candidate && { session }) });
 		};
 		const failed = (attempt: number, failure: Failure, final: boolean) => {
 			store.journal.append({ t: "step.failed", key, fingerprint, attempt, errorClass: failure.errorClass, message: failure.message, final, transcriptRef: failure.transcriptRef, ...sessionFields(failure.session) });
@@ -229,7 +240,8 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 			try {
 				store.journal.append({
 					t: "step.started", key, id: identity.id, occurrence, fingerprint, attempt: number, role: role.name, write, base,
-					task: opts.task, launch: ctx.launch, label: opts.label, phase,
+					// The task follows the step the candidates compete for, not either of them.
+					task: candidate ? undefined : opts.task, launch: ctx.launch, label: opts.label, phase,
 				});
 				running(number);
 				let last = 0;
@@ -242,10 +254,11 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 				let reply: AgentRunResult;
 				try {
 					reply = await runner.run({
-						role, prompt, cwd: path, schema: opts.schema, signal, onEvent, effort: opts.effort,
+						role, prompt: candidate ? prompt + BLIND_REPORT : prompt, cwd: path, schema: opts.schema, signal, onEvent,
+						effort: candidate?.thinking ?? opts.effort, worker: candidate?.worker,
 						onLiveSession: (session) => running(number, { session }),
 						timeoutMs: opts.timeoutMs ?? limits.timeoutMs, stallMs: opts.stallMs ?? limits.stallMs,
-						step: { key, id: identity.id, task: opts.task, attempt: number, launch: ctx.launch },
+						step: { key, id: identity.id, task: opts.task, attempt: number, launch: ctx.launch, ...(candidate && { arena: true }) },
 						onSession: (info) => { session = info; },
 					});
 				} catch (error) {
@@ -253,12 +266,12 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 				}
 				hit("after-agent", key);
 				let commit: string | null = null;
-				let warning: string | undefined;
+				let warning = initialWarning;
 				if (write) {
 					const { text, data, usage, transcriptRef } = reply;
 					try {
 						const replyRef = store.outputs.put(JSON.stringify({ text, data, usage, transcriptRef }));
-						commit = vcs.snapshot(path, stepMessage(key, fingerprint, replyRef), base);
+						commit = vcs.snapshot(path, stepMessage(candidate?.key ?? key, fingerprint, replyRef), base);
 						if (commit) {
 							hit("after-commit", key);
 							vcs.updateRef(ref, commit, null);
@@ -318,7 +331,6 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 			const final = backoff === undefined && !restart;
 			failed(number, outcome, final);
 			if (final) {
-				if (outcome.errorClass === "usage_limit" && ctx.launch !== undefined) usageLimited.add(ctx.launch);
 				return { status: "failed", key, error: { class: outcome.errorClass, message: outcome.message }, reused: false };
 			}
 			if (backoff !== undefined) {
@@ -326,6 +338,82 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 				try { await sleep(backoff, signal); } catch { return stopped(number + 1); }
 			} else restarts++;
 		}
+	}
+
+	/**
+	 * Foreman Arena: two workers run the step under keys of their own. After its blind vote, the main session decides
+	 * whether the step gets one of their results, its own version, or none. Only that is recorded under `key`, so a replay
+	 * needs neither Arena nor the candidates.
+	 */
+	async function pair(arena: ArenaHost, prompt: string, opts: AgentOptions, ctx: StepContext, identity: StepIdentity, key: string, occurrence: number, signal: AbortSignal): Promise<StepResult> {
+		const { fingerprint, role, write, base } = identity;
+		const { label, task } = opts;
+		const ref = stepRef(runId, key);
+		const keys = [`${key}-arena-0`, `${key}-arena-1`];
+		const running: Promise<StepResult>[] = [];
+		const publish = (chosen: StepResult, warning?: string): StepResult => {
+			const { v: _v, at: _at, ...recorded } = findCompletion(store.state(), chosen.key, fingerprint)!;
+			if (chosen.commit) vcs.updateRef(ref, chosen.commit, null);
+			hit("after-ref", key);
+			const event = store.journal.append({ ...recorded, key, ref: chosen.commit && ref, warning });
+			progress();
+			return fromCompletion(event, false, chosen.text);
+		};
+		const fail = (errorClass: ErrorClass | "stopped", message: string): StepResult => {
+			store.journal.append({ t: "step.failed", key, fingerprint, attempt: 0, errorClass, message, final: true });
+			progress();
+			return errorClass === "stopped" ? { status: "stopped", key, reused: false } : { status: "failed", key, error: { class: errorClass, message }, reused: false };
+		};
+		const publishOwn = async (commit: string, from?: StepResult): Promise<StepResult> => {
+			const reply = { text: from ? `The main session modified the result of ${from.key} after the blind review.` : "The main session supplied its own version after the blind review.", data: from?.data };
+			const own = vcs.commitTree(vcs.treeOf(commit), [base], stepMessage(key, fingerprint, store.outputs.put(JSON.stringify(reply))));
+			vcs.updateRef(ref, own, null);
+			hit("after-ref", key);
+			const result = await adopt(key, identity, own, reply, signal, opts, ctx);
+			return result.status === "stopped" ? fail("stopped", String(signal.reason ?? "stopped")) : { ...result, reused: false };
+		};
+		const compete = async (own: string, candidate: LiveOptions["candidate"], signal: AbortSignal): Promise<StepResult> => {
+			// The other side may have taken the run's last start.
+			if (store.state().liveAgentStarts >= cap) return { status: "failed", key: own, error: { class: "fatal", message: capReached }, reused: false };
+			// A commit of an earlier match must not stand in for the worker drawn now.
+			vcs.deleteRefs(stepRef(runId, own));
+			try { return await live(prompt, opts, ctx, identity, own, occurrence, signal, { candidate }); }
+			finally { activity({ key: own, label: label ?? own, state: "settled" }); }
+		};
+		store.journal.append({
+			t: "step.started", key, id: identity.id, occurrence, fingerprint, attempt: 0, role: role.name, write, base,
+			task, launch: ctx.launch, label, phase: opts.phase ?? ctx.phase?.(),
+		});
+		const outcome = await arena({
+			description: [task, label ?? key].filter(Boolean).join(" · "), category: "herder", baseSha: base, identities: [runId, key, ...keys], signal,
+			async run(index, worker, thinking, signal) {
+				const startedAt = Date.now();
+				const result = await (running[index] = compete(keys[index]!, { key, worker, thinking }, signal));
+				const durationMs = Date.now() - startedAt;
+				if (result.status === "stopped") return { output: "", durationMs, failure: "cancelled" };
+				if (result.error) return { output: "", durationMs, failure: ARENA_FAILURES[result.error.class] ?? "error" };
+				const { commit, sessionId, usage } = findCompletion(store.state(), result.key, fingerprint)!;
+				const gates = (result.checks ?? []).map((check) => `Gate ${check.id} ${check.passed ? "passed" : "failed"}`);
+				return { output: [...gates, result.text].join("\n"), commit, sessionId, durationMs, tokens: usage && usage.input + usage.output };
+			},
+		});
+		// A cancelled match returns at once; its agents still hold their worktrees.
+		await Promise.allSettled(running);
+		const results = await Promise.all(running);
+		if (signal.aborted) return fail("stopped", String(signal.reason ?? "stopped"));
+		if (outcome.kind === "unavailable") return live(prompt, opts, ctx, identity, key, occurrence, signal, { warning: `Foreman Arena held no match: ${outcome.reason}.` });
+		const candidates = results.length ? ` Candidate steps: ${keys.join(", ")}.` : "";
+		if (outcome.kind === "decided") {
+			const chosen = outcome.adopted === undefined ? undefined : results[outcome.adopted];
+			if (outcome.commit) return publishOwn(outcome.commit, chosen);
+			return chosen ? publish(chosen) : fail("fatal", `The main session used neither ${keys.join(" nor ")} (verdict ${outcome.verdict}): ${outcome.reason}`);
+		}
+		if (outcome.failure === "cancelled") return fail("fatal", `The match was cancelled: Foreman Arena was turned off, its workers changed, or the session moved to another branch.${candidates}`);
+		const failed = results.flatMap(({ key, error }) => error ? [{ key, ...error }] : []);
+		const reasons = failed.map(({ key, message }) => `${key} failed: ${message}`).join("; ");
+		if (failed.length === 1) return publish(results.find((result) => !result.error)!, `Foreman Arena held no vote: ${reasons}`);
+		if (failed.length) return fail((failed.find((failure) => failure.class !== "usage_limit") ?? failed[0]!).class, reasons);
+		return fail("fatal", `Foreman Arena could not ${results.length ? "compare the candidates" : "start the match"} (${outcome.failure}).${candidates}`);
 	}
 
 	async function execute(prompt: string, opts: AgentOptions, ctx: StepContext, identity: StepIdentity, key: string, occurrence: number): Promise<StepResult> {
@@ -357,9 +445,11 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 		let status: StepResult["status"] | undefined;
 		try {
 			// Before the ref goes: a rerun the cap refuses leaves the recorded step reusable.
-			if (store.state().liveAgentStarts >= cap) throw new Error(`agent cap reached: this run has started ${cap} agents`);
+			if (store.state().liveAgentStarts >= cap) throw new Error(capReached);
 			if (found.kind === "adopt" || found.staleRef) vcs.deleteRefs(ref);
-			const result = await live(prompt, opts, ctx, identity, key, occurrence, signal);
+			const arena = identity.write ? deps.arena?.() : undefined;
+			const result = await (arena ? pair(arena, prompt, opts, ctx, identity, key, occurrence, signal) : live(prompt, opts, ctx, identity, key, occurrence, signal));
+			if (result.error?.class === "usage_limit" && ctx.launch !== undefined) usageLimited.add(ctx.launch);
 			status = result.status;
 			return result;
 		} finally {

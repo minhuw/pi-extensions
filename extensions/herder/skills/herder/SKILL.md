@@ -31,6 +31,10 @@ Success is computed by the runtime from real check results and its own verificat
 
 `herder_run { action: "status" }` shows the run at any time, and `herder_run { action: "abort" }` stops and abandons the run after the user confirms (use it only when the user asks to abandon the run or replace a frozen goal; to stop a running launch without abandoning the run, use `herder_workflow { mode: "stop" }`). The user also has `/herder status`, `/herder deliver`, `/herder abort`, and `/herder clean`.
 
+### Foreman Arena
+
+While Foreman Arena is on, every writing step is a blind match: two workers do it separately, and `herder_step` starts it in the background like a launch. When the comparison arrives, test both trees and vote with `foreman_verdict`. The vote only says which candidate is better. Its reply then lists how you decide what the step publishes: a candidate unchanged, your own version as a commit, or nothing, which fails the step. The launch waits for that decision, and `herder_check` works meanwhile. A match uses two of `max_agents`.
+
 ### Resuming
 
 After a crash, a stop, or in a new session, the user runs `/herder resume`, which re-primes you with the goal, plan, progress, and last results. Then:
@@ -176,5 +180,5 @@ For risky changes, spend extra agents on evidence, not opinions; see **Evidence 
 - **Stable ids.** Give every step an explicit `id` that includes its task and attempt number (`fix-T1-2`). Never reuse one id for a different prompt or options in the same launch; it throws.
 - **No human waits in scripts.** Scripts cannot ask the user anything. When a decision is needed, let the script return, ask the user, record the answer with `herder_run { action: "record_decision", question, answer }`, and launch again.
 - **Failures surface.** Report `failed`, `conflict`, `checks_failed`, and `not_met` honestly with the check output. Do not weaken checks or criteria to get a pass; changing the goal needs the user.
-- **Hands off the user's checkout.** Steps run in their own worktrees. Do not edit the repository yourself during a run; all changes go through steps and reach the user only via `herder_deliver`.
+- **Hands off the user's checkout.** Steps run in their own worktrees. Do not edit the repository yourself during a run, except for your own version of a Foreman Arena step, which you write in a workspace; all changes go through steps and reach the user only via `herder_deliver`.
 - **Verify before delivery.** Deliver only after `herder_verify` reports `met` at the current head, and tell the user what the checks and verifier found.

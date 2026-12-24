@@ -89,5 +89,5 @@ export class ScriptedBridge implements WorkflowBridge {
 
 /** Runs a template in the real sandbox against `bridge`. */
 export async function runTemplate(name: TemplateName, args: unknown, bridge: ScriptedBridge): Promise<ScriptOutcome> {
-	return runScript({ source: template(name), args, bridge, limits: LIMITS, writes, filename: `${name}.js` }).done;
+	return runScript({ source: template(name), args, bridge, limits: LIMITS, writes: (role, write) => Number(writes(role, write)), filename: `${name}.js` }).done;
 }

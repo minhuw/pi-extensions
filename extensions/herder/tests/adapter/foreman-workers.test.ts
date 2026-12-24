@@ -103,7 +103,7 @@ async function expectFatal(promise: Promise<unknown>, pattern: RegExp): Promise<
 }
 
 describe("withForemanWorkers", () => {
-	it("passes off, Swarm, read-only, verifier, and curator requests through unchanged", async () => {
+	it("passes off, Swarm, read-only, verifier, curator, and already pinned requests through unchanged", async () => {
 		const pool: ForemanPool = { workers: [{ provider: "faux", modelId: "alpha" }] };
 
 		const off = setup({ mode: "off", catalog: pool.workers });
@@ -135,11 +135,12 @@ describe("withForemanWorkers", () => {
 			baseRequest({ role: fakeRole("explorer", false) }),
 			baseRequest({ role: fakeRole("verifier", false), step: undefined }),
 			baseRequest({ role: fakeRole("curator"), step: undefined }),
+			baseRequest({ worker: { provider: "faux", modelId: "drawn" } }), // An Arena candidate.
 		];
 		for (const request of requests) {
 			await active.wrapped.run(request);
 			expect(active.calls.at(-1)).toBe(request);
-			expect(active.calls.at(-1)?.worker).toBeUndefined();
+			expect(active.calls.at(-1)?.worker).toBe(request.worker);
 		}
 		expect(active.calls).toHaveLength(requests.length);
 		expect(activeQuota).not.toHaveBeenCalled();

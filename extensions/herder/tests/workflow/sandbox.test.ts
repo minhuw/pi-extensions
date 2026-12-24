@@ -50,10 +50,10 @@ class FakeBridge implements WorkflowBridge {
 // LIMITS.concurrentAgents follows the CPU count (2 on a 4-vCPU CI runner); pin it so tests that start 3 agents at once run anywhere.
 const TEST_LIMITS: Limits = { ...LIMITS, concurrentAgents: 4 };
 
-function run(source: string, bridge: WorkflowBridge = new FakeBridge(), extra: { args?: unknown; limits?: Partial<Limits> } = {}) {
+function run(source: string, bridge: WorkflowBridge = new FakeBridge(), extra: { args?: unknown; limits?: Partial<Limits>; writers?: number } = {}) {
 	return runScript({
 		source, args: extra.args, bridge, limits: { ...TEST_LIMITS, ...extra.limits },
-		writes: (_role, write) => write !== false,
+		writes: (_role, write) => write === false ? 0 : extra.writers ?? 1,
 	});
 }
 const outcome = (source: string, bridge?: WorkflowBridge, extra?: { args?: unknown; limits?: Partial<Limits> }): Promise<ScriptOutcome> => run(source, bridge, extra).done;
@@ -445,6 +445,27 @@ describe("caps", () => {
 		expect((await handle.done).status).toBe("completed");
 		expect(bridge.maxActive).toBe(3);
 		expect(bridge.maxWriters).toBe(2);
+	});
+
+	it.each([
+		{ concurrentAgents: 5, concurrentWriters: 4, first: ["w1", "w2", "r1"] },
+		{ concurrentAgents: 5, concurrentWriters: 3, first: ["w1", "r1", "r2"] },
+		{ concurrentAgents: 1, concurrentWriters: 1, first: ["w1"] },
+	])("gives an Arena pair both its slots at once ($concurrentAgents agents, $concurrentWriters writers)", async ({ first, ...limits }) => {
+		const gates = new Map<string, Deferred<StepResult>>();
+		const bridge = new FakeBridge((prompt) => { const gate = deferred<StepResult>(); gates.set(prompt, gate); return gate.promise; });
+		const handle = run(`
+			const all = [agent("w1"), agent("w2"), agent("r1", { write: false }), agent("r2", { write: false })];
+			log("called");
+			return await Promise.all(all);
+		`, bridge, { writers: 2, limits });
+		await bridge.until(() => bridge.events.includes("log:called"));
+		expect(bridge.agents.map(a => a.prompt)).toEqual(first);
+		for (let done = 0; done < 4; done++) {
+			await bridge.until(() => bridge.agents.length > done);
+			gates.get(bridge.agents[done]!.prompt)!.resolve(ok("x"));
+		}
+		expect((await handle.done).status).toBe("completed");
 	});
 
 	it("prepares each agent call when it arrives, before it waits for a slot", async () => {

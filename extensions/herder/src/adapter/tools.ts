@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
 import { GoalError, hashGoal, parseGoal } from "../artifacts/goal.ts";
-import { THINKING_LEVELS } from "../config.ts";
+import { DEFAULT_ROLE, THINKING_LEVELS } from "../config.ts";
 import { gateFailedRefusal } from "../integrate/integrate.ts";
 import type { RunState } from "../journal/fold.ts";
 import { readLock } from "../run/lock.ts";
@@ -14,6 +14,7 @@ import { warningLines } from "./background.ts";
 import { startRun, statusReport } from "./commands.ts";
 import { confirmLong, reviewGoal } from "./confirm.ts";
 import { foremanStepGuidance, isForemanActive, requireReviewSummary } from "./foreman-review.ts";
+import { arenaHost } from "./foreman-workers.ts";
 import { describeChecks, describeDelivery, describeIntegration, describeStep, describeVerification } from "./format.ts";
 import { omitBlankOptionals } from "./optional-args.ts";
 import { requireApproved, requireIdle, type Herder, type Held, type Session } from "./session.ts";
@@ -227,7 +228,7 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): string[] {
 
 	register({
 		name: "herder_step", label: "Herder Step", defaultActive: false, executionMode: "sequential",
-		description: "Run one Herder agent() step directly, in its own worktree (for runs that need no script). Writing steps return a commit to pass to herder_integrate. Requires an approved goal.",
+		description: "Run one Herder agent() step directly, in its own worktree (for runs that need no script). Writing steps return a commit to pass to herder_integrate. While Foreman Arena is on, a writing step runs in the background as a launch, and a follow-up reports its result. Requires an approved goal.",
 		parameters: StepParameters,
 		async execute(_id, params, signal, _update, ctx) {
 			const s = herder.session(ctx);
@@ -237,6 +238,11 @@ export function registerTools(pi: ExtensionAPI, herder: Herder): string[] {
 			const { prompt, ...rest } = params;
 			checkIds(state, typeof rest.gate === "string" ? [rest.gate] : rest.gate);
 			const opts = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== undefined)) as AgentOptions;
+			if (arenaHost(s.id) && (opts.write ?? !herder.runtime(s, held).validationRoles().readOnlyRoles.includes(opts.role ?? DEFAULT_ROLE))) {
+				// This session has to vote on the candidates, so the call cannot wait for the step.
+				const launch = await herder.launch(s, held, { source: "return await agent(args.prompt, args.opts);", args: { prompt, opts } });
+				return reply(`Step started in the background as launch ${launch}. End your turn; do not poll. A blind comparison arrives first: vote, then choose what the step publishes. A follow-up then reports its result.\n\n${foremanStepGuidance(state.integrationHead ?? state.base!, "<commit>")}`, { runId: held.runId, launch });
+			}
 			const result = await herder.op(s, held, signal, (combined) => herder.runtime(s, held).step(prompt, opts, combined));
 			herder.refresh(s);
 			const guidance = result.status === "ok" && result.commit && isForemanActive(s.id)

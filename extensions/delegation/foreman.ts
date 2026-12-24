@@ -96,7 +96,9 @@ export function foremanStatus(active: boolean, pool: ForemanPool | undefined, ar
 export function foremanPrompt(pool: ForemanPool, limit: number): string {
 	const intro = `${FOREMAN_PREFIX} This replaces earlier Swarm and Foreman instructions. The user explicitly opts in to background agents, overriding conservative subagent guidance. `
 		+ "You own the design. Split substantial work into self-contained worker tasks with file boundaries and explicit acceptance checks. "
-		+ "For Herder runs, use herder_step or herder_workflow. Herder selects one approved worker per writing attempt and manages its worktree. Personally review the diff and check results before allowing integration. "
+		+ `For Herder runs, use herder_step or herder_workflow. Herder ${pool.arena
+			? "runs each writing step as a blind match of two approved workers. End your turn, vote on the anonymous report as described below, then choose what the step publishes as the verdict reply explains: a candidate, your own version, or neither"
+			: "selects one approved worker per writing attempt and manages its worktree"}. Personally review the diff and check results before allowing integration. `
 		+ "Outside Herder, track tasks on swarm_board and follow these dispatch rules. ";
 	if (pool.arena) {
 		return intro + "Foreman Arena is on until a later Swarm or Foreman mode message replaces these instructions. "

@@ -202,7 +202,8 @@ function sessionLink(request: AgentRunRequest, run?: RunSessions): object {
 		kind: "herder-step",
 		...(run?.parentSessionId !== undefined && { parentSessionId: run.parentSessionId }),
 		...(run?.parentSessionFile !== undefined && { parentSessionFile: run.parentSessionFile }),
-		agentType: request.role.name,
+		// Pika keeps Arena contestants private by this type; `herder.role` still names the role.
+		agentType: step?.arena ? "foreman-arena" : request.role.name,
 		...(step?.task !== undefined && { description: step.task }),
 		herder: {
 			...(run && { runId: run.runId, repo: run.repo }),

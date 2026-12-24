@@ -321,6 +321,8 @@ it("appends only Arena tool changes and hidden guidance after the cached prefix"
 		expect(prompt).toContain("Personally review the diff and check results before allowing integration");
 	}
 	expect(ordinary.messages[0]).not.toContain(reportGuidance);
+	expect(ordinary.messages[0]).toContain("Herder selects one approved worker per writing attempt");
+	expect(message).toContain("Herder runs each writing step as a blind match");
 	expect(h.session.sessionManager.getBranch()).toContainEqual(expect.objectContaining({
 		type: "custom_message", customType: "swarm", display: false, content: message,
 	}));
