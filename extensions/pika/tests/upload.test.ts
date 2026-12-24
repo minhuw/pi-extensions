@@ -12,10 +12,24 @@ import { currentUploader, readLines, Uploader, type RequestInput } from "../uplo
 import { MockIngest, TOKEN } from "./support/ingest-server.ts";
 import { readText, startSession, waitFor, Workspace } from "./support/runtime.ts";
 
+/** Error codes by file system call and path, as in `stat /tmp/a`; that call fails, or for `hang` never returns and becomes `hung`, until the entry is removed. */
+const faults = vi.hoisted(() => new Map<string, string>());
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	const faulty = (name: "stat" | "open" | "readFile" | "chmod") => async (path: string, ...rest: unknown[]) => {
+		const code = faults.get(`${name} ${path}`);
+		if (code === "hang") { faults.set(`${name} ${path}`, "hung"); return await new Promise(() => {}); }
+		if (code) throw Object.assign(new Error(`${code}: ${name} '${path}'`), { code });
+		return await (actual[name] as (...args: unknown[]) => Promise<unknown>)(path, ...rest);
+	};
+	return { ...actual, stat: faulty("stat"), open: faulty("open"), readFile: faulty("readFile"), chmod: faulty("chmod") };
+});
+
 let workspace: Workspace;
 let ingest: MockIngest;
 beforeEach(async () => { workspace = await Workspace.create(); ingest = await new MockIngest().start(); });
-afterEach(async () => { vi.restoreAllMocks(); await ingest.stop(); await workspace.cleanup(); });
+afterEach(async () => { faults.clear(); vi.useRealTimers(); vi.restoreAllMocks(); await ingest.stop(); await workspace.cleanup(); });
 
 const within = <T>(promise: Promise<T>, ms: number) =>
 	Promise.race([promise, new Promise<"timed out">((resolve) => setTimeout(() => resolve("timed out"), ms).unref())]);
@@ -197,8 +211,22 @@ it("stops within a bounded time when a flush is stuck", async () => {
 	expect(Date.now() - started).toBeLessThan(2_000);
 }, 10_000);
 
-const uploaderBlobs = (uploader: Uploader) =>
-	(uploader as unknown as { blobs: Map<string, { size: number; refs: number; text?: string }> }).blobs;
+interface Internals {
+	requests: Map<string, { record: SpooledRequest }>;
+	blobs: Map<string, { size: number; text?: string }>;
+	refs: Map<string, number>;
+	spool: Promise<void>;
+	flushing?: Promise<void>;
+	post(body: Buffer): Promise<{ status: number; text: string }>;
+	finish(record: SpooledRequest): Promise<void>;
+}
+const internals = (uploader: Uploader) => uploader as unknown as Internals;
+
+/** The blocks the uploader has a text of, each with how many pending requests reference it. */
+const uploaderBlobs = (uploader: Uploader) => {
+	const { blobs, refs } = internals(uploader);
+	return new Map([...blobs].map(([hash, blob]) => [hash, { ...blob, refs: refs.get(hash) }]));
+};
 
 const requestInput = (id: string, fidelity: RequestInput["fidelity"] = "payload"): RequestInput => ({
 	id, sessionId: "s-reconcile", seq: 1, at: new Date().toISOString(), fidelity, provider: "p", api: "a", model: "m",
@@ -412,3 +440,257 @@ it("does not drop a replaced request or corrupt blob refs when accepted() handle
 		expect(uploader.status().lastError).toBeUndefined();
 	} finally { await uploader.stop(); }
 }, 10_000);
+
+it("counts the blocks of a new request without visiting those of the requests already pending", async () => {
+	const uploader = new Uploader({ url: ingest.url, token: TOKEN, dir: workspace.pikaDir });
+	const messages = (...contents: string[]) => ({ value: { model: "m", messages: contents.map((content) => ({ role: "user", content })) } });
+	try {
+		for (let index = 0; index < 8; index++) await uploader.enqueueRequest(requestInput(`pending-${index}`), messages(`pending ${index}`), { awaiting: true });
+		let visits = 0;
+		for (const { record } of internals(uploader).requests.values()) {
+			record.blocks = new Proxy(record.blocks, { get: (target, property, receiver) => { visits++; return Reflect.get(target, property, receiver) as unknown; } });
+			expect([...record.blocks]).toHaveLength(1);
+		}
+		expect(visits).toBeGreaterThan(0);
+		visits = 0;
+		await uploader.enqueueRequest(requestInput("new"), messages("a", "b", "c"), { awaiting: true });
+		expect(visits).toBe(0);
+		expect([...uploaderBlobs(uploader).values()].map(({ refs }) => refs)).toEqual(Array(11).fill(1));
+	} finally { await uploader.stop(); }
+});
+
+it.each([
+	{ op: "saveBlob" as const, call: 2 },
+	{ op: "saveRequest" as const, call: 1 },
+])("leaves the block counts as they were when $op fails for a replacement, which then goes out on the next try", async ({ op, call }) => {
+	const uploader = new Uploader({ url: ingest.url, token: TOKEN, dir: workspace.pikaDir });
+	const shared = { role: "user", content: "shared" };
+	const replacement = { model: "m", messages: [shared, { role: "user", content: "new a" }, { role: "user", content: "new b" }] };
+	const id = randomUUID();
+	try {
+		await uploader.enqueueRequest(requestInput(id, "context"), { value: { messages: [shared, { role: "user", content: "old" }] } }, { awaiting: true });
+		const before = uploaderBlobs(uploader);
+		expect(before.size).toBe(2);
+
+		const original = Store.prototype[op] as (...args: unknown[]) => Promise<unknown>;
+		let calls = 0;
+		const spy = vi.spyOn(Store.prototype as unknown as Record<string, typeof original>, op).mockImplementation(async function (this: Store, ...args) {
+			if (++calls === call) throw Object.assign(new Error("EIO: write"), { code: "EIO" });
+			return await original.apply(this, args);
+		});
+		await uploader.enqueueRequest(requestInput(id), { value: replacement }, { awaiting: true });
+		expect(uploader.status().lastError).toMatch(/EIO/);
+		expect(uploaderBlobs(uploader)).toEqual(before);
+		expect([...internals(uploader).refs.keys()].sort()).toEqual([...before.keys()].sort());
+
+		spy.mockRestore();
+		await uploader.enqueueRequest(requestInput(id), { value: replacement }, { awaiting: true });
+		await uploader.completeRequest(id);
+		await uploader.flush();
+		expect(ingest.payload(id)).toEqual(replacement);
+		expect(internals(uploader).refs.size).toBe(0);
+		expect(await spooledNames("requests")).toEqual([]);
+		expect(await spooledNames("blobs")).toEqual([]);
+	} finally { await uploader.stop(); }
+});
+
+it("keeps the file and blocks of a replacement that is being spooled when the request it replaces is acknowledged", async () => {
+	const uploader = new Uploader({ url: ingest.url, token: TOKEN, dir: workspace.pikaDir });
+	const target = internals(uploader);
+	const shared = { role: "user", content: "shared" };
+	const replacement = { model: "m", messages: [shared, { role: "user", content: "new" }] };
+	const id = randomUUID();
+	try {
+		await uploader.enqueueRequest(requestInput(id, "context"), { value: { messages: [shared, { role: "user", content: "old" }] } });
+
+		// The replacement's file is written when the answer arrives; its spooling ends once the uploader finishes the old one.
+		let finishing!: () => void;
+		const finished = new Promise<void>((resolve) => { finishing = resolve; });
+		const { saveRequest } = Store.prototype;
+		const save = vi.spyOn(Store.prototype, "saveRequest").mockImplementation(async function (this: Store, record) {
+			const bytes = await saveRequest.call(this, record);
+			await finished;
+			return bytes;
+		});
+		const finish = target.finish.bind(uploader);
+		vi.spyOn(target, "finish").mockImplementation((record) => { const done = finish(record); finishing(); return done; });
+		const post = target.post.bind(uploader);
+		vi.spyOn(target, "post").mockImplementationOnce(async (body) => {
+			const response = await post(body);
+			void uploader.enqueueRequest(requestInput(id), { value: replacement }, { awaiting: true });
+			await waitFor(async () => (await readText(join(workspace.pikaDir, "spool", "requests", `${id}.json`))).includes("payload"), 5_000, "the replacement's file");
+			return response;
+		});
+		await uploader.flush();
+		await target.spool;
+		expect(save).toHaveBeenCalledTimes(1);
+		expect(await spooledNames("requests")).toEqual([`${id}.json`]);
+		expect((await spooledNames("blobs")).sort()).toEqual([...splitPayload(replacement).blocks].sort());
+
+		await uploader.completeRequest(id);
+		await uploader.flush();
+		expect(ingest.requestReceipts.get(id)).toBe(2);
+		for (const hash of splitPayload(replacement).blocks) expect(ingest.blobs.has(hash)).toBe(true);
+		expect(target.refs.size).toBe(0);
+		expect(await spooledNames("requests")).toEqual([]);
+		expect(await spooledNames("blobs")).toEqual([]);
+	} finally { await uploader.stop(); }
+});
+
+const entry = (n: number) => `${JSON.stringify({ type: "message", n })}\n`;
+const cursorPath = (key: string, sub = "") => join(workspace.pikaDir, "streams", sub, `${encodeURIComponent(key)}.json`);
+const cursorLength = async (key: string, sub?: string) => (JSON.parse(await readText(cursorPath(key, sub))) as { length: number }).length;
+
+/** Leaves a closed stream as an earlier process would, its cursor at `acked`, which the server holds. */
+async function seedStream(name: string, acked: string, written: string, meta?: Record<string, unknown>): Promise<{ key: string; path: string }> {
+	const kind = meta ? "herder-journal" : "session";
+	const stream = { key: `${meta ? "herder" : "session"}:${name}`, path: join(workspace.root, `${name}.jsonl`) };
+	await writeFile(stream.path, written);
+	if (acked) ingest.streams.set(stream.key, { kind, data: Buffer.from(acked) });
+	const store = new Store(workspace.pikaDir);
+	await store.init();
+	await store.saveStream({ ...stream, kind, ...(meta ? { meta } : {}), length: Buffer.byteLength(acked), updatedAt: new Date().toISOString() });
+	return stream;
+}
+
+/** An uploader whose timers fire only through `advance`; files and the server stay real. */
+async function clockedUploader() {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+	const uploader = new Uploader({ url: ingest.url, token: TOKEN, dir: workspace.pikaDir });
+	await uploader.ready;
+	const flush = vi.spyOn(uploader, "flush");
+	/** Moves the clock on, waits for a flush that started, and tells how many did. */
+	const advance = async (ms: number) => {
+		const before = flush.mock.calls.length;
+		await vi.advanceTimersByTimeAsync(ms);
+		await internals(uploader).flushing;
+		return flush.mock.calls.length - before;
+	};
+	return { uploader, advance };
+}
+
+it.each([
+	{ what: "inspecting the file", call: "stat", acked: "" },
+	{ what: "inspecting the file", call: "stat", acked: entry(1) },
+	{ what: "reading the file", call: "open", acked: entry(1) },
+	{ what: "reading the cursor", call: "readFile", acked: entry(1) },
+])("keeps a closed cursor when $what fails, sends the other sessions, and resumes by itself from the acknowledged offset (acknowledged: $acked)", async ({ call, acked }) => {
+	const flaky = await seedStream("flaky", acked, entry(1) + entry(2));
+	const healthy = await seedStream("healthy", "", entry(1));
+	const { uploader, advance } = await clockedUploader();
+	try {
+		faults.set(`${call} ${call === "readFile" ? cursorPath(flaky.key) : flaky.path}`, "EIO");
+		await uploader.flush();
+		expect(ingest.data(healthy.key)).toBe(entry(1));
+		expect(ingest.data(flaky.key) ?? "").toBe(acked);
+		expect(uploader.status().lastError).toMatch(/session:flaky: EIO/);
+		faults.clear();
+		expect(await cursorLength(flaky.key)).toBe(Buffer.byteLength(acked));
+
+		await advance(500);
+		expect(ingest.data(flaky.key)).toBe(entry(1) + entry(2));
+		expect(ingest.bodies.at(-1)!.streams).toMatchObject([{ key: flaky.key, offset: Buffer.byteLength(acked) }]);
+		expect(existsSync(cursorPath(flaky.key))).toBe(false);
+		expect(await cursorLength(flaky.key, "done")).toBe(Buffer.byteLength(entry(1) + entry(2)));
+	} finally { await uploader.stop(); }
+});
+
+it("retries an unreadable session with growing delays until stop(), without delaying an open one", async () => {
+	const broken = await seedStream("broken", "", entry(1));
+	const healthy = { key: "session:healthy", kind: "session" as const, path: join(workspace.root, "healthy.jsonl") };
+	const { uploader, advance } = await clockedUploader();
+	try {
+		faults.set(`stat ${broken.path}`, "EACCES");
+		await advance(0);
+		for (const delay of [500, 1_000, 2_000, 4_000]) {
+			expect(await advance(delay - 1)).toBe(0);
+			expect(await advance(1)).toBe(1);
+		}
+		await uploader.openStream(healthy);
+		await advance(200);
+		await writeFile(healthy.path, entry(1));
+		// The idle scan looks at an open session every second; the broken one is due only 16 s after its last failure.
+		await advance(1_000);
+		await vi.waitFor(() => expect(ingest.data(healthy.key)).toBe(entry(1)), { interval: 10 });
+
+		await uploader.stop();
+		expect(await advance(120_000)).toBe(0);
+		expect(await cursorLength(broken.key)).toBe(0);
+	} finally { await uploader.stop(); }
+});
+
+it("does not cut the backoff from a refusing server short for an unreadable session", async () => {
+	const broken = await seedStream("broken", "", entry(1));
+	const healthy = await seedStream("healthy", "", entry(1));
+	ingest.mode = "fail";
+	const { uploader, advance } = await clockedUploader();
+	try {
+		faults.set(`stat ${broken.path}`, "EIO");
+		await advance(0);
+		for (const delay of [500, 1_000, 2_000]) {
+			uploader.poke(0);
+			expect(await advance(delay - 1)).toBe(0);
+			expect(await advance(1)).toBe(1);
+		}
+		expect(ingest.responses).toEqual([503, 503, 503, 503]);
+		ingest.mode = "ok";
+		await advance(4_000);
+		expect(ingest.data(healthy.key)).toBe(entry(1));
+	} finally { await uploader.stop(); }
+});
+
+it("loads the other cursors when one cannot be read at startup, and leaves that one for the next start", async () => {
+	const unreadable = await seedStream("unreadable", "", entry(1));
+	const healthy = await seedStream("healthy", "", entry(1));
+	// As for a file another user owns.
+	faults.set(`chmod ${cursorPath(unreadable.key)}`, "EPERM").set(`readFile ${cursorPath(unreadable.key)}`, "EACCES");
+	const first = new Uploader({ url: ingest.url, token: TOKEN, dir: workspace.pikaDir });
+	try {
+		await first.flush();
+		expect(first.status().lastError).toMatch(/loading a cursor: EACCES.*unreadable/);
+		expect([...ingest.streams.keys()]).toEqual([healthy.key]);
+	} finally { await first.stop(); }
+
+	faults.clear();
+	const next = new Uploader({ url: ingest.url, token: TOKEN, dir: workspace.pikaDir });
+	try {
+		await next.flush();
+		expect(ingest.data(unreadable.key)).toBe(entry(1));
+	} finally { await next.stop(); }
+});
+
+it("keeps a Herder run whose goal cannot be read from being archived, and sends the goal once it can", async () => {
+	const goalPath = join(workspace.root, "goal.md");
+	await writeFile(goalPath, "goal");
+	const run = await seedStream("run-1", "", entry(1), { runId: "run-1", goalPath, planPath: join(workspace.root, "no-plan.md") });
+	const { uploader, advance } = await clockedUploader();
+	try {
+		faults.set(`readFile ${goalPath}`, "EIO");
+		await uploader.flush();
+		expect(ingest.data(run.key)).toBe(entry(1));
+		expect(uploader.status().lastError).toMatch(/herder:run-1: EIO/);
+		expect(await cursorLength(run.key)).toBe(Buffer.byteLength(entry(1)));
+
+		faults.clear();
+		await advance(500);
+		expect([...ingest.documents.values()].map(({ key, content }) => [key, content])).toEqual([["herder:run-1:goal.md", "goal"]]);
+		expect(existsSync(cursorPath(run.key))).toBe(false);
+		expect(existsSync(cursorPath(run.key, "done"))).toBe(true);
+	} finally { await uploader.stop(); }
+});
+
+it("stops although reading a run's goal never returns", async () => {
+	const goalPath = join(workspace.root, "goal.md");
+	await seedStream("run-1", "", entry(1), { runId: "run-1", goalPath });
+	const { uploader } = await clockedUploader();
+	faults.set(`readFile ${goalPath}`, "hang");
+	void uploader.flush();
+	await vi.waitFor(() => expect(faults.get(`readFile ${goalPath}`)).toBe("hung"));
+	let stopped = false;
+	const stopping = uploader.stop().then(() => { stopped = true; });
+	await vi.advanceTimersByTimeAsync(999);
+	expect(stopped).toBe(false);
+	await vi.advanceTimersByTimeAsync(1);
+	await stopping;
+	expect(ingest.bodies).toEqual([]);
+});

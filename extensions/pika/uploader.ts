@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { gzip } from "node:zlib";
 import { processStart } from "../process-start.ts";
 import { sha256, splitPayload } from "./blocks.ts";
-import { MAX_ACKED, Store, type HoldRecord, type RequestRecord, type SpooledRequest, type StreamKind, type StreamState } from "./store.ts";
+import { MAX_ACKED, missing, Store, type HoldRecord, type RequestRecord, type SpooledRequest, type StreamKind, type StreamState } from "./store.ts";
 
 /** Test seam: held-request tests fingerprint the current and child processes directly. */
 export { processStart };
@@ -38,7 +38,7 @@ const MAX_GAP_RETRIES = 3;
 const STOP_WAIT_MS = 1_000;
 /** Unreferenced spooled blobs younger than this may belong to a request another process is spooling. */
 const ORPHAN_BLOB_AGE_MS = 60_000;
-/** How long a verdict on whether the process holding a request or stream is alive stands before it is checked again. */
+/** How long a verdict on whether the process holding a request or stream is alive stands before an idle uploader checks it again. */
 const HELD_CHECK_MS = 5_000;
 /**
  * A held request whose process cannot be verified from here, because it ran on another machine or
@@ -97,8 +97,8 @@ interface Stream {
 	open: number;
 	size?: number;
 	gapRetries: number;
-	/** Another live process had it open when last checked. */
-	held?: boolean;
+	/** The run's goal and plan are to be read, once no other live process holds the stream. */
+	documentsDue: boolean;
 }
 
 interface PendingDocument {
@@ -120,7 +120,6 @@ interface PendingRequest {
 /** A block referenced by pending requests: on disk in `spool/blobs/`, or in memory (`text`) when already acknowledged. */
 interface SpooledBlob {
 	size: number;
-	refs: number;
 	text?: string;
 }
 
@@ -167,6 +166,13 @@ export async function readLines(path: string, offset: number, end: number, maxBy
 		await handle.close();
 	}
 }
+
+/** The size of a stream's source file, or undefined when there is none; any other error leaves the stream for a retry. */
+async function sourceSize(path: string): Promise<number | undefined> {
+	try { return (await stat(path)).size; } catch (error) { if (missing(error)) return undefined; throw error; }
+}
+
+const newStream = (state: StreamState): Stream => ({ state, open: 0, gapRetries: 0, documentsDue: state.kind === "herder-journal" });
 
 /** The `client` object of every batch. */
 export const clientInfo = (piVersion?: string) => ({ host: hostname(), pikaVersion: PIKA_VERSION, ...(piVersion ? { piVersion } : {}) });
@@ -234,6 +240,8 @@ export class Uploader {
 	private readonly streams = new Map<string, Stream>();
 	private readonly requests = new Map<string, PendingRequest>();
 	private readonly blobs = new Map<string, SpooledBlob>();
+	/** How many pending requests reference each block, also those not spooled here; changed only by `moveRefs`. */
+	private readonly refs = new Map<string, number>();
 	private readonly acked = new Set<string>();
 	private ackedAppends = 0;
 	private readonly parked = new Map<string, number>();
@@ -245,13 +253,17 @@ export class Uploader {
 	private self: OwnerProcess = { pid: process.pid };
 	/** Whether the processes holding requests and streams read from the store were alive when last checked, and when. */
 	private readonly owners = new Map<string, { verdict: Holder; at: number }>();
-	private heldElsewhere = false;
-	private heldCheckedAt = 0;
+	/** When the process holding a request or stream was last found alive; undefined when the last flush found nothing held elsewhere. */
+	private heldCheckedAt?: number;
 	private spool: Promise<void> = Promise.resolve();
 	private flushing?: Promise<void>;
 	private again = false;
 	private pokeTimer?: ReturnType<typeof setTimeout>;
 	private retryTimer?: ReturnType<typeof setTimeout>;
+	/** Whether the last retry was for the server, which pokes wait for, and not for a local file. */
+	private refused = false;
+	/** This flush skipped a stream it could not read. */
+	private skipped = false;
 	private readonly scanTimer: ReturnType<typeof setInterval>;
 	private scanning = false;
 	private failures = 0;
@@ -299,25 +311,24 @@ export class Uploader {
 		}
 		this.self = this.options.owner ?? await currentProcess();
 		// `stop()` waits for queued work however long it takes, so the directories are still made for it.
-		await this.store.init(() => this.closed && this.spool === unqueued);
+		await this.store.init(() => this.closed && this.spool === unqueued, (error) => this.noteError(errorText(error)));
 		// Acknowledgements hold only for the server that gave them.
 		const acked = await this.store.loadAcked(() => this.closed);
 		this.ackedUrl = acked.url;
 		if (acked.url === this.options.url) for (const hash of acked.hashes) this.acked.add(hash);
 		else if (!this.closed) await this.store.rewriteAcked(this.options.url, []);
-		for (const state of await this.store.loadActiveStreams()) {
+		for (const state of await this.store.loadActiveStreams((error) => this.noteError(`loading a cursor: ${errorText(error)}`))) {
 			if (this.streams.has(state.key)) continue;
 			// The log now names this uploader's server, so the state records the server its documents came from.
 			if (this.adoptDocsUrl(state) && !this.closed) await this.store.saveStream(state);
-			this.streams.set(state.key, { state, open: 0, gapRetries: 0 });
-			if (state.kind === "herder-journal") this.queueDocuments(state);
+			this.streams.set(state.key, newStream(state));
 		}
 		for (const [key, { open, state }] of previous?.streams ?? []) {
 			let stream = this.streams.get(key);
 			if (!stream) {
 				if (open === 0) continue;
 				// Another process removed the cursor of a stream that is open here.
-				stream = { state, open: 0, gapRetries: 0 };
+				stream = newStream(state);
 				this.streams.set(key, stream);
 			}
 			stream.open += open;
@@ -328,25 +339,21 @@ export class Uploader {
 		// request loaded here already has its spooled blocks on disk when `listBlobs` runs, while
 		// any newly written block whose request is not yet visible has mtime >= cutoff.
 		const cutoff = Date.now() - ORPHAN_BLOB_AGE_MS;
-		const refs = new Map<string, number>();
 		for (const record of await this.store.loadRequests()) {
+			this.moveRefs(this.requests.get(record.id)?.record.blocks ?? [], record.blocks);
 			this.requests.set(record.id, { record, bytes: jsonBytes(record), missingRounds: 0 });
-			for (const hash of record.blocks) refs.set(hash, (refs.get(hash) ?? 0) + 1);
 		}
 		for (const { hash, size, mtimeMs } of await this.store.listBlobs()) {
-			const count = refs.get(hash);
-			if (count) this.blobs.set(hash, { size, refs: count });
+			if (this.refs.has(hash)) this.blobs.set(hash, { size });
 			else if (mtimeMs < cutoff && !this.closed) await this.store.deleteBlob(hash);
 		}
 		for (const [hash, blob] of previous?.blobs ?? []) {
-			if (this.blobs.has(hash) || blob.text === undefined) continue;
-			const count = refs.get(hash);
-			if (!count) continue;
+			if (this.blobs.has(hash) || blob.text === undefined || !this.refs.has(hash)) continue;
 			if (!this.acked.has(hash) && !this.closed) {
 				await this.store.saveBlob(hash, blob.text);
-				this.blobs.set(hash, { size: blob.size, refs: count });
+				this.blobs.set(hash, { size: blob.size });
 			} else {
-				this.blobs.set(hash, { size: blob.size, refs: count, text: blob.text });
+				this.blobs.set(hash, { size: blob.size, text: blob.text });
 			}
 		}
 		this.poke(0);
@@ -365,12 +372,17 @@ export class Uploader {
 	 * Writes a cursor with this uploader's claim while the stream is open here. Every process writes
 	 * the whole file, so the claims of others are taken from the current file, not from this copy. Two
 	 * writes at the same moment can still drop a claim; its holder's next write records it again, and
-	 * `closeStream` writes the cursor whatever happened to the file.
+	 * `closeStream` writes the cursor whatever happened to the file. A stream not open here is
+	 * forgotten once another process archived it, and left to a live process that opened it.
 	 */
 	private async saveStream(stream: Stream, closing = false): Promise<void> {
 		const { state } = stream;
-		const recorded = (await this.store.loadStream(state.key))?.holders ?? [];
-		state.holders = recorded.filter((holder) => !this.holds(holder));
+		const recorded = await this.store.loadStream(state.key);
+		if (stream.open === 0) {
+			if (!recorded) { this.streams.delete(state.key); return; }
+			if (await this.heldElsewhere(recorded)) return;
+		}
+		state.holders = (recorded?.holders ?? []).filter((holder) => !this.holds(holder));
 		if (stream.open > 0 && !closing) state.holders.push({ ...this.self, owner: this.id });
 		await this.store.saveStream(state);
 	}
@@ -382,7 +394,7 @@ export class Uploader {
 				const state = await this.store.findStream(descriptor.key)
 					?? { key: descriptor.key, kind: descriptor.kind, path: descriptor.path, length: 0, updatedAt: new Date().toISOString() };
 				this.adoptDocsUrl(state);
-				stream = { state, open: 0, gapRetries: 0 };
+				stream = newStream(state);
 				this.streams.set(descriptor.key, stream);
 			}
 			stream.open++;
@@ -430,42 +442,30 @@ export class Uploader {
 				...input, skeleton: split.skeleton, blocks: split.blocks,
 				...(options.awaiting ? { awaiting: { ...this.self, owner: this.id } } : {}),
 			};
-			for (const [hash, text] of split.data) {
-				if (this.parked.has(hash)) continue;
-				const blob = this.blobs.get(hash);
-				if (blob) {
-					blob.refs++;
-					if (blob.text !== undefined && !this.acked.has(hash)) {
-						await this.store.saveBlob(hash, text);
-						if (this.blobs.get(hash) === blob) blob.text = undefined;
-						else if (!this.blobs.has(hash)) await this.store.deleteBlob(hash);
-					}
-					continue;
-				}
-				if (this.acked.has(hash)) {
-					this.blobs.set(hash, { size: Buffer.byteLength(text), refs: this.blockRefs(hash) + 1, text });
-					continue;
-				}
-				await this.store.saveBlob(hash, text);
-				const existing = this.blobs.get(hash);
-				if (existing) {
-					existing.refs++;
-					existing.text = undefined;
-				} else {
-					this.blobs.set(hash, { size: Buffer.byteLength(text), refs: this.blockRefs(hash) + 1 });
-				}
-			}
-			const bytes = await this.store.saveRequest(record);
-			// A payload replaces the context spooled earlier for the same call.
-			const current = this.requests.get(record.id);
-			if (current) {
-				for (const hash of this.forget(current.record)) {
+			this.moveRefs([], record.blocks);
+			let bytes: number;
+			try {
+				for (const [hash, text] of split.data) {
 					const blob = this.blobs.get(hash);
-					if (!blob || blob.text !== undefined) await this.store.deleteBlob(hash);
+					const acked = this.acked.has(hash);
+					if (this.parked.has(hash) || (blob && (acked || blob.text === undefined))) continue;
+					// The text of a block the server has stays in memory, in case the server lost it.
+					if (!acked) await this.store.saveBlob(hash, text);
+					this.blobs.set(hash, { size: Buffer.byteLength(text), ...(acked ? { text } : {}) });
 				}
+				bytes = await this.store.saveRequest(record);
+			} catch (error) {
+				// The next start deletes the block texts already written.
+				this.moveRefs(record.blocks, []);
+				throw error;
 			}
+			// A payload replaces the context spooled earlier for the same call.
+			const replaced = this.requests.get(record.id);
+			const unused = replaced ? this.forget(replaced.record) : [];
 			this.requests.set(record.id, { record, bytes, missingRounds: 0 });
 			this.poke();
+			// A flush may meanwhile have read a request from another process that references one.
+			for (const hash of unused) if (!this.refs.has(hash)) await this.store.deleteBlob(hash);
 		});
 	}
 
@@ -481,7 +481,7 @@ export class Uploader {
 			for (const [key, value] of Object.entries(completion)) if (value !== undefined) (record as Record<string, unknown>)[key] = value;
 			const bytes = await this.store.saveRequest(record);
 			const pending = this.requests.get(id);
-			if (pending) { pending.record = record; pending.bytes = bytes; }
+			if (pending) { this.moveRefs(pending.record.blocks, record.blocks); pending.record = record; pending.bytes = bytes; }
 			this.poke();
 		});
 	}
@@ -502,26 +502,33 @@ export class Uploader {
 		} else this.poke();
 		void this.task(async () => {
 			const stream = this.streams.get(key);
-			if (stream) { stream.state.meta = { ...stream.state.meta, ...meta }; this.queueDocuments(stream.state); }
+			if (!stream) return;
+			stream.state.meta = { ...stream.state.meta, ...meta };
+			stream.documentsDue = true;
+			this.poke();
 		});
 	}
 
-	private queueDocuments(state: StreamState): void {
+	/** Queues the goal and plan the server does not have yet; they stay due when one cannot be read. */
+	private async readDocuments(stream: Stream): Promise<void> {
+		const { state } = stream;
 		const meta = state.meta ?? {};
 		const runId = typeof meta.runId === "string" ? meta.runId : state.key.slice("herder:".length);
 		const files: [string, "herder-goal" | "herder-plan", unknown][] = [["goal.md", "herder-goal", meta.goalPath], ["plan.md", "herder-plan", meta.planPath]];
-		void this.task(async () => {
-			for (const [name, kind, path] of files) {
-				if (typeof path !== "string") continue;
-				let content: string;
-				try { content = await readFile(path, "utf8"); } catch { continue; }
-				const key = `herder:${runId}:${name}`;
-				const hash = sha256(content);
-				if (hash === (this.documents.get(key)?.sha256 ?? this.ackedDocs(state)[key])) continue;
-				this.documents.set(key, { key, kind, runId, content, sha256: hash, streamKey: state.key });
+		// A run event during the reads makes them due again.
+		stream.documentsDue = false;
+		for (const [name, kind, path] of files) {
+			if (typeof path !== "string") continue;
+			let content: string;
+			try { content = await readFile(path, "utf8"); } catch (error) {
+				if (!missing(error)) { stream.documentsDue = true; this.skip(stream, error); }
+				continue;
 			}
-			this.poke();
-		});
+			const key = `herder:${runId}:${name}`;
+			const hash = sha256(content);
+			if (hash === (this.documents.get(key)?.sha256 ?? this.ackedDocs(state)[key])) continue;
+			this.documents.set(key, { key, kind, runId, content, sha256: hash, streamKey: state.key });
+		}
 	}
 
 	/**
@@ -547,23 +554,40 @@ export class Uploader {
 	poke(delay = POKE_DELAY_MS): void {
 		if (this.closed || this.halted) return;
 		if (this.flushing) { this.again = true; return; }
-		if (this.retryTimer || this.pokeTimer) return;
+		if (this.pokeTimer || (this.retryTimer && this.refused)) return;
 		this.pokeTimer = setTimeout(() => { this.pokeTimer = undefined; void this.flush(); }, delay);
 		this.pokeTimer.unref();
+	}
+
+	/** Flushes again after a delay that doubles with every failure in a row, counted apart for the server and local files. */
+	private retryLater(refused: boolean): void {
+		if (this.closed) return;
+		this.failures = refused === this.refused ? this.failures + 1 : 1;
+		this.refused = refused;
+		const delay = Math.min(MAX_BACKOFF_MS, FIRST_BACKOFF_MS * 2 ** (this.failures - 1));
+		clearTimeout(this.retryTimer);
+		this.retryTimer = setTimeout(() => { this.retryTimer = undefined; void this.flush(); }, delay);
+		this.retryTimer.unref();
+	}
+
+	/** Leaves out a stream that cannot be read now, which says nothing about its file being gone; `run` retries it. */
+	private skip(stream: Stream, error: unknown): void {
+		this.skipped = true;
+		this.noteError(`${stream.state.key}: ${errorText(error)}`);
 	}
 
 	private async scan(): Promise<void> {
 		if (this.scanning || this.closed) return;
 		this.scanning = true;
 		try {
-			// Requests held elsewhere go out once their process completes them or is gone.
-			if (this.heldElsewhere && Date.now() - this.heldCheckedAt >= HELD_CHECK_MS) this.poke(0);
+			// Requests and streams held elsewhere go out once their process lets go of them or is gone.
+			if (this.heldCheckedAt !== undefined && Date.now() - this.heldCheckedAt >= HELD_CHECK_MS) this.poke(0);
 			for (const stream of this.streams.values()) {
 				if (stream.open === 0 || stream.state.stopped) continue;
-				const info = await stat(stream.state.path).catch(() => undefined);
-				if (!info) continue;
-				stream.size = info.size;
-				if (info.size > stream.state.length) this.poke(0);
+				const size = await sourceSize(stream.state.path).catch((error) => this.noteError(`${stream.state.key}: ${errorText(error)}`));
+				if (size === undefined) continue;
+				stream.size = size;
+				if (size > stream.state.length) this.poke(0);
 			}
 		} finally { this.scanning = false; }
 	}
@@ -571,7 +595,7 @@ export class Uploader {
 	flush(): Promise<void> {
 		if (this.flushing) { this.again = true; return this.flushing; }
 		if (this.pokeTimer) { clearTimeout(this.pokeTimer); this.pokeTimer = undefined; }
-		this.flushing = this.run().catch((error) => this.noteError(errorText(error))).then(() => {
+		this.flushing = this.run().catch((error) => { this.noteError(errorText(error)); this.retryLater(false); }).then(() => {
 			this.flushing = undefined;
 			if (!this.again) return;
 			this.again = false;
@@ -638,19 +662,16 @@ export class Uploader {
 	private async run(): Promise<void> {
 		await this.ready;
 		while (!this.closed && !this.halted) {
+			this.skipped = false;
 			const batch = await this.build();
-			if (!batch) { await this.archive(); return; }
-			const outcome = await this.send(batch);
-			if (outcome === "stop") return;
-			if (outcome === "retry") {
-				this.failures++;
-				const delay = Math.min(MAX_BACKOFF_MS, FIRST_BACKOFF_MS * 2 ** (this.failures - 1));
-				if (!this.closed && !this.retryTimer) {
-					this.retryTimer = setTimeout(() => { this.retryTimer = undefined; void this.flush(); }, delay);
-					this.retryTimer.unref();
-				}
+			if (!batch) {
+				await this.archive();
+				if (this.skipped) this.retryLater(false);
 				return;
 			}
+			const outcome = await this.send(batch);
+			if (outcome === "stop") return;
+			if (outcome === "retry") { this.retryLater(true); return; }
 		}
 	}
 
@@ -664,18 +685,18 @@ export class Uploader {
 
 	/**
 	 * Whether the process holding a request or stream may still complete or close it. The verdict on
-	 * the process stands for `HELD_CHECK_MS`; the cap on unverified holds counts from `at`, which is
-	 * each request's or stream's own.
+	 * the process stands for `HELD_CHECK_MS`, after which the idle scan asks for a new one; the cap on
+	 * unverified holds counts from `at`, which is each request's or stream's own.
 	 */
 	private async holderAlive(hold: HoldRecord, at: string): Promise<boolean> {
-		const known = this.owners.get(hold.owner);
-		let verdict = known && Date.now() - known.at < HELD_CHECK_MS ? known.verdict : undefined;
-		if (!verdict) {
-			verdict = await this.checkHolder(hold);
-			this.owners.set(hold.owner, { verdict, at: Date.now() });
+		let known = this.owners.get(hold.owner);
+		if (!known || Date.now() - known.at >= HELD_CHECK_MS) {
+			known = { verdict: await this.checkHolder(hold), at: Date.now() };
+			this.owners.set(hold.owner, known);
 		}
-		if (verdict === "unverified") return Date.now() - Date.parse(at) < MAX_UNVERIFIED_HOLD_MS;
-		return verdict === "alive";
+		if (known.verdict === "dead" || (known.verdict === "unverified" && Date.now() - Date.parse(at) >= MAX_UNVERIFIED_HOLD_MS)) return false;
+		this.heldCheckedAt = known.at;
+		return true;
 	}
 
 	private async checkHolder(hold: HoldRecord): Promise<Holder> {
@@ -695,31 +716,29 @@ export class Uploader {
 		return "unverified";
 	}
 
+	/** Whether another live process has a stream open. */
+	private async heldElsewhere(state: StreamState): Promise<boolean> {
+		for (const holder of state.holders ?? []) if (!this.holds(holder) && await this.holderAlive(holder, state.updatedAt)) return true;
+		return false;
+	}
+
 	/**
-	 * Whether this uploader may send and archive a stream. One not open here is re-read first, since
-	 * other processes write the same cursor: it is left to a live process that has it open, and
-	 * forgotten once another process archived it. A holder's end is noticed at the next flush.
+	 * Whether a stream, stopped or not, is this uploader's to send and archive. One not open here is
+	 * re-read first, since other processes write the same cursor: it is left to a live process that
+	 * has it open, and forgotten once another process archived it.
 	 */
 	private async available(stream: Stream): Promise<boolean> {
-		if (stream.state.stopped) return false;
 		if (stream.open > 0) return true;
 		const state = await this.store.loadStream(stream.state.key);
 		// Opened here meanwhile.
 		if (stream.open > 0) return true;
 		if (!state) { this.streams.delete(stream.state.key); return false; }
 		stream.state = state;
-		if (state.stopped) return false;
-		for (const holder of state.holders ?? []) {
-			if (this.holds(holder) || !(await this.holderAlive(holder, state.updatedAt))) continue;
-			stream.held = true;
-			return false;
-		}
-		if (stream.held) {
-			stream.held = false;
-			// The holder may have left changed documents behind too.
-			if (state.kind === "herder-journal") this.queueDocuments(state);
-		}
-		return true;
+		if (!(await this.heldElsewhere(state))) return true;
+		// The holder sends the run's documents too; what it leaves behind is read when it is gone.
+		stream.documentsDue = state.kind === "herder-journal";
+		for (const document of this.documents.values()) if (document.streamKey === state.key) this.documents.delete(document.key);
+		return false;
 	}
 
 	/**
@@ -731,19 +750,25 @@ export class Uploader {
 		if (!(await this.reload(pending))) return false;
 		const { record } = pending;
 		if (!record.awaiting) return true;
-		if (this.holds(record.awaiting)) return false;
-		if (!(await this.holderAlive(record.awaiting, record.at))) return true;
-		this.heldElsewhere = true;
-		return false;
+		return !this.holds(record.awaiting) && !(await this.holderAlive(record.awaiting, record.at));
 	}
 
-	/** Counts how many pending requests currently reference `hash`. */
-	private blockRefs(hash: string): number {
-		let count = 0;
-		for (const { record } of this.requests.values()) {
-			for (const block of record.blocks) if (block === hash) count++;
+	/**
+	 * Counts one list of a request's blocks instead of another. Blocks no request references any more
+	 * are forgotten, and those of them on disk returned.
+	 */
+	private moveRefs(from: readonly string[], to: readonly string[]): string[] {
+		const unused: string[] = [];
+		for (const hash of to) this.refs.set(hash, (this.refs.get(hash) ?? 0) + 1);
+		for (const hash of from) {
+			const refs = this.refs.get(hash)! - 1;
+			if (refs > 0) { this.refs.set(hash, refs); continue; }
+			const blob = this.blobs.get(hash);
+			this.refs.delete(hash);
+			this.blobs.delete(hash);
+			if (blob && blob.text === undefined) unused.push(hash);
 		}
-		return count;
+		return unused;
 	}
 
 	/** Stats a spooled block on disk, returning its byte size if present. */
@@ -753,39 +778,8 @@ export class Uploader {
 		return info?.isFile() ? info.size : undefined;
 	}
 
-	/** Reconciles `this.blobs` after a pending request's blocks changed or appeared on disk. */
-	private reconcileBlobs(previousBlocks: readonly string[], nextBlocks: readonly string[], found: ReadonlyMap<string, number>): void {
-		const oldCounts = new Map<string, number>();
-		for (const hash of previousBlocks) oldCounts.set(hash, (oldCounts.get(hash) ?? 0) + 1);
-		const newCounts = new Map<string, number>();
-		for (const hash of nextBlocks) newCounts.set(hash, (newCounts.get(hash) ?? 0) + 1);
-
-		for (const [hash, oldCount] of oldCounts) {
-			const diff = (newCounts.get(hash) ?? 0) - oldCount;
-			if (diff >= 0) continue;
-			const blob = this.blobs.get(hash);
-			if (!blob) continue;
-			blob.refs += diff;
-			if (blob.refs <= 0) this.blobs.delete(hash);
-		}
-		for (const [hash, newCount] of newCounts) {
-			if (this.parked.has(hash)) continue;
-			const blob = this.blobs.get(hash);
-			if (blob) {
-				const diff = newCount - (oldCounts.get(hash) ?? 0);
-				if (diff > 0) blob.refs += diff;
-				continue;
-			}
-			const size = found.get(hash);
-			if (size !== undefined) {
-				const refs = this.blockRefs(hash);
-				if (refs > 0) this.blobs.set(hash, { size, refs });
-			}
-		}
-	}
-
 	/**
-	 * Replaces a request with its current file and reconciles `this.blobs` for any changed or
+	 * Replaces a request with its current file and updates `this.blobs` for any changed or
 	 * newly spooled blocks; false, and forgotten, once another process removed it.
 	 */
 	private async reload(pending: PendingRequest): Promise<boolean> {
@@ -803,10 +797,10 @@ export class Uploader {
 			if (size !== undefined) found.set(hash, size);
 		}
 		if (this.requests.get(id) !== pending) return false;
-		const previous = pending.record;
+		this.moveRefs(pending.record.blocks, record.blocks);
 		pending.record = record;
 		pending.bytes = jsonBytes(record);
-		this.reconcileBlobs(previous.blocks, record.blocks, found);
+		for (const [hash, size] of found) if (!this.blobs.has(hash) && !this.parked.has(hash)) this.blobs.set(hash, { size });
 		return true;
 	}
 
@@ -822,21 +816,24 @@ export class Uploader {
 		const oversized = (bytes: number) => BATCH_OVERHEAD + bytes > this.budget;
 		const room = (bytes: number) => !(this.oneItem && batch.units > 0) && size + bytes <= this.budget;
 		const add = (bytes: number, item: Item, units = 1) => { size += bytes; batch.units += units; batch.first ??= item; };
+		this.heldCheckedAt = undefined;
 
-		for (const stream of this.streams.values()) {
-			if (!(await this.available(stream))) continue;
+		const addStream = async (stream: Stream) => {
+			if (!(await this.available(stream))) return;
+			if (stream.documentsDue) await this.readDocuments(stream);
 			const { state } = stream;
-			const info = await stat(state.path).catch(() => undefined);
-			if (!info) continue;
-			stream.size = info.size;
-			if (info.size < state.length) {
-				state.stopped = `the source file is shorter (${info.size} bytes) than the uploaded length (${state.length} bytes)`;
+			if (state.stopped) return;
+			const fileSize = await sourceSize(state.path);
+			if (fileSize === undefined) return;
+			stream.size = fileSize;
+			if (fileSize < state.length) {
+				state.stopped = `the source file is shorter (${fileSize} bytes) than the uploaded length (${state.length} bytes)`;
 				await this.saveStream(stream);
-				continue;
+				return;
 			}
 			const overhead = STREAM_OVERHEAD + jsonBytes(state.path) + (state.meta ? jsonBytes(state.meta) : 0);
-			if (info.size === state.length || !room(overhead)) continue;
-			const lines = await readLines(state.path, state.length, info.size, Math.max(1, this.budget - size - overhead));
+			if (fileSize === state.length || !room(overhead)) return;
+			const lines = await readLines(state.path, state.length, fileSize, Math.max(1, this.budget - size - overhead));
 			const taken: string[] = [];
 			let end = state.length;
 			let bytes = overhead;
@@ -852,11 +849,14 @@ export class Uploader {
 				batch.ends.set(state.key, to);
 				add(sentBytes, { kind: "line", key: state.key, offset: state.length }, sent.length);
 			};
-			if (taken.length) { push(taken, end, bytes); continue; }
+			if (taken.length) { push(taken, end, bytes); return; }
 			const first = lines[0];
 			if (first !== undefined && oversized(overhead + jsonBytes(first) + 1)) {
 				solo ??= async () => push([first], state.length + Buffer.byteLength(first) + 1, overhead + jsonBytes(first) + 1);
 			}
+		};
+		for (const stream of this.streams.values()) {
+			try { await addStream(stream); } catch (error) { this.skip(stream, error); }
 		}
 
 		for (const document of this.documents.values()) {
@@ -881,8 +881,6 @@ export class Uploader {
 			batch.blobs.push({ hash, data });
 			add(jsonBytes(data) + BLOB_OVERHEAD, { kind: "blob", hash });
 		};
-		this.heldElsewhere = false;
-		this.heldCheckedAt = Date.now();
 		for (const pending of [...this.requests.values()]) {
 			if (!oversized(pending.bytes) && !room(pending.bytes)) continue;
 			if (!(await this.sendable(pending))) continue;
@@ -1065,24 +1063,21 @@ export class Uploader {
 	private forget(record: SpooledRequest): string[] {
 		this.requests.delete(record.id);
 		this.strikes.delete(itemId({ kind: "request", id: record.id }));
-		const unused: string[] = [];
-		for (const hash of record.blocks) {
-			const blob = this.blobs.get(hash);
-			if (!blob || --blob.refs > 0) continue;
-			this.blobs.delete(hash);
-			if (blob.text === undefined) unused.push(hash);
-		}
-		return unused;
+		return this.moveRefs(record.blocks, []);
 	}
 
-	/** Forgets a request and deletes the block texts no other pending request references. */
-	private async finish(record: SpooledRequest, deleteRecord = true): Promise<void> {
-		const unused = this.forget(record);
-		if (deleteRecord) await this.store.deleteRequest(record.id);
-		for (const hash of unused) {
-			const current = this.blobs.get(hash);
-			if (!current || current.text !== undefined) await this.store.deleteBlob(hash);
-		}
+	/**
+	 * Forgets a request and deletes the block texts no other pending request references. It runs on
+	 * the spool queue, so that it deletes nothing of a request that is being spooled.
+	 */
+	private finish(record: SpooledRequest, deleteRecord = true): Promise<void> {
+		return this.task(async () => {
+			// Replaced meanwhile: the file now holds the replacement.
+			if (this.requests.get(record.id)?.record !== record) return;
+			const unused = this.forget(record);
+			if (deleteRecord) await this.store.deleteRequest(record.id);
+			for (const hash of unused) await this.store.deleteBlob(hash);
+		});
 	}
 
 	private async accepted(batch: Batch, body: Record<string, unknown>): Promise<Outcome> {
@@ -1133,10 +1128,7 @@ export class Uploader {
 			for (const hash of lacking) {
 				if (this.blobs.has(hash)) continue;
 				const size = await this.blobSize(hash);
-				if (size !== undefined && !this.blobs.has(hash) && !this.parked.has(hash)) {
-					const refs = this.blockRefs(hash);
-					if (refs > 0) this.blobs.set(hash, { size, refs });
-				}
+				if (size !== undefined && this.refs.has(hash) && !this.blobs.has(hash) && !this.parked.has(hash)) this.blobs.set(hash, { size });
 			}
 			if (this.requests.get(record.id) !== pending || pending.record !== record) continue;
 			const resend = lacking.filter((hash) => this.blobs.has(hash));
@@ -1179,18 +1171,23 @@ export class Uploader {
 
 	/** Moves fully uploaded streams that no live process has open out of the startup scan. */
 	private async archive(): Promise<void> {
-		for (const stream of [...this.streams.values()]) {
-			if (stream.open > 0 || !(await this.available(stream))) continue;
+		const retire = async (stream: Stream) => {
+			if (stream.open > 0 || !(await this.available(stream))) return;
 			const { state } = stream;
-			if ([...this.documents.values()].some((document) => document.streamKey === state.key)) continue;
-			const info = await stat(state.path).catch(() => undefined);
+			if (state.stopped || stream.documentsDue || [...this.documents.values()].some((document) => document.streamKey === state.key)) return;
+			const size = await sourceSize(state.path);
 			// It may have been opened here since the first check.
-			if (stream.open > 0 || (info && info.size !== state.length)) continue;
+			if (stream.open > 0 || (size !== undefined && size !== state.length)) return;
+			// Pi never wrote a file for a session without a conversation.
+			if (size === undefined && state.length === 0) await this.store.deleteStream(state.key);
+			else await this.store.archiveStream(state);
+			// Opened here meanwhile, its next write brings the cursor back.
+			if (stream.open > 0) return;
 			this.streams.delete(state.key);
 			this.herderRuns.delete(state.key);
-			// Pi never wrote a file for a session without a conversation.
-			if (!info && state.length === 0) await this.store.deleteStream(state.key);
-			else await this.store.archiveStream(state);
+		};
+		for (const stream of [...this.streams.values()]) {
+			try { await retire(stream); } catch (error) { this.skip(stream, error); }
 		}
 	}
 }

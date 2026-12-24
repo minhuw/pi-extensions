@@ -73,7 +73,7 @@ const ACKED_URL = "# ";
 const validRequest = (record: SpooledRequest | undefined): record is SpooledRequest =>
 	!!record && typeof record.id === "string" && Array.isArray(record.blocks);
 
-const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT";
+export const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT";
 
 async function tighten(path: string, mode: number): Promise<void> {
 	try {
@@ -115,8 +115,11 @@ export class Store {
 		this.ackedLog = join(dir, "acked.log");
 	}
 
-	/** Creates and tidies the directories; checks `stopped` before each change and makes no more once it is true. */
-	async init(stopped: () => boolean = () => false): Promise<void> {
+	/**
+	 * Creates and tidies the directories; checks `stopped` before each change and makes no more once it is true.
+	 * A file whose permissions cannot be set, for example another user's, goes to `onError`, and the rest go on.
+	 */
+	async init(stopped: () => boolean = () => false, onError: (error: unknown) => void = (error) => { throw error; }): Promise<void> {
 		const spool = join(this.dir, "spool");
 		for (const dir of [this.done, this.requests, this.blobs, this.parked]) if (!stopped()) await mkdir(dir, { recursive: true, mode: DIR_MODE });
 		for (const dir of [this.dir, this.streams, this.done, spool, this.requests, this.blobs, this.parked]) if (!stopped()) await tighten(dir, DIR_MODE);
@@ -135,7 +138,7 @@ export class Store {
 				const info = entry.name.endsWith(".tmp") ? await stat(file).catch(() => undefined) : undefined;
 				if (stopped()) return;
 				if (info && info.mtimeMs < cutoff) await rm(file, { force: true }).catch(() => undefined);
-				else await tighten(file, FILE_MODE);
+				else await tighten(file, FILE_MODE).catch(onError);
 			}
 		}
 	}
@@ -144,11 +147,12 @@ export class Store {
 		return join(dir, `${encodeURIComponent(key)}.json`);
 	}
 
-	async loadActiveStreams(): Promise<StreamState[]> {
+	/** The cursors that are not archived; one that cannot be read goes to `onError` and stays on disk. */
+	async loadActiveStreams(onError: (error: unknown) => void): Promise<StreamState[]> {
 		const states: StreamState[] = [];
 		for (const name of await list(this.streams)) {
 			if (!name.endsWith(".json")) continue;
-			const state = await readJson<StreamState>(join(this.streams, name));
+			const state = await readJson<StreamState>(join(this.streams, name)).catch(onError);
 			if (state && typeof state.key === "string" && typeof state.path === "string" && Number.isSafeInteger(state.length)) states.push(state);
 		}
 		return states;

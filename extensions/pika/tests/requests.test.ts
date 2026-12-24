@@ -498,8 +498,11 @@ it("answers missingBlobs when the server lost acknowledged blocks, and then dele
 	} finally { await h.shutdown(); }
 }, 20_000);
 
-const uploaderBlobs = (uploader: Uploader) =>
-	(uploader as unknown as { blobs: Map<string, { size: number; refs: number; text?: string }> }).blobs;
+/** The blocks the uploader has a text of, each with how many pending requests reference it. */
+const uploaderBlobs = (uploader: Uploader) => {
+	const { blobs, refs } = uploader as unknown as { blobs: Map<string, { size: number; text?: string }>; refs: Map<string, number> };
+	return new Map([...blobs].map(([hash, blob]) => [hash, { ...blob, refs: refs.get(hash) }]));
+};
 
 it("skips rewriting and deleting already-acknowledged blocks on disk while refcounting in-memory texts until completion", async () => {
 	const uploader = new Uploader({ url: ingest.url, token: TOKEN, dir: workspace.pikaDir });

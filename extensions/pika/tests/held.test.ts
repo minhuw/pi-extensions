@@ -4,7 +4,9 @@ import { once } from "node:events";
 import { appendFile, mkdir, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { sha256 } from "../blocks.ts";
+import { Store } from "../store.ts";
 import { acquireUploader, currentUploader, machineId, processStart, releaseUploader, Uploader, type RequestInput, type UploaderOptions } from "../uploader.ts";
 
 type OwnerProcess = NonNullable<UploaderOptions["owner"]>;
@@ -18,6 +20,8 @@ const uploaders: Uploader[] = [];
 const children: ChildProcess[] = [];
 beforeEach(async () => { workspace = await Workspace.create(); ingest = await new MockIngest().start(); });
 afterEach(async () => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
 	for (const uploader of uploaders.splice(0)) await uploader.stop();
 	const current = currentUploader();
 	if (current) await releaseUploader(current);
@@ -415,4 +419,115 @@ it.each(["a process that is gone", "a version that recorded no holder"])("cleans
 	expect(ingest.data("session:uploaded")).toBe(line(1) + line(2));
 	expect(await cursors()).toEqual([]);
 	expect(await cursors("done")).toEqual(["session:uploaded"]);
+}, 20_000);
+
+/** An idle uploader whose timers fire only through `idle`, which moves the clock past the check of holders and waits for a flush it started. */
+async function idleUploader() {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+	const b = uploader(ingest.url);
+	// Loading asks for a flush too; this one takes its place, so that only the idle scan starts another.
+	await b.ready;
+	await b.flush();
+	const flush = vi.spyOn(b, "flush");
+	const idle = async () => {
+		flush.mockClear();
+		await vi.advanceTimersByTimeAsync(6_000);
+		expect(flush).toHaveBeenCalled();
+		await (b as unknown as { flushing?: Promise<void> }).flushing;
+	};
+	return { b, idle };
+}
+
+it.each(["session", "request"])("takes a %s another process holds over once that process is gone, without being flushed", async (what) => {
+	const { child, owner } = await liveProcess();
+	await writeFile(session().path, line(1));
+	const a = uploader((await new MockIngest().reserve()).url, owner);
+	const id = randomUUID();
+	if (what === "session") await a.openStream(session());
+	else await a.enqueueRequest(input(id), { value: payload }, { awaiting: true });
+	await a.stop();
+
+	const { idle } = await idleUploader();
+	await idle();
+	expect(ingest.bodies).toEqual([]);
+
+	await exit(child);
+	await idle();
+	if (what === "session") {
+		expect(ingest.data(key)).toBe(line(1));
+		expect(await cursors()).toEqual([]);
+		expect(await cursors("done")).toEqual([key]);
+	} else expect(ingest.payload(id)).toEqual(payload);
+}, 20_000);
+
+it("leaves the goal and plan of a run to the live process that holds it, and sends the latest ones once it takes the run over", async () => {
+	const { child, owner } = await liveProcess();
+	const run = { runId: "run-1", journalPath: join(workspace.root, "journal.jsonl"), goalPath: join(workspace.root, "goal.md"), planPath: join(workspace.root, "plan.md") };
+	await writeFile(run.journalPath, line(1));
+	await writeFile(run.goalPath, "first goal");
+	await writeFile(run.planPath, "plan");
+	const a = uploader((await new MockIngest().reserve()).url, owner);
+	a.herderRun(run);
+	await a.stop();
+
+	const { idle } = await idleUploader();
+	await idle();
+	expect(ingest.bodies).toEqual([]);
+
+	await writeFile(run.goalPath, "second goal");
+	await exit(child);
+	await idle();
+	expect(ingest.data("herder:run-1")).toBe(line(1));
+	expect(ingest.documentUploads.map(({ content }) => content)).toEqual(["second goal", "plan"]);
+	expect(await cursors("done")).toEqual(["herder:run-1"]);
+}, 20_000);
+
+it("drops a run's goal that waits for the server once another live process opens the run", async () => {
+	const { child, owner } = await liveProcess();
+	const goalPath = join(workspace.root, "goal.md");
+	await writeFile(goalPath, "goal");
+	const store = new Store(workspace.pikaDir);
+	await store.init();
+	const state = { key: "herder:run-1", kind: "herder-journal" as const, path: join(workspace.root, "journal.jsonl"), length: 0, meta: { runId: "run-1", goalPath }, updatedAt: new Date().toISOString() };
+	await writeFile(state.path, line(1));
+	await store.saveStream(state);
+	ingest.mode = "fail";
+	const { b, idle } = await idleUploader();
+	expect(b.status().queuedItems).toBe(2);
+
+	await store.saveStream({ ...state, holders: [{ ...owner, owner: "other" }] });
+	ingest.mode = "ok";
+	await idle();
+	expect(ingest.streams.size + ingest.documents.size).toBe(0);
+
+	// The holder sent the goal before it ended.
+	await store.saveStream({ ...state, docs: { "herder:run-1:goal.md": sha256("goal") }, docsUrl: ingest.url, holders: [{ ...owner, owner: "other" }] });
+	await exit(child);
+	await idle();
+	expect(ingest.data("herder:run-1")).toBe(line(1));
+	expect(ingest.documents.size).toBe(0);
+}, 20_000);
+
+it.each(["archived", "opened"])("does not write the cursor of a closed session another process %s while its lines were being sent", async (how) => {
+	const { owner } = await liveProcess();
+	// The unfinished last line keeps the session from being archived here.
+	await writeFile(session().path, `${line(1)}{`);
+	const store = new Store(workspace.pikaDir);
+	await store.init();
+	const state = { ...session(), length: 0, updatedAt: new Date().toISOString() };
+	await store.saveStream(state);
+	const b = uploader(ingest.url);
+	const target = b as unknown as { post(body: Buffer): Promise<unknown> };
+	const post = target.post.bind(b);
+	vi.spyOn(target, "post").mockImplementationOnce(async (body) => {
+		const response = await post(body);
+		if (how === "archived") await store.archiveStream(state);
+		else await store.saveStream({ ...state, holders: [{ ...owner, owner: "other" }] });
+		return response;
+	});
+
+	await b.flush();
+	expect(ingest.data(key)).toBe(line(1));
+	expect(await cursors()).toEqual(how === "archived" ? [] : [key]);
+	if (how === "opened") expect(JSON.parse(await readText(cursorFile(key)))).toMatchObject({ length: 0, holders: [{ owner: "other" }] });
 }, 20_000);
