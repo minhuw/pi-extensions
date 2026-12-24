@@ -120,6 +120,26 @@ describe("goal coordination", () => {
  });
 });
 
+it("wakes once for each Foreman review and once more for the launch's outcome", async () => {
+ const h = fixture(); await h.command("objective"); h.start();
+ const wait = () => h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", herder: { runId: "r", launch: 1 } }, undefined, undefined, h.ctx);
+ const deliver = (pendingReview?: object) => {
+  h.handlers.message_start({ message: { role: "custom", customType: "herder:launch", details: { runId: "r", launch: 1, pendingReview } } }, h.ctx);
+  h.handlers.agent_settled({ aborted: false }, h.ctx);
+ };
+ const a = { commit: "a".repeat(40) }, b = { commit: "b".repeat(40) };
+ let sent = 1;
+ // Each completion wakes the first wait after it; delivering it again leaves the next wait alone.
+ for (const [review, repeat] of [[a, undefined], [b, { ...a, task: "redelivered" }], [undefined, b]] as const) {
+  await wait(); h.boundary(); h.handlers.agent_settled({ aborted: false }, h.ctx);
+  if (repeat) { deliver(repeat); expect(h.sent).toHaveLength(sent); expect(h.statuses.at(-1)).toContain("waiting"); }
+  deliver(review); expect(h.sent).toHaveLength(++sent); expect(h.statuses.at(-1)).toContain("active");
+  h.start();
+ }
+ await wait(); h.boundary(); h.handlers.agent_settled({ aborted: false }, h.ctx);
+ deliver(); expect(h.sent).toHaveLength(sent); expect(h.statuses.at(-1)).toContain("waiting");
+});
+
 it("does not wake without a target, on a different launch, or after a branch change", async () => {
  const h = fixture(); await h.command("objective"); h.start();
  await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting" }, undefined, undefined, h.ctx);

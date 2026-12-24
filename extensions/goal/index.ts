@@ -45,7 +45,7 @@ function herderKey(runId: string, launch: number) { return `herder:${runId}:${la
 function processKey(id: string) { return `process:${id}`; }
 function notification(type: string, raw: unknown): Completion[] {
  if (!raw || typeof raw !== "object") return [];
- const d = raw as { id?: unknown; others?: unknown; runId?: unknown; launch?: unknown; events?: unknown };
+ const d = raw as { id?: unknown; others?: unknown; runId?: unknown; launch?: unknown; events?: unknown; pendingReview?: unknown };
  if (type === "subagent-notification") {
   const all = [d, ...(Array.isArray(d.others) ? d.others : [])];
   return all.flatMap(v => {
@@ -58,8 +58,10 @@ function notification(type: string, raw: unknown): Completion[] {
   });
  }
  if (type === "herder:launch" && typeof d.runId === "string" && typeof d.launch === "number" && Number.isSafeInteger(d.launch) && d.launch > 0) {
-  const key = herderKey(d.runId, d.launch);
-  return [{ target: key, identity: key }];
+  const target = herderKey(d.runId, d.launch);
+  // Foreman reviews arrive under the launch that later finishes, so each candidate commit is its own completion.
+  const commit = (d.pendingReview as { commit?: unknown } | undefined)?.commit;
+  return [{ target, identity: commit ? `${target}:${commit}` : target }];
  }
  if (type === "process-event" && Array.isArray(d.events)) {
   return d.events.flatMap(v => {
