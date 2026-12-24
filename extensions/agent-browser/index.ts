@@ -8,10 +8,12 @@ import {
 	CHILD_SESSION_HOOKS,
 	closeTrackedSessions,
 	deriveSessionId,
+	formatCloseSummary,
 	setChildSessionHook,
 	formatSessionStatus,
 	getSharedState,
 	renderSessionResult,
+	type CloseOutcome,
 } from "../automation-sessions.ts";
 
 export { CHILD_SESSION_HOOKS };
@@ -411,17 +413,15 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 	async function closeTrackedBrowserSessions(
 		ctx?: ExtensionContext,
 		explicitTargets?: readonly string[],
-	): Promise<string[]> {
+	): Promise<CloseOutcome[]> {
 		return closeTrackedSessions({
 			activeByPiKey,
 			ctx,
 			lastCtx,
-			lastPiKey,
 			explicitTargets,
 			config: {
 				statusKey: AGENT_BROWSER_STATUS_KEY,
 				closeArgv: (session) => ["--session", session, "close"],
-				deriveSessionId: deriveBrowserSessionId,
 				run: runAgentBrowser,
 			},
 		});
@@ -440,11 +440,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 		setUiStatus(ctx, nextPiKey);
 	});
 
-	pi.on("session_before_switch", async (_event, ctx) => {
-		await closeTrackedBrowserSessions(ctx);
-		return undefined;
-	});
-
+	// Not session_before_switch: another handler can still cancel the switch there.
 	pi.on("session_shutdown", async (_event, ctx) => {
 		await closeTrackedBrowserSessions(ctx);
 		state.openInstances.delete(instanceToken);
@@ -482,7 +478,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 
 			const activeSet = getActiveSet(piKey);
 			if (parsed.subcommand === "close") {
-				activeSet.delete(result.session);
+				if (result.ok) activeSet.delete(result.session);
 				if (activeSet.size === 0) activeByPiKey.delete(piKey);
 				setUiStatus(ctx, piKey);
 			} else if (result.ok && parsed.subcommand && !META_SUBCOMMANDS.has(parsed.subcommand)) {
@@ -540,8 +536,10 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 			if (subcommand === "close") {
 				const active = [...(activeByPiKey.get(piKey) ?? [])];
 				const targets = active.length > 0 ? active : [piKey];
-				await closeTrackedBrowserSessions(ctx, targets);
-				ctx.ui.notify(`Closed agent-browser session(s): ${targets.join(", ")}`, "info");
+				const outcomes = await closeTrackedBrowserSessions(ctx, targets);
+				setUiStatus(ctx, piKey);
+				const failed = outcomes.some(({ failure }) => failure !== undefined);
+				ctx.ui.notify(formatCloseSummary("agent-browser", outcomes), failed ? "warning" : "info");
 				return;
 			}
 

@@ -10,10 +10,12 @@ import {
 	CHILD_SESSION_HOOKS,
 	closeTrackedSessions,
 	deriveSessionId,
+	formatCloseSummary,
 	setChildSessionHook,
 	formatSessionStatus,
 	getSharedState,
 	renderSessionResult,
+	type CloseOutcome,
 } from "../automation-sessions.ts";
 
 export { CHILD_SESSION_HOOKS };
@@ -527,13 +529,6 @@ export async function runAgentDesktop(
 
 	try {
 		const timeoutMs = normalizeTimeoutMs(options.timeoutMs);
-		if (options.signal?.aborted) {
-			return makeResult({
-				status: "cancelled",
-				message: "agent-desktop invocation was cancelled before spawn.",
-			});
-		}
-
 		const isHelpOrVersion =
 			parsed.subcommand !== undefined && HELP_OR_VERSION_SUBCOMMANDS.has(parsed.subcommand);
 
@@ -561,6 +556,13 @@ export async function runAgentDesktop(
 			!process.env.AGENT_DESKTOP_MACOS_HELPER_PATH?.trim()
 		) {
 			spawnEnv.AGENT_DESKTOP_MACOS_HELPER_PATH = bundled.macosHelperPath;
+		}
+
+		if (options.signal?.aborted) {
+			return makeResult({
+				status: "cancelled",
+				message: "agent-desktop invocation was cancelled before spawn.",
+			});
 		}
 
 		const result = await runAutomationProcess({
@@ -741,17 +743,15 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 	async function closeTrackedDesktopSessions(
 		ctx?: ExtensionContext,
 		explicitTargets?: readonly string[],
-	): Promise<string[]> {
+	): Promise<CloseOutcome[]> {
 		return closeTrackedSessions({
 			activeByPiKey,
 			ctx,
 			lastCtx,
-			lastPiKey,
 			explicitTargets,
 			config: {
 				statusKey: AGENT_DESKTOP_STATUS_KEY,
 				closeArgv: (session) => ["--session", session, "session", "end"],
-				deriveSessionId: deriveDesktopSessionId,
 				run: runAgentDesktop,
 			},
 		});
@@ -770,11 +770,7 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 		setUiStatus(ctx, nextPiKey);
 	});
 
-	pi.on("session_before_switch", async (_event, ctx) => {
-		await closeTrackedDesktopSessions(ctx);
-		return undefined;
-	});
-
+	// Not session_before_switch: another handler can still cancel the switch there.
 	pi.on("session_shutdown", async (_event, ctx) => {
 		await closeTrackedDesktopSessions(ctx);
 		state.openInstances.delete(instanceToken);
@@ -818,7 +814,7 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 			if (parsed.subcommand === "session") {
 				if (parsed.sessionAction === "end") {
 					const activeSet = activeByPiKey.get(piKey);
-					if (activeSet) {
+					if (activeSet && result.ok) {
 						const endedId = normalizeOptionalString(parsed.sessionTargetId) ?? result.session;
 						activeSet.delete(endedId);
 						if (activeSet.size === 0) activeByPiKey.delete(piKey);
@@ -911,8 +907,10 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 			if (subcommand === "close" && tokens.length === 1) {
 				const active = [...(activeByPiKey.get(piKey) ?? [])];
 				const targets = active.length > 0 ? active : [piKey];
-				await closeTrackedDesktopSessions(ctx, targets);
-				ctx.ui.notify(`Closed agent-desktop session(s): ${targets.join(", ")}`, "info");
+				const outcomes = await closeTrackedDesktopSessions(ctx, targets);
+				setUiStatus(ctx, piKey);
+				const failed = outcomes.some(({ failure }) => failure !== undefined);
+				ctx.ui.notify(formatCloseSummary("agent-desktop", outcomes), failed ? "warning" : "info");
 				return;
 			}
 

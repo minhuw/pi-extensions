@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -275,10 +275,12 @@ if (argv.includes("hang")) {
 		} else if (sessionAction === "end") {
 			const endedId =
 				sessionPositionalId || explicitSession || process.env.AGENT_DESKTOP_SESSION || null;
+			const failed = fs.existsSync(logFile + ".fail-end");
 			process.stdout.write(
 				JSON.stringify({
 					version: "2.6",
-					ok: true,
+					ok: !failed,
+					...(failed ? { error: { code: "ACTION_FAILED", message: "session is busy" } } : {}),
 					command: "session end",
 					data: { ended: true, session_id: endedId },
 				}) + "\\n",
@@ -812,6 +814,24 @@ describe("3 — Direct execution (runAgentDesktop)", () => {
 			message: "agent-desktop invocation was cancelled.",
 			stderr: "",
 		});
+	});
+
+	it("does not spawn a screenshot cancelled while its temp directory is created", async () => {
+		const previous = process.env.TMPDIR;
+		const temp = path.join(sandboxRoot, "tmp");
+		await mkdir(temp);
+		process.env.TMPDIR = temp;
+		try {
+			const controller = new AbortController();
+			const pending = runAgentDesktop({ argv: ["screenshot"], cwd: projectCwd, signal: controller.signal });
+			controller.abort();
+			expect(await pending).toMatchObject({ ok: false, status: "cancelled", message: "agent-desktop invocation was cancelled before spawn." });
+			expect(await readdir(temp)).toEqual([]);
+			expect(await readInvocations()).toEqual([]);
+		} finally {
+			if (previous === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = previous;
+		}
 	});
 
 	it("captures inline screenshots via temp file or explicit path, cleans up temp dir, and rejects JSON ok: false", async () => {
@@ -1410,6 +1430,44 @@ describe("4 — Real Pi session integration, UI status, session lifecycle, and /
 			if (!disposed) {
 				await h.dispose();
 			}
+		}
+	});
+
+	it("keeps sessions across a cancelled switch and failed closes, then closes them on shutdown", async () => {
+		const h = await startPiSession();
+		const closes = async () =>
+			(await readInvocations()).map(({ argv }) => argv).filter((argv) => argv.includes("end"));
+		const failing = `${logFilePath}.fail-end`;
+		const session = deriveDesktopSessionId(h.session);
+		let disposed = false;
+		try {
+			h.getPiApi().on("session_before_switch", () => ({ cancel: true }));
+			h.faux.setResponses([
+				fauxAssistantMessage([fauxToolCall("agent_desktop", { argv: ["snapshot", "-i"] })]),
+				fauxAssistantMessage("opened"),
+				fauxAssistantMessage([fauxToolCall("agent_desktop", { argv: ["session", "end"] })]),
+				fauxAssistantMessage("close failed"),
+			]);
+			await h.session.prompt("open");
+			expect(await h.runtime.newSession()).toMatchObject({ cancelled: true });
+			expect(await closes()).toEqual([]);
+
+			await writeFile(failing, "");
+			await h.session.prompt("close");
+			expect(await closes()).toHaveLength(1);
+			await h.session.prompt("/agent-desktop close");
+			expect(h.ui.notes.at(-1)).toEqual({
+				message: `Failed to close agent-desktop session(s): ${session} (session is busy)`,
+				type: "warning",
+			});
+			expect(h.ui.currentStatuses.get(AGENT_DESKTOP_STATUS_KEY)).toBe(`desktop: ${session}`);
+
+			await rm(failing);
+			await h.dispose();
+			disposed = true;
+			expect((await closes()).slice(2)).toEqual([["--session", session, "session", "end"]]);
+		} finally {
+			if (!disposed) await h.dispose();
 		}
 	});
 

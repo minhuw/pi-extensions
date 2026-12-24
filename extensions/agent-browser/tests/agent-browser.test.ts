@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { startAutomationSession } from "../../../tests/support/automation.ts";
@@ -18,7 +18,7 @@ import agentBrowserExtension, {
 	runAgentBrowser,
 	type ChildSessionHook,
 } from "../index.ts";
-import { MAX_RESULT_LINES } from "../../automation-sessions.ts";
+import { closeTrackedSessions, formatCloseSummary, MAX_RESULT_LINES } from "../../automation-sessions.ts";
 
 const extensionPath = fileURLToPath(new URL("../index.ts", import.meta.url));
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
@@ -111,7 +111,7 @@ if (isHelp) {
 } else if (subcommand === "large-output") {
 	process.stdout.write("a".repeat(50 * 1024 - 1) + "€");
 	process.stderr.write("err\\n".repeat(2000) + "x".repeat(4 * 1024 * 1024));
-} else if (subcommand === "fail") {
+} else if (subcommand === "fail" || (subcommand === "close" && fs.existsSync(logFile + ".fail-close"))) {
 	process.stderr.write("simulated browser error\\n");
 	process.exitCode = 2;
 } else if (subcommand === "doctor") {
@@ -863,7 +863,7 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 				),
 			).toBe(true);
 
-			// 4. Open again and verify session switch (newSession -> session_before_switch) closes the daemon and clears status
+			// 4. Open again and verify session switch (newSession -> session_shutdown) closes the daemon and clears status
 			h.faux.setResponses([
 				fauxAssistantMessage([
 					fauxToolCall("agent_browser", { argv: ["open", "https://example.com/page2"] }),
@@ -903,6 +903,44 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 			expect(h.ui.currentStatuses.get(AGENT_BROWSER_STATUS_KEY)).toBeUndefined();
 		} finally {
 			await h.dispose();
+		}
+	});
+
+	it("keeps sessions across a cancelled switch and failed closes, then closes them on shutdown", async () => {
+		const h = await startPiSession();
+		const closes = async () =>
+			(await readInvocations()).map(({ argv }) => argv).filter((argv) => argv.includes("close"));
+		const failing = `${logFilePath}.fail-close`;
+		const session = deriveBrowserSessionId(h.session);
+		let disposed = false;
+		try {
+			h.getPiApi().on("session_before_switch", () => ({ cancel: true }));
+			h.faux.setResponses([
+				fauxAssistantMessage([fauxToolCall("agent_browser", { argv: ["open", "https://example.com"] })]),
+				fauxAssistantMessage("opened"),
+				fauxAssistantMessage([fauxToolCall("agent_browser", { argv: ["close"] })]),
+				fauxAssistantMessage("close failed"),
+			]);
+			await h.session.prompt("open");
+			expect(await h.runtime.newSession()).toMatchObject({ cancelled: true });
+			expect(await closes()).toEqual([]);
+
+			await writeFile(failing, "");
+			await h.session.prompt("close");
+			expect(await closes()).toHaveLength(1);
+			await h.session.prompt("/agent-browser close");
+			expect(h.ui.notes.at(-1)).toEqual({
+				message: `Failed to close agent-browser session(s): ${session} (agent-browser exited with code 2.)`,
+				type: "warning",
+			});
+			expect(h.ui.currentStatuses.get(AGENT_BROWSER_STATUS_KEY)).toBe(`browser: ${session}`);
+
+			await rm(failing);
+			await h.dispose();
+			disposed = true;
+			expect((await closes()).slice(2)).toEqual([["--session", session, "close"]]);
+		} finally {
+			if (!disposed) await h.dispose();
 		}
 	});
 
@@ -983,6 +1021,37 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 		agentBrowserExtension(fakePi);
 		expect(toolCount).toBe(1);
 		expect(commandCount).toBe(1);
+	});
+});
+
+describe("Shared session closing", () => {
+	it("forgets closed sessions and keeps failed ones, with their reasons, for a retry", async () => {
+		// "pi-old" stands for a Pi session whose close failed when this instance moved on to "pi-new".
+		const activeByPiKey = new Map([["pi-new", new Set(["good", "bad", "slow", "broken"])], ["pi-old", new Set(["old"])]]);
+		const run = vi.fn(async ({ session }: { session: string }) => {
+			if (session === "broken") throw new Error("spawn failed");
+			if (session === "bad") return { ok: false, status: "error" };
+			if (session === "slow") return { ok: false, status: "timeout", message: "timed out after 15000 ms." };
+			return { ok: true, status: "success" };
+		});
+		const close = (explicitTargets?: string[]) => closeTrackedSessions({
+			activeByPiKey, explicitTargets, config: { statusKey: "test", closeArgv: (session) => ["close", session], run },
+		});
+
+		const outcomes = await close(["untracked"]);
+		expect(outcomes).toEqual([
+			{ session: "untracked" }, { session: "good" }, { session: "bad", failure: "error" },
+			{ session: "slow", failure: "timed out after 15000 ms." }, { session: "broken", failure: "spawn failed" }, { session: "old" },
+		]);
+		expect(formatCloseSummary("test", outcomes)).toBe(
+			"Closed test session(s): untracked, good, old; Failed to close test session(s): bad (error), slow (timed out after 15000 ms.), broken (spawn failed)",
+		);
+		expect(activeByPiKey).toEqual(new Map([["pi-new", new Set(["bad", "slow", "broken"])]]));
+
+		run.mockClear();
+		run.mockResolvedValue({ ok: true, status: "success" });
+		expect(formatCloseSummary("test", await close())).toBe("Closed test session(s): bad, slow, broken");
+		expect(activeByPiKey.size).toBe(0);
 	});
 });
 

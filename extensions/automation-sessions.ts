@@ -52,13 +52,12 @@ export interface RenderSessionResultConfig {
 export interface TrackedSessionCloseConfig {
 	statusKey: string;
 	closeArgv: (session: string) => readonly string[];
-	deriveSessionId: (ctx?: SessionIdContext) => string;
 	run: (options: {
 		argv: readonly string[];
 		session: string;
 		cwd: string;
 		timeoutMs: number;
-	}) => Promise<unknown>;
+	}) => Promise<Pick<SessionResultView, "ok" | "status" | "message">>;
 }
 
 export interface CloseTrackedSessionsOptions {
@@ -66,8 +65,13 @@ export interface CloseTrackedSessionsOptions {
 	config: TrackedSessionCloseConfig;
 	ctx?: ExtensionContext;
 	lastCtx?: ExtensionContext;
-	lastPiKey?: string;
 	explicitTargets?: readonly string[];
+}
+
+/** `failure` is the reason a close did not succeed. */
+export interface CloseOutcome {
+	session: string;
+	failure?: string;
 }
 
 export function getSharedState(sharedKey: symbol): SharedSessionState {
@@ -178,34 +182,33 @@ export function renderSessionResult(
 	return truncateText(parts.join("\n\n")).text;
 }
 
+/** One line naming the closed sessions and, with each reason, the ones that did not close. */
+export function formatCloseSummary(name: string, outcomes: readonly CloseOutcome[]): string {
+	const closed = outcomes.filter(({ failure }) => failure === undefined).map(({ session }) => session);
+	const failed = outcomes
+		.filter(({ failure }) => failure !== undefined)
+		.map(({ session, failure }) => `${session} (${failure})`);
+	return [
+		closed.length > 0 ? `Closed ${name} session(s): ${closed.join(", ")}` : "",
+		failed.length > 0 ? `Failed to close ${name} session(s): ${failed.join(", ")}` : "",
+	].filter(Boolean).join("; ");
+}
+
+/**
+ * Close the explicit targets and every session this instance tracks, whichever Pi session opened it.
+ * Only a successful close is forgotten, so a failed one can be retried.
+ */
 export async function closeTrackedSessions({
 	activeByPiKey,
 	config,
 	ctx,
 	lastCtx,
-	lastPiKey,
 	explicitTargets,
-}: CloseTrackedSessionsOptions): Promise<string[]> {
+}: CloseTrackedSessionsOptions): Promise<CloseOutcome[]> {
 	const targetCtx = ctx ?? lastCtx;
-	const piKey = targetCtx
-		? config.deriveSessionId(targetCtx)
-		: (lastPiKey ?? "pi-default");
-	const sessionsToClose = new Set<string>(explicitTargets ?? []);
-
-	const currentSet = activeByPiKey.get(piKey);
-	if (currentSet) {
-		for (const s of currentSet) sessionsToClose.add(s);
-		currentSet.clear();
-		activeByPiKey.delete(piKey);
-	}
-
-	if (lastPiKey && lastPiKey !== piKey) {
-		const prevSet = activeByPiKey.get(lastPiKey);
-		if (prevSet) {
-			for (const s of prevSet) sessionsToClose.add(s);
-			prevSet.clear();
-			activeByPiKey.delete(lastPiKey);
-		}
+	const targets = new Set(explicitTargets);
+	for (const tracked of activeByPiKey.values()) {
+		for (const session of tracked) targets.add(session);
 	}
 
 	try {
@@ -214,21 +217,25 @@ export async function closeTrackedSessions({
 		// Ignore UI errors in non-UI contexts.
 	}
 
-	const closed = [...sessionsToClose];
-	if (closed.length > 0) {
-		const runCwd = targetCtx?.cwd ?? process.cwd();
-		await Promise.all(
-			closed.map((s) =>
-				config
-					.run({
-						argv: config.closeArgv(s),
-						session: s,
-						cwd: runCwd,
-						timeoutMs: 15_000,
-					})
-					.catch(() => undefined),
-			),
-		);
-	}
-	return closed;
+	const cwd = targetCtx?.cwd ?? process.cwd();
+	return Promise.all(
+		[...targets].map(async (session): Promise<CloseOutcome> => {
+			try {
+				const result = await config.run({
+					argv: config.closeArgv(session),
+					session,
+					cwd,
+					timeoutMs: 15_000,
+				});
+				if (!result.ok) return { session, failure: result.message || result.status };
+			} catch (error) {
+				return { session, failure: error instanceof Error ? error.message : String(error) };
+			}
+			for (const [piKey, tracked] of activeByPiKey) {
+				tracked.delete(session);
+				if (tracked.size === 0) activeByPiKey.delete(piKey);
+			}
+			return { session };
+		}),
+	);
 }
