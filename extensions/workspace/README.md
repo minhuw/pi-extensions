@@ -2,6 +2,8 @@
 
 Workspace checks the files that agent tools write, manages side checkouts and scratch directories under `<cwd>/.pi/workspaces/<name>`, and controls the sandbox that limits what local commands can write. The collection loads it with [Processes](../processes/README.md#command-write-protection).
 
+**Releasing a disposable workspace, or letting it expire, permanently deletes everything in it.** Pin it to keep it, or move results out first. See [Managed cleanup and recovery](#managed-cleanup-and-recovery).
+
 ```text
 /workspace                            list project workspaces, safety states, and allowed external paths
 /workspace list                       list project workspaces, safety states, and allowed external paths
@@ -122,7 +124,7 @@ workspace({
 | `purpose` | Optional short description (up to 500 characters) recorded with `"create"`. |
 | `ttlHours` | Optional retention window in hours (`>= 0`) after the owning session closes or the workspace is last accessed. |
 
-The `workspace` tool marks a workspace for [managed cleanup](#managed-cleanup-and-recovery) only when `"create"` makes a **new directory**. The retention window for that directory defaults to 24 hours. An explicit `ttlHours` takes precedence over the project's `defaultTtlMs` in `policy.json`, and either setting accepts `0` for no waiting period. Automatic registration and `"create"` on an existing directory never upgrade it to managed cleanup. A replacement directory cannot inherit eligibility by name. Older records keep their retention settings.
+The `workspace` tool marks a workspace for [managed cleanup](#managed-cleanup-and-recovery) only when `"create"` makes a **new directory**. The retention window for that directory defaults to 24 hours. An explicit `ttlHours` takes precedence over the project's `defaultTtlMs` in `policy.json`, and either setting accepts `0` for no waiting period. Automatic registration by agent tools and `"create"` on an existing directory adopt the directory without disposable eligibility. They never upgrade it to automatic cleanup. A replacement directory cannot inherit eligibility by name. Older records keep their retention settings.
 
 `"release"` ends the caller's lease and skips its waiting period. It applies the same automatic cleanup rules as GC and reports the outcome. It cannot override a pin, another active owner, a Git worktree lock, or a failed safety check.
 
@@ -157,37 +159,36 @@ Workspace inspection classifies each `<cwd>/.pi/workspaces/<name>` directory int
 | --- | --- | --- |
 | `PINNED` | Pinned via `/workspace pin <name>`, the `workspace` tool, interactive GC review, or recovery. | Always kept. |
 | `ACTIVE` | Owned by a live session or Pi process, held by a running process group, or still within its retention window. | Always kept. |
-| `SAFE` | Empty directory, clean clone with all commits pushed, clean linked worktree with commits reachable from other refs, or a workspace eligible for [managed cleanup](#managed-cleanup-and-recovery). | Removed automatically after saving any files marked for recovery. |
-| `REVIEW` | Tracked changes, conflicts, stashes in a clone, a clone without a remote, unpushed or unmerged commits, other local files outside managed cleanup, or a blocked safety check. | Kept by default. For known content risks, interactive GC offers `Keep for now`, `Pin permanently`, or `Remove anyway`. |
+| `SAFE` | A disposable directory with an ended lease and expired retention, or a released directory, that passes identity and removal checks. | Removed automatically. All workspace contents are permanently deleted without a new recovery copy. |
+| `REVIEW` | An adopted or automatically registered directory, an older record without disposable eligibility, or a blocked safety check. | Kept by default. Interactive GC offers `Keep for now`, `Pin permanently`, or `Remove anyway` when inspection completed. `--yes` and startup sweeps keep it. |
 
-GC rechecks ownership, pins, retention, directory identity, contents, and Git state before removal. A Git worktree lock, a corrupt registry, an incomplete inspection, or a change during review or copying stops removal. Neither `Remove anyway` nor `--yes` overrides these checks. The registry lock cannot prevent external programs from writing.
+GC rechecks ownership, pins, retention, directory identity, the removal plan, and Git registration before removal. Structural blockers include Git worktree locks, a corrupt registry, unsupported Git markers, mount points, an incomplete inspection, and a change during review. Neither `Remove anyway` nor `--yes` overrides these checks. The registry lock cannot prevent external programs from writing.
 
 Projects, workspaces, and approved directories are recognized by device, inode, and creation time. On macOS, a copy that preserves times (`rsync -a src/ dest/`) can move the creation time of `dest` back. It still counts as the same directory. A directory created later in its place does not.
 
-Only Git removes a linked worktree, via `git worktree remove`. A failure is reported and the registration is kept. GC never falls back to recursive deletion or runs `git worktree prune`.
+When the workspace root is a linked Git worktree, Git removes its registration and checkout with `git worktree remove --force`. Its branch and commits in the shared repository remain. GC never falls back to recursive deletion for that root and never runs `git worktree prune`. A standalone clone has its own `.git` inside the workspace. Removing it permanently deletes its local branches, stashes, unpushed commits, uncommitted changes, and ignored files.
 
 A symbolic link under `<cwd>/.pi/workspaces/` is not a workspace, whether it points outside the project, elsewhere inside it, or at another workspace. `/workspace list` and `/workspace gc` skip it, a registry entry for it is dropped, and garbage collection removes neither the link nor its target. Garbage collection removes only an entry directly under `<cwd>/.pi/workspaces/` that is not a symbolic link: a `path` in `.registry.json` cannot redirect it anywhere else, and `/workspace gc` fails with an error when a workspace turns into a link while its review prompt is open.
 
 ### Managed cleanup and recovery
 
-The `workspace` tool's `"release"` action, manual GC, and the startup sweep use the same rules. Older and automatically registered directories still need review for untracked, ignored, or ordinary non-Git files. Two rules apply to local files in a [managed workspace](#the-workspace-tool) that passes the Git and safety checks.
+The `workspace` tool's `"release"` action, manual GC, and the startup sweep use the same removal rules. Only a directory created new by the tool is disposable. Automatic registration by agent tools and adoption of an existing directory do not grant this status. Older records without `disposable: true` also require manual review. A clean Git tree, pushed commits, or ordinary scratch files do not change that protection.
 
-- **Permanently discard** only eligible artifact directories at the Git root. `node_modules/` requires a tracked `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, or `bun.lockb`. `target/` requires a tracked `Cargo.toml`. Git must ignore the entire directory. It must be a real directory with no tracked files, nested repositories, or mount points. Cleanup does not follow links inside it. **Files you put there by hand are also lost.**
-- **Save for recovery** all other untracked or ignored regular files, including `.env`, databases, and files under `outputs/` or `dist/`. This also covers ordinary files in a non-Git scratch workspace. Unsupported links or special files, submodules, nested repositories, and uncertain layouts require review.
+A live session or owner process is an active lease. Running process groups and unconfirmed process exits also prevent removal. Pins prevent removal across sessions. Release skips the retention wait, but it cannot override another active owner, a process hold, a pin, a Git worktree lock, or a failed safety check.
 
-Cleanup verifies the saved files before removing the source and reports a recovery ID. If copying or verification fails, the source stays in place. If removal fails, the verified copy and source registration remain. The preview separates permanent discards from files to save. GC reports the estimated logical size of removed workspaces separately from bytes retained in recovery. Saving all the files from a scratch workspace may free no disk space.
+**Removal of a disposable workspace is permanent and has no backup.** It deletes uncommitted changes, untracked files, ignored files, and every other file in the directory. In a standalone clone this includes unpushed commits and stashes. Move results elsewhere before release or expiry. Pin the workspace if you need to keep it.
 
-Each project keeps copies in a private, Git-ignored `<cwd>/.pi/workspaces/.recovery/<id>/` directory. Copies contain local files only and can include sensitive data. They provide neither a Git backup nor secure secret storage. They do not count against the workspace quota or expire automatically.
+Current cleanup creates no recovery copies. `/workspace recover` serves only copies written by older cleanup versions. Those copies contain the local files selected by those older runs. They do not contain Git history or complete workspace backups. Existing copies remain in the private, Git-ignored `<cwd>/.pi/workspaces/.recovery/<id>/` directory. They can include sensitive data and are not secure secret storage. They do not count against the workspace quota and do not expire automatically. Restoring one creates a new pinned workspace and leaves the saved copy available until it is manually discarded.
 
 ## `/workspace` subcommands
 
 - `/workspace` or `/workspace list` — synchronize `<cwd>/.pi/workspaces/` with `.registry.json` and display each workspace's safety state (`PINNED`, `ACTIVE`, `SAFE`, `REVIEW`), reasons, byte size, purpose, and path, along with any allowed external paths.
 - `/workspace gc [--dry-run | --yes | --all]` — garbage-collect workspaces:
-  - `--dry-run` previews actions, reasons, and estimated bytes to discard or save without removing workspaces.
+  - `--dry-run` previews actions, reasons, and estimated logical bytes without removing workspaces or creating recovery copies.
   - `--yes` skips interactive review prompts and keeps `REVIEW`, `ACTIVE`, and `PINNED` workspaces.
-  - `--all` runs garbage collection across every project listed in `<agentDir>/workspaces-index.json`, keeping recovery data in each project and pruning index entries for missing projects.
-- `/workspace recover` — list copies by ID, source workspace, time, and size. In an interactive session, select a copy and confirm to permanently discard it.
-- `/workspace recover <id>` — restore the saved files into a new, pinned workspace without overwriting an existing directory. The saved copy remains available.
+  - `--all` runs garbage collection across every project listed in `<agentDir>/workspaces-index.json`, leaving each project's legacy recovery copies in place and pruning index entries for missing projects.
+- `/workspace recover` — list legacy copies by ID, source workspace, time, and size. In an interactive session, select a copy and confirm to permanently discard it.
+- `/workspace recover <id>` — restore files from a legacy copy into a new, pinned workspace without overwriting an existing directory. The saved copy remains available.
 - `/workspace allow <path>` — save a [project approval](#external-path-confirmation). `~` and `$HOME` expand to your home directory.
 - `/workspace deny <path>` — remove that exact project approval and clear session approvals at or below the path for this project in this Pi process. A broader approval may still cover the path. Other Pi processes see the project change on their next launch but keep their own session approvals.
 - `/workspace pin <name>` — mark workspace `<name>` as `PINNED`.

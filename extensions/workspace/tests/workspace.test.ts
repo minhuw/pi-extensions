@@ -566,6 +566,46 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		expect(fs.existsSync(path.join(ignoredFileWs.path, ".env"))).toBe(true);
 		expect(fs.existsSync(path.join(ignoredDirWs.path, "outputs", "result.json"))).toBe(true);
 	});
+
+	it("permanently removes disposable clone data without recovery and keeps adopted directories through GC", async () => {
+		const seedRepo = path.join(sandboxRoot, "deletion-contract-seed");
+		initGitRepo(seedRepo);
+		commitFile(seedRepo, ".gitignore", ".env\n");
+		commitFile(seedRepo, "README.md", "seed\n");
+
+		const { entry: disposable } = await touchWorkspace(
+			projectCwd,
+			{ name: "disposable-clone", source: "tool", ttlMs: 0 },
+			agentDir,
+		);
+		expect(disposable).toMatchObject({ disposable: true, managedId: expect.any(String) });
+		git(projectCwd, ["clone", seedRepo, disposable.path]);
+		git(disposable.path, ["config", "user.email", "test@example.com"]);
+		git(disposable.path, ["config", "user.name", "Test User"]);
+		commitFile(disposable.path, "unpushed.ts", "export const local = true;\n");
+		await writeFile(path.join(disposable.path, "README.md"), "uncommitted\n", "utf8");
+		await writeFile(path.join(disposable.path, "scratch.txt"), "untracked\n", "utf8");
+		await writeFile(path.join(disposable.path, ".env"), "LOCAL=fixture\n", "utf8");
+
+		const adopted = [];
+		for (const [name, source] of [["adopted-tool", "tool"], ["adopted-guard", "guard"]] as const) {
+			const dir = path.join(workspacesDir(projectCwd), name);
+			await mkdir(dir, { recursive: true });
+			await writeFile(path.join(dir, "result.txt"), `${name}\n`, "utf8");
+			const result = await touchWorkspace(projectCwd, { name, source, ttlMs: 0 }, agentDir);
+			expect(result.entry.disposable).toBeUndefined();
+			adopted.push(result.entry);
+		}
+
+		const result = await runWorkspaceGc({ cwd: projectCwd, agentDir });
+		expect(result.removed.map((report) => report.entry.name)).toEqual(["disposable-clone"]);
+		expect(result.kept.map((report) => report.entry.name).sort()).toEqual(["adopted-guard", "adopted-tool"]);
+		expect(fs.existsSync(disposable.path)).toBe(false);
+		expect(fs.existsSync(path.join(workspacesDir(projectCwd), ".recovery"))).toBe(false);
+		for (const entry of adopted) {
+			expect(fs.existsSync(path.join(entry.path, "result.txt"))).toBe(true);
+		}
+	});
 });
 
 describe("index.ts — Pi session integration, tool_call enforcement, child propagation, tool & /workspace command", () => {
