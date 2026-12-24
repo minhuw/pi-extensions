@@ -311,6 +311,16 @@ describe("integrate", () => {
 		}));
 	});
 
+	it("does not credit a journaled head to another source with the same parent, tree and message", () => withGitFixture(async (fixture) => {
+		const run = setupRun(fixture);
+		const [first, second] = ["first\n", "second\n"].map((message) => stepCommit(run, run.base, { "a.txt": "a\n" }, message)) as [string, string];
+		const submit = (source: string) => integrator(run).integrate(source, { message: "a" }, { from: run.base });
+		const { head: advanced } = await submit(first);
+		expect(await submit(second)).toEqual({ status: "integrated", head: advanced, checks: [] });
+		// The second adds nothing to the head rather than being the integration that made it.
+		expect(events(run.store, "integrate.completed")).toMatchObject([{ from: run.base, source: first, head: advanced }, { from: advanced, source: second, head: advanced }]);
+	}));
+
 	describe("cancellation", () => {
 		it("stops the checks and keeps the head when the call's signal aborts", () => withGitFixture(async (fixture) => {
 			const run = setupRun(fixture, [check("slow", "sleep 20")]);

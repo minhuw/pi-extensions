@@ -134,6 +134,35 @@ describe("integrate() and a gate_failed step", () => {
 	}));
 });
 
+describe("a gate that fails after integrate() has taken the commit", () => {
+	it.each([
+		{ when: "while it is queued", reviewed: true, prompts: 0 },
+		{ when: "while its checks run", reviewed: true, prompts: 0 },
+		{ when: "while its checks run, with no review to wait for", reviewed: false, prompts: 0 },
+		{ when: "during its review", reviewed: true, prompts: 1 },
+	])("refuses the commit when the gate fails $when", ({ when, reviewed, prompts }) => withGitFixture(async (fixture) => {
+		const run = setupRun(fixture, [check("ok", "true")]);
+		const [first, next] = ["first", "next"].map((name) => stepCommit(run, run.base, { [`${name}.txt`]: `${name}\n` })) as [string, string];
+		// Queued behind the same change, it would be journaled as integrated without running a check or a review.
+		const gated = stepCommit(run, run.base, when === "while it is queued" ? { "first.txt": "first\n" } : { "gated.txt": "gated\n" }, "gated\n");
+		// What a concurrent adoption of the step journals.
+		const failGate = () => { run.store.journal.append({ t: "step.completed", key: "impl-0", fingerprint: "f", status: "gate_failed", commit: gated }); };
+		let prompted = 0;
+		const integ = integrator(run);
+		const ahead = integ.integrate(first, { message: "first" }, { onCheck: () => { if (when === "while it is queued") failGate(); } });
+		const refused = expect(integ.integrate(gated, { message: "gated" }, {
+			onCheck: () => { if (when.startsWith("while its checks run")) failGate(); },
+			...(reviewed && { beforeAdvance: async () => { prompted++; failGate(); } }),
+		})).rejects.toThrow(/step impl-0 gate_failed/);
+		const behind = integ.integrate(next, { message: "next" });
+		await refused;
+		expect(prompted).toBe(prompts);
+		expect(run.vcs.parentsOf((await behind).head!)).toEqual([(await ahead).head]);
+		expect(head(run)).toBe((await behind).head);
+		expect([...events(run.store, "integrate.completed"), ...events(run.store, "integrate.failed")].map((event) => event.source)).toEqual([first, next]);
+	}));
+});
+
 describe("integrate() in a workflow script", () => {
 	const SCRIPT = `
 const impl = await agent("write out.txt", { id: "impl", gate: "fixed" });

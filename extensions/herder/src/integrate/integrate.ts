@@ -108,17 +108,27 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 		return head;
 	};
 	const append = (event: JournalInput) => { store.journal.append(event); deps.onProgress?.(); };
+	// A gate_failed step keeps its commit for a fix to build on; the journal, not the caller, says whose commit this is.
+	const throwIfGateFailed = (commit: string) => {
+		const refused = gateFailedRefusal(store.state(), commit);
+		if (refused) throw refused;
+	};
 
 	async function integrateLocked(source: string, opts: IntegrateOptions, specs: CheckSpec[], logicalFrom: string, signal: AbortSignal | undefined, { onCheck, beforeAdvance }: IntegrateContext): Promise<IntegrateResult> {
 		const { message, task } = opts;
 		const key = integrationKey(logicalFrom, source, message);
-		const recorded = findIntegration(store.state(), key);
+		const state = store.state();
+		const recorded = findIntegration(state, key);
 		if (recorded) return { status: "integrated", head: recorded.head, checks: recorded.checks };
+		// A concurrent step adoption can journal a failed gate during any wait, the queue included: look again after each.
+		throwIfGateFailed(source);
 
-		// Crash after the ref advanced but before the journal: the head is the integration this call would make.
+		// Crash after the ref advanced but before the journal: the head is the integration this call would make, unless the
+		// journal already credits it to another source.
 		const current = realHead();
 		const parents = vcs.parentsOf(current);
-		if (parents.length === 1 && parents[0] === logicalFrom && sameMessage(vcs.message(current), message)) {
+		if (parents.length === 1 && parents[0] === logicalFrom && sameMessage(vcs.message(current), message)
+			&& !state.integrations.some((event) => event.head === current)) {
 			const expected = vcs.mergeTree(logicalFrom, source);
 			const tree = vcs.treeOf(current);
 			if (expected.clean && expected.tree === tree) {
@@ -151,10 +161,12 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 		}
 		// A launch that failed or stopped while the checks ran must not move the head afterwards.
 		signal?.throwIfAborted();
+		throwIfGateFailed(source);
 		if (beforeAdvance) {
 			await beforeAdvance({ commit, from, source, task, checks }, signal ?? new AbortController().signal);
-			// Nor one that stopped during the review, whatever the review answered.
+			// Nor one that stopped or whose source failed during the review, whatever the review answered.
 			signal?.throwIfAborted();
+			throwIfGateFailed(source);
 		}
 		faults.hit("before-ref-advance", key);
 		vcs.updateRef(ref, commit, from);
@@ -183,9 +195,7 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 			else if (source.commit !== undefined) commit = vcs.resolve(source.commit);
 			else if (source.status === "no_changes") return { status: "integrated", head: ctx.from ?? realHead() };
 			else throw new Error(`integrate: step ${source.key} has no commit (read-only steps cannot be integrated)`);
-			// A gate_failed step keeps its commit for a fix to build on; the journal, not the caller, says whose commit this is.
-			const refused = gateFailedRefusal(store.state(), commit);
-			if (refused) throw refused;
+			throwIfGateFailed(commit);
 			const signal = deps.signal && ctx.signal ? AbortSignal.any([deps.signal, ctx.signal]) : ctx.signal ?? deps.signal;
 			return serialize(store.paths.dir, () => integrateLocked(commit, opts, specs, ctx.from ?? realHead(), signal, ctx));
 		},
