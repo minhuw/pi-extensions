@@ -2,10 +2,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { GroupHold } from "../../../sandbox-contract.ts";
 import { registerBash, type BashTiming } from "../../src/bash.ts";
 import { createProcessManager } from "../../src/manager.ts";
-import type { ProcessEvent, ProcessManager } from "../../src/types.ts";
+import { createNotifier } from "../../src/notify.ts";
+import type { ProcessEvent, ProcessInfo, ProcessManager } from "../../src/types.ts";
 import { createCtx, createPi, FakeManager, testGate } from "./fakes.ts";
 
 const NODE = JSON.stringify(process.execPath);
@@ -17,7 +19,7 @@ afterEach(async () => {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function setup(timing: Partial<BashTiming> = {}, child = false) {
+function setup(timing: Partial<BashTiming> = {}, child = false, gateFor?: ReturnType<typeof testGate>) {
 	const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "processes-bash-")));
 	cleanups.push(() => fs.rmSync(cwd, { recursive: true, force: true }));
 	const manager: ProcessManager = createProcessManager({ stateDir: path.join(cwd, "state"), shell: { shell: "/bin/sh", args: ["-c"] } });
@@ -26,7 +28,7 @@ function setup(timing: Partial<BashTiming> = {}, child = false) {
 	manager.subscribe((event) => events.push(event));
 	const pi = createPi();
 	const ctx = createCtx("session-a", { cwd });
-	registerBash(pi.api, () => manager, testGate(pi, ctx, manager), () => child, { promoteAfterMs: 60_000, urlSettleMs: 200, inputMinRunMs: 0, ...timing });
+	registerBash(pi.api, () => manager, gateFor ?? testGate(pi, ctx, manager), () => child, { promoteAfterMs: 60_000, urlSettleMs: 200, inputMinRunMs: 0, ...timing });
 	const bash = (params: { command: string; timeout?: number }, signal?: AbortSignal) => pi.tools.get("bash")!.execute("call-1", params, signal, undefined, ctx);
 	return { manager, events, pi, ctx, cwd, bash };
 }
@@ -144,6 +146,105 @@ describe("bash override", () => {
 		const result = await pending;
 		expect(text(result)).toContain("because the user sent a new message");
 		expect(manager.list()[0]).toMatchObject({ attached: false, status: "running" });
+	});
+
+	/** Fires the deadline of the next bash call by hand; every other timer stays real. */
+	function captureDeadline(): { timeout: number; fire(): void } {
+		const real = globalThis.setTimeout;
+		const deadline = { timeout: 4_321, fire: () => expect.fail("bash set no deadline") as void };
+		const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, delay?: number, ...rest: unknown[]) => {
+			if (delay !== deadline.timeout * 1000) return real(callback, delay, ...rest);
+			deadline.fire = callback;
+			return real(() => {}, 0);
+		}) as never);
+		cleanups.push(() => spy.mockRestore());
+		return deadline;
+	}
+
+	/** A gate that records how the workspace hold of each launched group ends. */
+	function holdingGate() {
+		const finishes: string[] = [];
+		const hold: GroupHold = { started: async () => {}, finish: async (outcome) => void finishes.push(outcome) };
+		const gate = { owner: "session-a", prepare: async (_operation: unknown, launch: never) => ({ key: "held", launch, commit: async (spawn: (hold: GroupHold) => never) => spawn(hold) }) };
+		return { finishes, gate: gate as unknown as ReturnType<ReturnType<typeof testGate>> };
+	}
+
+	/** Runs a command that `trigger` moves to the background, and returns ways to end it early. */
+	async function promote(trigger: "URL" | "input") {
+		const { finishes, gate } = holdingGate();
+		const { manager, events, pi, ctx, cwd, bash } = setup({ urlSettleMs: 20 }, false, () => gate);
+		const notifier = createNotifier(pi.api, ctx as never, "session-a");
+		manager.subscribe((event) => notifier.handle(event));
+		const controller = new AbortController();
+		const deadline = captureDeadline();
+		const pending = bash({ command: `sleep 30 & echo $! > ${cwd}/child; ${trigger === "URL" ? "echo http://127.0.0.1:9/;" : ""} wait`, timeout: deadline.timeout }, controller.signal);
+		await vi.waitFor(async () => {
+			if (trigger === "input") await pi.fire("input", { type: "input", text: "hi", source: "interactive", streamingBehavior: "steer" }, ctx);
+			expect(manager.list()[0]).toMatchObject({ attached: false });
+		}, 5_000);
+		expect(text(await pending)).toContain(trigger === "URL" ? "because it printed" : "because the user sent a new message");
+		const child = await vi.waitFor(() => {
+			const pid = Number(fs.readFileSync(path.join(cwd, "child"), "utf8"));
+			expect(pid).toBeGreaterThan(0);
+			return pid;
+		}, 5_000);
+		const exits = () => events.filter((event) => event.type === "exit");
+		const end = { timeout: () => deadline.fire(), abort: () => controller.abort() };
+		return { manager, pi, gate, finishes, child, exits, end, run: manager.list()[0]! };
+	}
+
+	it.each([
+		["URL", "timeout"],
+		["URL", "abort"],
+		["input", "timeout"],
+		["input", "abort"],
+	] as const)("a command moved by %s is still ended by its %s, which stops its group, releases the hold, and reports the exit", async (trigger, reason) => {
+		const { manager, pi, finishes, child, exits, end, run } = await promote(trigger);
+		expect(finishes).toEqual([]);
+		end[reason]();
+		await vi.waitFor(() => expect(pi.sent).toHaveLength(1), 5_000);
+		expect(() => process.kill(child, 0)).toThrow();
+		expect(finishes).toEqual(["gone"]);
+		expect(pi.sent[0]!.options.triggerTurn).toBe(true);
+		expect(pi.sent[0]!.message.details.events).toMatchObject([{ type: "exit", id: run.id, startedAt: run.startedAt }]);
+
+		// The other way to end it comes too late, and the record stays for process_logs.
+		end[reason === "timeout" ? "abort" : "timeout"]();
+		expect(exits()).toMatchObject([{ requested: true, report: true }]);
+		expect(manager.get(run.id).status).toBe("stopped");
+	});
+
+	it.each(["after", "before"])("a moved command's timeout and abort leave the replacement alone when they fire %s the restart", async (order) => {
+		const { manager, pi, gate, exits, end, run } = await promote("URL");
+		if (order === "before") {
+			end.timeout();
+			await vi.waitFor(() => expect(pi.sent).toHaveLength(1), 5_000);
+		}
+		const replacement = await manager.restart(run.id, gate);
+		expect(replacement.pid).not.toBe(run.pid);
+		end.timeout();
+		end.abort();
+		expect(manager.get(run.id)).toMatchObject({ pid: replacement.pid, status: "running" });
+		// Only the exit the deadline caused is reported, not the restart's or a later stop of the replacement.
+		await manager.stop(run.id);
+		expect(exits().map((exit) => "report" in exit)).toEqual([order === "before", false]);
+	});
+
+	it.each([
+		["survives SIGKILL", async (process: ProcessInfo) => ({ process, outcome: "stuck" as const })],
+		["fails", () => Promise.reject(new Error("EPERM"))],
+	])("warns when stopping a moved command %s, since its call has returned", async (_how, stop) => {
+		const fake = new FakeManager();
+		const pi = createPi();
+		const ctx = createCtx("session-a");
+		registerBash(pi.api, () => fake, testGate(pi, ctx, fake), () => false, { promoteAfterMs: 0, urlSettleMs: 0, inputMinRunMs: 0 });
+		const warn = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+		cleanups.push(() => warn.mockRestore());
+		const controller = new AbortController();
+		await pi.tools.get("bash")!.execute("call-1", { command: "npm test" }, controller.signal, undefined, ctx);
+		fake.stop = () => stop(fake.processes[0]!) as never;
+		controller.abort();
+		await vi.waitFor(() => expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^Stopping background process p_1 failed: Error: (aborted; process group 4242 survived SIGKILL|EPERM)$/)));
 	});
 
 	it("settles cleanly when processes.clear() removes a fast-exiting record before finished() discards it", async () => {

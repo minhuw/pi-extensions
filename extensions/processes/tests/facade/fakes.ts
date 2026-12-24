@@ -56,10 +56,10 @@ export class FakeManager implements ProcessManager {
 		this.reads.push({ idOrName, query });
 		return { lines: ["one", "two"], nextCursor: 8, truncated: false, more: true };
 	}
-	async stop(idOrName: string) {
+	async stop(idOrName: string, _graceMs?: number, report?: boolean) {
 		const process = this.get(idOrName);
 		const stopped = { ...process, status: "stopped" as const, signal: "SIGTERM", endedAt: process.startedAt + 5_000 };
-		this.emit({ type: "exit", process: stopped, requested: true, tail: [] });
+		this.emit({ type: "exit", process: stopped, requested: true, ...(report ? { report: true as const } : {}), tail: [] });
 		return { process: stopped, outcome: "terminated" as const };
 	}
 	async restart(idOrName: string) {

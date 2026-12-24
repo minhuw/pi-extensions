@@ -1,6 +1,7 @@
 // Turns manager events into messages for the session that owns the process. Events within COALESCE_MS go out as one
 // `process-event` message, steered into a running turn or starting one when idle. Other sessions' processes only
-// show in the UI, as a transcript entry the model never sees; they never start a turn here.
+// show in the UI, as a transcript entry the model never sees; they never start a turn here. What a session misses
+// between two bindings waits in the shared state's `undelivered` for its next notifier.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { duration, exitDescription, quoteTail } from "./format.ts";
 import { sharedState } from "./state.ts";
@@ -99,6 +100,7 @@ function summarize(event: ProcessEvent, text: string): EventSummary {
 }
 
 interface Pending {
+	event: ProcessEvent;
 	summary: EventSummary;
 	trigger: boolean;
 	/** For "ready": the key process_start/process_restart record when their result already showed it. */
@@ -109,8 +111,20 @@ export const readyKey = (process: ProcessInfo) => `${process.id}:${process.ready
 
 export interface Notifier {
 	handle(event: ProcessEvent): void;
-	/** Drops anything pending; the session is going away. */
-	dispose(): void;
+	/** Drops anything pending; with `keep`, what would have triggered a turn waits for the session's next notifier. */
+	dispose(keep?: boolean): void;
+}
+
+/** Keeps an event for its session if that one is between bindings. Every subscription calls this, hence the dedupe. */
+export function holdUndelivered(event: ProcessEvent): void {
+	const { undelivered, waits } = sharedState();
+	const owner = event.type === "wait_done" ? waits.get(event.waitId) : event.process.owner;
+	const held = owner === undefined ? undefined : undelivered.get(owner);
+	if (!held || held.includes(event)) return;
+	if (event.type === "wait_done") waits.delete(event.waitId);
+	// Error output would pile up without limit while another session is open.
+	else if (event.type === "changed" || event.type === "error_output" || event.process.attached || (event.type === "exit" && event.requested && !event.report)) return;
+	held.push(event);
 }
 
 /** Routes events for the session `sessionId` running in `ctx`. */
@@ -134,14 +148,16 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "appendEnt
 		if (!triggerTurn) pi.events.emit(QUIET_EVENTS, details);
 	};
 	const queue = (event: ProcessEvent, text: string, trigger: boolean) => {
-		pending.push({ summary: summarize(event, text), trigger, ...(event.type === "ready" ? { readyKey: readyKey(event.process) } : {}) });
+		pending.push({ event, summary: summarize(event, text), trigger, ...(event.type === "ready" ? { readyKey: readyKey(event.process) } : {}) });
 		timer ??= setTimeout(flush, COALESCE_MS);
 	};
+	const { undelivered } = sharedState();
+	for (const event of undelivered.get(sessionId) ?? []) queue(event, describeEvent(event)!, true);
+	undelivered.delete(sessionId);
 
 	return {
 		handle(event) {
-			// An attached run belongs to the bash call waiting for it, which reports it in its own result.
-			if (event.type === "changed" || event.process.attached) return;
+			if (event.type === "changed") return;
 			const { userStops, requested, waits } = sharedState();
 			if (event.type === "wait_done") {
 				if (waits.get(event.waitId) !== sessionId) return;
@@ -149,6 +165,8 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "appendEnt
 				queue(event, describeEvent(event)!, true);
 				return;
 			}
+			// An attached run belongs to the bash call waiting for it, which reports it in its own result.
+			if (event.process.attached) return;
 			const text = describeEvent(event)!;
 			if (event.process.owner !== sessionId) {
 				if (event.type === "error_output" || (event.type === "exit" && event.requested)) return;
@@ -158,7 +176,7 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "appendEnt
 				else if (ctx.hasUI) ctx.ui.notify(text, summary.failed ? "warning" : "info");
 				return;
 			}
-			if (event.type === "exit" && event.requested) {
+			if (event.type === "exit" && event.requested && !event.report) {
 				// The agent's own stops and restarts already returned their result; a stop the user chose in /ps is news,
 				// but not worth a turn. Stops nobody here asked for (another session, shutdown) are not reported.
 				if ((userStops.get(event.process.id) ?? 0) > 0 || requested?.get(event.process.id)?.by === "user") {
@@ -168,9 +186,10 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "appendEnt
 			}
 			queue(event, text, true);
 		},
-		dispose() {
+		dispose(keep = false) {
 			clearTimeout(timer);
 			timer = undefined;
+			if (keep) sharedState().undelivered.set(sessionId, pending.filter((item) => item.trigger).map((item) => item.event));
 			pending = [];
 		},
 	};

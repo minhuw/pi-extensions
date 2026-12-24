@@ -6,7 +6,7 @@ import { registerProcesses } from "../../src/extension.ts";
 import { CHANGED } from "../../src/footer.ts";
 import { COALESCE_MS } from "../../src/notify.ts";
 import { MANAGER_KEY, sharedState, withUserStop } from "../../src/state.ts";
-import type { ManagerOptions } from "../../src/types.ts";
+import type { ManagerOptions, ProcessEvent } from "../../src/types.ts";
 import { createBus, createCtx, createPi, FakeManager, info, resetShared } from "./fakes.ts";
 
 let created: FakeManager[];
@@ -208,6 +208,150 @@ describe("manager lifecycle", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	describe("events a session misses", () => {
+		beforeEach(() => void vi.useFakeTimers());
+		afterEach(() => void vi.useRealTimers());
+
+		type Session = Awaited<ReturnType<typeof open>>;
+		async function open(sessionId: string, reason: string) {
+			const pi = instance();
+			const ctx = createCtx(sessionId, { mode: "print", hasUI: false });
+			await pi.fire("session_start", { reason }, ctx);
+			return { pi, ctx, close: (why: string) => pi.fire("session_shutdown", { reason: why }, ctx) };
+		}
+		const flush = () => vi.advanceTimersByTimeAsync(COALESCE_MS);
+		const emit = (event: ProcessEvent) => created[0]!.emit(event);
+
+		/** Registers a process_wait of the session on `process`; the result completes it. */
+		async function waitOn({ pi, ctx }: Session, process: ReturnType<typeof info>) {
+			created[0]!.processes = [process];
+			const { waitId } = (await pi.tools.get("process_wait")!.execute("call", { name: process.id, until: "exit" }, undefined, undefined, ctx)).details;
+			return () => emit({ type: "wait_done", waitId, until: "exit", outcome: "satisfied", tail: [], process: { ...process, status: "exited", exitCode: 0, endedAt: 3_000 } });
+		}
+		/** Runs a bash command of the session that a printed URL moves to the background, 5 s before its deadline. */
+		async function promote({ pi, ctx }: Session) {
+			const controller = new AbortController();
+			const timeout = DEFAULT_TIMING.urlSettleMs / 1000 + 5;
+			const pending = pi.tools.get("bash")!.execute("call", { command: "npm run dev", timeout }, controller.signal, undefined, ctx);
+			await vi.advanceTimersByTimeAsync(0);
+			const run = created[0]!.processes[0]!;
+			run.urls.push("http://127.0.0.1:9/");
+			created[0]!.starts[0]!.onOutput!(Buffer.from("http://127.0.0.1:9/\n"));
+			await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.urlSettleMs);
+			expect((await pending).structuredContent.process_id).toBe(run.id);
+			return { controller, run };
+		}
+
+		/** Each prepares something in the session and returns what completes it. */
+		const completions = {
+			"its wait": (session: Session) => waitOn(session, info({ owner: "a" })),
+			"its wait on another session's attached run": (session: Session) => waitOn(session, info({ owner: "b", attached: true })),
+			"a moved command's own exit": async (session: Session) => {
+				const { run } = await promote(session);
+				return () => emit({ type: "exit", requested: false, tail: [], process: { ...run, status: "exited", exitCode: 0, endedAt: run.startedAt + 500 } });
+			},
+			"a moved command's deadline": async (session: Session) => {
+				await promote(session);
+				return () => vi.advanceTimersByTimeAsync(5_000);
+			},
+			"a moved command's abort": async (session: Session) => {
+				const { controller } = await promote(session);
+				return () => controller.abort();
+			},
+		};
+		/** Each closes session "a" around the completion and returns it bound again. */
+		const windows = {
+			"the batching window": async (session: Session, complete: () => unknown) => {
+				await complete();
+				await vi.advanceTimersByTimeAsync(COALESCE_MS - 1);
+				await session.close("reload");
+				return open("a", "reload");
+			},
+			"the reload gap": async (session: Session, complete: () => unknown) => {
+				await session.close("reload");
+				await complete();
+				return open("a", "reload");
+			},
+			"the gap while another session is open": async (session: Session, complete: () => unknown) => {
+				await session.close("resume");
+				const replacement = await open("c", "resume");
+				await complete();
+				await flush();
+				await replacement.close("resume");
+				expect(replacement.pi.sent).toEqual([]);
+				return open("a", "resume");
+			},
+			"the reload gap after a child came and went": async (session: Session, complete: () => unknown) => {
+				await session.close("reload");
+				await (await open("child", "startup")).close("quit");
+				await complete();
+				return open("a", "reload");
+			},
+		};
+		const cases = Object.keys(completions).flatMap((completion) => Object.keys(windows).flatMap((window) => [false, true].map((beside) => ({ completion, window, beside }))));
+
+		it.each(cases)("$completion in $window arrives once after the rebind (another session bound: $beside)", async ({ completion, window, beside }) => {
+			const first = await open("a", "startup");
+			const other = beside ? await open("b", "startup") : undefined;
+			const complete = await completions[completion as keyof typeof completions](first);
+			const second = await windows[window as keyof typeof windows](first, complete);
+			await flush();
+			expect(first.pi.sent).toEqual([]);
+			expect(second.pi.sent).toHaveLength(1);
+			expect(second.pi.sent[0]!.options.triggerTurn).toBe(true);
+			expect(second.pi.sent[0]!.message.details.events).toMatchObject([{ type: completion.startsWith("its wait") ? "wait_done" : "exit", id: "p_1" }]);
+
+			await second.close("reload");
+			const third = await open("a", "reload");
+			await flush();
+			expect(third.pi.sent).toEqual([]);
+			expect(other?.pi.sent ?? []).toEqual([]);
+			expect(sharedState().undelivered.size).toBe(window.includes("another session") ? 1 : 0);
+		});
+
+		it.each(Object.keys(completions).flatMap((completion) => ["root", "child"].map((role) => ({ completion, role }))))("$completion never arrives after the $role session quit", async ({ completion, role }) => {
+			const root = role === "child" ? await open("root", "startup") : undefined;
+			for (const gap of [false, true]) {
+				const session = await open("a", "startup");
+				const complete = await completions[completion as keyof typeof completions](session);
+				if (gap) await session.close("reload");
+				await complete();
+				await session.close("quit");
+				expect(sharedState().undelivered.size).toBe(0);
+				const again = await open("a", "startup");
+				await flush();
+				expect([...session.pi.sent, ...again.pi.sent, ...(root?.pi.sent ?? [])]).toEqual([]);
+				await again.close("quit");
+				// The next round starts from a fresh manager or process list.
+				if (role === "root") created.length = 0;
+				else Object.assign(created[0]!, { processes: [], starts: [] });
+			}
+		});
+
+		it("a moved command's deadline still stops it after its session quit, and tells nobody", async () => {
+			const root = await open("root", "startup");
+			const child = await open("a", "startup");
+			const { run } = await promote(child);
+			await child.close("quit");
+			const stop = vi.spyOn(created[0]!, "stop");
+			await vi.advanceTimersByTimeAsync(5_000 + COALESCE_MS);
+			expect(stop).toHaveBeenCalledExactlyOnceWith(run.id, 1_000, true);
+			expect([...root.pi.sent, ...child.pi.sent]).toEqual([]);
+		});
+
+		it("does not pile up what needs no report while a session is away", async () => {
+			const session = await open("a", "startup");
+			await session.close("resume");
+			await open("c", "resume");
+			const process = info({ owner: "a" });
+			emit({ type: "changed", process });
+			emit({ type: "error_output", lines: ["ERR"], suppressed: 0, process });
+			emit({ type: "exit", requested: true, tail: [], process });
+			emit({ type: "exit", requested: false, tail: [], process: { ...process, attached: true } });
+			expect(sharedState().undelivered.get("a")).toEqual([]);
+		});
 	});
 
 	it("tools fail loudly before any session started a manager", async () => {

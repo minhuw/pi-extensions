@@ -1,16 +1,16 @@
 // Pi's bash tool, executed through the process manager. A command runs attached: the call waits for it and Pi formats
 // the result as usual. When it keeps running (the user sends a message, it prints a local URL and stays up, or it runs
 // past PROMOTE_AFTER_MS without an explicit timeout) it is detached into a managed process instead of blocking the
-// turn, and the result tells the model so; its exit then arrives as a process-event notification. In a child session
-// elapsed time alone detaches nothing: a child has nobody to talk to meanwhile, and once it ends its turn it has
-// reported, without the result.
+// turn, and the result tells the model so; its exit then arrives as a process-event notification. The explicit timeout
+// and the abort signal still govern the detached run until it exits. In a child session elapsed time alone detaches
+// nothing: a child has nobody to talk to meanwhile, and once it ends its turn it has reported, without the result.
 import { realpathSync } from "node:fs";
 import { constants } from "node:os";
 import { createBashToolDefinition, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { LaunchGate } from "../../sandbox-contract.ts";
 import { assertTimerLimit } from "./core/timeout.ts";
 import type { GateFor } from "./sandbox/adapter.ts";
-import type { ProcessInfo, ProcessManager, StopResult } from "./types.ts";
+import type { ProcessInfo, ProcessManager } from "./types.ts";
 
 export interface BashTiming {
 	/** In a top-level session, a command without an explicit timeout moves to the background after this long. */
@@ -64,19 +64,25 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: 
 				const timers: NodeJS.Timeout[] = [];
 				const exits = new Map<string, ProcessInfo>();
 				let id: string | undefined;
+				/** The run ended or is being stopped; nothing here acts on the record any more. */
 				let settled = false;
+				/** The call returned and left the run to the manager; only its deadline and abort still apply. */
+				let promoted = false;
+				let deadline: NodeJS.Timeout | undefined;
 				let urlScheduled = false;
 
 				const cleanup = () => {
 					settled = true;
 					unsubscribe();
 					for (const timer of timers) clearTimeout(timer);
+					clearTimeout(deadline);
 					signal?.removeEventListener("abort", onAbort);
 					calls.delete(foreground);
 				};
 				const finished = (process: ProcessInfo) => {
 					if (settled) return;
 					cleanup();
+					if (promoted) return;
 					try {
 						discardIfPresent(processes, process.id);
 					} catch (error) {
@@ -85,40 +91,27 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: 
 					}
 					resolve({ exitCode: exitCode(process) });
 				};
-				const stopWith = (error: Error) => {
+				// The original run's exit settles this before a restart can replace it, so a replacement is never the target.
+				const stopWith = async (error: Error) => {
 					if (settled || id === undefined) return;
 					cleanup();
 					const target = id;
-					let stopping: Promise<StopResult>;
+					let failure: unknown;
 					try {
-						stopping = processes.stop(target, STOP_GRACE_MS);
+						const result = await processes.stop(target, STOP_GRACE_MS, promoted);
+						if (result.outcome === "stuck") failure = new Error(`${error.message}; process group ${result.process.pid} survived SIGKILL`);
+						else if (!promoted) discardIfPresent(processes, target);
 					} catch (stopError) {
-						reject(isUnknownProcessError(stopError, target) ? error : stopError);
-						return;
+						if (!isUnknownProcessError(stopError, target)) failure = stopError;
 					}
-					stopping.then(
-						(result) => {
-							if (result.outcome === "stuck") {
-								reject(new Error(`${error.message}; process group ${result.process.pid} survived SIGKILL`));
-								return;
-							}
-							try {
-								discardIfPresent(processes, target);
-							} catch (discardError) {
-								reject(discardError);
-								return;
-							}
-							reject(error);
-						},
-						(stopError) => {
-							reject(isUnknownProcessError(stopError, target) ? error : stopError);
-						},
-					);
+					if (!promoted) reject(failure ?? error);
+					// The call has returned. The exit event reports a stop that worked; a failed one has no other way out.
+					else if (failure) process.emitWarning(`Stopping background process ${target} failed: ${failure}`);
 				};
 				const foreground: Foreground = {
 					startedAt: Date.now(),
 					promote(reason) {
-						if (settled || id === undefined) return;
+						if (settled || promoted || id === undefined) return;
 						let process: ProcessInfo;
 						try {
 							process = processes.detach(id);
@@ -129,12 +122,14 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: 
 							return;
 						}
 						if (settled) return;
-						cleanup();
+						promoted = true;
+						for (const timer of timers) clearTimeout(timer);
+						calls.delete(foreground);
 						call.promoted = { process, reason };
 						resolve({ exitCode: 0 });
 					},
 				};
-				const onAbort = () => stopWith(new Error("aborted"));
+				const onAbort = () => void stopWith(new Error("aborted"));
 				// Output can arrive before start() resolves with the id, so this runs on output and once the id is known.
 				const checkUrl = () => {
 					if (urlScheduled || settled || id === undefined) return;
@@ -179,7 +174,7 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: 
 						signal?.addEventListener("abort", onAbort, { once: true });
 						checkUrl();
 						if (timeout !== undefined && timeout > 0) {
-							timers.push(setTimeout(() => stopWith(new Error(`timeout:${timeout}`)), timeout * 1000));
+							deadline = setTimeout(() => void stopWith(new Error(`timeout:${timeout}`)), timeout * 1000);
 						} else if (!child && !/^\s*sleep\b/.test(command)) {
 							timers.push(setTimeout(() => foreground.promote(`it was still running after ${Math.round(timing.promoteAfterMs / 1000)}s`), timing.promoteAfterMs));
 						}

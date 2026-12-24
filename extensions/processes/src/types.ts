@@ -83,7 +83,7 @@ export type ProcessEvent =
 	| { type: "ready"; process: ProcessInfo; via: string } // via: "pattern" | "port" | "url" | "auto-url"
 	| { type: "ready_timeout"; process: ProcessInfo; tail: string[] }
 	| { type: "error_output"; process: ProcessInfo; lines: string[]; suppressed: number }
-	| { type: "exit"; process: ProcessInfo; requested: boolean; tail: string[] }
+	| { type: "exit"; process: ProcessInfo; requested: boolean; /** See ProcessManager.stop. */ report?: true; tail: string[] }
 	| {
 			type: "wait_done";
 			process: ProcessInfo;
@@ -143,8 +143,11 @@ export interface ProcessManager {
 	/** Accepts id or name. Throws when unknown. */
 	get(idOrName: string): ProcessInfo;
 	logs(idOrName: string, query?: LogQuery): Promise<LogRead>;
-	/** SIGTERM to the group, SIGKILL after graceMs (default 3000). */
-	stop(idOrName: string, graceMs?: number): Promise<StopResult>;
+	/**
+	 * SIGTERM to the group, SIGKILL after graceMs (default 3000). `report` marks the exit this stop causes as news for
+	 * the owner, for a caller that can no longer return the result itself.
+	 */
+	stop(idOrName: string, graceMs?: number, report?: boolean): Promise<StopResult>;
 	/** Reserve and authorize before stopping. A gated record always needs a fresh gate from its owner. */
 	restart(idOrName: string, gate?: LaunchGate): Promise<ProcessInfo>;
 	/** Registers a one-shot wait; emits exactly one "wait_done" event. Resolves immediately with the wait id; if the condition already holds, the event fires on the next tick. */

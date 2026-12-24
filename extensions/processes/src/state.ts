@@ -1,7 +1,7 @@
 // Process-wide state shared by every extension instance of this Node process: Pi recreates extensions per session
 // (reload, /new, /resume, fork) and binds them again in child sessions, while processes outlive all of those.
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
-import type { ProcessManager } from "./types.ts";
+import type { ProcessEvent, ProcessManager } from "./types.ts";
 
 export const MANAGER_KEY = Symbol.for("pi-extensions.processes.manager");
 
@@ -30,6 +30,13 @@ export interface SharedState {
 	requested?: Map<string, LegacyStop>;
 	/** Pending process_wait ids and the session that registered each. */
 	waits: Map<string, string>;
+	/**
+	 * Events for a session between two bindings (reload, or replaced by another session until it is resumed); its next
+	 * notifier takes them. An entry exists exactly while the session is in that gap, so a session that quit has none.
+	 */
+	undelivered: Map<string, ProcessEvent[]>;
+	/** Unsubscribes the last closed binding, which goes on filling `undelivered` since no other session may be bound. */
+	recorder?: () => void;
 	/** "id:readyAt" of ready states a start or restart result already reported, so no notification repeats them. */
 	reportedReady: Set<string>;
 }
@@ -44,8 +51,10 @@ export function sharedState(): SharedState {
 		exitHookInstalled: false,
 		userStops: new Map(),
 		waits: new Map(),
+		undelivered: new Map(),
 		reportedReady: new Set(),
 	} satisfies SharedState);
+	state.undelivered ??= new Map();
 	if ("userStops" in state) return state;
 
 	const userStops = new Map<string, number>();

@@ -69,6 +69,8 @@ interface Run {
 	errorTimer?: NodeJS.Timeout;
 	exited: boolean;
 	stopping?: Promise<StopResult>;
+	/** The stop under way asked for its exit to be reported. */
+	report?: boolean;
 	termination?: ReturnType<typeof terminateGroup>;
 	hold?: GroupHold;
 	holdFinished?: Promise<void>;
@@ -416,7 +418,7 @@ function createManagerCore(options: ManagerOptions) {
 				record.info.status = requested ? "stopped" : "exited";
 				record.info.endedAt = Date.now();
 				const lines = tail(record);
-				emit({ type: "exit", process: snapshot(record), requested, tail: lines });
+				emit({ type: "exit", process: snapshot(record), requested, ...(run.report ? { report: true } : {}), tail: lines });
 				for (const wait of [...waits.values()]) {
 					if (wait.record === record) finishWait(wait, wait.options.until === "exit" ? "satisfied" : "exited");
 				}
@@ -502,7 +504,7 @@ function createManagerCore(options: ManagerOptions) {
 		emit({ type: "wait_done", process: snapshot(record), waitId: wait.id, until: options.until, outcome, ...(line === undefined ? {} : { line }), tail: tail(record) });
 	}
 
-	async function stop(record: ProcessRecord, graceMs: number): Promise<StopResult> {
+	async function stop(record: ProcessRecord, graceMs: number, report = false): Promise<StopResult> {
 		const run = record.run;
 		if (!run) return { process: snapshot(record), outcome: "already" };
 		if (run.exited) {
@@ -510,6 +512,7 @@ function createManagerCore(options: ManagerOptions) {
 			return { process: snapshot(record), outcome: run.groupGone ? "already" : "stuck" };
 		}
 		if (run.stopping) return run.stopping;
+		run.report = report;
 		stopReadiness(run);
 		record.info.status = "stopping";
 		run.stopping = (async () => {
@@ -626,7 +629,7 @@ function createManagerCore(options: ManagerOptions) {
 			return record.log.read(query, !isLiveStatus(record.info.status));
 		},
 
-		stop: (idOrName, graceMs = DEFAULT_GRACE_MS) => stop(find(idOrName), graceMs),
+		stop: (idOrName, graceMs = DEFAULT_GRACE_MS, report) => stop(find(idOrName), graceMs, report),
 
 		async restart(idOrName, gate) {
 			assertNotShuttingDown();

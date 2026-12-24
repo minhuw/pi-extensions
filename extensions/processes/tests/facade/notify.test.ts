@@ -143,6 +143,18 @@ describe("createNotifier", () => {
 		expect(pi.sent).toHaveLength(1);
 	});
 
+	it("reports a requested exit whose stop asked for it, to the owner only", () => {
+		const event: ProcessEvent = { type: "exit", requested: true, report: true, tail: [], process: info({ status: "stopped", signal: "SIGTERM", endedAt: 6_000 }) };
+		const owner = setup();
+		const other = setup("session-b");
+		for (const { notifier } of [owner, other]) notifier.handle(event);
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(owner.pi.sent).toHaveLength(1);
+		expect(owner.pi.sent[0]).toMatchObject({ message: { content: "[process dev] exited with signal SIGTERM after 5s" }, options: { triggerTurn: true } });
+		expect(other.pi.sent).toEqual([]);
+		expect(other.pi.api.appendEntry).not.toHaveBeenCalled();
+	});
+
 	it("counts overlapping withUserStop calls safely and cleans up on error", async () => {
 		const { pi, notifier } = setup();
 		const stopped = info({ status: "stopped", signal: "SIGTERM", endedAt: 6_000 });
@@ -225,6 +237,18 @@ describe("createNotifier", () => {
 		expect(sharedState().waits.has("w_theirs")).toBe(true);
 	});
 
+	it("delivers a wait on another session's attached run, whose own events stay with its bash call", () => {
+		const { pi, notifier } = setup();
+		const process = info({ owner: "session-b", attached: true, status: "exited", exitCode: 0, endedAt: 3_000 });
+		sharedState().waits.set("w_1", "session-a");
+		notifier.handle({ type: "exit", requested: false, tail: [], process });
+		notifier.handle({ type: "wait_done", waitId: "w_1", until: "exit", outcome: "satisfied", tail: [], process });
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(pi.sent).toHaveLength(1);
+		expect(pi.sent[0]!.message.content).toBe("[process dev] wait w_1 (exit) done: exited with code 0 after 2s");
+		expect(pi.api.appendEntry).not.toHaveBeenCalled();
+	});
+
 	it("drops a ready event that a start or restart result already reported", () => {
 		const { pi, notifier } = setup();
 		notifier.handle(ready);
@@ -232,6 +256,20 @@ describe("createNotifier", () => {
 		vi.advanceTimersByTime(COALESCE_MS);
 		expect(pi.sent).toHaveLength(0);
 		expect(sharedState().reportedReady.size).toBe(0);
+	});
+
+	it("keeps the pending events that would have triggered a turn for the next notifier when disposed with keep", () => {
+		const { pi, notifier } = setup();
+		sharedState().userStops.set("p_1", 1);
+		notifier.handle({ type: "exit", requested: true, tail: [], process: info({ status: "stopped" }) });
+		notifier.handle(crash);
+		notifier.dispose(true);
+		const next = setup();
+		expect(sharedState().undelivered.size).toBe(0);
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(pi.sent).toEqual([]);
+		expect(next.pi.sent).toHaveLength(1);
+		expect(next.pi.sent[0]!.message.content).toBe(describeEvent(crash));
 	});
 
 	it("drops pending events on dispose", () => {

@@ -1,11 +1,12 @@
 // Wiring, with the manager factory passed in so tests can drive it with a fake. One manager serves the whole Node
-// process (see state.ts); each extension instance subscribes for its session between session_start and shutdown.
+// process (see state.ts); each extension instance subscribes for its session between session_start and shutdown. While
+// a session is between bindings, any subscription records what it misses, and the last one to close stays for that.
 import { join } from "node:path";
 import { getAgentDir, getShellConfig, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { announceChange, serveFooter } from "./footer.ts";
 import { registerBash } from "./bash.ts";
 import { registerBashGuard } from "./guard.ts";
-import { createNotifier } from "./notify.ts";
+import { createNotifier, holdUndelivered } from "./notify.ts";
 import { registerRenderers } from "./render.ts";
 import { registerSandbox } from "./sandbox/adapter.ts";
 import { foregroundFactory } from "./sandbox/foreground.ts";
@@ -32,7 +33,8 @@ function startManager(create: CreateManager): ProcessManager {
 
 export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void {
 	const instance = Symbol("processes instance");
-	let close: (() => void) | undefined;
+	/** Ends this instance's binding; `keep` unless its session quit, since it may then bind again. */
+	let close: ((keep: boolean) => void) | undefined;
 
 	const gateFor = registerSandbox(pi, requireManager);
 	registerTools(pi, requireManager, gateFor);
@@ -52,32 +54,41 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 			state.root = instance;
 			state.handoff = false;
 		}
-		close?.();
+		close?.(true);
 		const sessionId = ctx.sessionManager.getSessionId();
 		const notifier = createNotifier(pi, ctx, sessionId);
+		let bound = true;
 		const unsubscribe = state.manager!.subscribe((processEvent) => {
+			holdUndelivered(processEvent);
+			if (!bound) return;
 			if (processEvent.type === "changed") announceChange(pi.events);
 			else notifier.handle(processEvent);
 		});
+		state.recorder?.();
 		const unpublish = publishForeground(foregroundFactory);
 		const stopFooter = serveFooter(pi.events, () => sharedState().manager);
 		announceChange(pi.events);
-		close = () => {
+		close = (keep) => {
+			bound = false;
 			unpublish();
-			unsubscribe();
 			stopFooter();
-			notifier.dispose();
+			notifier.dispose(keep);
+			// One recorder serves every session in the gap; without one, nothing stays subscribed.
+			state.recorder?.();
+			state.recorder = unsubscribe;
+			if (state.undelivered.size === 0) unsubscribe();
 		};
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {
-		close?.();
+		close?.(event.reason !== "quit");
 		close = undefined;
 		const state = sharedState();
 		if (state.root !== instance) {
-			// A session that ends for good no longer collects the waits it registered.
+			// A session that ends for good no longer collects the waits it registered, or what it missed.
 			if (event.reason === "quit" && state.manager) {
 				const sessionId = ctx.sessionManager.getSessionId();
+				state.undelivered.delete(sessionId);
 				for (const [waitId, owner] of state.waits) {
 					if (owner !== sessionId) continue;
 					state.waits.delete(waitId);
@@ -94,6 +105,7 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 		state.manager = undefined;
 		state.root = undefined;
 		state.waits.clear();
+		state.undelivered.clear();
 		await manager.shutdown();
 	});
 }
