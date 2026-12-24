@@ -120,6 +120,17 @@ describe("run lock", () => {
 		expect(() => lock.heartbeat()).toThrow(/run lock lost$/);
 	});
 
+	it("says whether it is still owned, across heartbeats and without one", () => {
+		const path = lockPath();
+		const lock = acquireLock(path, "s1", { now: clock(0) });
+		lock.heartbeat();
+		expect(lock.stillOwned()).toBe(true);
+		const thief = acquireLock(path, "s2", { now: clock(LOCK_STALE_MS + 1) });
+		expect([lock.stillOwned(), thief.stillOwned()]).toEqual([false, true]);
+		thief.release();
+		expect([lock.stillOwned(), thief.stillOwned()]).toEqual([false, false]);
+	});
+
 	it("shares a lock with the same session only inside the same process", () => {
 		const path = lockPath();
 		foreign(path, { sessionId: "s1", pid: process.ppid });

@@ -126,7 +126,8 @@ export function acquireWriteWorktree(vcs: Vcs, runId: string, base: string): Wor
 	let released = false;
 	const free = () => {
 		active.delete(slot);
-		if (active.size === 0) activeWriteSlots.delete(dir);
+		// A lease that outlived its pool must not drop the reservations of the next one.
+		if (active.size === 0 && activeWriteSlots.get(dir) === active) activeWriteSlots.delete(dir);
 	};
 	return {
 		path,

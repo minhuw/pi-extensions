@@ -6,6 +6,7 @@ import { createPiAgentRunner, modelRuntimeOf } from "../agents/session.ts";
 import { hashGoal } from "../artifacts/goal.ts";
 import { ACTIVITY_EVENT, ACTIVITY_REQUEST_EVENT, LOCK_HEARTBEAT_MS, LOCK_STALE_MS, RUN_EVENT, RUN_EVENT_DEBOUNCE_MS, STATUS_KEY } from "../config.ts";
 import type { IntegrationCandidate } from "../integrate/integrate.ts";
+import { guardRun } from "../run/guard.ts";
 import { acquireLock, type LockOptions, type RunLock } from "../run/lock.ts";
 import { integrationRef } from "../run/paths.ts";
 import { openRun, scanRuns, unfinishedRuns, type RunStore } from "../run/store.ts";
@@ -41,9 +42,9 @@ export interface HerderOptions {
 interface RunAnnouncement { runId: string; runDir: string; journalPath: string; goalPath: string; planPath: string; repo: string; title: string }
 
 /**
- * A run this session holds the lock for. `controller` aborts all of its work (abort, shutdown, lost lock); `ops` are the
- * direct tool calls in flight, `exclusive` those of them no check may run beside (verification, delivery, approval);
- * `closing` refuses new work once an abort or shutdown began.
+ * A run this session holds the lock for; `run` and `vcs` refuse to write once it is lost. `controller` aborts all of
+ * its work (abort, shutdown, lost lock); `ops` are the direct tool calls in flight, `exclusive` those of them no check
+ * may run beside (verification, delivery, approval); `closing` refuses new work once an abort or shutdown began.
  */
 export interface Held {
 	runId: string; run: RunStore; lock: RunLock; vcs: Vcs;
@@ -113,6 +114,17 @@ async function within(promise: Promise<unknown>, ms: number): Promise<boolean> {
 	}
 }
 
+/** Removes the pool worktrees and releases the lock; a run another session has taken over keeps both. */
+function releaseHeld(held: Held): void {
+	held.unannounce?.();
+	try {
+		// Work that outlived a shutdown had no heartbeats: refresh the lock before the removal, or find out it is lost.
+		held.lock.heartbeat();
+		releaseRunPoolWorktrees(held.vcs, held.runId);
+	} catch {}
+	try { held.lock.release(); } catch {}
+}
+
 /** Per-session run ownership. Nothing starts at construction: locks, timers, and git are touched on first use. */
 export class Herder {
 	readonly pi: ExtensionAPI;
@@ -163,7 +175,7 @@ export class Herder {
 			throw new Error(`Herder run ${runId} is in use: ${message(error)}. Another session can take it over once that heartbeat is older than ${LOCK_STALE_MS / 60_000} minutes.`, { cause: error });
 		}
 		if (s.held) this.release(s);
-		s.held = { runId, run, lock, vcs, controller: new AbortController(), ops: new Set(), exclusive: new Set(), live: new Map() };
+		s.held = { runId, lock, ...guardRun(lock, run, vcs), controller: new AbortController(), ops: new Set(), exclusive: new Set(), live: new Map() };
 		s.held.unannounce = this.#announce(s.held);
 		this.#heartbeat(s);
 		this.refresh(s);
@@ -456,11 +468,7 @@ export class Herder {
 			s.agents?.clear();
 		}
 		this.refresh(s);
-		held?.unannounce?.();
-		if (held) {
-			try { releaseRunPoolWorktrees(held.vcs, held.runId); } catch {}
-		}
-		try { held?.lock.release(); } catch {}
+		if (held) releaseHeld(held);
 	}
 
 	#heartbeat(s: Session): void {
@@ -520,7 +528,8 @@ export class Herder {
 
 	/**
 	 * Stops the run's launch, journals `run.finished abandoned` through the runtime, and releases the lock. Returns the
-	 * run id and a warning when the run's refs or worktrees could not be removed.
+	 * run id and a warning when the run's refs or worktrees could not be removed. Throws, having abandoned nothing, when
+	 * another session took the run over while its work stopped.
 	 */
 	async abort(s: Session, runId?: string): Promise<{ runId: string; warning?: string }> {
 		const commonDir = this.vcs(s).commonDir();
@@ -583,14 +592,8 @@ export class Herder {
 		this.board.clearRun(held?.runId, true);
 		s?.agents?.clear();
 		if (s) s.held = undefined;
-		const release = () => {
-			held?.unannounce?.();
-			if (held) {
-				try { releaseRunPoolWorktrees(held.vcs, held.runId); } catch {}
-			}
-			try { held?.lock.release(); } catch {}
-		};
-		if (settled) release();
-		else void work.finally(release);
+		if (!held) return;
+		if (settled) releaseHeld(held);
+		else void work.finally(() => releaseHeld(held));
 	}
 }

@@ -98,6 +98,7 @@ async function curate(deps: DeliverDeps, base: string, head: string, signal: Abo
 		if (signal.aborted) throw error;
 		return { reason: `curation failed: ${errorText(error)}` };
 	} finally {
+		// Throws once the run lock is lost, so that never becomes a curation fallback.
 		vcs.removeWorktree(path);
 	}
 }

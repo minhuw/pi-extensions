@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { runChecks } from "../checks/runner.ts";
 import { INLINE_TEXT_LIMIT, LIMITS } from "../config.ts";
 import { stepKey, type Occurrences } from "../journal/keys.ts";
+import { LockLostError } from "../run/guard.ts";
 import { integrationRef, stepRef, worktreePath } from "../run/paths.ts";
 import type { RunStore } from "../run/store.ts";
 import { AgentError, noFaults } from "../types.ts";
@@ -264,7 +265,8 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 							hit("after-ref", key);
 						}
 					} catch (error) {
-						if (error instanceof Crash) throw error;
+						// After a lost lock the slot is the successor's to quarantine.
+						if (error instanceof Crash || error instanceof LockLostError) throw error;
 						return kept(error, commit);
 					}
 				} else if (!vcs.isClean(path) || vcs.worktreeHead(path) !== base) {
@@ -300,7 +302,6 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 		let retries = 0, restarts = 0;
 		for (let number = 1; ; number++) {
 			if (signal.aborted) return stopped(number);
-			if (number === 1 && store.state().liveAgentStarts >= cap) throw new Error(`agent cap reached: this run has started ${cap} agents`);
 			if (number > 1 && ctx.launch !== undefined && usageLimited.has(ctx.launch)) {
 				const failure = { errorClass: "usage_limit", message: USAGE_LIMITED } as const;
 				failed(number, failure, true);
@@ -353,9 +354,11 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 			return { status: "failed", key, error: { class: "usage_limit", message: USAGE_LIMITED }, reused: false };
 		}
 		if (signal.aborted) return { status: "stopped", key, reused: false };
-		if (found.kind === "adopt" || found.staleRef) vcs.deleteRefs(ref);
 		let status: StepResult["status"] | undefined;
 		try {
+			// Before the ref goes: a rerun the cap refuses leaves the recorded step reusable.
+			if (store.state().liveAgentStarts >= cap) throw new Error(`agent cap reached: this run has started ${cap} agents`);
+			if (found.kind === "adopt" || found.staleRef) vcs.deleteRefs(ref);
 			const result = await live(prompt, opts, ctx, identity, key, occurrence, signal);
 			status = result.status;
 			return result;

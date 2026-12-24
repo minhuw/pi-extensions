@@ -6,7 +6,11 @@ import { LOCK_STALE_MS } from "../config.ts";
 import { syncDir, writeFileSynced } from "./files.ts";
 
 export interface LockInfo { pid: number; host: string; startedAt: string; heartbeatAt: string; sessionId: string }
-export interface RunLock { readonly info: LockInfo; heartbeat(): void; release(): void }
+export interface RunLock {
+	readonly info: LockInfo; heartbeat(): void; release(): void;
+	/** Whether the lock file still names this handle's owner: false once released, removed, or taken over. */
+	stillOwned(): boolean;
+}
 /**
  * Points between judging the lock file and acting on it: before a stale lock is claimed (`takeover`) and with that claim
  * held (`create`), before our own lock is claimed (`replace`) and with that claim held (`install`), before a release.
@@ -119,6 +123,7 @@ function handle(path: string, initial: LockInfo, now: () => Date, hook?: LockHoo
 	let info = initial;
 	return {
 		get info() { return info; },
+		stillOwned: () => owns(readLock(path), info),
 		heartbeat() {
 			const current = readLockFile(path);
 			if (!current || !owns(parseLock(current.raw), info)) throw lost(path, info);

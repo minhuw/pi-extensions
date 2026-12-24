@@ -316,6 +316,15 @@ describe("caps and options", () => {
 		expect(h.runner.calls).toHaveLength(1);
 	}));
 
+	it("keeps the recorded step reusable when the cap refuses its fresh rerun", () => withRun(async (h) => {
+		h.runner.add(FEATURE);
+		const first = await h.executor().run("add the feature");
+		await expect(h.executor({ maxAgents: 1 }).run("add the feature", { fresh: true })).rejects.toThrow(/agent cap/);
+		expect(h.vcs.readRef(stepRef(h.store.runId, first.key))).toBe(first.commit);
+		expect(await h.executor({ maxAgents: 1 }).run("add the feature")).toEqual({ ...first, reused: true });
+		expect(h.runner.calls).toHaveLength(1);
+	}));
+
 	it("does not overshoot the per-run cap with concurrent calls", () => withRun(async (h) => {
 		const gate = deferred();
 		h.runner.add({ match: "job", role: "explorer", waitFor: gate.promise });

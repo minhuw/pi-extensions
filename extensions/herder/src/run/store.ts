@@ -19,6 +19,8 @@ export interface RunStore {
 	state(): RunState;
 	/** Re-renders progress.md from the journal (atomically). */
 	renderProgress(tasks?: readonly PlanTask[]): void;
+	/** Replaces plan.md (atomically). */
+	writePlan(text: string): void;
 	/** Stores a launch's script as the immutable `scripts/<n>.js`, with `n` above every existing file and journaled launch. */
 	writeScript(source: string): { launch: number; path: string };
 }
@@ -52,6 +54,7 @@ function store(runId: string, paths: RunPaths): RunStore {
 		runId, paths, journal, outputs: createOutputStore(paths.outputs),
 		state: () => fold(journal.read()),
 		renderProgress(tasks) { writeAtomic(paths.progress, renderProgress(self.state(), tasks)); },
+		writePlan(text) { writeAtomic(paths.plan, text); },
 		writeScript(source) {
 			mkdirSync(paths.scripts, { recursive: true });
 			let launch = 1;

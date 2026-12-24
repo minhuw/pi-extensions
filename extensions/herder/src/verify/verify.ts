@@ -6,7 +6,6 @@ import { type Criterion, hashGoal, parseGoal } from "../artifacts/goal.ts";
 import { appendConvergence } from "../artifacts/plan.ts";
 import { runChecksInWorktree } from "../checks/runner.ts";
 import { LIMITS, VERIFIER_DIFF_LINES } from "../config.ts";
-import { writeAtomic } from "../run/files.ts";
 import { integrationRef } from "../run/paths.ts";
 import type { RunStore } from "../run/store.ts";
 import { acquireReadOnlyWorktree } from "../steps/worktrees.ts";
@@ -182,7 +181,7 @@ export async function verifyRun(deps: VerifyDeps): Promise<VerifyOutcome> {
 	}
 	const { verdict, criteria, gaps, reason } = computeVerdict({ criteria: goal.criteria, checks, verifier });
 	const appended = appendConvergence(readFileSync(store.paths.plan, "utf8"), gaps);
-	writeAtomic(store.paths.plan, appended.text);
+	store.writePlan(appended.text);
 	store.journal.append({ t: "verify.completed", head, checks, verdict, criteria, verifierRan, gaps });
 	deps.onProgress?.();
 	return { verdict, head, checks, criteria, gaps, verifierRan, convergence: appended.n, ...(reason ? { reason } : {}) };

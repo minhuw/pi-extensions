@@ -884,9 +884,15 @@ describe("herder:run events", () => {
 		expect(announced).toHaveLength(2);
 		// A pending announcement is sent when the session gives the run up.
 		journal.append({ t: "decision.recorded", question: "q3", answer: "a3" });
+		const lock = readFileSync(run.paths.lock);
 		await h.shutdown();
 		expect(announced).toHaveLength(3);
-		journal.append({ t: "decision.recorded", question: "q4", answer: "a4" });
+		// A session that gave the run up cannot write to it; even with its lock put back, an append is no longer announced.
+		const append = () => journal.append({ t: "decision.recorded", question: "q4", answer: "a4" });
+		expect(append).toThrow(/run lock lost/);
+		writeFileSync(run.paths.lock, lock);
+		append();
+		rmSync(run.paths.lock);
 		await new Promise((resolve) => setTimeout(resolve, 60));
 		expect(announced).toHaveLength(3);
 		const b = harness({ cwd: fixture.dir, sessionId: "session-b", events });
