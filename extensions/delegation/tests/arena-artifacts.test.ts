@@ -80,6 +80,21 @@ it.for([40, 64])("verifies the %i-digit branch tip and ancestry, then compares o
 	for (const hidden of [cwd, branch, sha, tip, "refs/", "HEAD", "truncated"]) expect(result.text).not.toContain(hidden);
 });
 
+it("accepts a Herder commit without a branch only as a single commit on the pinned base", async () => {
+	const { pi, exec } = fake(`${commit} ${base}\n`, original, tree, patch);
+	const output = "Edited /src/.git/herder/worktrees/20260101-000000-abcd/rw-1/src.ts and .git/herder/worktrees/20260101-000000-abcd/rw-1 too.";
+	const result = await blindCandidate(pi, cwd, base, { commit, output }, [], signal, true);
+	expect(exec.mock.calls[0][1]).toEqual(["--no-replace-objects", "rev-list", "--parents", "--max-count=1", commit]);
+	expect(result.tree).toBe(tree);
+	expect(result.text).toContain("| Edited [redacted]/src.ts and [redacted] too.");
+	for (const parents of [commit, `${commit} ${original}`, `${commit} ${base} ${original}`, `${original} ${base}`]) {
+		await expect(blindCandidate(fake(parents).pi, cwd, base, { commit, output }, [], signal, true)).rejects.toThrow(/verify the candidate/);
+	}
+	const untouched = fake();
+	await expect(blindCandidate(untouched.pi, cwd, base, worker, [], signal, true)).rejects.toThrow(/verify the candidate/);
+	expect(untouched.exec).not.toHaveBeenCalled();
+});
+
 it("preserves the original tree for no edits and an empty commit", async () => {
 	const empty = fake(original);
 	const result = await blindCandidate(empty.pi, cwd, base, { output: worker.output }, [], signal);

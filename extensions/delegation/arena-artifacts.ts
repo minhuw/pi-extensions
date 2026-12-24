@@ -40,6 +40,17 @@ export async function arenaBase(pi: ExtensionAPI, cwd: string, signal: AbortSign
 	return head.toLowerCase();
 }
 
+/** The full id of the main session's own version of a Herder step. */
+export async function ownCommit(pi: ExtensionAPI, cwd: string, baseSha: string, commit: string, signal: AbortSignal): Promise<string> {
+	const git = gitReader(pi, cwd, signal);
+	const problem = `commit ${commit} is not a commit that descends from the pinned base ${baseSha}. The match stays open for a corrected call.`;
+	if (!/^[a-f0-9]{7,64}$/i.test(commit)) throw new Error(problem);
+	const sha = (await git(["rev-parse", "--verify", `${commit}^{commit}`], problem)).stdout.trim();
+	await git(["merge-base", "--is-ancestor", baseSha, sha], problem);
+	if (sha === baseSha) throw new Error(problem);
+	return sha;
+}
+
 function identityPattern(identities: readonly string[], branch?: string) {
 	const names = new Set(identities.flatMap(id => [id, ...id.split("/")]));
 	if (branch) {
@@ -71,7 +82,7 @@ function scrub(raw: string, names: RegExp | undefined, commits: string[]) {
 	let text = stripMetadata(plain)
 		.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[redacted]")
 		.replace(/\b(?:[\w-]{0,64}(?:api[_-]?key|token|password|secret)|authorization)["' ]*[:=].*|\bBearer +\S+|\b(?:sk-|gh[pousr]_|github_pat_)[\w-]{8,}/gi, "[redacted]")
-		.replace(/(?:^|(?<=[\s"'`(=]))(?:[^\s"'`<>(=]*[/\\])?pi-agent-[\w.-]+|\bpi-agent-[\w.-]+|\brefs\/[^\s"'`<>]+/gi, "[redacted]")
+		.replace(/(?:^|(?<=[\s"'`(=]))(?:[^\s"'`<>(=]*[/\\])?(?:pi-agent-[\w.-]+|herder[/\\]worktrees(?:[/\\][\w.-]+){1,2})|\bpi-agent-[\w.-]+|\brefs\/[^\s"'`<>]+/gi, "[redacted]")
 		.replace(/\b(?:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9-]{3,24}|[a-f0-9]{40,64})\b/gi, "[redacted]");
 	for (const sha of commits) text = text.replace(new RegExp(`\\b${sha.slice(0, 7)}[a-f0-9]*\\b`, "gi"), "[redacted]");
 	if (names) text = text.replace(names, "[redacted]");
@@ -80,14 +91,20 @@ function scrub(raw: string, names: RegExp | undefined, commits: string[]) {
 
 export async function blindCandidate(
 	pi: ExtensionAPI, cwd: string, baseSha: string, worker: { output: string; branch?: string; commit?: string },
-	identities: readonly string[], signal: AbortSignal,
+	identities: readonly string[], signal: AbortSignal, herder = false,
 ): Promise<{ tree: string; text: string }> {
 	checkCancellation(signal);
 	const git = gitReader(pi, cwd, signal);
 	const { branch, commit } = worker;
 	if (!OID.test(baseSha)) throw new Error(CANDIDATE);
 	if (branch !== undefined || commit !== undefined) {
-		if (!branch || !commit || !OID.test(commit) || commit.length !== baseSha.length) throw new Error(CANDIDATE);
+		if (herder === !!branch || !commit || !OID.test(commit) || commit.length !== baseSha.length) throw new Error(CANDIDATE);
+	}
+	if (herder && commit) {
+		// Herder snapshots a step as one commit on the base and names no branch.
+		const { stdout } = await git(["rev-list", "--parents", "--max-count=1", commit], CANDIDATE);
+		if (stdout.trim().toLowerCase() !== `${commit} ${baseSha}`.toLowerCase()) throw new Error(CANDIDATE);
+	} else if (commit) {
 		// show-ref looks up exactly this local ref, without interpreting revision expressions.
 		const ref = await git(["show-ref", "--verify", "--hash", "--", `refs/heads/${branch}`], CANDIDATE);
 		if (ref.stdout.trim().toLowerCase() !== commit.toLowerCase()) throw new Error(CANDIDATE);

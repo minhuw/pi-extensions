@@ -1,6 +1,6 @@
 import { createEventBus, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
-import { claimDelegationMode, sessionModes, type ForemanPool } from "../../session-modes.ts";
+import { claimDelegationMode, sessionModes, type ArenaCandidate, type ArenaMatch, type ArenaOutcome, type ForemanPool } from "../../session-modes.ts";
 import { arenaHistory } from "../arena-history.ts";
 import type { ArenaQuota } from "../arena-pairs.ts";
 import { registerArena, type ArenaRunner } from "../arena.ts";
@@ -17,12 +17,18 @@ const task = { description: "Fix bounds", category: "bugfix", prompt: "Private i
 const base = "a".repeat(40);
 const commit = (slot: number) => String(slot).repeat(40);
 const tree = (slot: number) => String(slot + 4).repeat(40);
+const unrelated = "f".repeat(40);
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 type Result = Awaited<ReturnType<ArenaRunner["runArenaWorker"]>>;
 const worker = (slot: number): Result => ({
 	status: "completed", sessionId: `child-${slot}`, durationMs: 91234, tokens: 56789,
 	branch: `private-branch-${slot}`, commit: commit(slot),
 	output: `Implementation ${slot}. magpie/north/alpha south/beta alias-name child-1 child-2 private-branch-1 private-branch-2`,
+});
+
+const herderSide = (index: 0 | 1): ArenaCandidate => ({
+	output: `Gate unit passed\nEdited /repo/.git/herder/worktrees/run-7/rw-${index}/a.ts for impl-0-arena-${index} as ${pool.workers[index].modelId} in step-session-${index}`,
+	commit: commit(index + 1), sessionId: `step-session-${index}`, durationMs: 5, tokens: 7,
 });
 
 interface Tool {
@@ -58,9 +64,11 @@ function start(manager = SessionManager.inMemory(), initial = pool, signal?: Abo
 		const ref = args.at(-1)!;
 		const stdout = args.includes("status") ? `# branch.oid ${base}\n# branch.head private-main\n`
 			: args.includes("show-ref") ? commit(Number(ref.at(-1)))
+			: args.includes("rev-list") ? `${ref} ${base}\n`
+			: ref.endsWith("^{commit}") ? ref.slice(0, -"^{commit}".length)
 			: args.includes("rev-parse") ? tree(ref.startsWith(base) ? 0 : Number(ref[0]))
 			: args.includes("diff") ? "+fixed the boundary" : "";
-		return { stdout, stderr: "", code: 0, killed: false, truncated: false };
+		return { stdout, stderr: "", code: args.includes("merge-base") && ref === unrelated ? 1 : 0, killed: false, truncated: false };
 	});
 	const pi = {
 		events, exec, sendMessage,
@@ -86,6 +94,15 @@ function start(manager = SessionManager.inMemory(), initial = pool, signal?: Abo
 			respond(rows);
 		}),
 		launch: (signal?: AbortSignal, description = task.description) => call("foreman_arena", { ...task, description }, signal),
+		/** A Herder step's match. `settled` holds its outcome once the step may go on. */
+		herder(run: ArenaMatch["run"] = async index => herderSide(index), description = "T1 · marker") {
+			const controller = new AbortController();
+			const match = { controller, settled: undefined as ArenaOutcome | undefined };
+			void sessionModes().arenaHosts!.get(id)!({
+				description, category: "herder", baseSha: base, identities: ["run-7", "impl-0", "impl-0-arena-0", "impl-0-arena-1"], signal: controller.signal, run,
+			}).then(outcome => { match.settled = outcome; });
+			return match;
+		},
 		vote: (match_id: string, fields: object, signal?: AbortSignal) => call("foreman_verdict", { match_id, ...fields }, signal),
 	};
 }
@@ -563,7 +580,7 @@ it("activates tools only when Arena is on, preserves unrelated tools and refuses
 		expect(tool).toMatchObject({ defaultActive: false, exposure: "model-only" });
 		expect(tool.parameters.additionalProperties).toBe(false);
 		expect(Object.keys(tool.parameters.properties)).toEqual(tool.name === "foreman_arena"
-			? ["description", "prompt", "category"] : ["match_id", "verdict", "reason", "adopted", "repaired"]);
+			? ["description", "prompt", "category"] : ["match_id", "verdict", "reason", "adopted", "repaired", "commit"]);
 	}
 	await expect(h.launch()).rejects.toThrow(/top-level/);
 	h.mode.publish(pool);
@@ -631,4 +648,207 @@ it.each(["pool", "signal"])("stops on a preflight %s change without dispatching 
 	expect(vi.getTimerCount()).toBe(0);
 	expect(h.exec).not.toHaveBeenCalled();
 	expect(h.manager.getBranch()).toEqual([]);
+});
+
+it("holds a Herder step from its blind ballot through the verdict to the adoption", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const h = start();
+	const run = vi.fn<ArenaMatch["run"]>(async index => herderSide(index));
+	const step = h.herder(run);
+	await flush();
+	expect(vi.getTimerCount()).toBe(0); // Herder's steps have their own time limits.
+	expect(run.mock.calls.map(([index, worker, thinking]) => [index, worker, thinking])).toEqual([[0, pool.workers[0], "high"], [1, pool.workers[1], "high"]]);
+	expect(h.run).not.toHaveBeenCalled();
+	expect(h.exec.mock.calls.some(([, args]) => args.includes("status") || args.includes("show-ref"))).toBe(false);
+	const id = h.history().pending!;
+	const { mapping, ...dispatch } = h.history().matches.get(id)!.dispatch;
+	expect(dispatch).toMatchObject({ baseSha: base, category: "herder", description: "T1 · marker" });
+	const report = h.sendMessage.mock.calls[0][0].content as string;
+	for (const visible of ["T1 · marker", "Gate unit passed", tree(1), tree(2)]) expect(report).toContain(visible);
+	expect(report).not.toMatch(/north|alpha|south|beta|run-7|rw-\d|impl-0|step-session|\/repo/);
+
+	const a = mapping.A.modelId === pool.workers[0].modelId ? 0 : 1;
+	const { text } = (await h.vote(id, { verdict: "A", reason: "Handles the edge case" })).content[0];
+	for (const expected of [base, commit(1), commit(2), "beta", "workspace", "herder_check", "neither"]) expect(text).toContain(expected);
+	await flush();
+	expect(step.settled).toBeUndefined();
+	expect(h.history().pending).toBeUndefined();
+	expect(h.activity()).toBe("0 in progress, 0 queued for review, 0 awaiting verdict, 1 awaiting adoption.");
+	await h.vote(id, { adopted: "A", repaired: false });
+	await flush();
+	expect(step.settled).toEqual({ kind: "decided", verdict: "A", reason: "Handles the edge case", adopted: a, commit: undefined });
+	expect(h.activity()).toBe("0 in progress, 0 queued for review, 0 awaiting verdict.");
+});
+
+it("shows a Herder match in the shared widget from its start to the vote", async () => {
+	const h = start();
+	const ui = attachTui(h.ctx);
+	let finish!: () => void;
+	const done = new Promise<void>(resolve => { finish = resolve; });
+	h.herder(async index => { await done; return herderSide(index); });
+	await flush();
+	expect(ui.lines()[0]).toMatch(/Foreman · T1 · marker.*A . working.*B . working/);
+	finish();
+	await flush();
+	expect(ui.lines()[0]).toMatch(/done.*awaiting verdict/);
+	expect(ui.lines()[0]).not.toMatch(/alpha|beta/);
+	await h.vote(h.history().pending!, { verdict: "B", reason: "Better" });
+	expect(ui.lines()[0]).toMatch(/alpha.*beta|beta.*alpha/);
+	h.emit("session_shutdown");
+	expect(ui.lines()).toEqual([]);
+});
+
+it.each([
+	["B", true, commit(9)], ["both", true, commit(9)], ["neither", false, commit(9)], ["neither", false, undefined],
+] as const)("keeps verdict A when the main session adopts %s (repaired %s, commit %s)", async (adopted, repaired, own) => {
+	const h = start();
+	const step = h.herder();
+	await flush();
+	const id = h.history().pending!;
+	const b = h.history().matches.get(id)!.dispatch.mapping.B.modelId === pool.workers[0].modelId ? 0 : 1;
+	await h.vote(id, { verdict: "A", reason: "Better" });
+	await h.vote(id, { adopted, repaired, commit: own });
+	await flush();
+	expect(step.settled).toEqual({ kind: "decided", verdict: "A", reason: "Better", adopted: adopted === "B" ? b : undefined, commit: own });
+	const entries = h.manager.getBranch().flatMap(entry => entry.type === "custom" && entry.customType === "foreman-arena" ? [entry.data] : []);
+	expect(entries.slice(-2)).toEqual([
+		expect.objectContaining({ phase: "verdict", verdict: "A" }), { version: 1, matchId: id, phase: "adoption", adopted, repaired },
+	]);
+});
+
+it("names what is wrong with a Herder adoption and keeps the match open for a corrected call", async () => {
+	const h = start();
+	const step = h.herder();
+	await flush();
+	const id = h.history().pending!;
+	await h.vote(id, { verdict: "tie", reason: "Equal" });
+	for (const [fields, problem] of [
+		[{ repaired: false }, /adopted is missing/], [{ adopted: "A" }, /repaired is missing/],
+		[{ adopted: "A", repaired: true }, /commit is missing/], [{ adopted: "A", repaired: false, commit: commit(9) }, /commit conflicts/],
+		[{ adopted: "neither", repaired: true }, /commit is missing/],
+		[{ adopted: "both", repaired: false }, /repaired must be true/], [{ verdict: "B", reason: "Changed my mind", adopted: "B", repaired: false }, /already recorded/],
+		[{ adopted: "neither", repaired: false, commit: "HEAD~1" }, /descends from the pinned base/],
+		[{ adopted: "neither", repaired: false, commit: base }, /descends from the pinned base/],
+		[{ adopted: "neither", repaired: false, commit: unrelated }, /descends from the pinned base/],
+	] as const) await expect(h.vote(id, fields)).rejects.toThrow(problem);
+	expect(h.history().matches.get(id)?.last.phase).toBe("verdict");
+	expect(step.settled).toBeUndefined();
+	await h.vote(id, { adopted: "neither", repaired: false, commit: commit(9) });
+	await flush();
+	expect(step.settled).toMatchObject({ kind: "decided", commit: commit(9) });
+	const ordinary = (await h.launch()).details.match_id;
+	await flush();
+	await h.vote(ordinary, { verdict: "A", reason: "Better" });
+	await expect(h.vote(ordinary, { adopted: "A", repaired: true, commit: commit(9) })).rejects.toThrow(/only for .* a Herder match/);
+	await h.vote(ordinary, { adopted: "A", repaired: true });
+});
+
+it("delivers one ballot at a time across Herder steps and foreman_arena, whatever a stopped launch leaves behind", async () => {
+	const h = start();
+	h.manager.appendCustomEntry(CONCURRENCY, 2);
+	const [first, second, third] = [h.herder(), h.herder(), h.herder()];
+	await flush();
+	expect(h.sendMessage).toHaveBeenCalledTimes(1);
+	expect(h.activity()).toBe("0 in progress, 2 queued for review, 1 awaiting verdict.");
+	const ids = [h.history().pending!];
+	await h.vote(ids[0], { verdict: "A", reason: "Better" });
+	ids.push(h.history().pending!); // Delivered while the first step waits for its adoption.
+	expect(ids[1]).not.toBe(ids[0]);
+
+	second.controller.abort(); // Its ballot is out, but nobody has voted.
+	await flush();
+	expect(second.settled).toEqual({ kind: "failed", failure: "cancelled" });
+	expect(h.history().matches.get(ids[1])?.last).toMatchObject({ phase: "failed", failure: "cancelled" });
+	expect(h.sendMessage).toHaveBeenCalledTimes(3);
+	ids.push(h.history().pending!);
+	await expect(h.vote(ids[1], { verdict: "A", reason: "Late" })).rejects.toThrow(/phase/);
+
+	first.controller.abort(); // Voted, not adopted.
+	await flush();
+	expect(first.settled).toEqual({ kind: "failed", failure: "cancelled" });
+	expect(h.history().matches.get(ids[0])?.last).toMatchObject({ phase: "verdict", verdict: "A" });
+	await expect(h.vote(ids[0], { adopted: "A", repaired: false })).rejects.toThrow(/no longer waits/);
+
+	const ordinary = (await h.launch()).details.match_id; // The limit counts only the ballot still awaiting a verdict.
+	await flush();
+	expect(h.history().pending).toBe(ids[2]);
+	await h.vote(ids[2], { verdict: "tie", reason: "Equal" });
+	expect(h.history().pending).toBe(ordinary);
+	h.emit("session_shutdown");
+	await flush();
+	expect(third.settled).toEqual({ kind: "failed", failure: "cancelled" });
+});
+
+it("tells Herder, not the main session, why a match held no vote", async () => {
+	const h = start();
+	const failed = h.herder(async index => index ? herderSide(index) : { output: "", failure: "timeout" });
+	await flush();
+	expect(failed.settled).toEqual({ kind: "failed", failure: "timeout" });
+	expect([...h.history().matches.values()].map(match => match.last)).toMatchObject([{ phase: "failed", failure: "timeout" }]);
+	expect(h.sendMessage).not.toHaveBeenCalled();
+
+	h.sendMessage.mockImplementationOnce(() => { throw new Error("private details"); });
+	const undelivered = h.herder();
+	await flush();
+	expect(undelivered.settled).toEqual({ kind: "failed", failure: "error" });
+
+	const off = h.quota(Promise.resolve([{ slot: 1, status: "exhausted" }]));
+	const single = h.herder();
+	await flush();
+	off();
+	h.quota(Promise.resolve([{ slot: 1, status: "exhausted" }, { slot: 2, status: "exhausted" }]));
+	const none = h.herder();
+	await flush();
+	expect([single.settled, none.settled]).toEqual([
+		{ kind: "unavailable", reason: "only one approved worker is eligible" }, { kind: "unavailable", reason: "no approved worker is eligible" },
+	]);
+	expect(h.history().matches.size).toBe(2);
+});
+
+it.each(["replaced pool", "Arena off"])("cancels a running Herder match on %s", async change => {
+	const h = start();
+	let signal!: AbortSignal;
+	const step = h.herder((_index, _worker, _thinking, own) => { signal = own; return new Promise(() => {}); });
+	await flush();
+	h.mode.publish(change === "Arena off" ? { workers: pool.workers } : { ...pool });
+	await flush();
+	expect(signal.aborted).toBe(true);
+	expect(step.settled).toEqual({ kind: "failed", failure: "cancelled" });
+});
+
+it("lets only the live activation publish, serve and withdraw the Herder host", async () => {
+	shared[SESSION] = { modes: new Map(), listeners: new Set() }; // As an older copy of the registry left it.
+	const h = start();
+	const hosts = sessionModes().arenaHosts!;
+	const stale = hosts.get(h.id)!;
+	const again = start(h.manager);
+	const live = hosts.get(h.id)!;
+	expect(live).not.toBe(stale);
+	const run = vi.fn<ArenaMatch["run"]>();
+	const match = { description: "x", category: "herder", baseSha: base, identities: [], signal: new AbortController().signal, run };
+	await expect(stale(match)).resolves.toEqual({ kind: "failed", failure: "cancelled" });
+	h.emit("session_shutdown");
+	expect(hosts.get(h.id)).toBe(live);
+	again.mode.publish({ workers: pool.workers });
+	expect(hosts.has(h.id)).toBe(false);
+	again.mode.publish(pool);
+	expect(hosts.get(h.id)).toBe(live);
+	again.emit("session_shutdown");
+	expect(hosts.has(h.id)).toBe(false);
+	await expect(live(match)).resolves.toEqual({ kind: "failed", failure: "cancelled" });
+	expect(run).not.toHaveBeenCalled();
+});
+
+it("closes a Herder ballot that a crash left pending, so later ballots are delivered", async () => {
+	const h = start();
+	h.herder();
+	await flush();
+	const id = h.history().pending!;
+	delete shared[SESSION]; // A new process: no session_shutdown ran, and nothing of the old activation is left.
+	const again = start(h.manager);
+	expect(again.history().pending).toBeUndefined();
+	expect(again.history().matches.get(id)?.last).toMatchObject({ phase: "failed", failure: "cancelled" });
+	again.herder();
+	await flush();
+	expect(again.sendMessage).toHaveBeenCalledTimes(1);
 });

@@ -1,9 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ArenaFailure as Failure } from "../session-modes.ts";
 
 export const VERDICTS = ["A", "B", "tie", "neither", "inconclusive"] as const;
 export const ADOPTIONS = ["A", "B", "both", "neither"] as const;
 export type Sides<T> = { A: T; B: T };
-export type Failure = "quota" | "timeout" | "cancelled" | "error";
+export type { Failure };
 type Identity = { provider: string; modelId: string; thinking?: string };
 export interface WorkerRecord {
 	sessionId?: string;

@@ -10,6 +10,41 @@ export interface ForemanPool {
 /** Foreman is active only with an explicit pool. */
 export type DelegationMode = "off" | "swarm" | ForemanPool;
 
+export type ArenaFailure = "quota" | "timeout" | "cancelled" | "error";
+
+/** One side of a Herder match. A side with `failure` never reaches the judge. */
+export interface ArenaCandidate {
+	output: string;
+	/** A single commit on `baseSha`; none when the tree is unchanged. */
+	commit?: string;
+	sessionId?: string;
+	durationMs?: number;
+	tokens?: number;
+	failure?: ArenaFailure;
+}
+
+export interface ArenaMatch {
+	description: string;
+	category: string;
+	baseSha: string;
+	/** Names that would tie a candidate to its step, redacted from the judge's report. */
+	identities: readonly string[];
+	signal: AbortSignal;
+	run(index: 0 | 1, worker: ForemanPool["workers"][number], thinking: string | undefined, signal: AbortSignal): Promise<ArenaCandidate>;
+}
+
+export type ArenaOutcome =
+	| { kind: "unavailable"; reason: string }
+	| { kind: "failed"; failure: ArenaFailure }
+	/**
+	 * What the main session decided after its vote: `adopted` is the `run` index of the candidate it used, and `commit`
+	 * its own version, which descends from `baseSha`. With neither, the step has no result.
+	 */
+	| { kind: "decided"; verdict: string; reason: string; adopted?: 0 | 1; commit?: string };
+
+/** Runs one match up to the main session's decision. Never rejects. */
+export type ArenaHost = (match: ArenaMatch) => Promise<ArenaOutcome>;
+
 /** The modes active on each session's current branch, shared across extensions in this process. */
 export interface SessionModesRegistry {
 	modes: Map<string, Set<string>>;
@@ -18,6 +53,8 @@ export interface SessionModesRegistry {
 	foreman?: Map<string, ForemanPool>;
 	/** Pi can load multiple copies of Delegation against the same session id. */
 	delegationOwners?: Map<string, symbol>;
+	/** Published by Delegation while a session's Arena is on; Herder runs its writing steps through it. */
+	arenaHosts?: Map<string, ArenaHost>;
 }
 
 const shared = globalThis as { [SESSION_MODES]?: SessionModesRegistry };
