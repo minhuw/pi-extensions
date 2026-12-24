@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { open, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { Type } from "typebox";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 
@@ -32,7 +33,10 @@ export interface HarnessBase {
 	root: string;
 	command: string;
 	checkCommand?: string;
+	/** Canonical project-relative path -> SHA-256. */
 	files: Record<string, string>;
+	/** Declared path -> its key in `files`. Absent in records saved before it existed. */
+	bindings?: Record<string, string>;
 	repetitions: number;
 	timeoutSeconds: number;
 }
@@ -80,24 +84,29 @@ async function hashHarnessFile(absolute: string): Promise<string> {
 	}
 }
 
-/** Fingerprint declared harness files, rejecting escapes, non-regular files, and files over 4 MiB. */
-export async function fingerprint(cwd: string, files: string[]): Promise<Record<string, string>> {
+/** Hash declared harness files and record where each path leads, rejecting escapes, non-regular files, and files over 4 MiB. */
+export async function fingerprint(cwd: string, files: string[]): Promise<Required<Pick<Harness, "files" | "bindings">>> {
 	const root = await realpath(cwd);
 	const hashes: Record<string, string> = Object.create(null);
+	const bindings: Record<string, string> = Object.create(null);
 	for (const file of files) {
 		if (path.isAbsolute(file)) throw new Error("Benchmark files must be relative to the project.");
-		const absolute = await realpath(path.resolve(root, file));
+		// path.resolve would collapse `link/..` lexically; a command that opens the path follows the link first.
+		const absolute = await realpath(`${root}${path.sep}${file}`);
 		const relative = path.relative(root, absolute);
 		if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("Benchmark file escapes the project.");
+		bindings[file] = relative;
 		if (Object.hasOwn(hashes, relative)) continue;
 		hashes[relative] = await hashHarnessFile(absolute);
 	}
-	return hashes;
+	return { files: hashes, bindings };
 }
-export async function verifyHarness(cwd: string, harness: Pick<Harness, "root" | "files">, messages = PINNED): Promise<void> {
+/** Compare entries regardless of key order, which a saved record does not keep for integer-like names. */
+const sameEntries = (a: Record<string, string>, b: Record<string, string>) => isDeepStrictEqual({ ...a }, { ...b });
+export async function verifyHarness(cwd: string, harness: Pick<Harness, "root" | "files" | "bindings">, messages = PINNED): Promise<void> {
 	if (await realpath(cwd) !== harness.root) throw new Error(messages.moved);
-	const actual = await fingerprint(cwd, Object.keys(harness.files));
-	if (JSON.stringify(actual) !== JSON.stringify(harness.files)) throw new Error(messages.changed);
+	const actual = await fingerprint(cwd, Object.keys(harness.bindings ?? harness.files));
+	if (!sameEntries(actual.files, harness.files) || (harness.bindings && !sameEntries(actual.bindings, harness.bindings))) throw new Error(messages.changed);
 }
 export function parseMetrics(output: string, names: string[]): Record<string, number> {
 	const values: Record<string, number> = Object.create(null);
@@ -160,8 +169,11 @@ async function bash(ctx: ExtensionToolContext, command: string, timeoutSeconds: 
 }
 export async function measure(ctx: ExtensionToolContext, harness: Harness, names: string[], signal: AbortSignal | undefined, assertOwner: () => void, messages = PINNED): Promise<Measurement> {
 	const samples: Record<string, number>[] = [];
-	const run = (command: string) => bash(ctx, command, harness.timeoutSeconds, signal, assertOwner, "Benchmark/check");
-	await verifyHarness(ctx.cwd, harness, messages);
+	// Verifying before every command keeps samples of different files out of one result.
+	const run = async (command: string) => {
+		await verifyHarness(ctx.cwd, harness, messages);
+		return bash(ctx, command, harness.timeoutSeconds, signal, assertOwner, "Benchmark/check");
+	};
 	for (let index = 0; index < harness.repetitions; index++) samples.push(parseMetrics(await run(harness.command), names));
 	if (harness.checkCommand) await run(harness.checkCommand);
 	await verifyHarness(ctx.cwd, harness, messages);
@@ -177,9 +189,9 @@ export interface Side { label: string; samples: Record<string, number>[] }
 /** Run every command once per round, in order (A, B, A, B, …), and return each command's samples. */
 export async function runRounds(ctx: ExtensionToolContext, rounds: Rounds, names: string[], signal: AbortSignal | undefined, messages = PINNED): Promise<Side[]> {
 	const sides: Side[] = rounds.commands.map(({ label }) => ({ label, samples: [] }));
-	await verifyHarness(ctx.cwd, rounds, messages);
 	for (let round = 0; round < rounds.repetitions; round++) {
 		for (const [index, { label, command }] of rounds.commands.entries()) {
+			await verifyHarness(ctx.cwd, rounds, messages);
 			const output = await bash(ctx, command, rounds.timeoutSeconds, signal, () => {}, `Benchmark ${label}`);
 			try { sides[index]!.samples.push(parseMetrics(output, names)); }
 			catch (error) { throw new Error(`Benchmark ${label}: ${(error as Error).message}`, { cause: error }); }

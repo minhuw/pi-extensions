@@ -27,7 +27,7 @@ it.each([
 			await writeFile(join(directory, "measure.mjs"), `process.stdout.write(${JSON.stringify(output)});\n`);
 			return {
 				root: await realpath(directory), command: "node measure.mjs",
-				files: await fingerprint(directory, ["measure.mjs"]), repetitions: 1, timeoutSeconds: 10,
+				...await fingerprint(directory, ["measure.mjs"]), repetitions: 1, timeoutSeconds: 10,
 			};
 		};
 		const valid = await benchmark(`METRIC compile_ms=100\n${logs}`);

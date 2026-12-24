@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateToolArguments } from "@earendil-works/pi-ai";
@@ -137,6 +137,21 @@ it("rejects pinned files that escape the project", async () => {
 	try {
 		await expect(f.call({ commands: [{ command: "a" }], metrics, files: ["../outside.sh"] })).rejects.toThrow();
 		expect(f.ctx.executeTool).not.toHaveBeenCalled();
+	} finally { await f.cleanup(); }
+});
+
+it("rejects a pinned alias that a run swaps with another pinned alias of equal content", async () => {
+	const link = async (directory: string, first: string, second: string) => {
+		for (const [name, target] of [["first.sh", first], ["second.sh", second]] as const) { await rm(join(directory, name), { force: true }); await symlink(target, join(directory, name)); }
+	};
+	const f = await fixture({}, directory => (async () => {
+		await link(directory, "b.sh", "a.sh");
+		return { isError: false, result: { content: [{ type: "text", text: metric(100) }], details: undefined } };
+	}) as unknown as ExtensionToolContext["executeTool"]);
+	try {
+		for (const name of ["a.sh", "b.sh"]) await writeFile(join(f.directory, name), "echo ok\n");
+		await link(f.directory, "a.sh", "b.sh");
+		await expect(f.call({ commands: [{ command: "a" }], metrics, repetitions: 1, files: ["first.sh", "second.sh"] })).rejects.toThrow("Benchmark harness changed.");
 	} finally { await f.cleanup(); }
 });
 

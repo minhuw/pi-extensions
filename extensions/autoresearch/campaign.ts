@@ -74,7 +74,8 @@ export function restoreState(data: unknown): State {
 			|| !Number.isSafeInteger(b.repetitions) || Number(b.repetitions) < 1 || Number(b.repetitions) > 10
 			|| !Number.isSafeInteger(b.timeoutSeconds) || Number(b.timeoutSeconds) < 1 || Number(b.timeoutSeconds) > HARNESS_TIMEOUT_MAX
 			|| !record(b.files) || !Object.keys(b.files).length || Object.keys(b.files).length > HARNESS_FILES_MAX
-			|| !Object.entries(b.files).every(([key, value]) => bounded(key, HARNESS_FILE_MAX) && typeof value === "string" && /^[a-f0-9]{64}$/.test(value))) throw new Error("Invalid benchmark.");
+			|| !Object.entries(b.files).every(([key, value]) => bounded(key, HARNESS_FILE_MAX) && typeof value === "string" && /^[a-f0-9]{64}$/.test(value))
+			|| (b.bindings !== undefined && (!record(b.bindings) || !Object.entries(b.bindings).every(([key, value]) => bounded(key, HARNESS_FILE_MAX) && typeof value === "string" && Object.hasOwn(b.files as object, value))))) throw new Error("Invalid benchmark.");
 	}
 	const names = report?.metrics.map(metric => metric.name) ?? [];
 	if (c.baseline !== undefined && (!names.length || !measurement(c.baseline, names))) throw new Error("Invalid baseline.");

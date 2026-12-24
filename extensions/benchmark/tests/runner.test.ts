@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
@@ -23,7 +23,7 @@ async function fixture(reply: Reply) {
 	} as unknown as ExtensionToolContext;
 	const rounds = async (commands: string[], repetitions: number): Promise<Rounds> => ({
 		root: await realpath(directory), commands: commands.map((command, index) => ({ label: index ? "B" : "A", command })),
-		files: await fingerprint(directory, ["measure.sh"]), repetitions, timeoutSeconds: 10,
+		...await fingerprint(directory, ["measure.sh"]), repetitions, timeoutSeconds: 10,
 	});
 	return { directory, ctx, calls, rounds, cleanup: () => rm(directory, { recursive: true, force: true }) };
 }
@@ -49,14 +49,14 @@ it("runs one command n times", async () => {
 	} finally { await f.cleanup(); }
 });
 
-it("verifies pinned files before the first run and after the last", async () => {
+it.each([2, 4])("verifies pinned files before every run and after the last: changed in run %i of 4", async at => {
 	const changed = await fixture(async (_command, call) => {
-		if (call === 2) await writeFile(join(changed.directory, "measure.sh"), "echo changed\n");
+		if (call === at) await writeFile(join(changed.directory, "measure.sh"), "echo changed\n");
 		return { text: "METRIC ms=1" };
 	});
 	try {
 		await expect(runRounds(changed.ctx, await changed.rounds(["run a", "run b"], 2), ["ms"], undefined)).rejects.toThrow("Benchmark harness changed.");
-		expect(changed.calls).toHaveLength(4);
+		expect(changed.calls).toHaveLength(at);
 	} finally { await changed.cleanup(); }
 	const before = await fixture(() => ({ text: "METRIC ms=1" }));
 	try {
@@ -65,6 +65,23 @@ it("verifies pinned files before the first run and after the last", async () => 
 		await expect(runRounds(before.ctx, rounds, ["ms"], undefined)).rejects.toThrow("Benchmark harness changed.");
 		expect(before.calls).toHaveLength(0);
 	} finally { await before.cleanup(); }
+});
+
+it.each(["rounds", "measure"])("rejects an alias that points elsewhere for one sample and is restored before the final check in %s", async mode => {
+	const f = await fixture(async (_command, call) => {
+		if (call === 1) await point("other.sh");
+		if (call === 2) await point("measure.sh");
+		return { text: "METRIC ms=1" };
+	});
+	const alias = join(f.directory, "alias.sh");
+	const point = async (target: string) => { await rm(alias, { force: true }); await symlink(target, alias); };
+	try {
+		await writeFile(join(f.directory, "other.sh"), "echo ok\n"); await point("measure.sh");
+		const rounds = { ...await f.rounds(["run a"], 2), ...await fingerprint(f.directory, ["alias.sh"]) };
+		await expect(mode === "rounds" ? runRounds(f.ctx, rounds, ["ms"], undefined)
+			: measure(f.ctx, { ...rounds, command: "run a" }, ["ms"], undefined, () => {})).rejects.toThrow("Benchmark harness changed.");
+		expect(f.calls).toHaveLength(1);
+	} finally { await f.cleanup(); }
 });
 
 it("fails on a failing command in the style of measure, and names the side", async () => {

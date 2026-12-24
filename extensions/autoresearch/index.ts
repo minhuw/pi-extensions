@@ -212,7 +212,7 @@ export default function autoresearchExtension(pi: ExtensionAPI): void {
 			const { r, active, assert } = owner(ctx, "prepare");
 			const definitions = updateReport(null, { phase: "measuring", message: "Preparing the baseline.", metrics: params.metrics }, randomUUID(), Date.now());
 			const benchmark: Benchmark = { root: await realpath(ctx.cwd), methodology: params.methodology, command: params.command, checkCommand: params.checkCommand,
-				files: await fingerprint(ctx.cwd, params.files), repetitions: params.repetitions ?? 3, timeoutSeconds: params.timeoutSeconds ?? 120 };
+				...await fingerprint(ctx.cwd, params.files), repetitions: params.repetitions ?? 3, timeoutSeconds: params.timeoutSeconds ?? 120 };
 			assert();
 			const started = Date.now();
 			const baseline = await measure(ctx, benchmark, definitions.metrics.map(metric => metric.name), signal, assert, HARNESS_MESSAGES);

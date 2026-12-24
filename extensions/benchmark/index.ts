@@ -67,7 +67,7 @@ export default function benchmarkExtension(pi: ExtensionAPI): void {
 			const commands = params.commands.map((entry, index) => ({ command: entry.command, label: entry.label ?? (index ? "B" : "A") }));
 			if (commands.length === 2 && commands[0]!.label === commands[1]!.label) throw new Error("The two commands need different labels.");
 			const sides = await runRounds(ctx, {
-				root: await realpath(ctx.cwd), commands, files: await fingerprint(ctx.cwd, params.files ?? []),
+				root: await realpath(ctx.cwd), commands, ...await fingerprint(ctx.cwd, params.files ?? []),
 				repetitions: params.repetitions ?? 5, timeoutSeconds: params.timeoutSeconds ?? 120,
 			}, names, signal);
 			const result = compare(metrics, { objective, errors: params.errorsMetric, work: params.workMetric }, sides);

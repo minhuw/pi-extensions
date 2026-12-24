@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
@@ -831,6 +831,31 @@ it("keeps the exact harness error messages for approval and measurement", async 
 		} finally { Object.assign(h.ctx, { cwd: h.directory }); await rm(moved, { recursive: true, force: true }); }
 		await writeFile(join(h.directory, "measure.sh"), "echo changed again\n");
 		expect(await message(h.tool("autoresearch_measure", {}))).toBe("Benchmark harness changed. Prepare a new baseline and obtain approval again.");
+	} finally { await h.cleanup(); }
+});
+
+it.each(["approve", "resume"])("rejects swapped harness aliases of equal content on %s and recovers once they are restored", async action => {
+	vi.useFakeTimers(); const h = await fixture();
+	const link = async (first: string, second: string) => {
+		for (const [name, target] of [["first.sh", first], ["second.sh", second]] as const) { await rm(join(h.directory, name), { force: true }); await symlink(target, join(h.directory, name)); }
+	};
+	try {
+		await writeFile(join(h.directory, "other.sh"), await readFile(join(h.directory, "measure.sh"))); await link("measure.sh", "other.sh");
+		await h.command("compile faster"); await vi.advanceTimersByTimeAsync(1); await h.enter();
+		await h.baseline({ files: ["first.sh", "second.sh"] }); await h.settle();
+		const key = approvalKey(h.state()!);
+		if (action === "resume") {
+			await h.command("approve"); await vi.advanceTimersByTimeAsync(1); await h.enter(); await h.command("pause");
+			// The reloaded runtime reads the saved record, bindings included.
+			await h.emit("session_start", { reason: "reload" });
+		}
+		const stored = h.state(); const saved = h.entries.length;
+		await link("other.sh", "measure.sh");
+		await expect(h.command(action)).rejects.toThrow("Benchmark harness changed. Prepare a new baseline and obtain approval again.");
+		expect(h.entries).toHaveLength(saved); expect(h.state()).toEqual(stored);
+		await link("measure.sh", "other.sh");
+		await h.command(action); await vi.advanceTimersByTimeAsync(1);
+		expect(h.state()?.campaign).toMatchObject({ state: "running", approved: key });
 	} finally { await h.cleanup(); }
 });
 

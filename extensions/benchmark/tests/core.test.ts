@@ -29,7 +29,7 @@ it("rejects absolute harness paths and paths that escape the root", async () => 
 		const root = join(directory, "project");
 		await mkdir(root); await writeFile(join(root, "measure.sh"), "echo ok\n"); await writeFile(join(directory, "outside.sh"), "echo out\n");
 		await symlink(join(directory, "outside.sh"), join(root, "link.sh"));
-		expect(Object.keys(await fingerprint(root, ["measure.sh"]))).toEqual(["measure.sh"]);
+		expect(Object.keys((await fingerprint(root, ["measure.sh"])).files)).toEqual(["measure.sh"]);
 		await expect(fingerprint(root, [join(root, "measure.sh")])).rejects.toThrow("Benchmark files must be relative to the project.");
 		for (const file of ["../outside.sh", "link.sh", "."]) await expect(fingerprint(root, [file])).rejects.toThrow("Benchmark file escapes the project.");
 	} finally { await rm(directory, { recursive: true, force: true }); }
@@ -55,7 +55,7 @@ it("rejects harness files larger than 4 MiB before reading and accepts exact 4 M
 		const exact = join(directory, "exact.bin");
 		await writeFile(exact, "");
 		await truncate(exact, limit);
-		const exactHashes = await fingerprint(directory, ["exact.bin"]);
+		const { files: exactHashes } = await fingerprint(directory, ["exact.bin"]);
 		expect(exactHashes["exact.bin"]).toBe(createHash("sha256").update(Buffer.alloc(limit)).digest("hex"));
 
 		const over = join(directory, "over.bin");
@@ -79,13 +79,38 @@ it("deduplicates equivalent relative paths by canonical relative path in determi
 		await writeFile(join(directory, "b.ts"), "export const b = 2;\n");
 		await symlink(join(directory, "a.ts"), join(directory, "alias.ts"));
 
-		const single = await fingerprint(directory, ["./a.ts", "dir/../a.ts", "a.ts"]);
+		const { files: single } = await fingerprint(directory, ["./a.ts", "dir/../a.ts", "a.ts"]);
 		expect(Object.keys(single)).toEqual(["a.ts"]);
 		expect(single["a.ts"]).toBe(createHash("sha256").update("export const a = 1;\n").digest("hex"));
 
 		const multi = await fingerprint(directory, ["./b.ts", "dir/../a.ts", "b.ts", "./a.ts", "alias.ts"]);
-		expect(Object.keys(multi)).toEqual(["b.ts", "a.ts"]);
-		await expect(verifyHarness(directory, { root: await realpath(directory), files: multi })).resolves.toBeUndefined();
+		expect(Object.keys(multi.files)).toEqual(["b.ts", "a.ts"]);
+		expect({ ...multi.bindings }).toEqual({ "./b.ts": "b.ts", "dir/../a.ts": "a.ts", "b.ts": "b.ts", "./a.ts": "a.ts", "alias.ts": "a.ts" });
+		await expect(verifyHarness(directory, { root: await realpath(directory), ...multi })).resolves.toBeUndefined();
+	} finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+it.each([
+	{ case: "swapped aliases", declared: ["first.sh", "2"], links: { "first.sh": "a/measure.sh", "2": "b/measure.sh" }, moved: { "first.sh": "b/measure.sh", "2": "a/measure.sh" }, targets: ["a/measure.sh", "b/measure.sh"], sameFiles: true },
+	{ case: "a symlinked parent", declared: ["current/../measure.sh"], links: { current: "a/child" }, moved: { current: "b/child" }, targets: ["a/measure.sh"], sameFiles: false },
+])("rejects $case retargeted to files with equal content", async ({ declared, links, moved, targets, sameFiles }) => {
+	const directory = await mkdtemp(join(tmpdir(), "pi-benchmark-binding-"));
+	const link = async (entries: object) => {
+		for (const [name, target] of Object.entries(entries)) { await rm(join(directory, name), { force: true }); await symlink(target, join(directory, name)); }
+	};
+	try {
+		for (const side of ["a", "b"]) { await mkdir(join(directory, side, "child"), { recursive: true }); await writeFile(join(directory, side, "measure.sh"), "echo ok\n"); }
+		await link(links);
+		const pinned = await fingerprint(directory, declared);
+		expect({ ...pinned.bindings }).toEqual(Object.fromEntries(declared.map((file, index) => [file, targets[index]])));
+		// A JSON round trip reorders integer-like names; the saved record must still verify.
+		const harness = { root: await realpath(directory), ...JSON.parse(JSON.stringify(pinned)) as typeof pinned };
+		await expect(verifyHarness(directory, harness)).resolves.toBeUndefined();
+		await link(moved);
+		expect({ ...(await fingerprint(directory, declared)).files }).toEqual(sameFiles ? { ...pinned.files } : { "b/measure.sh": pinned.files["a/measure.sh"] });
+		await expect(verifyHarness(directory, harness)).rejects.toThrow("Benchmark harness changed.");
+		// A record saved before bindings existed still checks its canonical files.
+		await expect(verifyHarness(directory, { root: harness.root, files: harness.files })).resolves.toBeUndefined();
 	} finally { await rm(directory, { recursive: true, force: true }); }
 });
 
