@@ -25,6 +25,8 @@ interface PendingHandoff {
 	document: string | undefined;
 	/** The request settled with a document; the switch is queued. */
 	ready: boolean;
+	/** A custom message followed the handover; later replies answer it until the user speaks. */
+	held: boolean;
 }
 
 function textOf(content: unknown): string {
@@ -104,7 +106,15 @@ export default function moltExtension(pi: ExtensionAPI): void {
 		const message = event.message;
 		if (message.role === "user") {
 			if (!pending.started && textOf(message.content) === pending.request) pending.started = true;
-		} else if (message.role === "assistant" && pending.started) {
+			// The user may steer the model to rewrite the handover.
+			pending.held = false;
+		} else if (message.role === "custom") {
+			// A background completion delivered after the handover is answered by the following
+			// replies, whatever their stop reason. One that arrives before the handover, such as
+			// between its tool calls, changes nothing. A rewrite committed at agent_before_settle
+			// has no message_end, so the rewritten reply still replaces the document.
+			if (pending.document) pending.held = true;
+		} else if (message.role === "assistant" && pending.started && !pending.held) {
 			// Only the run's last final reply counts. Molt loads before Spokesman, so this is the
 			// model's own text rather than its rewrite.
 			const final = message.stopReason === "stop" && !message.content.some((part) => part.type === "toolCall");
@@ -146,7 +156,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
 						next.ui.notify(`Could not send the handover: ${error instanceof Error ? error.message : String(error)}`, "error");
 					});
 				});
-				if (!switched) ctx.ui.notify("The new session was cancelled; the handover is the last reply in this session.", "warning");
+				if (!switched) ctx.ui.notify("The new session was cancelled; the handover remains in this session.", "warning");
 				return;
 			}
 			pi.appendEntry("pi-extensions.command", { command: "handoff", kind: "extension", extension: "molt" });
@@ -163,7 +173,7 @@ export default function moltExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			const request = handoverRequest(args.trim());
-			pending = { token: randomUUID(), request, started: false, document: undefined, ready: false };
+			pending = { token: randomUUID(), request, started: false, document: undefined, ready: false, held: false };
 			ctx.ui.notify("Writing the handover; Pi continues in a new session when it is done.", "info");
 			pi.sendUserMessage(request);
 		},

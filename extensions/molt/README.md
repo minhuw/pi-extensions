@@ -27,11 +27,11 @@ When the new session starts, Molt selects the recorded model if it differs, appl
 
 `/handoff` sends a handover request to the current session, so the model writes it with the full conversation and the prompt cache, and can use tools to check facts that may have changed, such as git status or running jobs. The request asks for the goal, the user's constraints, the current state with exact paths, commits, and commands, decisions and rejected approaches, risks, and ordered next steps. The text after `/handoff` becomes the new session's task; without it, the new session continues the current work.
 
-When the reply is complete, Pi starts the new session the way `/molt` does and submits the handover, followed by a line naming the previous session id, so the new agent starts working at once. The old session keeps the request and the handover as its last turn.
+When the reply is complete, Pi starts the new session the way `/molt` does and submits the handover, followed by a line naming the previous session id, so the new agent starts working at once. A message that arrives after that reply, such as a background agent finishing, does not replace the handover; if you send a message, the reply to it does. The old session keeps the request and the handover.
 
 - Run it when the agent is idle; it refuses while a response or compaction is running, and in a session without a conversation.
 - Press Escape during the handover to cancel; Pi stays in the current session. A handover that ends in an error also stays.
-- If another extension cancels the switch, the handover remains the last reply of the current session.
+- If another extension cancels the switch, the handover remains in the current session.
 - The new session has no `parentSession` header, so pika records it as a standalone session rather than a child of the old one.
 - Spokesman may rewrite the handover in the old session's transcript; the new session receives the model's original text.
 

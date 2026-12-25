@@ -107,6 +107,26 @@ function firstUserText(messages: readonly { role: string; content?: unknown }[])
 	return Array.isArray(content) ? content.map((part: { text?: string }) => part.text ?? "").join("") : "";
 }
 
+function messageText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content.map((part: { type?: string; text?: string }) => (part?.type === "text" ? part.text ?? "" : "")).join("");
+}
+
+function assistantTexts(manager: SessionManager): string[] {
+	return manager.getBranch().flatMap((entry) => (entry.type === "message" && entry.message.role === "assistant" ? [messageText(entry.message.content)] : []));
+}
+
+const completionMessage = { customType: "background-completion", content: "Agent a1 finished.", display: true };
+
+function steerCompletion(pi: ExtensionAPI): void {
+	pi.sendMessage(completionMessage, { deliverAs: "steer", triggerTurn: true });
+}
+
+function handed(document: string, sessionId: string): string {
+	return `${document}\n\n---\nHanded off from pi session ${sessionId}.`;
+}
+
 it("has the model write a handover, then sends it as the first message of a new session", async () => {
 	const h = await fixture();
 	try {
@@ -229,6 +249,183 @@ it("does not carry settings into a later plain new session after a cancelled swi
 		cancel = false;
 		await h.runtime.newSession();
 		expect(h.state()).toMatchObject({ model: "startup", thinking: "low" });
+		expect(h.errors).toEqual([]);
+	} finally { await h.cleanup(); }
+}, 10_000);
+
+it("keeps the handover when a background completion is steered in after it is written", async () => {
+	let sent = false;
+	const h = await fixture((pi) => {
+		pi.on("turn_end", async (event) => {
+			if (sent || event.message.role !== "assistant" || !messageText(event.message.content).includes("# Handover")) return;
+			sent = true;
+			steerCompletion(pi);
+		});
+	});
+	try {
+		const seen: string[] = [];
+		h.faux.setResponses([
+			answer("We fixed the parser.", seen),
+			answer("# Handover\nRun the parser tests.", seen),
+			answer("Noted: agent a1 finished.", seen),
+			answer("Running them now.", seen),
+		]);
+		await h.runtime.session.prompt("Fix the parser.");
+		const before = h.state();
+		const oldSession = h.runtime.session.sessionManager;
+
+		await h.runtime.session.prompt("/handoff run the parser tests");
+		await vi.waitFor(() => {
+			expect(h.state().id).not.toBe(before.id);
+			expect(h.runtime.session.messages.map((message) => message.role).filter((role) => role !== "system")).toEqual(["user", "assistant"]);
+			expect(h.runtime.session.isIdle).toBe(true);
+		});
+
+		expect(seen).toHaveLength(4);
+		// The completion was handed to the model, and its reply stayed in the old session.
+		expect(seen[2]).toContain("Agent a1 finished.");
+		expect(assistantTexts(oldSession)).toEqual([
+			"We fixed the parser.",
+			"# Handover\nRun the parser tests.",
+			"Noted: agent a1 finished.",
+		]);
+		expect(firstUserText(h.runtime.session.messages)).toBe(handed("# Handover\nRun the parser tests.", before.id));
+		expect(h.errors).toEqual([]);
+	} finally { await h.cleanup(); }
+}, 10_000);
+
+it("lets a steered user message replace the handover after a background completion", async () => {
+	let sent = false;
+	const h = await fixture((pi) => {
+		pi.on("turn_end", async (event) => {
+			if (sent || event.message.role !== "assistant" || !messageText(event.message.content).includes("# Handover")) return;
+			sent = true;
+			steerCompletion(pi);
+			// Extension sendUserMessage drops its promise; the session call resolves once the steer is queued.
+			await h.runtime.session.prompt("Rewrite the handover to say exactly: Run only the parser tests.", { streamingBehavior: "steer" });
+		});
+	});
+	try {
+		const seen: string[] = [];
+		h.faux.setResponses([
+			answer("We fixed the parser.", seen),
+			answer("# Handover\nRun the parser tests.", seen),
+			answer("Noted: agent a1 finished.", seen),
+			answer("Run only the parser tests.", seen),
+			answer("Running them now.", seen),
+		]);
+		await h.runtime.session.prompt("Fix the parser.");
+		const before = h.state();
+		const oldSession = h.runtime.session.sessionManager;
+
+		await h.runtime.session.prompt("/handoff run the parser tests");
+		await vi.waitFor(() => {
+			expect(h.state().id).not.toBe(before.id);
+			expect(h.runtime.session.messages.map((message) => message.role).filter((role) => role !== "system")).toEqual(["user", "assistant"]);
+			expect(h.runtime.session.isIdle).toBe(true);
+		});
+
+		expect(seen).toHaveLength(5);
+		expect(seen[2]).toContain("Agent a1 finished.");
+		expect(seen[3]).toContain("Rewrite the handover to say exactly:");
+		expect(assistantTexts(oldSession)).toEqual([
+			"We fixed the parser.",
+			"# Handover\nRun the parser tests.",
+			"Noted: agent a1 finished.",
+			"Run only the parser tests.",
+		]);
+		expect(firstUserText(h.runtime.session.messages)).toBe(handed("Run only the parser tests.", before.id));
+		expect(h.errors).toEqual([]);
+	} finally { await h.cleanup(); }
+}, 10_000);
+
+it("still takes the next final reply when a completion arrives between the handover's tool calls", async () => {
+	let sent = false;
+	const h = await fixture((pi) => {
+		pi.on("turn_end", async (event) => {
+			if (sent || event.message.role !== "assistant" || !event.message.content.some((part) => part.type === "toolCall")) return;
+			sent = true;
+			steerCompletion(pi);
+		});
+	});
+	try {
+		const seen: string[] = [];
+		h.faux.setResponses([
+			answer("We fixed the parser.", seen),
+			answer([fauxToolCall("bash", { command: "true" })], seen, { stopReason: "toolUse" }),
+			answer("# Handover\nRun the parser tests.", seen),
+			answer("Running them now.", seen),
+		]);
+		await h.runtime.session.prompt("Fix the parser.");
+		const before = h.state();
+		const oldSession = h.runtime.session.sessionManager;
+
+		await h.runtime.session.prompt("/handoff");
+		await vi.waitFor(() => {
+			expect(h.state().id).not.toBe(before.id);
+			expect(h.runtime.session.messages.map((message) => message.role).filter((role) => role !== "system")).toEqual(["user", "assistant"]);
+			expect(h.runtime.session.isIdle).toBe(true);
+		});
+
+		expect(seen).toHaveLength(4);
+		expect(seen[2]).toContain("Agent a1 finished.");
+		expect(seen[2]).toContain("Write a handover");
+		expect(assistantTexts(oldSession).filter((text) => text.trim())).toEqual([
+			"We fixed the parser.",
+			"# Handover\nRun the parser tests.",
+		]);
+		expect(firstUserText(h.runtime.session.messages)).toBe(handed("# Handover\nRun the parser tests.", before.id));
+		expect(h.errors).toEqual([]);
+	} finally { await h.cleanup(); }
+}, 10_000);
+
+it("replaces the handover with a rewrite continued from agent_before_settle", async () => {
+	let corrected = false;
+	const h = await fixture((pi) => {
+		pi.on("agent_before_settle", (event) => {
+			if (corrected) return undefined;
+			const last = event.context.contextMessages.at(-1);
+			if (!last || last.role !== "assistant" || !messageText(last.content).startsWith("# Handover")) return undefined;
+			corrected = true;
+			return {
+				entries: [...event.entries, {
+					type: "custom_message",
+					customType: "rewrite-request",
+					content: "Rewrite the handover. Reply with exactly: # Handover\nLancez les tests.",
+					display: false,
+				}],
+				continue: true,
+			};
+		});
+	});
+	try {
+		const seen: string[] = [];
+		h.faux.setResponses([
+			answer("We fixed the parser.", seen),
+			answer("# Handover\nDraft.", seen),
+			answer("# Handover\nLancez les tests.", seen),
+			answer("Running them now.", seen),
+		]);
+		await h.runtime.session.prompt("Fix the parser.");
+		const before = h.state();
+		const oldSession = h.runtime.session.sessionManager;
+
+		await h.runtime.session.prompt("/handoff");
+		await vi.waitFor(() => {
+			expect(h.state().id).not.toBe(before.id);
+			expect(h.runtime.session.messages.map((message) => message.role).filter((role) => role !== "system")).toEqual(["user", "assistant"]);
+			expect(h.runtime.session.isIdle).toBe(true);
+		});
+
+		expect(seen).toHaveLength(4);
+		expect(seen[2]).toContain("Rewrite the handover.");
+		expect(oldSession.getBranch().some((entry) => entry.type === "custom_message" && entry.customType === "rewrite-request")).toBe(true);
+		expect(assistantTexts(oldSession)).toEqual([
+			"We fixed the parser.",
+			"# Handover\nDraft.",
+			"# Handover\nLancez les tests.",
+		]);
+		expect(firstUserText(h.runtime.session.messages)).toBe(handed("# Handover\nLancez les tests.", before.id));
 		expect(h.errors).toEqual([]);
 	} finally { await h.cleanup(); }
 }, 10_000);
