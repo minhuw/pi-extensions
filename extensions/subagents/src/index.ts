@@ -3415,6 +3415,17 @@ Terse command-style prompts produce shallow, generic work.
     outbox.add({ ids: [task.id], executionIds: [task.id], build: () => message });
   }
 
+  function prepareWorkflowArguments<T>(raw: unknown): T {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw as T;
+    const args = { ...(raw as Record<string, unknown>) };
+    for (const name of ["script", "scriptPath", "name", "resumeFromRunId"]) {
+      const value = args[name];
+      if (typeof value === "string" && !value.trim()) delete args[name];
+    }
+    // `args` is the script's own JSON data, including "", 0, and [].
+    return args as T;
+  }
+
   // Defined unconditionally, registered only when the feature is on — the same
   // shape the Agent tool uses. Keeping the definition out of the `if` means the
   // switch changes exactly one thing: whether pi is ever told about the tool.
@@ -3471,6 +3482,7 @@ Terse command-style prompts produce shallow, generic work.
         Type.String({ description: "Ignored — set the workflow description in the script's `meta` block." }),
       ),
     }),
+    prepareArguments: prepareWorkflowArguments,
 
     renderCall(args, theme) {
       return new Text(

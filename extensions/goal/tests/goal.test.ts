@@ -20,6 +20,13 @@ function fixture(branch: any[] = [], mode = "rpc") {
  return { handlers, tools, ctx, command, start, boundary, branch, sent, events, subscriptions: () => subscriptions, notifications, statuses, aborted: () => aborted, setPending: (v: boolean) => { pending = v; }, setIdle: (v: boolean) => { idle = v; } };
 }
 
+function preparedGoalUpdate(h: ReturnType<typeof fixture>, raw: Record<string, unknown>) {
+ const original = structuredClone(raw);
+ const prepared = h.tools.goal_update.prepareArguments(raw);
+ expect(raw).toEqual(original);
+ return validateToolArguments(h.tools.goal_update, { type: "toolCall", id: "call", name: "goal_update", arguments: prepared });
+}
+
 describe("goal lifecycle", () => {
  it("starts immediately, retains competing entries, and does not duplicate continuation", async () => {
   const h = fixture(); await h.command("build it"); expect(h.sent).toHaveLength(1); h.start();
@@ -415,6 +422,33 @@ describe("managed process waits", () => {
   h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(3); h.start();
   await execute(h, { state: "completed", processIds: [] }); expect(h.statuses.at(-1)).toContain("completed");
  });
+ it("omits every blank optional wake target before validation without changing the call", async () => {
+  const blank = fixture(); await blank.command("objective"); blank.start();
+  const omitted = fixture(); await omitted.command("objective"); omitted.start();
+  const raw = {
+   state: "waiting", reason: "waiting",
+   subagentIds: ["", "  "], processIds: [],
+   subagentExecutions: [{}, { id: "", executionId: " " }],
+   herder: { runId: "", launch: 0 },
+  };
+  const params = preparedGoalUpdate(blank, raw);
+  expect(params).toEqual({ state: "waiting", reason: "waiting" });
+  const withBlanks = await blank.tools.goal_update.execute("", params, undefined, undefined, blank.ctx);
+  const withoutBlanks = await omitted.tools.goal_update.execute("", { state: "waiting", reason: "waiting" }, undefined, undefined, omitted.ctx);
+  expect(withBlanks).toEqual(withoutBlanks);
+  expect(blank.branch.at(-1)).toEqual(omitted.branch.at(-1));
+  expect(blank.tools.goal_update.prepareArguments("not an object")).toBe("not an object");
+ });
+
+ it.each([
+  { subagentExecutions: [{ id: "a", executionId: "" }], error: "subagentExecutions.0.executionId" },
+  { herder: { runId: "r", launch: 0 }, error: "herder.launch" },
+  { herder: { runId: "", launch: 1 }, error: "herder.runId" },
+ ])("keeps a partly filled wake target for validation: $error", async target => {
+  const h = fixture();
+  expect(() => preparedGoalUpdate(h, { state: "waiting", reason: "waiting", ...target })).toThrow(target.error);
+ });
+
  it("rejects processIds beside another target or without waiting", async () => {
   const h = fixture(); await h.command("objective"); h.start();
   await expect(execute(h, { processIds: ["p_1"], subagentIds: ["a"] })).rejects.toThrow(/one wake target/);

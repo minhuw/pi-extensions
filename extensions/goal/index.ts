@@ -26,6 +26,33 @@ function tokens(value: string): number {
  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error("Budget must be a positive whole number of tokens.");
  return Number(value);
 }
+const blankGoalOption = (value: unknown) => typeof value === "string" && !value.trim();
+const missingGoalOption = (value: unknown) => value === undefined || blankGoalOption(value);
+function prepareGoalArguments<T>(raw: unknown): T {
+ if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw as T;
+ const args = { ...(raw as Record<string, unknown>) };
+ for (const name of ["subagentIds", "processIds"]) {
+  const value = args[name];
+  if (blankGoalOption(value)) { delete args[name]; continue; }
+  if (!Array.isArray(value)) continue;
+  const kept = value.filter(item => !blankGoalOption(item));
+  if (kept.length) args[name] = kept; else delete args[name];
+ }
+ const executions = args.subagentExecutions;
+ if (blankGoalOption(executions)) delete args.subagentExecutions;
+ else if (Array.isArray(executions)) {
+  const kept = executions.filter(item => !item || typeof item !== "object" || Array.isArray(item)
+   || !missingGoalOption((item as { id?: unknown }).id) || !missingGoalOption((item as { executionId?: unknown }).executionId));
+  if (kept.length) args.subagentExecutions = kept; else delete args.subagentExecutions;
+ }
+ const herder = args.herder;
+ if (blankGoalOption(herder)) delete args.herder;
+ else if (herder && typeof herder === "object" && !Array.isArray(herder)) {
+  const candidate = herder as { runId?: unknown; launch?: unknown };
+  if (missingGoalOption(candidate.runId) && (candidate.launch === 0 || missingGoalOption(candidate.launch))) delete args.herder;
+ }
+ return args as T;
+}
 function stable(value: unknown): string {
  return JSON.stringify(value, (_key, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v) ?? "undefined";
 }
@@ -183,7 +210,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
    goal = { version: 1, objective, state: "active", budget, usage: 0, reason: "" }; save(ctx); activateTool(); dispatch();
   } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
  } });
- pi.registerTool({ name: "goal_update", label: "Goal Update", defaultActive: false, executionMode: "sequential", description: "Report the active goal completed, blocked, or waiting for external background work. Give an honest evidence-based summary or reason. For waiting, use subagentExecutions with id and executionId returned by background spawn or resume for exact matching, herder runId and launch, or processIds of managed processes to wake when any exits. Legacy subagentIds match any execution of an ID and are ambiguous after resume.", parameters: Type.Object({ state: Type.Union([Type.Literal("completed"), Type.Literal("blocked"), Type.Literal("waiting")]), reason: Type.String({ minLength: 1, maxLength: 2000 }), subagentIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, description: "Legacy agent IDs; ambiguous when an agent is resumed." })), subagentExecutions: Type.Optional(Type.Array(Type.Object({ id: Type.String({ minLength: 1 }), executionId: Type.String({ minLength: 1 }) }), { minItems: 1, description: "Exact agent and execution ID pairs from background spawn or resume; wake on any." })), herder: Type.Optional(Type.Object({ runId: Type.String({ minLength: 1 }), launch: Type.Integer({ minimum: 1 }) })), processIds: Type.Optional(Type.Array(Type.String(), { description: "Managed process IDs from process_start or from a bash command that moved to the background; wake when any exits." })) }), async execute(_id, params, _signal, _update, ctx) {
+ pi.registerTool({ name: "goal_update", label: "Goal Update", defaultActive: false, executionMode: "sequential", description: "Report the active goal completed, blocked, or waiting for external background work. Give an honest evidence-based summary or reason. For waiting, use subagentExecutions with id and executionId returned by background spawn or resume for exact matching, herder runId and launch, or processIds of managed processes to wake when any exits. Legacy subagentIds match any execution of an ID and are ambiguous after resume.", parameters: Type.Object({ state: Type.Union([Type.Literal("completed"), Type.Literal("blocked"), Type.Literal("waiting")]), reason: Type.String({ minLength: 1, maxLength: 2000 }), subagentIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, description: "Legacy agent IDs; ambiguous when an agent is resumed." })), subagentExecutions: Type.Optional(Type.Array(Type.Object({ id: Type.String({ minLength: 1 }), executionId: Type.String({ minLength: 1 }) }), { minItems: 1, description: "Exact agent and execution ID pairs from background spawn or resume; wake on any." })), herder: Type.Optional(Type.Object({ runId: Type.String({ minLength: 1 }), launch: Type.Integer({ minimum: 1 }) })), processIds: Type.Optional(Type.Array(Type.String(), { description: "Managed process IDs from process_start or from a bash command that moved to the background; wake when any exits." })) }), prepareArguments: prepareGoalArguments, async execute(_id, params, _signal, _update, ctx) {
   if (!owned || !goal || goal.state !== "active") throw new Error("No active goal owns this run.");
   if (!params.reason.trim()) throw new Error("An honest summary or reason is required.");
   const processIds = params.processIds?.filter(id => id.trim()) ?? [];

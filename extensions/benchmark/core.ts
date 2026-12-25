@@ -3,7 +3,7 @@ import { constants as fsConstants } from "node:fs";
 import { open, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { Type } from "typebox";
+import { Type, type Static, type TSchema } from "typebox";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 
 export const LINE_PATTERN = "^[^\\x00-\\x1f\\x7f-\\x9f]+$";
@@ -49,6 +49,46 @@ const MAX_HARNESS_FILE_BYTES = 4 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 const OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
 export function record(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value); }
+
+interface ArgumentSchema {
+	minimum?: number;
+	properties?: Record<string, ArgumentSchema>;
+	required?: string[];
+	items?: ArgumentSchema;
+}
+const blankArgument = (value: unknown) => typeof value === "string" && !value.trim();
+function prepareObjectArguments(schema: ArgumentSchema, raw: Record<string, unknown>): Record<string, unknown> {
+	const args = { ...raw };
+	const required = schema.required ?? [];
+	for (const [name, value] of Object.entries(raw)) {
+		const field = schema.properties?.[name];
+		if (!field) continue;
+		let items = value;
+		if (!required.includes(name)) {
+			if (blankArgument(value) || (value === 0 && (field.minimum ?? 0) > 0)) {
+				delete args[name];
+				continue;
+			}
+			if (Array.isArray(value)) {
+				const kept = value.filter(item => !blankArgument(item));
+				if (kept.length) args[name] = kept;
+				else { delete args[name]; continue; }
+				items = kept;
+			}
+		}
+		if (Array.isArray(items) && field.items?.properties) {
+			args[name] = items.map(item => record(item) ? prepareObjectArguments(field.items!, item) : item);
+		}
+	}
+	return args;
+}
+
+/** For `prepareArguments`: a copy of `raw` without blank optional fields, and without 0 where the schema's minimum is above it. Required fields stay for validation. */
+export function omitBlankOptionals<T extends TSchema>(schema: T, raw: unknown): Static<T> {
+	if (!record(raw)) return raw as Static<T>;
+	return prepareObjectArguments(schema as ArgumentSchema, raw) as Static<T>;
+}
+
 export const bounded = (value: unknown, max: number): value is string => typeof value === "string" && value.trim().length > 0 && value.length <= max;
 
 async function hashHarnessFile(absolute: string): Promise<string> {

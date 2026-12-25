@@ -4,7 +4,7 @@ import { Type } from "typebox";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Markdown } from "@earendil-works/pi-tui";
 import { Parameters, renderReport, SNAPSHOT, STATUS_KEY, summary, updateReport } from "./report.ts";
-import { fingerprint, measure, verifyHarness } from "../benchmark/core.ts";
+import { fingerprint, measure, omitBlankOptionals, verifyHarness } from "../benchmark/core.ts";
 import { approvalKey, BaselineParameters, DISPATCH_LIMIT_MS, duration, emptyState, HARNESS_MESSAGES, ITERATION, ITERATION_LIMIT_MS, LIFETIME_MS, measuredReport, prompt, proposal, ranges, restoreState, SETUP_LIMIT_MS, terminal, type Benchmark, type State } from "./campaign.ts";
 
 const DISPLAY = "autoresearch:display";
@@ -208,6 +208,7 @@ export default function autoresearchExtension(pi: ExtensionAPI): void {
 		name: "autoresearch_baseline", label: "Research Baseline", defaultActive: false, executionMode: "sequential", reachesTools: () => ["bash"],
 		description: "During /autoresearch setup, register the methodology and metric definitions, execute the baseline command through bash, parse METRIC name=value output, and request user review. This does not approve or start optimization. The user must run /autoresearch approve. List every measurement/check harness file to pin its contents.",
 		parameters: BaselineParameters,
+		prepareArguments: raw => omitBlankOptionals(BaselineParameters, raw),
 		async execute(_id, params, signal, _update, ctx) {
 			const { r, active, assert } = owner(ctx, "prepare");
 			const definitions = updateReport(null, { phase: "measuring", message: "Preparing the baseline.", metrics: params.metrics }, randomUUID(), Date.now());

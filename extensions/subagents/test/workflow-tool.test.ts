@@ -17,6 +17,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentManager } from "../src/agent-manager.js";
@@ -742,6 +743,44 @@ describe("SubagentWorkflow tool — script vs scriptPath vs name", () => {
   });
 
   const workflowCtx = () => ctx({ cwd: hermetic.dir });
+
+  async function callValidated(raw: Record<string, unknown>, id = "tc-validated") {
+    const tool = tools.get("SubagentWorkflow");
+    const original = structuredClone(raw);
+    const prepared = tool.prepareArguments(raw);
+    expect(raw).toEqual(original);
+    const params = validateToolArguments(tool, { type: "toolCall", id, name: tool.name, arguments: prepared });
+    return tool.execute(id, params, undefined, undefined, workflowCtx());
+  }
+
+  it.each([{ args: "" }, { args: 0 }, { args: [] }])("resumes with blank source fields and unchanged args $args", async ({ args }) => {
+    const complete = vi.spyOn(workflowTasks, "completeWorkflowTask");
+    const script = `${inlineScript}return { args, resumed: true };\n`;
+    const started = await callValidated({ script, scriptPath: " ", name: "", resumeFromRunId: "", args }, "tc-original");
+    const firstId = startedTaskId(started);
+    expect(textOf(started)).toMatch(/started in the background/);
+    await awaitNotification(firstId);
+
+    const resumeRaw = { resumeFromRunId: firstId, script: "", scriptPath: "", name: " ", args };
+    const resumed = await callValidated(resumeRaw, "tc-resume-blank");
+    const resumeId = startedTaskId(resumed);
+    expect(textOf(resumed)).toMatch(/started in the background/);
+    expect(textOf(resumed)).toContain(`Nothing to replay from ${firstId}`);
+    await awaitNotification(resumeId);
+
+    const task = complete.mock.calls.find(([candidate]) => candidate.id === resumeId)?.[0];
+    // An empty journal deliberately leaves `resumedFrom` unset; reaching the
+    // original script with these args is what proves the blank source fields were gone.
+    expect(task).toMatchObject({ status: "completed", script, args, value: { args, resumed: true } });
+    expect(tools.get("SubagentWorkflow").prepareArguments(null)).toBeNull();
+  });
+
+  it("still validates a partly filled resume id and non-string source fields", async () => {
+    await expect(callValidated({ script: inlineScript, resumeFromRunId: "not-a-run-id" })).rejects.toThrow("resumeFromRunId");
+    const zero = { script: 0 };
+    expect(tools.get("SubagentWorkflow").prepareArguments(zero)).toEqual(zero);
+    await expect(callValidated({ script: {} })).rejects.toThrow("script");
+  });
 
   it("runs the inline script when only `script` is given, and persists it", async () => {
     const result = await tools.get("SubagentWorkflow").execute("tc-1", { script: inlineScript }, undefined, undefined, workflowCtx());

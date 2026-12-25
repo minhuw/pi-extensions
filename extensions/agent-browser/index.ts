@@ -422,6 +422,16 @@ export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<
 	}
 }
 
+function prepareAgentBrowserArguments<T>(raw: unknown): T {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw as T;
+	const args = { ...(raw as Record<string, unknown>) };
+	for (const name of ["session", "cwd", "timeoutMs"]) {
+		const value = args[name];
+		if (typeof value === "string" && !value.trim() || name === "timeoutMs" && value === 0) delete args[name];
+	}
+	return args as T;
+}
+
 const AgentBrowserToolParameters = Type.Object({
 	argv: Type.Array(Type.String({ minLength: 1 }), {
 		minItems: 1,
@@ -541,6 +551,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 		promptSnippet:
 			"Drive an isolated browser session with agent-browser CLI (open, snapshot, click/fill @ref, inline screenshot, close).",
 		parameters: AgentBrowserToolParameters,
+		prepareArguments: prepareAgentBrowserArguments,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			lastCtx = ctx;
 			const piKey = deriveBrowserSessionId(ctx);

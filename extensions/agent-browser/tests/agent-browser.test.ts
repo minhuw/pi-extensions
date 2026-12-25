@@ -951,6 +951,42 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 		}
 	});
 
+	it("omits blank optional tool fields while preserving required argv items and rejecting other invalid values", async () => {
+		const h = await startPiSession();
+		try {
+			const raw = { argv: ["snapshot", "-i"], session: "", cwd: " ", timeoutMs: 0 };
+			const original = structuredClone(raw);
+			h.faux.setResponses([
+				fauxAssistantMessage([fauxToolCall("agent_browser", raw)]),
+				fauxAssistantMessage("snapshot complete"),
+			]);
+			await h.session.prompt("take a snapshot");
+			expect(raw).toEqual(original);
+			expect(h.toolResultMessages()[0]?.isError).toBe(false);
+			const invocation = (await readInvocations()).at(-1)!;
+			expect(invocation.argv).toEqual(raw.argv);
+			expect(invocation.cwd).toBe(await fs.promises.realpath(projectCwd));
+			expect(invocation.session).toBe(deriveBrowserSessionId(h.session));
+
+			h.faux.setResponses([
+				fauxAssistantMessage([
+					fauxToolCall("agent_browser", { argv: ["snapshot"], timeoutMs: 1 }),
+					fauxToolCall("agent_browser", { argv: [""] }),
+				]),
+				fauxAssistantMessage("invalid calls rejected"),
+			]);
+			await h.session.prompt("reject invalid calls");
+			const results = h.toolResultMessages();
+			expect(results.at(-2)?.isError).toBe(true);
+			expect(results.at(-2)?.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("timeoutMs") });
+			expect(results.at(-1)?.isError).toBe(true);
+			expect(results.at(-1)?.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("argv.0") });
+			expect(await readInvocations()).toHaveLength(1);
+		} finally {
+			await h.dispose();
+		}
+	});
+
 	it("keeps two Pi runtimes independent when one shuts down", async () => {
 		function hasBrowserHook() {
 			const hooks = (globalThis as Record<symbol, unknown>)[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined;

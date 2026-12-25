@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
 import extension from "../index.ts";
@@ -53,7 +54,7 @@ async function fixture(mode: "tui" | "rpc" | "print" = "tui") {
 	const settle = async (aborted = false) => {
 		idle = true; await emit("agent_before_settle", { outcome: aborted ? "aborted" : "completed" }); await emit("agent_settled", { aborted });
 	};
-	return { directory, ctx, pi, commands, entries, messages, statuses, emit, state, tool, shown, baseline, enter, settle,
+	return { directory, ctx, pi, tools, commands, entries, messages, statuses, emit, state, tool, shown, baseline, enter, settle,
 		command: (text: string) => commands.get("autoresearch").handler(text, ctx),
 		idle: (value: boolean) => { idle = value; }, queued: (value: boolean) => { queued = value; },
 		values: (next: number[]) => { values = next; },
@@ -88,6 +89,39 @@ it("prepares a real baseline proposal and never dispatches optimization until an
 		expect(h.state()?.campaign).toMatchObject({ state: "complete", iterations: 2 });
 		expect(h.messages.filter(message => message.customType === ITERATION)).toHaveLength(3);
 	} finally { await h.cleanup(); expect(vi.getTimerCount()).toBe(0); }
+});
+
+it("prepares a baseline with blank optional fields omitted and still rejects required files and metric fields", async () => {
+	vi.useFakeTimers(); const h = await fixture();
+	try {
+		await h.command("compile faster"); await vi.advanceTimersByTimeAsync(1); await h.enter();
+		const raw = {
+			methodology: "Measure compilation three times using the default timeout and no correctness check.",
+			command: "bash measure.sh", checkCommand: " ", files: ["measure.sh"],
+			repetitions: 0, timeoutSeconds: 0,
+			metrics: [{ name: "compile_ms", label: "", unit: " ", role: "", direction: "lower" }],
+		};
+		const original = structuredClone(raw);
+		const tool = h.tools.get("autoresearch_baseline");
+		const prepared = tool.prepareArguments(raw);
+		expect(raw).toEqual(original);
+		const params = validateToolArguments(tool, { type: "toolCall", id: "call", name: tool.name, arguments: prepared });
+		await h.tool("autoresearch_baseline", params);
+		expect(h.state()?.campaign?.benchmark).toMatchObject({ checkCommand: undefined, repetitions: 3, timeoutSeconds: 120 });
+		expect(h.state()?.report?.metrics[0]).toMatchObject({ label: "compile_ms", unit: "", role: "objective" });
+
+		for (const files of [[], [""], ["measure.sh", ""]]) {
+			const invalid = { ...raw, files };
+			expect(() => {
+				const next = tool.prepareArguments(invalid);
+				expect(invalid).toMatchObject({ files });
+				validateToolArguments(tool, { type: "toolCall", id: "call", name: tool.name, arguments: next });
+			}).toThrow("files");
+		}
+		const missingName = { ...raw, metrics: [{ label: "Compile", direction: "lower" }] };
+		expect(() => validateToolArguments(tool, { type: "toolCall", id: "call", name: tool.name, arguments: tool.prepareArguments(missingName) })).toThrow("metrics.0.name");
+		expect(h.ctx.executeTool).toHaveBeenCalledTimes(3);
+	} finally { await h.cleanup(); }
 });
 
 it("lets the setup pass report progress after its baseline", async () => {

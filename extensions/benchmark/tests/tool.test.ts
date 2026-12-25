@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import { createBashTool, type BashToolInput, type ExtensionAPI, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
+import { Type } from "typebox";
+import { omitBlankOptionals } from "../core.ts";
 import extension from "../index.ts";
 
 /** The registered tool behind Pi's own argument validation, with a ctx whose bash replies from `outputs` unless `run` supplies one. */
@@ -20,7 +22,10 @@ async function fixture(outputs: Record<string, string[]> = {}, run?: (directory:
 	} as unknown as ExtensionToolContext;
 	const tool = tools.get("benchmark_compare");
 	const call = async (args: Record<string, unknown>) => {
-		const params = validateToolArguments(tool, { type: "toolCall", id: "call", name: tool.name, arguments: args as any });
+		const original = structuredClone(args);
+		const prepared = tool.prepareArguments(args);
+		expect(args).toEqual(original);
+		const params = validateToolArguments(tool, { type: "toolCall", id: "call", name: tool.name, arguments: prepared as any });
 		return tool.execute("call", params, undefined, undefined, ctx) as Promise<{ content: { type: string; text: string }[]; details: any }>;
 	};
 	return { directory, tools, tool, ctx, call, cleanup: () => rm(directory, { recursive: true, force: true }) };
@@ -104,6 +109,41 @@ it("defaults to 5 repetitions, a 120-second timeout, and the first metric as the
 	} finally { await f.cleanup(); }
 });
 
+it("treats blank optional scalar, list, and nested metric fields as omitted", async () => {
+	const f = await fixture({ a: Array.from({ length: 10 }, () => metric(100)) });
+	try {
+		const raw = {
+			commands: [{ command: "a", label: "" }],
+			metrics: metrics.map((metric, index) => ({ ...metric, label: index === 0 ? " " : "", unit: "", role: "" })),
+			errorsMetric: "", workMetric: " ", repetitions: 0, timeoutSeconds: 0, files: [""],
+		};
+		const minimalMetrics = metrics.map(({ name, direction }) => ({ name, direction }));
+		const withBlanks = await f.call(raw);
+		const withoutBlanks = await f.call({ commands: [{ command: "a" }], metrics: minimalMetrics });
+		expect(withBlanks).toEqual(withoutBlanks);
+		expect(f.ctx.executeTool).toHaveBeenCalledTimes(10);
+		expect(f.ctx.executeTool).toHaveBeenLastCalledWith("bash", { command: "a", timeout: 120 }, { signal: undefined });
+		expect(f.tool.prepareArguments([])).toEqual([]);
+	} finally { await f.cleanup(); }
+});
+
+it("omits an optional 0 only where the schema does not accept it", () => {
+	const schema = Type.Object({ count: Type.Optional(Type.Integer({ minimum: 1 })), offset: Type.Optional(Type.Integer({ minimum: 0 })), value: Type.Optional(Type.Number()) });
+	expect(omitBlankOptionals(schema, { count: 0, offset: 0, value: 0 })).toEqual({ offset: 0, value: 0 });
+});
+
+it.each([
+	{ case: "a blank required command", args: { commands: [{ command: "" }] }, error: "commands.0.command:" },
+	{ case: "a blank required metric name", args: { metrics: [{ name: "", direction: "lower" }] }, error: "metrics.0.name:" },
+	{ case: "a blank required metric direction", args: { metrics: [{ name: "ms", direction: "" }] }, error: "metrics.0.direction:" },
+])("still rejects $case", async ({ args, error }) => {
+	const f = await fixture();
+	try {
+		await expect(f.call({ metrics, ...args })).rejects.toThrow(error);
+		expect(f.ctx.executeTool).not.toHaveBeenCalled();
+	} finally { await f.cleanup(); }
+});
+
 it.each([
 	{ case: "two objectives", args: { metrics: [{ name: "ms", direction: "lower", role: "objective" }, { name: "ops", direction: "higher", role: "objective" }] }, error: "Mark exactly one metric as the objective." },
 	{ case: "errorsMetric not among the metrics", args: { errorsMetric: "failures" }, error: "errorsMetric 'failures' must be one of the metrics." },
@@ -113,7 +153,7 @@ it.each([
 	{ case: "duplicate metric names", args: { metrics: [{ name: "ms", direction: "lower" }, { name: "ms", direction: "higher" }] }, error: "Metric names must be unique." },
 	{ case: "equal labels", args: { commands: [{ command: "a", label: "X" }, { command: "b", label: "X" }] }, error: "The two commands need different labels." },
 	{ case: "21 repetitions", args: { repetitions: 21 }, error: "repetitions: expected <= 20" },
-	{ case: "0 repetitions", args: { repetitions: 0 }, error: "repetitions:" },
+	{ case: "-1 repetitions", args: { repetitions: -1 }, error: "repetitions:" },
 	{ case: "a 1801-second timeout", args: { timeoutSeconds: 1801 }, error: "timeoutSeconds:" },
 	{ case: "no commands", args: { commands: [] }, error: "commands:" },
 	{ case: "three commands", args: { commands: [{ command: "a" }, { command: "b" }, { command: "c" }] }, error: "commands:" },

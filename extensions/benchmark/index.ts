@@ -1,7 +1,7 @@
 import { realpath } from "node:fs/promises";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { cell, compare, fingerprint, formatChange, HARNESS_COMMAND_MAX, HARNESS_FILE_MAX, HARNESS_FILES_MAX, HARNESS_TIMEOUT_MAX, line, metricBaseFields, METRIC_MAX_ITEMS, METRIC_MIN_ITEMS, runRounds, spread, type Comparison, type MetricDefinition, type Side } from "./core.ts";
+import { cell, compare, fingerprint, formatChange, HARNESS_COMMAND_MAX, HARNESS_FILE_MAX, HARNESS_FILES_MAX, HARNESS_TIMEOUT_MAX, line, metricBaseFields, METRIC_MAX_ITEMS, METRIC_MIN_ITEMS, omitBlankOptionals, runRounds, spread, type Comparison, type MetricDefinition, type Side } from "./core.ts";
 
 const Parameters = Type.Object({
 	commands: Type.Array(Type.Object({
@@ -49,6 +49,7 @@ export default function benchmarkExtension(pi: ExtensionAPI): void {
 		description: "Measure one shell command, or compare two, through bash. Runs each command `repetitions` times; two commands alternate A, B, A, B. Every run must print one `METRIC name=value` line per declared metric. Reports each metric's median, min–max range, and sample count, the median change of B against A, and a verdict on the objective metric: inconclusive (with its reason) when the errors metric is above zero in any run, the work metric differs between runs, or a side has fewer than 2 samples; no measurable difference when the objective's ranges overlap; otherwise B is better or worse than A. Declare errorsMetric and workMetric so failed or skipped work is caught. Listed files are pinned and must not change during the measurement. Stores nothing.",
 		promptSnippet: "Measure one command or compare two from METRIC lines, with medians, ranges, and a verdict.",
 		parameters: Parameters,
+		prepareArguments: raw => omitBlankOptionals(Parameters, raw),
 		async execute(_id, params, signal, _update, ctx) {
 			const names = params.metrics.map(metric => metric.name);
 			if (new Set(names).size !== names.length) throw new Error("Metric names must be unique.");
