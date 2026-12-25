@@ -70,7 +70,7 @@ The main model drives a run with these tools. All except `herder_run`, `herder_p
 | --- | --- |
 | `herder_run` | `action: "start"` creates a run for `goal` as `/herder <goal>` does and returns the instructions as its result. `"status"` shows the run, parked runs, and any other unfinished runs. `"approve_goal"` validates `goal.md` and asks you to approve it (interactive only). `"record_decision"` journals a question and your answer, given between launches. `"abort"` stops and abandons the run after your confirmation (interactive only). |
 | `herder_workflow` | `mode: "validate"` compiles a script and dry-runs it without agents. `"run"` launches `script` or `scriptPath` with `args` in the background and returns the launch number; a follow-up message reports the result. `resume: n` replays launch `n`. `"review"` approves the pending [Foreman review](#foreman-and-herder). `"stop"` stops the running launch. |
-| `herder_step` | Run one agent step directly. It takes the same options as a script's `agent()`. |
+| `herder_step` | Run one agent step directly. It takes the same options as a script's `agent()`. With [Foreman Arena](#foreman-and-herder) on, a writing step runs in the background as a launch. |
 | `herder_integrate` | Integrate a step key or commit with a commit `message`, an optional `task`, optional `checks`, and in Foreman mode a `review`. A `gate_failed` step is refused, by key or by its commit. |
 | `herder_check` | Run checks (default: all) at the integration head or at a given commit. |
 | `herder_verify` | Verify the run and compute the verdict. |
@@ -148,7 +148,7 @@ max_fix_attempts: 3
   - `timeout` takes values such as `30s`, `10m`, `1h`, or `1h30m`. The default is 10 minutes, and the process group is killed when it runs out.
   - `integrate: yes` runs the check before every integration. Every check runs at verification.
 - **Budget:**
-  - `max_agents` caps step agent starts for the run (`agent()` and `herder_step`), at most 400. The verifier and curator do not count, so a spent budget never blocks verification or delivery.
+  - `max_agents` caps step agent starts for the run (`agent()` and `herder_step`), at most 400. An Arena match starts two. The verifier and curator do not count, so a spent budget never blocks verification or delivery.
   - `max_fix_attempts` is the fix-loop cap that scripts honor (default 3).
 
 Checks and agents run in fresh Herder worktrees checked out at a commit. Ignored files such as installed dependencies and build output are not there, so a check must prepare what it needs.
@@ -157,9 +157,13 @@ Checks and agents run in fresh Herder worktrees checked out at a commit. Ignored
 
 ## Foreman and Herder
 
-While [Foreman mode](../delegation/README.md#foreman-mode) is on, an approved worker runs each writing attempt, and the main agent must review each change before it is integrated. Read-only roles, the verifier, and the curator keep their own models.
+While [Foreman mode](../delegation/README.md#foreman-mode) is on, approved workers run the writing steps, and the main agent must review each change before it is integrated. With Arena on, two workers compete on each writing step; with it off, one worker runs each attempt. Read-only roles, the verifier, and the curator keep their own models.
 
-- **Worker choice:** Herder skips unavailable and exhausted workers, prefers confirmed quota, then the worker used least in the run. A failed lookup stops the attempt.
+- **Worker choice without Arena:** Herder skips unavailable and exhausted workers, prefers confirmed quota, then the worker used least in the run. A failed lookup stops the attempt.
+- **Arena:** two workers do the step separately, each in its own worktree with the step's gates. The main agent compares the results blind and votes with `foreman_verdict`; the vote only scores the two models. A second call decides what the step publishes: a candidate unchanged, the main agent's own commit (a modified, combined, or new version, on which the gates run again), or nothing, which fails the step.
+  - The launch waits for that decision. If Pi restarts before it, resuming the launch runs both workers again.
+  - If only one worker is eligible, it runs the step alone. If one of the two fails, the step uses the other's result without a vote. Both cases add a warning.
+  - Turning Arena off or changing the worker pool cancels a running match, and its step fails.
 - **Direct steps:** the main agent inspects `git diff <integration-head>...<commit>`, runs the relevant checks with `herder_check`, and passes its findings as `review` to `herder_integrate`, which refuses the change without them.
 - **Workflows:** when a candidate passes the integration checks, the launch pauses before the line advances. A message names the candidate, its parent, the check results, and the commands to run; `/herder status` shows the same. `herder_workflow { mode: "review", commit: "<full candidate SHA>", review: "<findings>" }` approves exactly that candidate. To reject it, stop the launch, fix the issue, and relaunch.
 

@@ -16,7 +16,7 @@ The collection loads this extension automatically; use `/reload` after installin
 /foreman <provider/model> [more provider/model ...] [thinking]
                               set and activate an exact worker pool
 /foreman arena [on | off | status]   control blind comparisons, enabled on entry
-/foreman concurrency [positive integer]   show or set outstanding Arena matches (default 5)
+/foreman concurrency [positive integer]   show or set the foreman_arena match limit (default 5)
 ```
 
 ## Swarm mode
@@ -62,9 +62,9 @@ In Foreman mode the main session designs and reviews, and only the workers you a
 
 The choice is saved in `<agentDir>/foreman.json`, and `/foreman` reuses it in later sessions. A branch that already has a pool keeps its own. Reuse needs every saved provider and model to be available still; otherwise, choose again. An unreadable file is ignored with a warning.
 
-Entering Foreman turns Arena on: `foreman_arena` gives two workers the same coding task and compares the results blind. `/foreman arena off` returns to one worker per task, and `/foreman concurrency` limits the open matches. The Arena setting belongs to the branch and is not saved in the file.
+Entering Foreman turns Arena on: `foreman_arena` gives two workers the same coding task and compares the results blind. `/foreman arena off` returns to one worker per task. `/foreman concurrency` limits new `foreman_arena` matches: every match without a verdict counts, Herder's included. The Arena setting belongs to the branch and is not saved in the file.
 
-Herder picks one approved worker per writing attempt and starts no Arena match. See [Foreman and Herder](../herder/README.md#foreman-and-herder).
+Herder runs each writing step as an Arena match too, under its own limits instead of `/foreman concurrency`. With Arena off, it picks one approved worker per writing attempt. See [Foreman and Herder](../herder/README.md#foreman-and-herder).
 
 ## Coach
 
