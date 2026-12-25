@@ -22,8 +22,9 @@ export function arenaHost(sessionId: string): ArenaHost | undefined {
  * including an Arena candidate with its drawn worker, passes through unchanged.
  */
 export function withForemanWorkers(pi: ExtensionAPI, context: () => ExtensionContext, runner: AgentRunner): AgentRunner {
-	// One runner per held run. Count canonical routes so aliases don't buy extra turns.
+	// One runner per held run. Count and remember canonical routes so aliases don't buy extra turns.
 	const counts = new Map<string, number>();
+	const limited = new Map<string, AgentError>();
 	return {
 		async run(request) {
 			if (!request.step || !request.role.write || request.worker) return runner.run(request);
@@ -69,13 +70,36 @@ export function withForemanWorkers(pi: ExtensionAPI, context: () => ExtensionCon
 			if (quota.rows.length === 0) throw fatal("the worker quota or catalog lookup was cancelled or invalidated.");
 			if (!quota.isCurrent()) throw fatal("a worker route changed during lookup.");
 
-			const eligible = [...foremanCandidates(pool, quota.rows).values()];
+			// Pinned Arena candidates bypass this wrapper; an unavailable-match fallback stays unchanged too.
+			const rotate = pool.arena !== true;
+			const candidates = [...foremanCandidates(pool, quota.rows).values()];
+			const eligible = candidates.filter(candidate => !rotate || !limited.has(candidate.id));
 			// Prefer confirmed headroom, then the least-used route, preserving slot order on ties.
 			const [chosen] = eligible.sort((a, b) => Number(b.verified) - Number(a.verified) || (counts.get(a.id) ?? 0) - (counts.get(b.id) ?? 0));
-			if (!chosen) throw fatal("no approved worker is eligible.");
+			if (!chosen) {
+				const exhausted = rotate && candidates[0] ? limited.get(candidates[0].id) : undefined;
+				if (exhausted) {
+					limited.clear();
+					throw exhausted;
+				}
+				throw fatal("no approved worker is eligible.");
+			}
 			const worker = pool.workers[chosen.slot - 1]!;
 			counts.set(chosen.id, (counts.get(chosen.id) ?? 0) + 1);
-			return runner.run({ ...request, worker: { ...worker }, effort: pool.thinking ?? request.effort });
+			try {
+				return await runner.run({ ...request, worker: { ...worker }, effort: pool.thinking ?? request.effort });
+			} catch (error) {
+				if (!rotate || !(error instanceof AgentError) || error.errorClass !== "usage_limit") throw error;
+				limited.set(chosen.id, error);
+				if (!eligible.some(candidate => !limited.has(candidate.id))) {
+					limited.clear();
+					throw error;
+				}
+				throw new AgentError("rate_limit", error.message, {
+					...(error.cause !== undefined && { cause: error.cause }),
+					...(error.transcriptRef !== undefined && { transcriptRef: error.transcriptRef }),
+				});
+			}
 		},
 	};
 }

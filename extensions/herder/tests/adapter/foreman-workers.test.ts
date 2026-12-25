@@ -3,8 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ForemanQuota } from "../../../foreman-quota.ts";
 import { claimDelegationMode, sessionModes, type ForemanPool } from "../../../session-modes.ts";
 import { withForemanWorkers } from "../../src/adapter/foreman-workers.ts";
+import { Occurrences } from "../../src/journal/keys.ts";
 import { AgentError, type AgentRunner, type AgentRunRequest, type AgentRunResult } from "../../src/types.ts";
 import { fakeRole } from "../support/fake-runner.ts";
+import { withRun } from "../steps/harness.ts";
 
 type WorkerBinding = { provider: string; modelId: string };
 type QuotaPayload = { respond: (result: Promise<readonly ForemanQuota[]>) => void };
@@ -32,6 +34,7 @@ interface SetupOptions {
 	catalog?: readonly WorkerBinding[];
 	contextSignal?: AbortSignal;
 	modelRegistry?: unknown;
+	run?: (request: AgentRunRequest) => Promise<AgentRunResult> | AgentRunResult;
 }
 
 function setup(options: SetupOptions = {}) {
@@ -61,7 +64,7 @@ function setup(options: SetupOptions = {}) {
 	const runner: AgentRunner = {
 		async run(request): Promise<AgentRunResult> {
 			calls.push(request);
-			return { text: `reply-${calls.length}` };
+			return options.run ? options.run(request) : { text: `reply-${calls.length}` };
 		},
 	};
 	const wrapped = withForemanWorkers(pi, () => activeCtx, runner);
@@ -170,6 +173,107 @@ describe("withForemanWorkers", () => {
 		expect(listener.mock.calls[0]?.[0]).toMatchObject({ ctx: fx.ctx, signal: expect.any(AbortSignal) });
 	});
 
+	it("rotates a usage-limited route for the retry and later steps through the real executor", () => withRun(async (h) => {
+		const workers: WorkerBinding[] = [
+			{ provider: "local", modelId: "alpha" },
+			{ provider: "local", modelId: "beta" },
+		];
+		h.runner.add(
+			{ match: "first", files: { "first.txt": "one\n" }, text: "first" },
+			{ match: "second", files: { "second.txt": "two\n" }, text: "second" },
+		);
+		const fx = setup({
+			pool: { workers }, catalog: workers,
+			run(request) {
+				if (request.worker?.modelId === "alpha") {
+					throw new AgentError("usage_limit", "alpha usage limit", { transcriptRef: "outputs/alpha.txt" });
+				}
+				return h.runner.run(request);
+			},
+		});
+		serveQuota(fx.events, () => [
+			{ slot: 1, status: "unknown" },
+			{ slot: 2, status: "unknown" },
+		]);
+		const executor = h.executor({ runner: fx.wrapped });
+		const ctx = { launch: 7, occurrences: new Occurrences() };
+
+		const first = await executor.run("first", {}, ctx);
+		const second = await executor.run("second", {}, ctx);
+		expect(first).toMatchObject({ status: "ok", text: "first", reused: false });
+		expect(second).toMatchObject({ status: "ok", text: "second", reused: false });
+		expect(fx.calls.map((call) => [call.step?.attempt, call.worker?.modelId])).toEqual([[1, "alpha"], [2, "beta"], [1, "beta"]]);
+		expect(h.sleeps).toEqual([5]);
+		expect(h.events().filter((event) => event.t === "step.failed")).toMatchObject([
+			{ attempt: 1, errorClass: "rate_limit", message: "alpha usage limit", final: false, transcriptRef: "outputs/alpha.txt" },
+		]);
+		h.assertClean();
+	}));
+
+	it("stops the launch only when all workers are limited and forgets them for the next launch", () => withRun(async (h) => {
+		const workers: WorkerBinding[] = [
+			{ provider: "local", modelId: "alpha" },
+			{ provider: "local", modelId: "beta" },
+		];
+		let limited = true;
+		h.runner.add({ match: "next", files: { "next.txt": "next\n" }, text: "next" });
+		const fx = setup({
+			pool: { workers }, catalog: workers,
+			run(request) {
+				if (limited) throw new AgentError("usage_limit", `${request.worker?.modelId} usage limit`);
+				return h.runner.run(request);
+			},
+		});
+		serveQuota(fx.events, () => [
+			{ slot: 1, status: "unknown" },
+			{ slot: 2, status: "unknown" },
+		]);
+		const executor = h.executor({ runner: fx.wrapped });
+		const firstCtx = { launch: 1, occurrences: new Occurrences() };
+
+		const first = await executor.run("first", {}, firstCtx);
+		expect(first).toMatchObject({ status: "failed", error: { class: "usage_limit", message: "beta usage limit" } });
+		expect(await executor.run("later", {}, firstCtx)).toMatchObject({ status: "failed", error: { class: "usage_limit" } });
+		expect(fx.calls.map((call) => call.worker?.modelId)).toEqual(["alpha", "beta"]);
+		expect(h.sleeps).toEqual([5]);
+
+		limited = false;
+		const next = await executor.run("next", {}, { launch: 2, occurrences: new Occurrences() });
+		expect(next).toMatchObject({ status: "ok", text: "next", reused: false });
+		expect(fx.calls[2]?.worker?.modelId).toBe("alpha");
+		h.assertClean();
+	}));
+
+	it("counts two aliases of one canonical route once and preserves the retry error details", async () => {
+		const workers: WorkerBinding[] = [
+			{ provider: "magpie", modelId: "alias-a" },
+			{ provider: "magpie", modelId: "alias-b" },
+			{ provider: "local", modelId: "beta" },
+		];
+		const cause = new Error("provider billing");
+		const fx = setup({
+			pool: { workers }, catalog: workers,
+			run(request) {
+				if (request.worker?.provider === "magpie") {
+					throw new AgentError("usage_limit", "shared route usage limit", { cause });
+				}
+				return { text: "beta reply" };
+			},
+		});
+		serveQuota(fx.events, () => [
+			{ slot: 1, status: "unknown", canonicalId: "east/shared" },
+			{ slot: 2, status: "unknown", canonicalId: "east/shared" },
+			{ slot: 3, status: "unknown" },
+		]);
+
+		const error = await fx.wrapped.run(baseRequest()).then(() => undefined, (failure: unknown) => failure);
+		expect(error).toMatchObject({ errorClass: "rate_limit", message: "shared route usage limit", cause });
+		fx.setCatalog([workers[1]!, workers[2]!]);
+		await expect(fx.wrapped.run(baseRequest())).resolves.toMatchObject({ text: "beta reply" });
+		await expect(fx.wrapped.run(baseRequest())).resolves.toMatchObject({ text: "beta reply" });
+		expect(fx.calls.map((call) => call.worker?.modelId)).toEqual(["alias-a", "beta", "beta"]);
+	});
+
 	it("prefers confirmed headroom, rotates within that tier, and still picks one worker with Arena enabled", async () => {
 		const workers: WorkerBinding[] = [
 			{ provider: "gateway/api", modelId: "team/alpha" },
@@ -193,6 +297,25 @@ describe("withForemanWorkers", () => {
 			expect(request.effort).toBe("low");
 		}
 		expect(selected).toEqual([workers[0], workers[2], workers[0], workers[2]]);
+	});
+
+	it("leaves usage-limit failures unchanged when Arena is enabled", async () => {
+		const workers: WorkerBinding[] = [
+			{ provider: "local", modelId: "alpha" },
+			{ provider: "local", modelId: "beta" },
+		];
+		const fx = setup({
+			pool: { workers, arena: true }, catalog: workers,
+			run: () => { throw new AgentError("usage_limit", "arena usage limit"); },
+		});
+		serveQuota(fx.events, () => [
+			{ slot: 1, status: "unknown" },
+			{ slot: 2, status: "unknown" },
+		]);
+
+		const error = await fx.wrapped.run(baseRequest()).then(() => undefined, (failure: unknown) => failure);
+		expect(error).toMatchObject({ errorClass: "usage_limit", message: "arena usage limit" });
+		expect(fx.calls).toHaveLength(1);
 	});
 
 	it("binds the exact approved pair and overrides effort only when the pool pins thinking", async () => {
