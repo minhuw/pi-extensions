@@ -42,6 +42,40 @@ async function approved(options: Parameters<typeof setup>[0] = {}) {
 
 const props = (tool: any) => Object.keys(tool.parameters.properties).sort();
 
+it("holds a launch result until the session settles and discards it if the run is released", async () => {
+	const { h } = await approved();
+	let idle = false;
+	Object.assign(h.ctx, { isIdle: () => idle });
+	await h.tool("herder_workflow", { mode: "run", script: "return 1;" });
+	h.runtime().launches[0]!.settle();
+	await vi.waitFor(() => expect(h.herder.session(h.ctx).held?.launch).toBeUndefined());
+	expect(h.sent.filter(entry => entry.customType === FOLLOW_UP_TYPE)).toHaveLength(0);
+	idle = true;
+	for (const handler of h.handlers.get("agent_settled") ?? []) await handler({ type: "agent_settled" }, h.ctx);
+	expect(h.sent.filter(entry => entry.customType === FOLLOW_UP_TYPE)).toHaveLength(1);
+
+	idle = false;
+	await h.tool("herder_workflow", { mode: "run", script: "return 2;" });
+	h.runtime().launches[1]!.settle();
+	await vi.waitFor(() => expect(h.herder.session(h.ctx).held?.launch).toBeUndefined());
+	h.herder.release(h.herder.session(h.ctx));
+	idle = true;
+	for (const handler of h.handlers.get("agent_settled") ?? []) await handler({ type: "agent_settled" }, h.ctx);
+	expect(h.sent.filter(entry => entry.customType === FOLLOW_UP_TYPE)).toHaveLength(1);
+});
+
+it("retries a held launch result when compaction ends without a settlement event", async () => {
+	const { h } = await approved();
+	let idle = false;
+	Object.assign(h.ctx, { isIdle: () => idle });
+	await h.tool("herder_workflow", { mode: "run", script: "return 1;" });
+	h.runtime().launches[0]!.settle();
+	await vi.waitFor(() => expect(h.herder.session(h.ctx).held?.launch).toBeUndefined());
+	expect(h.sent.filter(entry => entry.customType === FOLLOW_UP_TYPE)).toHaveLength(0);
+	idle = true;
+	await vi.waitFor(() => expect(h.sent.filter(entry => entry.customType === FOLLOW_UP_TYPE)).toHaveLength(1));
+});
+
 describe("registration", () => {
 	it("registers the commands and every tool with the documented parameters", () => {
 		const { h } = setup();

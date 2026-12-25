@@ -38,7 +38,7 @@ If you load only Processes in a fresh session, commands run without a sandbox. I
 
 ## Notifications
 
-Events from a session's own processes arrive in that session as one `process-event` message per 250 ms window, steered into a running turn or starting one when the agent is idle:
+Events from a session's own processes are coalesced into `process-event` messages: they steer a running turn after its tool batch, or start a turn after a 250 ms window when the agent is idle. During an aborted turn, compaction, or branch summary, they wait until the session is idle:
 
 ```text
 [process dev] ready (auto-url) http://127.0.0.1:5173 after 2.1s

@@ -72,6 +72,31 @@ async function waitForPending(h: ReturnType<typeof harness>) {
 }
 
 describe("Foreman main-agent review", () => {
+	it("holds a review until the session settles", async () => {
+		const { h } = await approvedRun();
+		publishMode(FOREMAN_POOL);
+		let idle = false;
+		Object.assign(h.ctx, { isIdle: () => idle });
+		await h.tool("herder_workflow", { mode: "run", script: WORKFLOW });
+		await until(() => !!h.herder.session(h.ctx).held?.foremanReview, "the pending review");
+		expect(pendingFollowUp(h.sent)).toBeUndefined();
+		idle = true;
+		for (const handler of h.handlers.get("agent_settled") ?? []) await handler({ type: "agent_settled" }, h.ctx);
+		expect(pendingFollowUp(h.sent)).toBeDefined();
+	});
+
+	it("does not deliver a review cancelled while held", async () => {
+		const { h } = await approvedRun();
+		publishMode(FOREMAN_POOL);
+		let idle = false;
+		Object.assign(h.ctx, { isIdle: () => idle });
+		await h.tool("herder_workflow", { mode: "run", script: WORKFLOW });
+		await until(() => !!h.herder.session(h.ctx).held?.foremanReview, "the pending review");
+		await h.tool("herder_workflow", { mode: "stop" });
+		idle = true;
+		for (const handler of h.handlers.get("agent_settled") ?? []) await handler({ type: "agent_settled" }, h.ctx);
+		expect(pendingFollowUp(h.sent)).toBeUndefined();
+	});
 	it("guides direct steps and requires a nonblank review summary before direct integration", async () => {
 		const { fixture, h, runId, run, base } = await approvedRun();
 		publishMode(FOREMAN_POOL);

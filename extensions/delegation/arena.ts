@@ -151,6 +151,20 @@ export function registerArena(pi: ExtensionAPI): (ctx: ExtensionContext) => stri
 	const waiting = new Map<string, () => void>();
 	const displays = new Map<string, { pool: ForemanPool; widget: Widget }>();
 	let delivering = false;
+	let retry: ReturnType<typeof setTimeout> | undefined;
+
+	function armRetry() {
+		if (!waiting.size || retry) return;
+		retry = setTimeout(() => {
+			retry = undefined;
+			if (session) deliverNext(session.ctx);
+		}, 250);
+		retry.unref();
+	}
+
+	pi.on("agent_settled", (_event, ctx) => {
+		if (session?.id === ctx.sessionManager.getSessionId()) deliverNext(ctx);
+	});
 
 	function cancelInactive(pool?: ForemanPool) {
 		for (const run of runs.values()) if (run.pool !== pool) run.cancel();
@@ -161,15 +175,17 @@ export function registerArena(pi: ExtensionAPI): (ctx: ExtensionContext) => stri
 	// this ballot closes. A synchronous vote or a failed send may free the slot right away.
 	function deliverNext(ctx: ExtensionContext) {
 		if (delivering) return;
+		if (!ctx.isIdle()) return armRetry();
 		delivering = true;
 		try {
-			while (waiting.size && !arenaHistory(ctx).pending) {
+			while (waiting.size && ctx.isIdle() && !arenaHistory(ctx).pending) {
 				const [id, deliver] = waiting.entries().next().value!;
 				waiting.delete(id);
 				deliver();
 			}
 		} finally {
 			delivering = false;
+			if (waiting.size && !ctx.isIdle()) armRetry();
 		}
 	}
 
@@ -227,6 +243,8 @@ export function registerArena(pi: ExtensionAPI): (ctx: ExtensionContext) => stri
 	pi.on("session_start", restore);
 	pi.on("session_tree", restore);
 	pi.on("session_shutdown", () => {
+		clearTimeout(retry);
+		retry = undefined;
 		cancelInactive();
 		withdraw();
 		unsubscribeModeListener(onMode);
@@ -263,8 +281,16 @@ export function registerArena(pi: ExtensionAPI): (ctx: ExtensionContext) => stri
 			clearTimeout(timer);
 			caller?.removeEventListener("abort", abort);
 		}
-		function finish(outcome: Outcome, notify = true) {
+		function finish(outcome: Outcome, notify = true, queued = false) {
 			if (!runs.has(matchId)) return;
+			if (notify && !queued && dispatched && !settle && "failure" in outcome) {
+				if (controller.signal.aborted) return; // Workers stopped below settle too; the first failure stands.
+				clearTimeout(timer);
+				controller.abort(); // Only the notice waits, not the workers.
+				waiting.set(matchId, () => finish(outcome, true, true));
+				deliverNext(ctx);
+				return;
+			}
 			if (!settle || "failure" in outcome) release();
 			if ("failure" in outcome) controller.abort();
 			if (!dispatched) return;
@@ -305,12 +331,12 @@ export function registerArena(pi: ExtensionAPI): (ctx: ExtensionContext) => stri
 
 		const current = () => runs.has(matchId) && !caller?.aborted && ctx.sessionManager.getSessionId() === id && poolFor(id) === pool && isCoordinator(ctx);
 		function completed(outcome: Outcome) {
-			if (!runs.has(matchId)) return;
+			if (!runs.has(matchId) || controller.signal.aborted) return;
 			if ("failure" in outcome) return finish(outcome);
 			if (!current()) return cancel();
 			clearTimeout(timer);
 			run.pairKey = undefined;
-			waiting.set(matchId, () => finish(outcome));
+			waiting.set(matchId, () => finish(outcome, true, true));
 			deliverNext(ctx);
 			if (waiting.has(matchId)) displays.get(matchId)?.widget.ready(true);
 		}

@@ -111,6 +111,8 @@ export const readyKey = (process: ProcessInfo) => `${process.id}:${process.ready
 
 export interface Notifier {
 	handle(event: ProcessEvent): void;
+	turnEnd(stopReason: string | undefined): void;
+	settled(): void;
 	/** Drops anything pending; with `keep`, what would have triggered a turn waits for the session's next notifier. */
 	dispose(keep?: boolean): void;
 }
@@ -128,11 +130,12 @@ export function holdUndelivered(event: ProcessEvent): void {
 }
 
 /** Routes events for the session `sessionId` running in `ctx`. */
-export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "appendEntry" | "events">, ctx: Pick<ExtensionContext, "hasUI" | "mode" | "ui">, sessionId: string): Notifier {
+export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "appendEntry" | "events">, ctx: Pick<ExtensionContext, "hasUI" | "mode" | "ui" | "isIdle" | "signal">, sessionId: string): Notifier {
 	let pending: Pending[] = [];
 	let timer: ReturnType<typeof setTimeout> | undefined;
 
 	const flush = () => {
+		clearTimeout(timer);
 		timer = undefined;
 		const { reportedReady } = sharedState();
 		const batch = pending.filter((item) => !(item.readyKey && reportedReady.delete(item.readyKey)));
@@ -147,15 +150,34 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "appendEnt
 		// After the message, so that a turn a listener starts already has it in context.
 		if (!triggerTurn) pi.events.emit(QUIET_EVENTS, details);
 	};
+	const retry = () => {
+		timer = undefined;
+		// Quiet messages do not enter Pi's steering queue. Goal needs their events while a run is active.
+		if (ctx.isIdle() || (ctx.signal && !ctx.signal.aborted && pending.every(item => !item.trigger))) flush();
+		else arm();
+	};
+	const arm = () => {
+		if (!pending.length || timer) return;
+		timer = setTimeout(retry, COALESCE_MS);
+		timer.unref();
+	};
 	const queue = (event: ProcessEvent, text: string, trigger: boolean) => {
 		pending.push({ event, summary: summarize(event, text), trigger, ...(event.type === "ready" ? { readyKey: readyKey(event.process) } : {}) });
-		timer ??= setTimeout(flush, COALESCE_MS);
+		arm();
 	};
 	const { undelivered } = sharedState();
 	for (const event of undelivered.get(sessionId) ?? []) queue(event, describeEvent(event)!, true);
 	undelivered.delete(sessionId);
 
 	return {
+		turnEnd(stopReason) {
+			// Esc during a tool aborts the run after a turn that ended normally; the run then stops without an answer.
+			if (stopReason !== "aborted" && stopReason !== "error" && !ctx.signal?.aborted) flush();
+		},
+		settled() {
+			if (ctx.isIdle()) flush();
+			else arm();
+		},
 		handle(event) {
 			if (event.type === "changed") return;
 			const { userStops, requested, waits } = sharedState();

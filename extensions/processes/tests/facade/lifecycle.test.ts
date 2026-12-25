@@ -37,6 +37,30 @@ function instance(bus = createBus()) {
 }
 
 describe("manager lifecycle", () => {
+	it("routes turn and settlement events to the current notifier only", async () => {
+		vi.useFakeTimers();
+		try {
+			let idle = false;
+			const ctx = createCtx("session-a", { isIdle: () => idle });
+			const pi = instance();
+			await pi.fire("session_start", { reason: "startup" }, ctx);
+			const exit: ProcessEvent = { type: "exit", requested: false, tail: [], process: info({ status: "exited", exitCode: 1 }) };
+			created[0]!.emit(exit);
+			await pi.fire("turn_end", { message: { role: "assistant", stopReason: "toolUse" } }, ctx);
+			expect(pi.sent).toHaveLength(1);
+			created[0]!.emit(exit);
+			await pi.fire("turn_end", { message: { role: "assistant", stopReason: "aborted" } }, ctx);
+			expect(pi.sent).toHaveLength(1);
+			idle = true;
+			await pi.fire("agent_settled", {}, ctx);
+			expect(pi.sent).toHaveLength(2);
+			await pi.fire("session_shutdown", { reason: "quit" }, ctx);
+			await pi.fire("agent_settled", {}, ctx);
+			expect(pi.sent).toHaveLength(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 	it("creates one manager on the first session start, with the agent dir and the shell", async () => {
 		const pi = instance();
 		expect(created).toHaveLength(0);

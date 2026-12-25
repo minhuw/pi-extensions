@@ -40,6 +40,76 @@ describe("describeEvent", () => {
 });
 
 describe("createNotifier", () => {
+	it("steers exits at the end of a running turn and keeps a held batch across disposal", () => {
+		let idle = false;
+		const { pi, notifier } = setup("session-a", { isIdle: () => idle });
+		notifier.handle(crash);
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(pi.sent).toHaveLength(0);
+		notifier.turnEnd("toolUse");
+		expect(pi.sent).toHaveLength(1);
+		expect(pi.sent[0]!.options).toEqual({ deliverAs: "steer", triggerTurn: true });
+		notifier.handle(crash);
+		notifier.dispose(true);
+		idle = true;
+		const next = setup();
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(next.pi.sent).toHaveLength(1);
+	});
+
+	it.each(["aborted", "error"])("holds exits through an %s turn until agent_settled", (reason) => {
+		let idle = false;
+		const { pi, notifier } = setup("session-a", { isIdle: () => idle });
+		notifier.handle(crash);
+		notifier.turnEnd(reason);
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(pi.sent).toHaveLength(0);
+		idle = true;
+		notifier.settled();
+		expect(pi.sent).toHaveLength(1);
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(pi.sent).toHaveLength(1);
+	});
+
+	it("holds an exit when Esc aborts the run during a tool, whose turn still ends normally", () => {
+		let idle = false;
+		const { pi, notifier } = setup("session-a", { isIdle: () => idle, signal: AbortSignal.abort() });
+		notifier.handle(crash);
+		notifier.turnEnd("toolUse");
+		expect(pi.sent).toHaveLength(0);
+		idle = true;
+		notifier.settled();
+		expect(pi.sent).toHaveLength(1);
+	});
+
+	it("reports quiet stops to Goal during a run but holds them during compaction", () => {
+		const controller = new AbortController();
+		let signal: AbortSignal | undefined = controller.signal;
+		const { pi, ctx, notifier } = setup("session-a", { isIdle: () => false });
+		Object.defineProperty(ctx, "signal", { get: () => signal });
+		const quiet = () => notifier.handle({ type: "exit", requested: true, tail: [], process: info({ status: "stopped" }) });
+		sharedState().userStops.set("p_1", 1);
+		quiet();
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(pi.sent).toHaveLength(1);
+		expect(pi.busEmits.filter(event => event.channel === QUIET_EVENTS)).toHaveLength(1);
+		signal = undefined;
+		quiet();
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(pi.sent).toHaveLength(1);
+		notifier.dispose();
+	});
+
+	it("waits for compaction to finish without an agent_settled event", () => {
+		let idle = false;
+		const { pi, notifier } = setup("session-a", { isIdle: () => idle });
+		notifier.handle(crash);
+		vi.advanceTimersByTime(COALESCE_MS * 2);
+		expect(pi.sent).toHaveLength(0);
+		idle = true;
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(pi.sent).toHaveLength(1);
+	});
 	it("coalesces the owner's events within the window into one triggering steer", () => {
 		const { pi, notifier } = setup();
 		notifier.handle(ready);

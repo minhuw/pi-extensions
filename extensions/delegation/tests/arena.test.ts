@@ -47,7 +47,7 @@ function start(manager = SessionManager.inMemory(), initial = pool, signal?: Abo
 	const notify = vi.fn();
 	const aliases = new Map<string, string>();
 	const ctx = {
-		mode: "rpc", sessionManager: manager, cwd: "/private/project", thinkingLevel: "medium", signal, ui: { notify },
+		mode: "rpc", sessionManager: manager, cwd: "/private/project", thinkingLevel: "medium", signal, ui: { notify }, isIdle: () => true,
 		model: { id: "judge", provider: "parent", apiKey: "private-key" },
 		modelRegistry: {
 			getAvailable: () => initial.workers.map(({ provider, modelId }) => ({ provider, id: modelId })),
@@ -201,6 +201,62 @@ it("runs three matches, reserves before preflight and delivers one ballot at a t
 	h.emit("session_shutdown");
 	expect(ui.lines()).toEqual([]);
 	expect(ui.setWidget).toHaveBeenCalledTimes(2);
+});
+
+it("holds ballots until settled and drops a cancelled held match", async () => {
+	const h = start();
+	let idle = false;
+	Object.assign(h.ctx, { isIdle: () => idle });
+	const complete = holdWorkers(h);
+	const controller = new AbortController();
+	const [first, cancelled] = (await Promise.all([h.launch(), h.launch(controller.signal)])).map(r => r.details.match_id);
+	await complete(first);
+	await complete(cancelled);
+	expect(h.sendMessage).not.toHaveBeenCalled();
+	expect(h.history().pending).toBeUndefined();
+	controller.abort();
+	idle = true;
+	h.emit("agent_settled");
+	expect(h.sendMessage).toHaveBeenCalledTimes(1);
+	expect(h.sendMessage.mock.calls[0][0].content).toContain(first);
+	await h.vote(first, { verdict: "tie", reason: "Same" });
+	expect(h.history().matches.get(cancelled)?.last.phase).toBe("failed");
+	h.emit("session_shutdown");
+});
+
+it("stops a timed-out match's workers at once but holds its notice until the session is idle", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const h = start();
+	let idle = false;
+	Object.assign(h.ctx, { isIdle: () => idle });
+	h.run.mockImplementation((_id, req) => new Promise<Result>((_resolve, reject) => {
+		req.signal!.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
+	}));
+	const { match_id } = (await h.launch()).details;
+	await flush();
+	await vi.advanceTimersByTimeAsync(30 * 60_000);
+	expect(h.run.mock.calls.map(([, req]) => req.signal!.aborted)).toEqual([true, true]);
+	expect(h.sendMessage).not.toHaveBeenCalled();
+	idle = true;
+	h.emit("agent_settled");
+	expect(h.sendMessage).toHaveBeenCalledTimes(1);
+	expect(h.sendMessage.mock.calls[0][0].content).toContain("Operational failure (timeout)");
+	expect(h.history().matches.get(match_id)?.last).toMatchObject({ phase: "failed", failure: "timeout" });
+	h.emit("agent_settled");
+	expect(h.sendMessage).toHaveBeenCalledTimes(1);
+	h.emit("session_shutdown");
+});
+
+it("retries a held ballot after compaction without an agent_settled event", async () => {
+	const h = start();
+	let idle = false;
+	Object.assign(h.ctx, { isIdle: () => idle });
+	await h.launch();
+	await flush();
+	expect(h.sendMessage).not.toHaveBeenCalled();
+	idle = true;
+	await vi.waitFor(() => expect(h.sendMessage).toHaveBeenCalledTimes(1));
+	h.emit("session_shutdown");
 });
 
 it("draws from current history after simultaneous Git checks and favors idle workers", async () => {

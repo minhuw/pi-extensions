@@ -160,6 +160,61 @@ it("dispatches two tasks in one Pi turn and wakes the judge for each without ove
 	expect(git("worktree", "list").split("\n")).toHaveLength(1);
 });
 
+it("delivers the next ballot after Esc clears the queue and aborts the run", { timeout: 30_000 }, async () => {
+	const { session, faux, run, errors, widgetLines } = await arenaSession();
+	let releaseSecond!: () => void;
+	const gate = new Promise<void>(resolve => { releaseSecond = resolve; });
+	let firstId = "";
+	run.mockImplementation(async (_id, req) => {
+		firstId ||= req.matchId;
+		req.onProgress?.({ activity: "working", tokens: 0 });
+		if (req.matchId !== firstId) await gate;
+		return { status: "completed", output: "Checked the fixture.", durationMs: 1, tokens: 1 };
+	});
+	let reviewing = false;
+	const received: string[] = [];
+	faux.setResponses([
+		fauxAssistantMessage(["first", "second"].map(id => fauxToolCall("foreman_arena", {
+			description: `Check ${id}`, prompt: `Inspect ${id}.`, category: "review",
+		}, { id })), { stopReason: "toolUse" }),
+		fauxAssistantMessage("Dispatched."),
+		({ messages }) => {
+			const report = captureRequest(messages).conversation.map(textOf).findLast(text => text.includes("Arena match_id "))!;
+			const id = /Arena match_id (\S+)/.exec(report)![1];
+			return call("foreman_verdict", { match_id: id, verdict: "tie", reason: "Both checked." });
+		},
+		async (_context, options) => {
+			reviewing = true;
+			await new Promise<void>(resolve => options!.signal!.addEventListener("abort", () => resolve(), { once: true }));
+			return fauxAssistantMessage("Interrupted.");
+		},
+		({ messages }) => {
+			received.push(...captureRequest(messages).conversation.map(textOf).filter(text => text.includes("Arena match_id ")));
+			return fauxAssistantMessage("Received the second ballot.");
+		},
+	]);
+	try {
+		await session.prompt("Check both tasks.");
+		await vi.waitFor(() => expect(reviewing).toBe(true), { timeout: 15_000 });
+		releaseSecond();
+		const secondId = run.mock.calls.find(([, req]) => req.matchId !== firstId)![1].matchId;
+		await vi.waitFor(() => {
+			const ready = session.sessionManager.getBranch().some(entry => entry.type === "custom" && entry.customType === "foreman-arena" && (entry.data as { phase: string; matchId: string }).phase === "ready" && (entry.data as { matchId: string }).matchId === secondId);
+			expect(ready || widgetLines().some(line => line.includes("queued for review"))).toBe(true);
+		}, { timeout: 15_000 });
+		session.clearQueue();
+		await session.abort();
+		await vi.waitFor(() => expect(received.length).toBeGreaterThan(0), { timeout: 15_000 });
+		await session.waitForIdle();
+		const ballots = session.sessionManager.getBranch().filter(entry => entry.type === "custom_message" && entry.customType === "foreman-arena-ready");
+		expect(ballots).toHaveLength(2);
+		expect(received.some(text => !text.includes(firstId))).toBe(true);
+		expect(errors).toEqual([]);
+	} finally {
+		releaseSecond();
+	}
+});
+
 it("defaults Foreman to a blind match in real worktrees and reveals worker identities only after voting", { timeout: 30_000 }, async () => {
 	const { session, sessionId, faux, errors, workers, quota, auth, patches, git, baseSha, run, progress } = await arenaSession();
 	// Each child calls Pi's write tool in its own checkout, then deliberately names its model in the report.

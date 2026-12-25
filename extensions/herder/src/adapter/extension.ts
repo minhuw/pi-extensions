@@ -12,6 +12,7 @@ export function registerHerder(pi: ExtensionAPI, options: HerderOptions): Herder
 	registerTools(pi, herder);
 	registerPickerTool(pi);
 	registerActivation(pi);
+	pi.on("agent_settled", (_event, ctx) => herder.settled(ctx));
 	pi.on("session_shutdown", (_event, ctx) => herder.shutdown(ctx));
 	return herder;
 }

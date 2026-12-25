@@ -67,6 +67,8 @@ export interface Session {
 	status?: string;
 	/** The session's steps in the external-agent registry. */
 	agents?: StepAgents;
+	notices?: Array<{ valid: () => boolean; send: () => void }>;
+	noticeTimer?: ReturnType<typeof setTimeout>;
 }
 
 export const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -151,6 +153,33 @@ export class Herder {
 		if (!s || s.closed) this.#sessions.set(id, s = { id, ctx, closed: false });
 		s.ctx = ctx;
 		return s;
+	}
+
+	/** Delivers follow-ups only when Pi can start a turn without placing them in its clearable queue. */
+	private notice(s: Session, valid: () => boolean, send: () => void): void {
+		(s.notices ??= []).push({ valid, send });
+		this.flushNotices(s);
+	}
+
+	flushNotices(s: Session): void {
+		if (s.noticeTimer) clearTimeout(s.noticeTimer);
+		s.noticeTimer = undefined;
+		if (s.closed || this.#sessions.get(s.id) !== s) { s.notices = []; return; }
+		while (s.notices?.length) {
+			if (!s.notices[0]!.valid()) { s.notices.shift(); continue; }
+			if (!s.ctx.isIdle()) break;
+			s.notices.shift()!.send();
+			break;
+		}
+		if (s.notices?.length) {
+			s.noticeTimer = setTimeout(() => this.flushNotices(s), 250);
+			s.noticeTimer.unref();
+		}
+	}
+
+	settled(ctx: ExtensionContext): void {
+		const s = this.#sessions.get(ctx.sessionManager.getSessionId());
+		if (s) { s.ctx = ctx; this.flushNotices(s); }
 	}
 
 	lockId(s: Session): string { return `${s.id}#${this.nonce}`; }
@@ -271,7 +300,8 @@ export class Herder {
 				{ customType: FOLLOW_UP_TYPE, display: true, content: pendingReviewLines(info).join("\n"), details: { runId: held.runId, launch, pendingReview: info } },
 				{ triggerTurn: true, deliverAs: "followUp" },
 			);
-			void notify().catch((error: unknown) => settle(new Error(`Could not request a Foreman review. ${message(error)}`, { cause: error })));
+			this.notice(s, () => !held.closing && s.held === held && held.foremanReview === pending,
+				() => { void notify().catch((error: unknown) => settle(new Error(`Could not request a Foreman review. ${message(error)}`, { cause: error }))); });
 		});
 	}
 
@@ -430,7 +460,9 @@ export class Herder {
 				if (held.launch === launch) held.launch = undefined;
 				clear();
 				if (silenced || s.closed || s.held !== held) return;
-				this.pi.sendMessage({ customType: FOLLOW_UP_TYPE, display: true, content: followUpText(outcome, { runId: held.runId, dir: held.run.paths.dir }), details: { runId: held.runId, ...outcome } }, { triggerTurn: true, deliverAs: "followUp" });
+				this.notice(s, () => !held.closing && s.held === held, () => {
+					this.pi.sendMessage({ customType: FOLLOW_UP_TYPE, display: true, content: followUpText(outcome, { runId: held.runId, dir: held.run.paths.dir }), details: { runId: held.runId, ...outcome } }, { triggerTurn: true, deliverAs: "followUp" });
+				});
 			}, stop);
 			held.launch = launch;
 			started = true;
@@ -579,6 +611,8 @@ export class Herder {
 		const held = s?.held;
 		if (s) {
 			s.closed = true;
+			clearTimeout(s.noticeTimer);
+			s.notices = [];
 			if (s.timer) clearInterval(s.timer);
 			s.timer = undefined;
 		}

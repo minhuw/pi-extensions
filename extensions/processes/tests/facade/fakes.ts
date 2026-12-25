@@ -166,6 +166,7 @@ export function createCtx(sessionId: string, overrides: Record<string, unknown> 
 		cwd: process.cwd(),
 		mode: "tui",
 		hasUI: true,
+		isIdle: () => true,
 		sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined, getEntries: () => [] },
 		ui: { notify: vi.fn(), select: vi.fn(), confirm: vi.fn(), custom: vi.fn() },
 		...overrides,

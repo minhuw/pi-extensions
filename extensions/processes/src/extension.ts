@@ -6,7 +6,7 @@ import { getAgentDir, getShellConfig, type ExtensionAPI } from "@earendil-works/
 import { announceChange, serveFooter } from "./footer.ts";
 import { registerBash } from "./bash.ts";
 import { registerBashGuard } from "./guard.ts";
-import { createNotifier, holdUndelivered } from "./notify.ts";
+import { createNotifier, holdUndelivered, type Notifier } from "./notify.ts";
 import { registerRenderers } from "./render.ts";
 import { registerSandbox } from "./sandbox/adapter.ts";
 import { foregroundFactory } from "./sandbox/foreground.ts";
@@ -35,6 +35,9 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 	const instance = Symbol("processes instance");
 	/** Ends this instance's binding; `keep` unless its session quit, since it may then bind again. */
 	let close: ((keep: boolean) => void) | undefined;
+	let notifier: Notifier | undefined;
+	pi.on("turn_end", event => notifier?.turnEnd(event.message.role === "assistant" ? event.message.stopReason : undefined));
+	pi.on("agent_settled", () => notifier?.settled());
 
 	const gateFor = registerSandbox(pi, requireManager);
 	registerTools(pi, requireManager, gateFor);
@@ -56,13 +59,14 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 		}
 		close?.(true);
 		const sessionId = ctx.sessionManager.getSessionId();
-		const notifier = createNotifier(pi, ctx, sessionId);
+		const current = createNotifier(pi, ctx, sessionId);
+		notifier = current;
 		let bound = true;
 		const unsubscribe = state.manager!.subscribe((processEvent) => {
 			holdUndelivered(processEvent);
 			if (!bound) return;
 			if (processEvent.type === "changed") announceChange(pi.events);
-			else notifier.handle(processEvent);
+			else current.handle(processEvent);
 		});
 		state.recorder?.();
 		const unpublish = publishForeground(foregroundFactory);
@@ -72,7 +76,8 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 			bound = false;
 			unpublish();
 			stopFooter();
-			notifier.dispose(keep);
+			current.dispose(keep);
+			if (notifier === current) notifier = undefined;
 			// One recorder serves every session in the gap; without one, nothing stays subscribed.
 			state.recorder?.();
 			state.recorder = unsubscribe;
