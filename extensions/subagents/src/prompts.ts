@@ -160,17 +160,18 @@ ${envBlock}`;
  *
  * Pi renders a prompt as the preamble followed by tagged sections in a fixed order:
  * `tools`, `rules`, `docs` (default preamble only), `addendum`, `project_context`,
- * `skills`, `cwd`, then the sections extensions add during a turn. The child session renders its own `skills` (from its `skills:`
- * setting), its own `cwd` and its own extension sections after the inherited text.
- * Inheriting the parent's copies too listed them twice, showed the parent's skills to
- * children configured with `skills: false` or a preload list, and left copies that
- * section-editing extensions in the child cannot reach. It also made the result depend
- * on timing: `getSystemPrompt()` includes the extension sections only while the
- * parent's turn runs.
+ * `skills`, `model`, `cwd`, then the sections extensions add during a turn. Prompts from
+ * older Pi versions have no `model` section. The child session renders its own `skills`
+ * (from its `skills:` setting), its own `model`, its own `cwd` and its own extension
+ * sections after the inherited text. Inheriting the parent's copies too listed them twice,
+ * showed the parent's skills and model line to children configured with `skills: false` or
+ * a preload list, and left copies that section-editing extensions in the child cannot reach.
+ * It also made the result depend on timing: `getSystemPrompt()` includes the extension
+ * sections only while the parent's turn runs.
  *
- * Returns the text before the `skills` section, or before the `cwd` section when there
- * are no skills. A prompt without the `cwd` section (for example, a forced prompt) is
- * returned unchanged.
+ * Returns the text before the `skills` section, or before `model` when there are no skills,
+ * or before `cwd` when there is neither. A prompt without the `cwd` section (for example, a
+ * forced prompt) is returned unchanged.
  *
  * @param rendered  The parent's `ctx.getSystemPrompt()`.
  * @param cwd  The cwd the parent's prompt was rendered with.
@@ -178,7 +179,13 @@ ${envBlock}`;
 export function inheritableParentPrompt(rendered: string, cwd: string): string {
   const cwdAt = rendered.lastIndexOf(`\n\n<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`);
   if (cwdAt < 0) return rendered;
-  const head = rendered.slice(0, cwdAt);
+  let head = rendered.slice(0, cwdAt);
+  // Pi 1.9.1+ puts <model> between skills and cwd. Drop it only when it is the section
+  // immediately before cwd, so an older prompt that ends in </skills> is unchanged.
+  if (head.endsWith("\n</model>")) {
+    const modelAt = head.lastIndexOf("\n\n<model>\n");
+    if (modelAt >= 0) head = head.slice(0, modelAt);
+  }
   if (!head.endsWith("\n</skills>")) return head;
   const skillsAt = head.lastIndexOf("\n\n<skills>\n");
   return skillsAt < 0 ? head : head.slice(0, skillsAt);

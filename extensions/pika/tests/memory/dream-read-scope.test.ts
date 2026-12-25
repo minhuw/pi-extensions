@@ -100,9 +100,33 @@ it.each(READ_TOOLS)("%s is blocked outside the project and in .pi/pika/, and sti
 	}
 	if (tool === "ls") {
 		expect(byId["inside-directory"]).toMatchObject({ isError: false, text: expect.stringContaining("main.ts") });
-		expect(byId["inside-at"]).toMatchObject({ isError: false, text: expect.stringContaining("main.ts") });
+		// Pi 1.11 keeps the leading `@`, so `ls` of `@src` names that directory rather than `src`.
+		expect(byId["inside-at"]!.text).toContain("@src");
+		expect(byId["inside-at"]!.text).not.toContain("main.ts");
 		expect(byId["inside-none"]).toMatchObject({ isError: false, text: expect.stringContaining("README.md") });
 		expect(byId["inside-none"]!.text).toContain("src/");
+	}
+});
+
+it("blocks a leading @ or a unicode space when that spelling itself leaves the project", async () => {
+	// The stripped spellings stay inside: `vendor` and `my notes` are ordinary directories.
+	await symlink(join(home, "outside"), join(env.workspace.cwd, "@vendor"));
+	await symlink(join(home, "outside"), join(env.workspace.cwd, "my\u00A0notes"));
+	await mkdir(join(env.workspace.cwd, "vendor"));
+	await writeFile(join(env.workspace.cwd, "vendor", "ok.txt"), "inside\n");
+	await mkdir(join(env.workspace.cwd, "my notes"));
+	await writeFile(join(env.workspace.cwd, "my notes", "ok.txt"), "inside\n");
+	const byId = await runDreamCalls([
+		fauxToolCall("ls", { path: "@vendor" }, { id: "at" }),
+		fauxToolCall("read", { path: "@vendor/notes.txt" }, { id: "at-read" }),
+		fauxToolCall("ls", { path: "my\u00A0notes" }, { id: "space" }),
+		fauxToolCall("read", { path: "my\u00A0notes/notes.txt" }, { id: "space-read" }),
+	]);
+	for (const id of ["at", "at-read", "space", "space-read"]) {
+		expect(byId[id], id).toMatchObject({ isError: true });
+		expect(byId[id]!.text, id).toContain(OUTSIDE);
+		expect(byId[id]!.text, id).not.toContain(SECRET);
+		expect(byId[id]!.text, id).not.toContain("notes.txt");
 	}
 });
 

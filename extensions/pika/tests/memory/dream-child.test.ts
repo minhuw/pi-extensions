@@ -66,9 +66,11 @@ it("a dream runs in a real persisted, linked child session with the hooks, the d
 	expect(seen).toHaveLength(3);
 	for (const request of seen) {
 		expect(request.tools).toEqual(["dream_commit", "dream_forget", "dream_save", "find", "grep", "ls", "memory_read", "read", "recall_read", "recall_search"]);
-		// Pi adds only the working directory to the dream's own prompt.
+		// Pi adds the model and the working directory to the dream's own prompt.
 		expect(request.system.startsWith(DREAM_PROMPT)).toBe(true);
-		expect(request.system.slice(DREAM_PROMPT.length).trim()).toBe(`<cwd>\n${env.workspace.cwd}\n</cwd>`);
+		expect(request.system.slice(DREAM_PROMPT.length).trim()).toBe(
+			`<model>\nYou are powered by the model test (provider: memory-test).\n</model>\n\n<cwd>\n${env.workspace.cwd}\n</cwd>`,
+		);
 		expect(memorySection(request.system)).toBeUndefined();
 		expect(request.model).toBe("test");
 	}

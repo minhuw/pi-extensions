@@ -17,6 +17,25 @@ function compareRoutes(left: PickerModel, right: PickerModel): number {
 		left.id.length - right.id.length;
 }
 
+// Pi 1.11 rebuilds its availability snapshot from `getModels()` after a provider refresh instead of retaining the
+// objects returned by `filterModels`. Cache the catalog with those picker names so snapshot reads stay stable;
+// scoped resolution keeps the original display names for fuzzy lookup.
+const unscopedCatalogs = new WeakMap<readonly PickerModel[], readonly PickerModel[]>();
+
+/** All route definitions, with picker names on the entries visible when no model scope is configured. */
+export function magpieRuntimeModels<T extends PickerModel>(models: T[], preserveScope: boolean): T[] {
+	if (preserveScope) return models;
+	const cached = unscopedCatalogs.get(models);
+	if (cached) return cached as T[];
+	const names = new Map(selectMagpiePickerModels(models).map(model => [model.id, model.name]));
+	const renamed = models.map(model => {
+		const name = names.get(model.id);
+		return name === undefined || name === model.name ? model : { ...model, name };
+	});
+	unscopedCatalogs.set(models, renamed);
+	return renamed;
+}
+
 /** Collapse proven aliases of one source; equally named sources and groups remain distinct. */
 export function selectMagpiePickerModels<T extends PickerModel>(models: readonly T[], preserveScope = false): T[] {
 	// Keep the complete catalog for exact-ID, wildcard and display-name scopes.

@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { normalizeFileToolPath, resolveCanonicalPath } from "../policy.ts";
@@ -27,6 +27,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.unstubAllEnvs();
 	await sandbox.cleanup();
 });
 
@@ -153,7 +154,7 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 		}
 	});
 
-	it("normalizes a write or edit path the way Pi's file tools do", () => {
+	it("keeps the pre-1.11 spelling: one leading @ dropped and Unicode spaces made plain", () => {
 		const home = os.homedir();
 		for (const [raw, normalized] of [
 			["src/plain.txt", "src/plain.txt"],
@@ -194,13 +195,50 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 			await h.session.prompt("write and edit inside the project");
 
 			expect(h.toolResults().filter((result) => result.isError)).toEqual([]);
-			expect(await readFile(path.join(projectCwd, "src", "at-relative.txt"), "utf8")).toBe("v2\n");
-			// The workspace Pi wrote into is the one registered.
-			expect(await readFile(path.join(projectCwd, ".pi", "workspaces", "at-ws", "notes.txt"), "utf8")).toBe("notes\n");
+			// Pi 1.11 keeps the leading `@`, so these files are not the stripped spellings.
+			expect(await readFile(path.join(projectCwd, "@src", "at-relative.txt"), "utf8")).toBe("v2\n");
+			expect(await readFile(path.join(projectCwd, "@.pi", "workspaces", "at-ws", "notes.txt"), "utf8")).toBe("notes\n");
+			// The older spelling of `@.pi/workspaces/<name>` is still a workspace path, so the guard registers it too.
 			expect((await readRegistry(projectCwd)).map((entry) => entry.name)).toEqual(["at-ws"]);
-			// `@@/abs/...` and a leading space keep the path relative: Pi writes these inside the project.
-			expect(await readFile(path.join(projectCwd, `@${outsideDir}`, "double-at.txt"), "utf8")).toBe("double\n");
+			// `@@/abs/...` and a leading space stay relative: Pi writes these inside the project.
+			expect(await readFile(path.join(projectCwd, `@@${outsideDir}`, "double-at.txt"), "utf8")).toBe("double\n");
 			expect(await readFile(path.join(projectCwd, ` @${outsideDir}`, "spaced.txt"), "utf8")).toBe("spaced\n");
+			expect(fs.readdirSync(outsideDir)).toEqual([]);
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("checks the Unicode-space spelling Pi 1.11 opens, also behind ~", async () => {
+		vi.stubEnv("HOME", path.dirname(projectCwd));
+		await symlink(outsideDir, path.join(projectCwd, "my\u00a0notes"));
+		await mkdir(path.join(projectCwd, "my notes"));
+		const toolCall = loadToolCallHandler();
+		const target = resolveCanonicalPath(path.join(outsideDir, "f.txt"));
+		for (const spelling of ["my\u00a0notes/f.txt", `~/${path.basename(projectCwd)}/my\u00a0notes/f.txt`]) {
+			const result = await toolCall({ toolName: "write", input: { path: spelling } }, handlerContext());
+			expect(result, spelling).toMatchObject({ block: true });
+			expect(result?.reason, spelling).toContain(`Blocked write outside project working directory: "${target}"`);
+		}
+	});
+
+	it("blocks a leading @ when that spelling is a symlink out of the project", async () => {
+		const target = path.join(outsideDir, "via-at.txt");
+		await symlink(target, path.join(projectCwd, "@outside-link"));
+		const h = await startHeadlessSession();
+		try {
+			h.faux.setResponses([
+				fauxAssistantMessage([fauxToolCall("write", { path: "@outside-link", content: "escaped\n" })]),
+				fauxAssistantMessage("done"),
+			]);
+			await h.session.prompt("write through the @ symlink");
+
+			const results = h.toolResults();
+			expect(results).toHaveLength(1);
+			expect(results[0]!.isError).toBe(true);
+			expect(results[0]!.text).toContain(
+				`Blocked write outside project working directory: "${resolveCanonicalPath(target)}"`,
+			);
 			expect(fs.readdirSync(outsideDir)).toEqual([]);
 		} finally {
 			await h.dispose();

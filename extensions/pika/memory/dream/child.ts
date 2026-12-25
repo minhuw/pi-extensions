@@ -39,12 +39,12 @@ const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const curly = (path: string) => path.replace(/'/g, "\u2019");
 
 /**
- * The path `tool` (`read`, `ls`, `grep`, or `find`) opens for `path` in `cwd`, as Pi's `resolveToCwd` reads it, and for
- * `read` the spelling it falls back to when the path does not exist as given; undefined for a `file://` URL that names
- * no local path, which the tools refuse.
+ * One spelling of `path`, as `resolveToCwd` reads it, and for `read` the spelling it falls back to when the path does
+ * not exist as given; undefined for a `file://` URL that names no local path, which the tools refuse. Does not strip
+ * a leading `@` or turn Unicode spaces into plain ones: callers try those spellings separately.
  */
-function toolPath(cwd: string, path: string, tool?: string): string | undefined {
-	let bare = path.replace(UNICODE_SPACES, " ").replace(/^@/, "");
+function resolveToolPath(cwd: string, path: string, tool?: string): string | undefined {
+	let bare = path;
 	const windows = process.platform === "win32";
 	// A Git Bash, MSYS, Cygwin, or WSL drive path.
 	const drive = windows && !bare.startsWith("//") && !bare.includes("\\") ? /^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i.exec(bare) : null;
@@ -61,23 +61,36 @@ function toolPath(cwd: string, path: string, tool?: string): string | undefined 
 }
 
 /**
+ * Spellings Pi may open. 1.11 keeps a leading `@` and Unicode spaces and also tries the plain-space form; older
+ * versions strip one leading `@` and turn those spaces into plain ones. The path as written is first.
+ */
+function pathSpellings(path: string): string[] {
+	const spaced = path.replace(UNICODE_SPACES, " ");
+	const legacy = spaced.replace(/^@/, "");
+	return [...new Set([path, spaced, legacy])];
+}
+
+function toolTargets(cwd: string, path: string, tool?: string): Array<string | undefined> {
+	return pathSpellings(path).map((spelling) => resolveToolPath(cwd, spelling, tool));
+}
+
+/**
  * Test seam: read-scope tests characterize path resolution against `.pi/pika/` directly.
  * Whether `path`, as `read`, `ls`, `grep`, and `find` take it in `cwd`, names `<cwd>/.pi/pika/` or something in it.
+ * True when any spelling Pi might open does.
  */
 export function inProjectPikaDir(cwd: string, path: string, tool?: string): boolean {
-	const target = toolPath(cwd, path, tool);
-	if (target === undefined) return false;
 	const dir = projectPikaDir(cwd);
-	return within(dir, target) || within(real(dir), real(target));
+	return toolTargets(cwd, path, tool).some((target) => target !== undefined && (within(dir, target) || within(real(dir), real(target))));
 }
 
 /**
  * Test seam: read-scope tests characterize path resolution outside the project directly.
  * Whether `path`, as `tool` takes it in `cwd`, leads out of `cwd`: by itself or through a symlink. Real paths are compared, so a `cwd` reached through a symlink holds its own files.
+ * True when any spelling Pi might open does, including a `file://` URL that names no local path.
  */
 export function outsideProject(cwd: string, path: string, tool?: string): boolean {
-	const target = toolPath(cwd, path, tool);
-	return target === undefined || !within(real(cwd), real(target));
+	return toolTargets(cwd, path, tool).some((target) => target === undefined || !within(real(cwd), real(target)));
 }
 
 const MAX_BRACE_BRANCHES = 256;
@@ -261,24 +274,26 @@ function segmentsTargetPika(segments: CompiledSegment[], hasSlash: boolean, trai
 	return canMatch(0, 0, false, false);
 }
 
-/** Relative slash-separated path from `grep`'s resolved search root to `<cwd>/.pi/pika/`, or undefined when the root cannot reach it. */
-function pikaRelativeToSearchRoot(cwd: string, searchPath?: string): string | undefined {
-	const root = searchPath === undefined || searchPath === "" ? resolve(cwd) : toolPath(cwd, searchPath, "grep");
-	if (root === undefined) return undefined;
+/** Relative slash-separated path from a resolved `grep` root to `<cwd>/.pi/pika/`, or undefined when the root cannot reach it. */
+function pikaRelative(cwd: string, root: string): string | undefined {
 	const dir = projectPikaDir(cwd);
 	if (within(dir, root) || within(real(dir), real(root))) return "";
 	const rel = within(root, dir) ? relative(root, dir) : within(real(root), real(dir)) ? relative(real(root), real(dir)) : undefined;
 	return rel === undefined ? undefined : rel.split(sep).join("/");
 }
 
-/**
- * Test seam: read-scope tests cover the grep glob matcher's edge cases directly.
- * Whether a `grep` call rooted at `searchPath` (or `cwd` when omitted) can reach `<cwd>/.pi/pika/` and its `glob`
- * targets, negates, or overrides `.pi/pika/` (bypassing `.pi/pika/.gitignore`).
- */
-export function grepGlobTargetsPikaDir(cwd: string, searchPath: string | undefined, glob: string): boolean {
-	if (!glob) return false;
-	const rel = pikaRelativeToSearchRoot(cwd, searchPath);
+/** Roots `grep` may search for `searchPath`: the path as written, its plain-space form, and the older `@`-stripped form. */
+function grepSearchRoots(cwd: string, searchPath: string | undefined): string[] {
+	if (searchPath === undefined || searchPath === "") return [resolve(cwd)];
+	return pathSpellings(searchPath).flatMap((spelling) => {
+		const root = resolveToolPath(cwd, spelling, "grep");
+		return root === undefined ? [] : [root];
+	});
+}
+
+/** Whether `glob`, from one resolved grep root, targets `<cwd>/.pi/pika/`. */
+function globTargetsPika(cwd: string, root: string, glob: string): boolean {
+	const rel = pikaRelative(cwd, root);
 	if (rel === undefined) return false;
 	const target = rel === "" ? [] : rel.split("/");
 	const body = glob.replace(/^!+/, "");
@@ -309,6 +324,15 @@ export function grepGlobTargetsPikaDir(cwd: string, searchPath: string | undefin
 		}
 	}
 	return false;
+}
+
+/**
+ * Test seam: read-scope tests cover the grep glob matcher's edge cases directly.
+ * Whether a `grep` call rooted at `searchPath` (or `cwd` when omitted) can reach `<cwd>/.pi/pika/` and its `glob`
+ * targets, negates, or overrides `.pi/pika/` (bypassing `.pi/pika/.gitignore`). True when any spelling of the root can.
+ */
+export function grepGlobTargetsPikaDir(cwd: string, searchPath: string | undefined, glob: string): boolean {
+	return grepSearchRoots(cwd, searchPath).some((root) => globTargetsPika(cwd, root, glob));
 }
 
 /**

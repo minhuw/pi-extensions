@@ -15,7 +15,7 @@ import { parseMagpieGatewayOrigin } from "./gateway-url.ts";
 import { addMagpieModelAliases, assertMagpieAliasRoute, magpieRequestContext, resolveMagpieAlias, type MagpieModel } from "./model-aliases.ts";
 import { isOpenAiModelName, magpieModelName } from "./model-identity.ts";
 import { assertNativeCatalog } from "./models-config.ts";
-import { selectMagpiePickerModels } from "./model-picker.ts";
+import { magpieRuntimeModels, selectMagpiePickerModels } from "./model-picker.ts";
 import { hasConfiguredModelScope } from "./picker-scope.ts";
 import { loadQuotaReport } from "./quota-report.ts";
 import { foremanQuota, respondForemanQuota } from "./quota-tool.ts";
@@ -243,7 +243,7 @@ export function createMagpieProvider(
 					env: { MAGPIE_BASE_URL: config.origin }, source: "Magpie API key" };
 			},
 		} },
-		getModels: () => catalog.models,
+		getModels: () => magpieRuntimeModels(catalog.models, preserveScope()),
 		filterModels: models => selectMagpiePickerModels(models, preserveScope()),
 		filterAllModels: models => selectMagpiePickerModels(models, preserveScope()),
 		async refreshModels(context) {

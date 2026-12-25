@@ -505,6 +505,8 @@ function messagesToResponseItems(messages: Message[], tools: ToolInfo[]): Respon
 						...(normalizedItemId(rawItemId) ? { id: normalizedItemId(rawItemId) } : {}),
 						name: String(block.name ?? ""),
 						arguments: JSON.stringify(block.arguments ?? {}),
+						// Match Pi's replay: completed function calls carry the same status as the response items it received.
+						status: "completed",
 					});
 				}
 			}

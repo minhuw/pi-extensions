@@ -522,6 +522,17 @@ describe("inheritableParentPrompt", () => {
     expect(inheritableParentPrompt(`${preamble}\n\n<cwd>\n/work\n</cwd>`, "/work")).toBe(preamble);
   });
 
+  it("drops a model section between skills and cwd", () => {
+    const model = "<model>\nYou are powered by the model pi (provider: faux).\n</model>";
+    const rendered = `${preamble}\n\n${skills}\n\n${model}\n\n<cwd>\n/work\n</cwd>\n\n<extension_instructions>\nX\n</extension_instructions>`;
+    expect(inheritableParentPrompt(rendered, "/work")).toBe(preamble);
+  });
+
+  it("drops a model section when there are no skills", () => {
+    const model = "<model>\nYou are powered by the model pi (provider: faux).\n</model>";
+    expect(inheritableParentPrompt(`${preamble}\n\n${model}\n\n<cwd>\n/work\n</cwd>`, "/work")).toBe(preamble);
+  });
+
   it("matches the cwd as pi renders it on Windows", () => {
     expect(inheritableParentPrompt(`${preamble}\n\n<cwd>\nC:/work\n</cwd>`, "C:\\work")).toBe(preamble);
   });

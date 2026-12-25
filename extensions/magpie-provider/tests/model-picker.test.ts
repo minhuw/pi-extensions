@@ -196,6 +196,11 @@ describe("native availability integration", () => {
 		await runtime.refresh({ providers: ["magpie"], allowNetwork: false, force: true });
 		expect(runtime.getAvailableSnapshot()).toMatchObject(visible);
 		expect(runtime.getAvailableSnapshot()).toHaveLength(2);
+		// The unscoped names must not stick to the catalog that scopes match against.
+		scoped = true;
+		await runtime.refresh({ providers: ["magpie"], allowNetwork: false, force: true });
+		const again = await resolveModelScopeWithDiagnostics(["Original GPT:high"], runtime);
+		expect(again.scopedModels[0]?.model.id).toBe("gpt-6-astra");
 	});
 
 	it("removes ambiguous local aliases on refresh and retains the last successful catalog on failure", async () => {

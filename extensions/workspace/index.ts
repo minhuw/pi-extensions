@@ -19,7 +19,7 @@ import {
 	extractAgentDesktopWriteTargets,
 	extractWorkspaceNameFromPath,
 	normalizeAgentDesktopCwd,
-	normalizeFileToolPath,
+	fileToolPathSpellings,
 	policyFilePath,
 	type ProjectPolicy,
 	readProjectPolicy,
@@ -483,20 +483,20 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 			const input = event.input as { path?: unknown; file_path?: unknown } | undefined;
 			const rawPath = typeof input?.path === "string" ? input.path : typeof input?.file_path === "string" ? input.file_path : undefined;
 			if (!rawPath) return undefined;
-			// Judge the file Pi's tool will touch, not the raw argument (`@/x` and `file:///x` both mean `/x`).
-			// Past this normalization Pi takes the path as written, so every check below reads it literally.
-			let filePath: string;
+			// Pi 1.11 keeps a leading `@` and Unicode spaces; older versions strip them. Check both
+			// when they differ, and ask for approval if either leads outside the allowed paths.
+			let filePaths: string[];
 			try {
-				filePath = normalizeFileToolPath(rawPath);
+				filePaths = fileToolPathSpellings(rawPath);
 			} catch (error) {
 				return {
 					block: true,
 					reason: `Blocked write to "${rawPath}": ${error instanceof Error ? error.message : String(error)}`,
 				};
 			}
-			targetPaths = [filePath];
-			localWritePaths = [resolveLiteralPath(filePath, ctx.cwd, "entry")];
-			workspaceTouchPaths = [filePath];
+			targetPaths = filePaths;
+			localWritePaths = filePaths.map((filePath) => resolveLiteralPath(filePath, ctx.cwd, "entry"));
+			workspaceTouchPaths = filePaths;
 		} else if (event.toolName === "agent_browser") {
 			const input = event.input as { argv?: unknown; cwd?: unknown } | undefined;
 			const argv = Array.isArray(input?.argv)

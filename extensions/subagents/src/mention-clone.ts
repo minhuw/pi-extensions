@@ -59,7 +59,8 @@
  * prompt. Without hooks it stays in memory.
  */
 
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
@@ -116,6 +117,8 @@ function persistedCloneSession(ctx: ExtensionContext, type: SubagentType, settin
   const fresh = SessionManager.create(ctx.cwd, sessionDir, { parentSession: parentSessionFile });
   const file = fresh.getSessionFile();
   if (!file) throw new Error("the clone session has no file");
+  // SessionManager.create names the file but no longer creates its directory.
+  mkdirSync(dirname(file), { recursive: true });
   const entries = [fresh.getHeader(), ...ctx.sessionManager.getBranch()];
   writeFileSync(file, entries.map((entry) => `${JSON.stringify(entry)}\n`).join(""), { flag: "wx" });
   const sessionManager = SessionManager.open(file, fresh.getSessionDir());

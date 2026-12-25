@@ -107,9 +107,9 @@ export function resolveLiteralPath(targetPath: string, baseCwd: string, mode?: "
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
 /**
- * Normalizes a `write` / `edit` tool `path` the way Pi's file tools do before resolving it against
- * `<cwd>`: Unicode spaces become plain spaces, one leading `@` is dropped, `~` is expanded, and a
- * `file://` URL becomes its filesystem path (throwing when the URL names no local file).
+ * The spelling Pi's file tools used before 1.11: Unicode spaces become plain spaces, one leading
+ * `@` is dropped, `~` is expanded, and a `file://` URL becomes its filesystem path (throwing when
+ * the URL names no local file).
  */
 export function normalizeFileToolPath(rawPath: string): string {
 	let normalized = rawPath.replace(UNICODE_SPACES, " ");
@@ -119,6 +119,20 @@ export function normalizeFileToolPath(rawPath: string): string {
 	if (normalized === "~") return os.homedir();
 	if (normalized.startsWith("~/")) return path.join(os.homedir(), normalized.slice(2));
 	return /^file:\/\//.test(normalized) ? fileURLToPath(normalized) : normalized;
+}
+
+/**
+ * Spellings a `write` / `edit` path can name. Pi 1.11 keeps a leading `@` and Unicode spaces; older
+ * versions use `normalizeFileToolPath`. `~` and `file://` are expanded either way. Both are returned
+ * when they differ, legacy first, so a guard can cover the path either version writes.
+ */
+export function fileToolPathSpellings(rawPath: string): string[] {
+	const legacy = normalizeFileToolPath(rawPath);
+	let current = rawPath;
+	if (current === "~") current = os.homedir();
+	else if (current.startsWith("~/")) current = path.join(os.homedir(), current.slice(2));
+	else if (/^file:\/\//.test(current)) current = fileURLToPath(current);
+	return current === legacy ? [legacy] : [legacy, current];
 }
 
 export function workspacesDir(cwd: string): string {

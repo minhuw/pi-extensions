@@ -418,7 +418,7 @@ it("sends a real Pi session's prompt, checkpoint and later turns after native co
 		const replacement = [userItem("First question."), userItem("Second question."), { type: "compaction", encrypted_content: "sealed-1" }];
 
 		await session.prompt("Use the tool.");
-		const toolCall = { type: "function_call", id: "fc_1", call_id: "call_1", name: "lookup", arguments: '{"key":"a"}' };
+		const toolCall = { type: "function_call", id: "fc_1", call_id: "call_1", name: "lookup", arguments: '{"key":"a"}', status: "completed" };
 		const toolResult = { type: "function_call_output", call_id: "call_1", output: "value of a" };
 		expect(requests[2].input).toEqual([prompt, ...replacement, userItem("Use the tool.")]);
 		expect(requests[3].input).toEqual([...requests[2].input, toolCall, toolResult]);
