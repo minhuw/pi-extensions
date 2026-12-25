@@ -221,6 +221,41 @@ describe("presence", () => {
         expect(relay.hellos(A)).toEqual([]);
     });
 
+    it("refuses tool calls without a known cwd when exclusions are set, then allows a named directory", async () => {
+        await env.configure({ url: relay.url, token: TOKEN, exclude: [env.cwd] });
+        expect(await runHook(env, "SessionStart", { session_id: A, cwd: env.cwd })).toMatchObject({ code: 0, stdout: "" });
+        await mkdir(join(env.stateDir, "inbox"), { recursive: true });
+        await writeFile(inboxPath(env.stateDir, A), `${JSON.stringify({ kind: "notice", id: "saved", text: "saved message" })}\n`);
+        const server = await mcp();
+        for (const [name, args] of [
+            ["relay_list", {}],
+            ["relay_send", { to: B, text: "private" }],
+            ["relay_status", {}],
+            ["relay_room", { action: "list" }],
+            ["relay_wait", { timeoutSeconds: 0 }],
+            ["relay_wait", { timeoutSeconds: 1 }],
+        ] as const) {
+            const result = await server.call(A, name, args);
+            expect(result.isError).toBe(true);
+            expect(result.text).toContain("exclude list is set and no hook has named this thread's working directory yet");
+        }
+        expect(relay.hellos(A)).toEqual([]);
+        expect(relay.routed).toEqual([]);
+        expect(readFileSync(inboxPath(env.stateDir, A), "utf8")).toContain("saved message");
+
+        await start(B, env.root);
+        expect((await server.call(B, "relay_list")).isError).toBe(false);
+        expect(relay.hellos(B)).toHaveLength(1);
+        expect(await runHook(env, "SessionStart", { session_id: C, cwd: env.cwd })).toMatchObject({ code: 0, stdout: "" });
+        expect((await server.call(C, "relay_list")).isError).toBe(true);
+        expect(relay.hellos(C)).toEqual([]);
+        expect(relay.hellos(A)).toEqual([]);
+
+        await start(A, env.root);
+        expect((await server.call(A, "relay_wait", { timeoutSeconds: 0 })).text).toContain("saved message");
+        expect(relay.hellos(A)).toHaveLength(1);
+    });
+
     it("leaves every hook a no-op when pika is disabled or not configured", async () => {
         for (const extra of [{ PIKA_DISABLED: "1" }, {}] as Record<string, string>[]) {
             if (!Object.keys(extra).length) await writeFile(join(env.agentDir, "pika.json"), "{}");

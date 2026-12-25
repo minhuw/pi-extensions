@@ -46,7 +46,7 @@ interface Thread {
     id: string;
     /** Its name in chatrooms, once a message told it. */
     handle?: string;
-    /** Unknown until a hook names it; the home directory stands in. */
+    /** Unknown until a hook names it; the home directory stands in when there are no exclusions. */
     cwd?: string;
     model?: string;
     title?: string;
@@ -112,6 +112,7 @@ class Broker {
     private blocked(thread: Thread): { config?: PikaConfig; reason?: string } {
         const { config, reason } = this.config();
         if (!config) return { reason };
+        if (!thread.cwd && config.exclude.length) return { reason: "an exclude list is set and no hook has named this thread's working directory yet" };
         const cwd = this.cwdOf(thread);
         if (isExcluded(cwd, config.exclude)) return { reason: `${cwd} is excluded by pika's exclude list` };
         return { config };
@@ -537,6 +538,7 @@ class Broker {
     }
 
     private async tool(thread: Thread, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<string> {
+        if (!thread.cwd && this.config().config?.exclude.length) throw new Error(`This session is not connected to pika relay: ${this.blocked(thread).reason}.`);
         const str = (key: string) => typeof args[key] === "string" ? args[key] as string : undefined;
         const list = (key: string) => Array.isArray(args[key]) ? (args[key] as unknown[]).filter((item): item is string => typeof item === "string") : undefined;
         const int = (key: string) => typeof args[key] === "number" && Number.isFinite(args[key]) ? Math.trunc(args[key] as number) : undefined;

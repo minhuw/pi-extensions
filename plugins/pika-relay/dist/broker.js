@@ -59,6 +59,8 @@ class Broker {
         const { config, reason } = this.config();
         if (!config)
             return { reason };
+        if (!thread.cwd && config.exclude.length)
+            return { reason: "an exclude list is set and no hook has named this thread's working directory yet" };
         const cwd = this.cwdOf(thread);
         if (isExcluded(cwd, config.exclude))
             return { reason: `${cwd} is excluded by pika's exclude list` };
@@ -530,6 +532,8 @@ class Broker {
         return records.map((record) => `${record.id ?? "(no id)"} to ${record.label}: ${record.status}${record.reason ? ` (${record.reason})` : ""}, sent ${since(record.at)} ago: "${preview(record.text)}"`).join("\n");
     }
     async tool(thread, name, args, signal) {
+        if (!thread.cwd && this.config().config?.exclude.length)
+            throw new Error(`This session is not connected to pika relay: ${this.blocked(thread).reason}.`);
         const str = (key) => typeof args[key] === "string" ? args[key] : undefined;
         const list = (key) => Array.isArray(args[key]) ? args[key].filter((item) => typeof item === "string") : undefined;
         const int = (key) => typeof args[key] === "number" && Number.isFinite(args[key]) ? Math.trunc(args[key]) : undefined;
