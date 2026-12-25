@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { splitPayload } from "../blocks.ts";
+import { sha256, splitPayload } from "../blocks.ts";
 import pikaExtension from "../index.ts";
 import { Store, type SpooledRequest } from "../store.ts";
 import { currentUploader, readLines, Uploader, type RequestInput } from "../uploader.ts";
@@ -234,6 +234,80 @@ const requestInput = (id: string, fidelity: RequestInput["fidelity"] = "payload"
 
 const spooledNames = async (subdir: "requests" | "blobs") =>
 	(await readdir(join(workspace.pikaDir, "spool", subdir)).catch(() => [])).filter((name) => !name.endsWith(".tmp"));
+
+it("reads intact spooled blocks and removes blocks whose contents do not match their names", async () => {
+	const store = new Store(workspace.pikaDir);
+	await store.init();
+	for (const text of ["", "plain text", "こんにちは 🌍", "lone \ud800 and \udc00 surrogates"]) {
+		const hash = sha256(text);
+		await store.saveBlob(hash, text);
+		const expected = Buffer.from(text, "utf8").toString("utf8");
+		expect(await store.readBlob(hash)).toBe(expected);
+		expect(sha256(expected)).toBe(hash);
+		expect(await readFile(join(store.blobs, hash))).toEqual(Buffer.from(text, "utf8"));
+	}
+	for (const damaged of ["", "altered content"]) {
+		const hash = sha256(`original ${damaged}`);
+		const file = join(store.blobs, hash);
+		await store.saveBlob(hash, damaged);
+		expect(await store.readBlob(hash)).toBeUndefined();
+		expect(existsSync(file)).toBe(false);
+	}
+	const missing = sha256("missing");
+	expect(await store.readBlob(missing)).toBeUndefined();
+	faults.set(`readFile ${join(store.blobs, missing)}`, "EIO");
+	await expect(store.readBlob(missing)).rejects.toMatchObject({ code: "EIO" });
+});
+
+it("uploads intact block bytes including empty, non-ASCII, and lone surrogate text", async () => {
+	const store = new Store(workspace.pikaDir);
+	await store.init();
+	const texts = ["", "plain text", "こんにちは 🌍", "lone \ud800 and \udc00 surrogates"];
+	for (const [index, text] of texts.entries()) {
+		const hash = sha256(text);
+		await store.saveBlob(hash, text);
+		await store.saveRequest({ ...requestInput(`valid-${index}`), skeleton: { text: { $pika: hash, $type: "string" } }, blocks: [hash] });
+	}
+	const uploader = new Uploader({ url: ingest.url, token: TOKEN, dir: workspace.pikaDir });
+	try {
+		await uploader.flush();
+		for (const [index, text] of texts.entries()) {
+			const expected = Buffer.from(text, "utf8");
+			const hash = sha256(text);
+			expect(Buffer.from(ingest.blobs.get(hash)!, "utf8")).toEqual(expected);
+			expect(ingest.payload(`valid-${index}`)).toEqual({ text: expected.toString("utf8") });
+		}
+		expect(await spooledNames("requests")).toEqual([]);
+	} finally { await uploader.stop(); }
+});
+
+it("uploads other sessions while finishing a request with a damaged block as incomplete", async () => {
+	const healthy = await seedStream("healthy-corruption", "", entry(1));
+	const store = new Store(workspace.pikaDir);
+	const goodPayload = { messages: [{ role: "user", content: "healthy request" }] };
+	const badPayload = { messages: [{ role: "user", content: "damaged request" }] };
+	const good = splitPayload(goodPayload);
+	const bad = splitPayload(badPayload);
+	for (const [hash, text] of good.data) await store.saveBlob(hash, text);
+	const [damagedHash] = bad.blocks as [string];
+	await store.saveBlob(damagedHash, "damaged");
+	await store.saveRequest({ ...requestInput("bad-request"), sessionId: "damaged-session", skeleton: bad.skeleton, blocks: bad.blocks });
+	await store.saveRequest({ ...requestInput("good-request"), sessionId: "healthy-corruption", skeleton: good.skeleton, blocks: good.blocks });
+
+	const uploader = new Uploader({ url: ingest.url, token: TOKEN, dir: workspace.pikaDir });
+	try {
+		await uploader.flush();
+		expect(ingest.data(healthy.key)).toBe(entry(1));
+		expect(ingest.payload("good-request")).toEqual(goodPayload);
+		expect(ingest.requests.get("bad-request")).toMatchObject({ sessionId: "damaged-session", blocks: [damagedHash] });
+		expect(ingest.blobs.has(damagedHash)).toBe(false);
+		expect(ingest.requestReceipts.get("bad-request")).toBe(1);
+		expect(await spooledNames("requests")).toEqual([]);
+		expect(existsSync(join(store.blobs, damagedHash))).toBe(false);
+		expect(uploader.status().lastError).toMatch(/cannot be sent; affected requests stay incomplete/);
+		expect(ingest.responses).not.toContain(400);
+	} finally { await uploader.stop(); }
+}, 10_000);
 
 it("snapshots requests before blobs in load() so a concurrently spooled request never loses its blocks", async () => {
 	const payload = { model: "m", messages: [{ role: "user", content: "concurrent cross-process spool" }] };

@@ -1,6 +1,7 @@
 import { appendFile, chmod, mkdir, readdir, readFile, rename, rm, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
+import { sha256 } from "./blocks.ts";
 
 export type StreamKind = "session" | "herder-journal";
 
@@ -227,7 +228,11 @@ export class Store {
 
 	async readBlob(hash: string): Promise<string | undefined> {
 		if (!HASH.test(hash)) return undefined;
-		try { return await readFile(join(this.blobs, hash), "utf8"); } catch (error) { if (missing(error)) return undefined; throw error; }
+		let text: string;
+		try { text = await readFile(join(this.blobs, hash), "utf8"); } catch (error) { if (missing(error)) return undefined; throw error; }
+		if (sha256(text) === hash) return text;
+		await this.deleteBlob(hash);
+		return undefined;
 	}
 
 	async deleteBlob(hash: string): Promise<void> {

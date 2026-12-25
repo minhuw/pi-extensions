@@ -405,7 +405,10 @@ export class MockIngest {
 		this.bodies.push(body);
 		this.sizes.push(raw.length);
 
-		// Validate every stream before applying anything: one batch is one transaction.
+		// Validate every item before applying anything: one batch is one transaction.
+		for (const blob of body.blobs ?? []) {
+			if (sha256(blob.data) !== blob.hash) return this.reply(response, 400, { error: "bad blob hash" });
+		}
 		const appends: { key: string; kind: string; tail: Buffer; item: StreamItem }[] = [];
 		for (const item of body.streams ?? []) {
 			const committed = this.streams.get(item.key)?.data ?? Buffer.alloc(0);
@@ -425,10 +428,7 @@ export class MockIngest {
 			const existing = this.streams.get(key);
 			this.streams.set(key, { kind, data: Buffer.concat([existing?.data ?? Buffer.alloc(0), tail]), path: item.path, meta: item.meta });
 		}
-		for (const blob of body.blobs ?? []) {
-			if (sha256(blob.data) !== blob.hash) return this.reply(response, 400, { error: "bad blob hash" });
-			this.blobs.set(blob.hash, blob.data);
-		}
+		for (const blob of body.blobs ?? []) this.blobs.set(blob.hash, blob.data);
 		for (const document of body.documents ?? []) {
 			this.documentUploads.push(document);
 			this.documents.set(document.key, document);
