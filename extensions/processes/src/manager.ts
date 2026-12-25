@@ -31,7 +31,7 @@ const DEFAULT_ERROR_COOLDOWN_MS = 30_000;
 const DEFAULT_GRACE_MS = 3000;
 const DEFAULT_READY_TIMEOUT_SECONDS = 120;
 const DEFAULT_WAIT_TIMEOUT_SECONDS = 600;
-/** start() waits this long so an immediate exit shows in its result. */
+/** start() waits at most this long, so an immediate exit shows in its result without delaying it. */
 const START_SETTLE_MS = 150;
 /** After the shell exits, descendants holding its pipes get this long before the run finishes anyway. */
 const CLOSE_GRACE_MS = 2000;
@@ -356,10 +356,19 @@ function createManagerCore(options: ManagerOptions) {
 				}
 			}
 			changed(record);
+			// The wait ends with the period, the run's end, or shutdown, whichever comes first. run.finished may reject:
+			// the await below is the one place that surfaces it, so the race must not see that rejection.
+			const settled = new AbortController();
 			try {
-				await delay(START_SETTLE_MS, undefined, { signal: shutdownController.signal });
+				await Promise.race([
+					delay(START_SETTLE_MS, undefined, { signal: AbortSignal.any([settled.signal, shutdownController.signal]) }),
+					run.finished.catch(() => {}),
+				]);
 			} catch (error) {
 				if ((error as { name?: string }).name !== "AbortError") throw error;
+			} finally {
+				// Nothing is left waiting once the run has ended.
+				settled.abort();
 			}
 			if (shuttingDown) {
 				await stop(record, DEFAULT_GRACE_MS);
