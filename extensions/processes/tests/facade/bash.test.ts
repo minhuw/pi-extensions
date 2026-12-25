@@ -2,13 +2,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GroupHold } from "../../../sandbox-contract.ts";
 import { registerBash, type BashTiming } from "../../src/bash.ts";
+import { registerProcesses } from "../../src/extension.ts";
 import { createProcessManager } from "../../src/manager.ts";
 import { createNotifier } from "../../src/notify.ts";
-import type { ProcessEvent, ProcessInfo, ProcessManager } from "../../src/types.ts";
-import { createCtx, createPi, FakeManager, testGate } from "./fakes.ts";
+import type { ManagerOptions, ProcessEvent, ProcessInfo, ProcessManager } from "../../src/types.ts";
+import { createCtx, createPi, FakeManager, resetShared, testGate } from "./fakes.ts";
 
 const NODE = JSON.stringify(process.execPath);
 const LISTENING = `${NODE} -e 'require("http").createServer((q,r)=>r.end("ok")).listen(0,"127.0.0.1",function(){console.log("Local: http://127.0.0.1:"+this.address().port+"/")})'`;
@@ -481,5 +483,113 @@ describe("bash override", () => {
 			controller.abort();
 			await expect(pending).rejects.toThrow("EIO: disk error");
 		}
+	});
+
+	it("runs shellCommandPrefix before the command", async () => {
+		const { pi, bash } = setup();
+		pi.api.getSettings = () => ({ shellCommandPrefix: "export MARKER=from-prefix" });
+		const result = await bash({ command: 'echo "$MARKER"' });
+		expect(text(result)).toContain("from-prefix");
+		expect(result.structuredContent.exit_code).toBe(0);
+	});
+
+	it("does not promote a prefixed sleep command by elapsed time", async () => {
+		const { pi, bash } = setup({ promoteAfterMs: 100 });
+		pi.api.getSettings = () => ({ shellCommandPrefix: "export MARKER=from-prefix" });
+		const result = await bash({ command: 'sleep 0.5; echo "$MARKER woke"' });
+		expect(text(result)).toContain("from-prefix woke");
+		expect(text(result)).not.toContain("moved to the background");
+		expect(result.structuredContent.exit_code).toBe(0);
+	});
+
+	it("names a moved command from the model command, not the prefix", async () => {
+		const { pi, manager, bash } = setup({ promoteAfterMs: 200 });
+		const prefix = "export MARKER=from-prefix";
+		pi.api.getSettings = () => ({ shellCommandPrefix: prefix });
+		const command = 'echo "$MARKER"; sleep 1';
+		const result = await bash({ command });
+		expect(text(result)).toContain("from-prefix");
+		expect(text(result)).toMatch(/moved to the background as process echo \(p_[0-9a-f]+\)/);
+		expect(manager.list()[0]).toMatchObject({ name: "echo", command: `${prefix}\n${command}` });
+	});
+
+	it("runs parallel prefixed commands that start with the same word", async () => {
+		const { pi, manager, bash } = setup({ promoteAfterMs: 200 });
+		pi.api.getSettings = () => ({ shellCommandPrefix: "export MARKER=from-prefix" });
+		const results = await Promise.all([1, 2, 3].map((n) => bash({ command: `echo "$MARKER ${n}"; sleep 1` })));
+		results.forEach((result, index) => expect(text(result)).toContain(`from-prefix ${index + 1}`));
+		expect(manager.list().map((process) => process.name).sort()).toEqual(["echo", "echo-2", "echo-3"]);
+	});
+
+	it("keeps the model command and its name when shell settings are unset", async () => {
+		const { manager, bash } = setup({ promoteAfterMs: 200 });
+		const command = "echo plain; sleep 1";
+		const result = await bash({ command });
+		expect(text(result)).toContain("plain");
+		expect(text(result)).toMatch(/moved to the background as process echo /);
+		expect(result.structuredContent.exit_code).toBeUndefined();
+		expect(manager.list()[0]).toMatchObject({ name: "echo", command });
+	});
+});
+
+/** A real manager started the way the extension starts it, so shellPath is the one from settings. */
+function shellSession(settings: { shellPath?: string; shellCommandPrefix?: string } = {}) {
+	resetShared();
+	const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "processes-shell-")));
+	const pi = createPi();
+	pi.api.getSettings = () => settings;
+	let options: ManagerOptions | undefined;
+	const ctx = createCtx("session-a", { cwd });
+	cleanups.push(async () => {
+		try {
+			await pi.fire("session_shutdown", { reason: "quit" }, ctx);
+		} finally {
+			resetShared();
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+	registerProcesses(pi.api, (given) => {
+		options = given;
+		return createProcessManager({ ...given, stateDir: path.join(cwd, "state") });
+	});
+	const start = () => pi.fire("session_start", { reason: "startup" }, ctx);
+	const bash = (params: { command: string; timeout?: number }, signal?: AbortSignal) => pi.tools.get("bash")!.execute("call-1", params, signal, undefined, ctx);
+	return { cwd, pi, start, bash, options: () => options };
+}
+
+describe("shell settings on the main bash tool", () => {
+	it("runs commands with the configured shellPath", async () => {
+		const session = shellSession();
+		const marker = path.join(session.cwd, "marker");
+		const wrapper = path.join(session.cwd, "shell");
+		const quoted = `'${marker.replace(/'/g, "'\\''")}'`;
+		fs.writeFileSync(wrapper, `#!/bin/sh\nprintf '%s\\n' ran >> ${quoted}\nexec /bin/sh "$@"\n`);
+		fs.chmodSync(wrapper, 0o755);
+		session.pi.api.getSettings = () => ({ shellPath: wrapper });
+		await session.start();
+		const result = await session.bash({ command: "echo from-command" });
+		expect(text(result)).toContain("from-command");
+		expect(result.structuredContent.exit_code).toBe(0);
+		expect(fs.readFileSync(marker, "utf8")).toBe("ran\n");
+		expect(session.options()?.shell).toEqual({ shell: wrapper, args: ["-c"] });
+	});
+
+	it("rejects a missing shellPath with Pi's own error and does not start a manager", async () => {
+		const session = shellSession();
+		const missing = path.join(session.cwd, "missing-shell");
+		session.pi.api.getSettings = () => ({ shellPath: missing });
+		await expect(session.start()).rejects.toThrow(`Custom shell path not found: ${missing}`);
+		expect(session.options()).toBeUndefined();
+	});
+
+	it("changes nothing when shellPath and shellCommandPrefix are unset", async () => {
+		const { start, bash, options } = shellSession();
+		await start();
+		const result = await bash({ command: "echo unchanged" });
+		expect(text(result)).toContain("unchanged");
+		expect(result.structuredContent.exit_code).toBe(0);
+		expect(text(result)).not.toContain("moved to the background");
+		const shell = getShellConfig();
+		expect(options()?.shell).toEqual({ shell: shell.shell, args: shell.args });
 	});
 });

@@ -587,7 +587,7 @@ function createManagerCore(options: ManagerOptions) {
 				const id = uniqueId("p", (candidate) => records.has(candidate) || [...reservations].some((other) => other.info.id === candidate));
 				const logPath = path.join(runDir, `${id}.log`);
 				const record: ProcessRecord = {
-					info: { id, name: start.name ?? defaultName(start.command), command: start.command, cwd: start.cwd, owner: start.owner, pid: undefined, status: "starting", startedAt: Date.now(), urls: [], logPath, logBytes: 0, restarts: 0, attached: start.attached ?? false },
+					info: { id, name: start.name ?? defaultName(start.nameFrom ?? start.command), command: start.command, cwd: start.cwd, owner: start.owner, pid: undefined, status: "starting", startedAt: Date.now(), urls: [], logPath, logBytes: 0, restarts: 0, attached: start.attached ?? false },
 					gateOwner: gate?.owner,
 					options: { ...start, env: start.env && { ...start.env } },
 					plan,

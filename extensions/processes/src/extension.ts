@@ -17,9 +17,9 @@ import { registerPsCommand } from "./ui.ts";
 
 export type CreateManager = (options: ManagerOptions) => ProcessManager;
 
-function startManager(create: CreateManager): ProcessManager {
+function startManager(create: CreateManager, shellPath?: string): ProcessManager {
 	const state = sharedState();
-	const shell = getShellConfig();
+	const shell = getShellConfig(shellPath);
 	if (shell.commandTransport === "stdin") throw new Error(`processes: shell ${shell.shell} takes commands on stdin, which process_start does not support.`);
 	const manager = create({ stateDir: join(getAgentDir(), "processes"), shell: { shell: shell.shell, args: shell.args } });
 	state.manager = manager;
@@ -50,7 +50,8 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 	pi.on("session_start", (event, ctx) => {
 		const state = sharedState();
 		if (!state.manager) {
-			startManager(create);
+			// shellPath is read once, when this process's manager is created.
+			startManager(create, pi.getSettings().shellPath);
 			state.root = instance;
 			state.handoff = false;
 		} else if (state.handoff && event.reason !== "startup") {

@@ -22,7 +22,7 @@ The collection loads Processes and Workspace together. If `/sandbox status` repo
 | `process_stop` / `process_restart` | SIGTERM to the process group, then SIGKILL after 3 s. A restart keeps the id and name. |
 | `process_wait` | `{ name, until: "ready" \| "exit" \| "match", pattern?, timeoutSeconds? }` (default 600 s): returns at once and sends a notification when the condition holds, times out, or the process ends first. |
 
-Every process runs in its own process group through Pi's shell (`getShellConfig()`), and is tagged with the session that started it.
+Every process runs in its own process group through Pi's shell (the `shellPath` setting, read when Pi starts, or Pi's default), and is tagged with the session that started it.
 
 ## Command write protection
 

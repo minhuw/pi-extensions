@@ -31,6 +31,8 @@ export interface ReadinessSpec {
 export interface StartOptions {
 	/** Unique among live processes; defaults to a slug of the command's first word. */
 	name?: string;
+	/** Text the default name comes from instead of `command`, which may start with Pi's `shellCommandPrefix`. */
+	nameFrom?: string;
 	command: string;
 	/** Absolute directory; the facade resolves and validates it. */
 	cwd: string;
