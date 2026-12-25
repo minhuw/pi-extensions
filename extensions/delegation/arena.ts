@@ -499,8 +499,9 @@ export function registerArena(pi: ExtensionAPI): (ctx: ExtensionContext) => stri
 			}
 			if (commit !== undefined && !matchId.startsWith(HERDER)) throw new Error("commit is only for the adoption of a Herder match. Integrate your own version yourself.");
 			if (match?.last.phase === "verdict" && adopted && ADOPTIONS.includes(adopted) && typeof repaired === "boolean" && verdict === undefined && reason === undefined) {
+				const branches = [match.ready?.workers.A.branch, match.ready?.workers.B.branch].filter((branch): branch is string => !!branch);
 				record(pi, matchId, { phase: "adoption", adopted, repaired });
-				return reply("Arena adoption recorded.", matchId);
+				return reply(`Arena adoption recorded.${branches.length ? ` Delete the candidate branches once you no longer need them: git branch -D ${branches.join(" ")}.` : ""}`, matchId);
 			}
 			throw new Error("Invalid Arena ballot or phase. Submit verdict and reason once after the report, then adopted and repaired once after integration.");
 		},

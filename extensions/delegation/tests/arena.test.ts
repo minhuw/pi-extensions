@@ -521,6 +521,34 @@ it("restores the exact ballot phase on reload, rejects duplicate or mixed ballot
 	expect(latest.history().pending).toBe(next.details.match_id);
 });
 
+it.each([
+	{ changed: [1, 2], reload: false },
+	{ changed: [1], reload: false },
+	{ changed: [2], reload: false },
+	{ changed: [], reload: false },
+	{ changed: [1, 2], reload: true },
+])("names candidate branches after adoption for changed slots $changed (reload: $reload)", async ({ changed, reload }) => {
+	const h = start();
+	h.run.mockImplementation(async (_id, { slot }) => changed.includes(slot)
+		? worker(slot) : { ...worker(slot), branch: undefined, commit: undefined });
+	const { match_id } = (await h.launch()).details;
+	await flush();
+	const ready = h.history().matches.get(match_id)!.last;
+	if (ready.phase !== "ready") throw new Error("Expected ready match");
+	const branches = [ready.workers.A.branch, ready.workers.B.branch].filter((branch): branch is string => !!branch);
+	expect([...branches].sort()).toEqual(changed.map(slot => `private-branch-${slot}`).sort());
+	const blind = JSON.stringify(h.sendMessage.mock.calls);
+	for (const branch of branches) expect(blind).not.toContain(branch);
+	await h.vote(match_id, { verdict: "tie", reason: "Checked" });
+	if (reload) h.emit("session_shutdown");
+	const current = reload ? start(h.manager) : h;
+	current.exec.mockClear();
+	const adoption = await current.vote(match_id, { adopted: "neither", repaired: false });
+	expect(adoption.content[0].text).toBe(`Arena adoption recorded.${branches.length ? ` Delete the candidate branches once you no longer need them: git branch -D ${branches.join(" ")}.` : ""}`);
+	expect(current.exec).not.toHaveBeenCalled();
+	current.emit("session_shutdown");
+});
+
 it("uses only the current branch for the pair cycle, pending ballot and adoption", async () => {
 	const h = start();
 	const origin = h.manager.appendSessionInfo("origin");
@@ -730,7 +758,8 @@ it("holds a Herder step from its blind ballot through the verdict to the adoptio
 	expect(step.settled).toBeUndefined();
 	expect(h.history().pending).toBeUndefined();
 	expect(h.activity()).toBe("0 in progress, 0 queued for review, 0 awaiting verdict, 1 awaiting adoption.");
-	await h.vote(id, { adopted: "A", repaired: false });
+	const adoption = await h.vote(id, { adopted: "A", repaired: false });
+	expect(adoption.content[0].text).toBe("Arena adoption recorded. Herder continues the step with it. Release your workspace if you made one, then end your turn.");
 	await flush();
 	expect(step.settled).toEqual({ kind: "decided", verdict: "A", reason: "Handles the edge case", adopted: a, commit: undefined });
 	expect(h.activity()).toBe("0 in progress, 0 queued for review, 0 awaiting verdict.");

@@ -58,7 +58,7 @@ export function record(pi: ExtensionAPI, matchId: string, change: Transition): v
 
 /** Replay only the current path. A dispatch spends a pair even if a worker fails or the session closes. */
 export function arenaHistory(ctx: ExtensionContext) {
-	const matches = new Map<string, { dispatch: Dispatch; last: Transition }>();
+	const matches = new Map<string, { dispatch: Dispatch; last: Transition; ready?: Extract<Transition, { phase: "ready" }> }>();
 	const used: string[] = [];
 	let pending: string | undefined;
 	for (const entry of ctx.sessionManager.getBranch()) {
@@ -76,7 +76,10 @@ export function arenaHistory(ctx: ExtensionContext) {
 		if (!match) continue;
 		const from = match.last.phase;
 		if (from === "dispatch" && (data.phase === "ready" || data.phase === "failed")) {
-			if (data.phase === "ready") pending = matchId;
+			if (data.phase === "ready") {
+				pending = matchId;
+				match.ready = data;
+			}
 		} else if (from === "ready" && pending === matchId && (data.phase === "verdict" || data.phase === "failed")) {
 			// A failed delivery closes the ballot. The dispatch still counts toward this pair cycle.
 			pending = undefined;
