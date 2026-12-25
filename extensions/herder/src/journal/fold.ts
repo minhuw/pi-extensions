@@ -76,6 +76,19 @@ export function findIntegration(state: RunState, key: string): IntegrateComplete
 	return state.integrations.findLast((event) => event.key === key);
 }
 
+/**
+ * Failed verification rounds since the last recorded decision: distinct integration heads verified `not_met`. A repeated
+ * verdict at one unchanged head is one round; a recorded decision starts the count again.
+ */
+export function notMetRoundsSinceDecision(state: RunState): number {
+	const heads = new Set<string>();
+	for (const event of state.history) {
+		if (event.t === "decision.recorded") heads.clear();
+		else if (event.t === "verify.completed" && event.verdict === "not_met") heads.add(event.head);
+	}
+	return heads.size;
+}
+
 /** Pure, in-order fold. Unknown event types are ignored. */
 export function fold(events: readonly JournalEvent[]): RunState {
 	const state: RunState = {

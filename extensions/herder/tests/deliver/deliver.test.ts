@@ -522,6 +522,21 @@ describe("deliver", () => {
 			expectCleanedUp(run);
 		}));
 
+		it("curates and delivers although the run spent its fix attempts", () => withGitFixture(async (fixture) => {
+			const run = await verifiedRun(fixture);
+			// Three distinct heads verified not_met since the last recorded decision, then met at the delivered head.
+			for (const head of ["1".repeat(40), "2".repeat(40), "3".repeat(40)]) {
+				run.store.journal.append({ t: "verify.completed", head, checks: [], verdict: "not_met", criteria: [], verifierRan: true });
+			}
+			run.store.journal.append({ t: "verify.completed", head: run.head, checks: [], verdict: "met", criteria: [], verifierRan: false });
+			const runner = new FakeRunner([curator()]);
+			const { outcome } = await run_(run, { mode: "series", curate: true }, { runner });
+			expect(runner.calls).toHaveLength(1);
+			expect(outcome).toMatchObject({ status: "delivered", curated: true, tip: fixture.head() });
+			expect(run.vcs.treeOf("HEAD")).toBe(run.vcs.treeOf(run.head));
+			expectCleanedUp(run);
+		}));
+
 		it("can retry an interrupted curated series after Git prunes unreachable commits", () => withGitFixture(async (fixture) => {
 			const run = await verifiedRun(fixture);
 			const runner = new FakeRunner([curator()]);

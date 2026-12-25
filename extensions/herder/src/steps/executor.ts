@@ -2,8 +2,8 @@
 import { existsSync } from "node:fs";
 import type { ArenaFailure, ArenaHost } from "../../../session-modes.ts";
 import { runChecks } from "../checks/runner.ts";
-import { INLINE_TEXT_LIMIT, LIMITS } from "../config.ts";
-import { findCompletion } from "../journal/fold.ts";
+import { DEFAULT_FIX_ATTEMPTS, INLINE_TEXT_LIMIT, LIMITS } from "../config.ts";
+import { findCompletion, notMetRoundsSinceDecision } from "../journal/fold.ts";
 import { stepKey, type Occurrences } from "../journal/keys.ts";
 import { LockLostError } from "../run/guard.ts";
 import { integrationRef, stepRef, worktreePath } from "../run/paths.ts";
@@ -35,6 +35,8 @@ export interface StepDeps {
 	limits?: Limits; faults?: Faults;
 	/** Per-run cap on live agent starts; the effective cap is also bounded by `limits.agentsPerRun`. */
 	maxAgents?: number;
+	/** Failed verification rounds (distinct integration heads verified `not_met` since the last recorded decision) after which new writing steps are refused; default `DEFAULT_FIX_ATTEMPTS`. */
+	maxFixAttempts?: number;
 	/** The session's Foreman Arena while it is on: a writing step then runs as a blind match of two workers. */
 	arena?: () => ArenaHost | undefined;
 	signal?: AbortSignal;
@@ -103,6 +105,8 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 	const sleep = deps.sleep ?? defaultSleep;
 	const cap = Math.min(deps.maxAgents ?? Infinity, limits.agentsPerRun);
 	const capReached = `agent cap reached: this run has started ${cap} agents`;
+	const maxFixAttempts = deps.maxFixAttempts ?? DEFAULT_FIX_ATTEMPTS;
+	const fixLimitReached = (rounds: number) => `fix limit reached: ${rounds} distinct integration heads verified not_met since the last recorded decision (max_fix_attempts: ${maxFixAttempts}). Ask the user whether to continue, record the answer with herder_run { action: "record_decision" }, then launch again.`;
 	const inflight = new Map<string, { fingerprint: string; promise: Promise<StepResult> }>();
 	const launchIds = new WeakMap<Occurrences, Map<string, string>>();
 	const usageLimited = new Set<number>();
@@ -446,6 +450,10 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 		try {
 			// Before the ref goes: a rerun the cap refuses leaves the recorded step reusable.
 			if (store.state().liveAgentStarts >= cap) throw new Error(capReached);
+			if (identity.write) {
+				const rounds = notMetRoundsSinceDecision(store.state());
+				if (rounds >= maxFixAttempts) throw new Error(fixLimitReached(rounds));
+			}
 			if (found.kind === "adopt" || found.staleRef) vcs.deleteRefs(ref);
 			const arena = identity.write ? deps.arena?.() : undefined;
 			const result = await (arena ? pair(arena, prompt, opts, ctx, identity, key, occurrence, signal) : live(prompt, opts, ctx, identity, key, occurrence, signal));

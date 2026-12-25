@@ -149,7 +149,7 @@ max_fix_attempts: 3
   - `integrate: yes` runs the check before every integration. Every check runs at verification.
 - **Budget:**
   - `max_agents` caps step agent starts for the run (`agent()` and `herder_step`), at most 400. An Arena match starts two. The verifier and curator do not count, so a spent budget never blocks verification or delivery.
-  - `max_fix_attempts` is the fix-loop cap that scripts honor (default 3).
+  - `max_fix_attempts` bounds failed verification rounds (default 3). Once that many distinct integration heads verified `not_met` since the last recorded decision, Herder refuses to start new writing steps and tells the model to ask you; a repeated verdict at one head counts once, and a recorded decision starts the count again. Read-only steps, checks, verification, integration, and delivery stay available.
 
 Checks and agents run in fresh Herder worktrees checked out at a commit. Ignored files such as installed dependencies and build output are not there, so a check must prepare what it needs.
 

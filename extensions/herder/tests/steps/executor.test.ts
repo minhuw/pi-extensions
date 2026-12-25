@@ -13,7 +13,7 @@ import { AgentError } from "../../src/types.ts";
 import type { AgentRunRequest, FaultPoint, StepCompletedEvent, StepFailedEvent } from "../../src/types.ts";
 import { verifyRun } from "../../src/verify/verify.ts";
 import { fakeRole } from "../support/fake-runner.ts";
-import { CHECKS, deferred, fakeIntegrator, until, withRun } from "./harness.ts";
+import { CHECKS, deferred, fakeIntegrator, type Harness, until, withRun } from "./harness.ts";
 
 const FEATURE = { match: "add the feature", files: { "feature.txt": "feature\n" }, text: "added" };
 const crashAt = (point: FaultPoint) => ({ hit(at: FaultPoint) { if (at === point) throw new Error(`crash at ${at}`); } });
@@ -394,6 +394,83 @@ describe("caps and options", () => {
 		expect(h.vcs.parentsOf(fromCtx.commit!)).toEqual([other]);
 		const explicit = await executor.run("add the feature", { base: other.slice(0, 12) });
 		expect(explicit.reused).toBe(true);
+	}));
+});
+
+describe("fix attempts", () => {
+	/** Journals a verification that returned `not_met` at `head`, as `herder_verify` does. */
+	const notMet = (h: Harness, head: string) => h.store.journal.append({ t: "verify.completed", head, checks: [], verdict: "not_met", criteria: [], verifierRan: false });
+
+	it("refuses a new writing step at the limit and says to ask the user", () => withRun(async (h) => {
+		h.runner.add(FEATURE);
+		notMet(h, "head-1");
+		notMet(h, "head-2");
+		await expect(h.executor({ maxFixAttempts: 2 }).run("add the feature")).rejects.toThrow(
+			/fix limit reached: 2 distinct integration heads verified not_met since the last recorded decision \(max_fix_attempts: 2\)\. Ask the user whether to continue, record the answer with herder_run \{ action: "record_decision" \}, then launch again\./,
+		);
+		expect(h.runner.calls).toHaveLength(0);
+		expect(h.types()).toEqual(["run.started", "verify.completed", "verify.completed"]);
+		h.assertClean();
+	}));
+
+	it("defaults to three failed rounds when the goal sets no limit", () => withRun(async (h) => {
+		h.runner.add(FEATURE);
+		for (const head of ["head-1", "head-2"]) notMet(h, head);
+		expect((await h.executor().run("add the feature")).status).toBe("ok");
+		notMet(h, "head-3");
+		await expect(h.executor().run("add the feature", { fresh: true })).rejects.toThrow(/max_fix_attempts: 3/);
+		expect(h.runner.calls).toHaveLength(1);
+	}));
+
+	it("still runs a read-only step at the limit", () => withRun(async (h) => {
+		h.runner.add({ match: "look around", role: "explorer", text: "seen" });
+		for (const head of ["head-1", "head-2", "head-3"]) notMet(h, head);
+		const result = await h.executor({ maxFixAttempts: 2 }).run("look around", { role: "explorer" });
+		expect(result).toMatchObject({ status: "ok", text: "seen", reused: false });
+		expect(h.runner.calls).toHaveLength(1);
+		h.assertClean();
+	}));
+
+	it("counts a repeated not_met at one head as one round", () => withRun(async (h) => {
+		h.runner.add(FEATURE);
+		notMet(h, "head-1");
+		notMet(h, "head-1");
+		expect((await h.executor({ maxFixAttempts: 2 }).run("add the feature")).status).toBe("ok");
+		notMet(h, "head-2");
+		await expect(h.executor({ maxFixAttempts: 2 }).run("add the feature", { fresh: true })).rejects.toThrow(/fix limit reached: 2 distinct/);
+		expect(h.runner.calls).toHaveLength(1);
+	}));
+
+	it("starts the count again after a recorded decision", () => withRun(async (h) => {
+		h.runner.add(FEATURE);
+		notMet(h, "head-1");
+		notMet(h, "head-2");
+		await expect(h.executor({ maxFixAttempts: 2 }).run("add the feature")).rejects.toThrow(/fix limit/);
+		h.store.journal.append({ t: "decision.recorded", question: "Continue fixing?", answer: "yes" });
+		expect(await h.executor({ maxFixAttempts: 2 }).run("add the feature")).toMatchObject({ status: "ok", reused: false });
+		expect(h.runner.calls).toHaveLength(1);
+	}));
+
+	it("reuses a finished step at the limit and keeps it reusable after a refused rerun", () => withRun(async (h) => {
+		h.runner.add(FEATURE);
+		const first = await h.executor().run("add the feature");
+		notMet(h, "head-1");
+		notMet(h, "head-2");
+		expect(await h.executor({ maxFixAttempts: 2 }).run("add the feature")).toEqual({ ...first, reused: true });
+		await expect(h.executor({ maxFixAttempts: 2 }).run("add the feature", { fresh: true })).rejects.toThrow(/fix limit/);
+		expect(h.vcs.readRef(stepRef(h.store.runId, first.key))).toBe(first.commit);
+		expect(await h.executor({ maxFixAttempts: 2 }).run("add the feature")).toEqual({ ...first, reused: true });
+		expect(h.runner.calls).toHaveLength(1);
+	}));
+
+	it("still adopts a pinned ref at the limit", () => withRun(async (h) => {
+		h.runner.add(FEATURE);
+		await expect(h.executor({ faults: crashAt("after-ref") }).run("add the feature")).rejects.toThrow("crash at after-ref");
+		notMet(h, "head-1");
+		notMet(h, "head-2");
+		const adopted = await h.executor({ store: h.reopen(), maxFixAttempts: 2 }).run("add the feature");
+		expect(adopted).toMatchObject({ status: "ok", reused: true });
+		expect(h.runner.calls).toHaveLength(1);
 	}));
 });
 

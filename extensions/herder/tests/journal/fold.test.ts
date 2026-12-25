@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { isKnownEvent } from "../../src/journal/events.ts";
-import { findCompletion, findGateFailedCommit, findIntegration, fold } from "../../src/journal/fold.ts";
+import { findCompletion, findGateFailedCommit, findIntegration, fold, notMetRoundsSinceDecision } from "../../src/journal/fold.ts";
 import { renderProgress } from "../../src/journal/render.ts";
 import type { JournalEvent, JournalInput } from "../../src/types.ts";
 import { check, journalOf, sampleJournal, started } from "./sample.ts";
@@ -79,6 +79,24 @@ describe("fold", () => {
 		expect(findGateFailedCommit(state, "c4")).toEqual({ commit: "c4", key: "other-0", id: "other", failedChecks: ["smoke"] });
 		expect(findGateFailedCommit(state, "c3")).toBeUndefined();
 		expect([...state.gateFailedCommits.keys()]).toEqual(["c1", "c2", "c4"]);
+	});
+
+	it("counts distinct heads verified not_met since the last recorded decision", () => {
+		const verified = (head: string, verdict: "met" | "not_met" | "blocked"): JournalInput =>
+			({ t: "verify.completed", head, checks: [], verdict, criteria: [], verifierRan: false });
+		expect(notMetRoundsSinceDecision(fold([]))).toBe(0);
+		expect(notMetRoundsSinceDecision(fold(journalOf([
+			verified("h1", "not_met"), verified("h1", "not_met"), verified("h2", "blocked"), verified("h2", "met"),
+		])))).toBe(1);
+		expect(notMetRoundsSinceDecision(fold(journalOf([
+			verified("h1", "not_met"), verified("h2", "not_met"), verified("h2", "not_met"), verified("h3", "not_met"),
+		])))).toBe(3);
+		// A recorded decision starts the count again, also for a head that failed before it.
+		expect(notMetRoundsSinceDecision(fold(journalOf([
+			verified("h1", "not_met"), verified("h2", "not_met"),
+			{ t: "decision.recorded", question: "continue?", answer: "yes" },
+			verified("h2", "not_met"), verified("h2", "not_met"),
+		])))).toBe(1);
 	});
 
 	it("computes the overall status and defaults the head to the base", () => {

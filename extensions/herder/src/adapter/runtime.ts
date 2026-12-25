@@ -4,7 +4,7 @@ import { loadRoles } from "../agents/roles.ts";
 import { parseGoal } from "../artifacts/goal.ts";
 import type { ArenaHost } from "../../../session-modes.ts";
 import { runChecksInWorktree } from "../checks/runner.ts";
-import { LIMITS } from "../config.ts";
+import { DEFAULT_FIX_ATTEMPTS, LIMITS } from "../config.ts";
 import { cleanupRun, deliver, type DeliveryOutcome, type DeliveryRequest } from "../deliver/deliver.ts";
 import { createIntegrator, type IntegrationCandidate } from "../integrate/integrate.ts";
 import { baseRef, integrationRef } from "../run/paths.ts";
@@ -88,7 +88,11 @@ export function createRuntimeFactory(options: RuntimeOptions = {}): RuntimeFacto
 			if (!state.goal) throw new Error(`The goal of Herder run ${runId} is not approved yet.`);
 			let parsed: ReturnType<typeof parseGoal> | undefined;
 			try { parsed = parseGoal(readFileSync(run.paths.goal, "utf8")); } catch {}
-			return { checks: state.goal.checks, title: parsed?.title ?? state.title ?? "", maxAgents: Math.min(LIMITS.agentsPerRun, parsed?.budget.maxAgents ?? Infinity) };
+			return {
+				checks: state.goal.checks, title: parsed?.title ?? state.title ?? "",
+				maxAgents: Math.min(LIMITS.agentsPerRun, parsed?.budget.maxAgents ?? Infinity),
+				maxFixAttempts: parsed?.budget.maxFixAttempts ?? DEFAULT_FIX_ATTEMPTS,
+			};
 		};
 		const progress = () => {
 			try { run.renderProgress(planTasks(run)); } catch {}
@@ -96,9 +100,9 @@ export function createRuntimeFactory(options: RuntimeOptions = {}): RuntimeFacto
 		};
 		const combine = (signal?: AbortSignal) => (signal ? AbortSignal.any([env.signal, signal]) : env.signal);
 		const stepDeps = (signal: AbortSignal): StepDeps => {
-			const { checks, maxAgents } = goal();
+			const { checks, maxAgents, maxFixAttempts } = goal();
 			return {
-				runId, store: run, vcs, runner: env.runner(), roles: roles(), checks, maxAgents, signal,
+				runId, store: run, vcs, runner: env.runner(), roles: roles(), checks, maxAgents, maxFixAttempts, signal,
 				onProgress: progress, onActivity: env.onActivity,
 			};
 		};

@@ -30,7 +30,7 @@ The project needs a done marker.
 const fixtures = useGitFixtures();
 
 /** `wrap` replaces the runtime's view of git, to inject failures. */
-async function approvedRun(wrap: (vcs: Vcs) => Vcs = (vcs) => vcs, roles = builtinRoles) {
+async function approvedRun(wrap: (vcs: Vcs) => Vcs = (vcs) => vcs, roles = builtinRoles, goal = GOAL) {
 	const fixture = fixtures.create();
 	const runner = new FakeRunner([{ match: "create done.txt", files: { "done.txt": "done\n" }, text: "created done.txt" }]);
 	const factory = createRuntimeFactory({ roles });
@@ -42,7 +42,7 @@ async function approvedRun(wrap: (vcs: Vcs) => Vcs = (vcs) => vcs, roles = built
 	const runId = activeRun(fixture.commonDir)!;
 	const run = openRun(fixture.commonDir, runId);
 	expect(fixture.git("rev-parse", `${refPrefix(runId)}/base`, `${refPrefix(runId)}/integration`)).toBe(`${base}\n${base}`);
-	writeFileSync(run.paths.goal, GOAL);
+	writeFileSync(run.paths.goal, goal);
 	writeFileSync(run.paths.plan, "- [ ] T1 (AC-1) create done.txt\n");
 	await expect(h.tool("herder_run", { action: "approve_goal" })).resolves.toMatchObject({ details: { approved: true } });
 	return { fixture, h, runner, runId, run, base };
@@ -86,6 +86,22 @@ describe("real runtime through the adapter", () => {
 		expect(run.state().status).toBe("delivered");
 		expect(readLock(run.paths.lock)).toBeNull();
 		expect(h.statuses.has("herder")).toBe(false);
+	});
+
+	it("refuses new writing steps at the goal's max_fix_attempts until a decision is recorded", async () => {
+		const { h, runner, run } = await approvedRun(undefined, builtinRoles, `${GOAL}\n## Budget\nmax_fix_attempts: 1\n`);
+		runner.add({ match: "look", role: "explorer", text: "fine" });
+		run.journal.append({ t: "verify.completed", head: run.state().integrationHead!, checks: [], verdict: "not_met", criteria: [], verifierRan: false });
+		await expect(h.tool("herder_step", { prompt: "create done.txt" })).rejects.toThrow(/max_fix_attempts: 1/);
+		expect(runner.calls).toHaveLength(0);
+		// Read-only steps, checks, and verification stay available; a second verdict at the same head is still one round.
+		await expect(h.tool("herder_step", { prompt: "look", role: "explorer" })).resolves.toMatchObject({ details: { status: "ok", text: "fine" } });
+		await expect(h.tool("herder_check", {})).resolves.toMatchObject({ details: { checks: [{ id: "done", passed: false }] } });
+		await expect(h.tool("herder_verify", {})).resolves.toMatchObject({ details: { verdict: "not_met" } });
+		await expect(h.tool("herder_step", { prompt: "create done.txt" })).rejects.toThrow(/fix limit reached: 1 distinct/);
+		await expect(h.tool("herder_run", { action: "record_decision", question: "Continue fixing?", answer: "yes" })).resolves.toBeDefined();
+		await expect(h.tool("herder_step", { prompt: "create done.txt" })).resolves.toMatchObject({ details: { status: "ok", reused: false } });
+		expect(runner.calls).toHaveLength(2);
 	});
 
 	it("resolves roles once per validation and rechecks permissions at execution", async () => {
