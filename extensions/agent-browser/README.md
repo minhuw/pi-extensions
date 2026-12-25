@@ -66,7 +66,7 @@ When `agent_browser` runs a `screenshot` command (`argv: ["screenshot"]` or `arg
 
 ## Session isolation, UI status, and lifecycle cleanup
 
-- **Deterministic session IDs:** Unless `session` or `--session` / `-s` is explicitly provided, `AGENT_BROWSER_SESSION` defaults to `pi-<sessionId>` (derived from `ctx.sessionManager.getSessionId()`). Concurrent Pi sessions control separate browser daemons without colliding.
+- **Deterministic session IDs:** Unless `session` or `--session` is explicitly provided, `AGENT_BROWSER_SESSION` defaults to `pi-<sessionId>` (derived from `ctx.sessionManager.getSessionId()`). Concurrent Pi sessions control separate browser daemons without colliding.
 - **Status bar:** While one or more browser sessions are active in a Pi session, the extension publishes `ctx.ui.setStatus("agent-browser", "browser: <session>")` (or `browser: <first> (+N)`).
 - **Automatic cleanup:** Running `close` (via `agent_browser` or `/agent-browser close`) or leaving the Pi session (`session_shutdown`) invokes `agent-browser --session <session> close` for each tracked browser session. A session that fails to close is reported and stays tracked, so you can retry.
 - **Child-session propagation:** While active, the extension registers itself in `globalThis[Symbol.for("pi-extensions.child-session-hooks")]` so delegated child sessions also receive `agent_browser`.

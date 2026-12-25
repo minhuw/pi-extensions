@@ -149,7 +149,7 @@ export function parseAgentBrowserArgv(argv: readonly string[]): ParsedAgentBrows
 				endOfFlags = true;
 				continue;
 			}
-			if (token === "--session" || token === "-s") {
+			if (token === "--session") {
 				const next = argv[i + 1]?.trim();
 				if (next) {
 					explicitSession = next;
@@ -159,11 +159,6 @@ export function parseAgentBrowserArgv(argv: readonly string[]): ParsedAgentBrows
 			}
 			if (token.startsWith("--session=")) {
 				const val = token.slice("--session=".length).trim();
-				if (val.length > 0) explicitSession = val;
-				continue;
-			}
-			if (token.startsWith("-s=")) {
-				const val = token.slice("-s=".length).trim();
 				if (val.length > 0) explicitSession = val;
 				continue;
 			}

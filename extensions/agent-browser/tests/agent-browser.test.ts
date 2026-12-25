@@ -292,6 +292,32 @@ describe("AC-2 & AC-3 — Direct argv execution, session isolation, and inline s
 		});
 	});
 
+	it("treats -s as a selector without changing the browser session", async () => {
+		const cases = [
+			{ argv: ["snapshot", "-s", "#main"], session: "pi-default" },
+			{ argv: ["-s", "#main", "snapshot"], session: "pi-default" },
+			{ argv: ["snapshot", "-s=main"], session: "pi-default" },
+			{ argv: ["snapshot", "--session", "explicit", "-s", "#main"], session: "explicit" },
+		];
+		for (const { argv, session } of cases) {
+			const result = await runAgentBrowser({ argv, cwd: projectCwd });
+			expect(result).toMatchObject({ ok: true, session, subcommand: "snapshot" });
+			expect((await readInvocations()).at(-1)).toMatchObject({ argv, session });
+		}
+
+		const argv = ["snapshot", "-s", "main"];
+		const fromParameter = await runAgentBrowser({ argv, session: "parameter", cwd: projectCwd });
+		expect(fromParameter.session).toBe("parameter");
+		expect((await readInvocations()).at(-1)).toMatchObject({ argv, session: "parameter" });
+		const fromEnv = await runAgentBrowser({ argv, env: { AGENT_BROWSER_SESSION: "from-env" }, cwd: projectCwd });
+		expect(fromEnv.session).toBe("from-env");
+		expect((await readInvocations()).at(-1)).toMatchObject({ argv, session: "from-env" });
+
+		expect(parseAgentBrowserArgv(["screenshot", "-s", "#main", "out.png"])).toMatchObject({
+			explicitSession: undefined, subcommand: "screenshot", screenshotPath: "out.png",
+		});
+	});
+
 	it("consumes values for all 7 additional global value flags before and after subcommands", async () => {
 		const flagCases: ReadonlyArray<readonly [flag: string, value: string]> = [
 			["--session-name", "persisted-auth"],
@@ -745,6 +771,23 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 			provider: "agent-browser-test",
 		});
 	}
+
+	it("passes a snapshot selector through the tool in the default Pi session", async () => {
+		const h = await startPiSession();
+		const session = deriveBrowserSessionId(h.session);
+		const argv = ["snapshot", "-s", "#main"];
+		try {
+			h.faux.setResponses([
+				fauxAssistantMessage([fauxToolCall("agent_browser", { argv })]),
+				fauxAssistantMessage("snapshot complete"),
+			]);
+			await h.session.prompt("take a snapshot");
+			expect((await readInvocations()).at(-1)).toMatchObject({ argv, session });
+			expect(h.ui.currentStatuses.get(AGENT_BROWSER_STATUS_KEY)).toBe(`browser: ${session}`);
+		} finally {
+			await h.dispose();
+		}
+	});
 
 	it("keeps two Pi runtimes independent when one shuts down", async () => {
 		function hasBrowserHook() {
