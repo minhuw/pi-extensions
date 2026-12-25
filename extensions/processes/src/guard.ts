@@ -5,7 +5,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export const BACKGROUND_REASON =
-	'Do not background in bash. Run the command in the foreground (in a top-level session it moves to the background on its own if it keeps running) or use process_start (kind "task" for one-shot jobs, except in a child session).';
+	'Do not background in bash. Run the command in the foreground (in a top-level TUI or RPC session it moves to the background on its own if it keeps running) or use process_start (kind "task" for one-shot jobs, except in a child session).';
 
 const DETACHERS = new Set(["nohup", "setsid", "disown"]);
 /** Words after which the next word is still in command position. */

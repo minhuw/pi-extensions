@@ -4,6 +4,8 @@
 // turn, and the result tells the model so; its exit then arrives as a process-event notification. The explicit timeout
 // and the abort signal still govern the detached run until it exits. In a child session elapsed time alone detaches
 // nothing: a child has nobody to talk to meanwhile, and once it ends its turn it has reported, without the result.
+// A top-level print or JSON session never detaches, even for a URL or a message: the turn's end quits Pi and would
+// kill the command. A child keeps its own rules when it reports one of those modes.
 import { realpathSync } from "node:fs";
 import { constants } from "node:os";
 import { createBashToolDefinition, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -13,7 +15,7 @@ import type { GateFor } from "./sandbox/adapter.ts";
 import type { ProcessInfo, ProcessManager } from "./types.ts";
 
 export interface BashTiming {
-	/** In a top-level session, a command without an explicit timeout moves to the background after this long. */
+	/** In a top-level TUI or RPC session, a command without an explicit timeout moves to the background after this long. */
 	promoteAfterMs: number;
 	/** A command that printed a local URL moves once it is still running this long afterwards. */
 	urlSettleMs: number;
@@ -55,6 +57,8 @@ function discardIfPresent(processes: ProcessManager, id: string): void {
 
 /** Runs commands for one bash call; `promoted` is set when the command was detached instead of finishing. */
 function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: LaunchGate, child: boolean, timing: BashTiming, calls: Set<Foreground>, call: { promoted?: Promotion }): BashOperations {
+	// Mode belongs to this call, not to registration: a child may itself be print or JSON and must still detach.
+	const stayAttached = !child && (ctx.mode === "print" || ctx.mode === "json");
 	return {
 		exec: (command, cwd, { onData, signal, timeout, env }) =>
 			new Promise((resolve, reject) => {
@@ -111,7 +115,7 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: 
 				const foreground: Foreground = {
 					startedAt: Date.now(),
 					promote(reason) {
-						if (settled || promoted || id === undefined) return;
+						if (stayAttached || settled || promoted || id === undefined) return;
 						let process: ProcessInfo;
 						try {
 							process = processes.detach(id);
@@ -132,7 +136,7 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: 
 				const onAbort = () => void stopWith(new Error("aborted"));
 				// Output can arrive before start() resolves with the id, so this runs on output and once the id is known.
 				const checkUrl = () => {
-					if (urlScheduled || settled || id === undefined) return;
+					if (stayAttached || urlScheduled || settled || id === undefined) return;
 					let process: ProcessInfo;
 					try {
 						process = processes.get(id);
@@ -169,13 +173,13 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: 
 						id = process.id;
 						const early = exits.get(process.id);
 						if (early) return finished(early);
-						calls.add(foreground);
+						if (!stayAttached) calls.add(foreground);
 						if (signal?.aborted) return onAbort();
 						signal?.addEventListener("abort", onAbort, { once: true });
 						checkUrl();
 						if (timeout !== undefined && timeout > 0) {
 							deadline = setTimeout(() => void stopWith(new Error(`timeout:${timeout}`)), timeout * 1000);
-						} else if (!child && !/^\s*sleep\b/.test(command)) {
+						} else if (!stayAttached && !child && !/^\s*sleep\b/.test(command)) {
 							timers.push(setTimeout(() => foreground.promote(`it was still running after ${Math.round(timing.promoteAfterMs / 1000)}s`), timing.promoteAfterMs));
 						}
 					})
@@ -198,7 +202,7 @@ export function registerBash(pi: ExtensionAPI, manager: () => ProcessManager, ga
 
 	pi.registerTool({
 		...base,
-		description: `${base.description} A command that keeps running (the user sends a message, it prints a local URL and stays up, or, in a top-level session, it passes ${Math.round(timing.promoteAfterMs / 1000)}s without a timeout) moves to the background as a managed process; the result says so and you are notified when it exits. An explicit timeout still kills the command. In a child session (a subagent), elapsed time never moves a command: set \`timeout\` for one that could hang.`,
+		description: `${base.description} A command that keeps running (the user sends a message, it prints a local URL and stays up, or, in a top-level TUI or RPC session, it passes ${Math.round(timing.promoteAfterMs / 1000)}s without a timeout) moves to the background as a managed process; the result says so and you are notified when it exits. An explicit timeout still kills the command. In a child session (a subagent), elapsed time never moves a command: set \`timeout\` for one that could hang. In a top-level print or JSON session, nothing moves a command: it stays attached until it exits, its timeout, or an abort.`,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const call: { promoted?: Promotion } = {};
 			const definition = createBashToolDefinition(ctx.cwd, { operations: operations(manager, ctx, gateFor(ctx, signal), isChild(), timing, calls, call) });

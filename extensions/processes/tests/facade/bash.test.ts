@@ -11,6 +11,7 @@ import type { ProcessEvent, ProcessInfo, ProcessManager } from "../../src/types.
 import { createCtx, createPi, FakeManager, testGate } from "./fakes.ts";
 
 const NODE = JSON.stringify(process.execPath);
+const LISTENING = `${NODE} -e 'require("http").createServer((q,r)=>r.end("ok")).listen(0,"127.0.0.1",function(){console.log("Local: http://127.0.0.1:"+this.address().port+"/")})'`;
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
@@ -19,7 +20,7 @@ afterEach(async () => {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function setup(timing: Partial<BashTiming> = {}, child = false, gateFor?: ReturnType<typeof testGate>) {
+function setup(timing: Partial<BashTiming> = {}, child = false, gateFor?: ReturnType<typeof testGate>, mode: "tui" | "rpc" | "print" | "json" = "tui") {
 	const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "processes-bash-")));
 	cleanups.push(() => fs.rmSync(cwd, { recursive: true, force: true }));
 	const manager: ProcessManager = createProcessManager({ stateDir: path.join(cwd, "state"), shell: { shell: "/bin/sh", args: ["-c"] } });
@@ -27,7 +28,7 @@ function setup(timing: Partial<BashTiming> = {}, child = false, gateFor?: Return
 	const events: ProcessEvent[] = [];
 	manager.subscribe((event) => events.push(event));
 	const pi = createPi();
-	const ctx = createCtx("session-a", { cwd });
+	const ctx = createCtx("session-a", { cwd, mode });
 	registerBash(pi.api, () => manager, gateFor ?? testGate(pi, ctx, manager), () => child, { promoteAfterMs: 60_000, urlSettleMs: 200, inputMinRunMs: 0, ...timing });
 	const bash = (params: { command: string; timeout?: number }, signal?: AbortSignal) => pi.tools.get("bash")!.execute("call-1", params, signal, undefined, ctx);
 	return { manager, events, pi, ctx, cwd, bash };
@@ -145,6 +146,54 @@ describe("bash override", () => {
 		await pi.fire("input", { type: "input", text: "hi", source: "interactive", streamingBehavior: "steer" }, ctx);
 		const result = await pending;
 		expect(text(result)).toContain("because the user sent a new message");
+		expect(manager.list()[0]).toMatchObject({ attached: false, status: "running" });
+	});
+
+	it.each(["print", "json"] as const)("keeps a %s session's command in the foreground past promoteAfterMs and returns its exit code", async (mode) => {
+		const { manager, events, bash } = setup({ promoteAfterMs: 100 }, false, undefined, mode);
+		const result = await bash({ command: "echo started; sleep 1; echo done; exit 3" });
+		expect(text(result)).toContain("done");
+		expect(text(result)).not.toContain("moved to the background");
+		expect(result.isError).toBe(true);
+		expect(result.structuredContent.exit_code).toBe(3);
+		expect(events.find((event) => event.type === "exit")?.process).toMatchObject({ attached: true, exitCode: 3 });
+		expect(manager.list()).toEqual([]);
+	});
+
+	it.each(["print", "json"] as const)("keeps a %s session's command attached after it prints a local URL and returns its exit code", async (mode) => {
+		const { manager, bash } = setup({ urlSettleMs: 50 }, false, undefined, mode);
+		const server = `${NODE} -e 'const s=require("http").createServer((q,r)=>r.end("ok")).listen(0,"127.0.0.1",function(){console.log("Local: http://127.0.0.1:"+this.address().port+"/");setTimeout(()=>process.exit(0),400)})'`;
+		const result = await bash({ command: server });
+		expect(text(result)).toMatch(/http:\/\/127\.0\.0\.1:\d+\//);
+		expect(text(result)).not.toContain("moved to the background");
+		expect(result.structuredContent.exit_code).toBe(0);
+		expect(manager.list()).toEqual([]);
+	});
+
+	it.each(["print", "json"] as const)("kills a %s session's command on an explicit timeout even after it prints a local URL", async (mode) => {
+		const { manager, bash } = setup({ urlSettleMs: 50 }, false, undefined, mode);
+		await expect(bash({ command: LISTENING, timeout: 1 })).rejects.toThrow("Command timed out after 1 seconds");
+		expect(manager.list()).toEqual([]);
+	});
+
+	it.each(["print", "json"] as const)("keeps a %s session's command attached when the user sends a message", async (mode) => {
+		const { pi, ctx, manager, bash } = setup({}, false, undefined, mode);
+		const pending = bash({ command: "echo started; sleep 1; echo done; exit 4" });
+		await vi.waitFor(() => expect(manager.list()[0]).toMatchObject({ attached: true, status: "running" }));
+		await pi.fire("input", { type: "input", text: "hi", source: "interactive", streamingBehavior: "steer" }, ctx);
+		expect(manager.list()[0]).toMatchObject({ attached: true, status: "running" });
+		const result = await pending;
+		expect(text(result)).toContain("done");
+		expect(text(result)).not.toContain("moved to the background");
+		expect(result.isError).toBe(true);
+		expect(result.structuredContent.exit_code).toBe(4);
+		expect(manager.list()).toEqual([]);
+	});
+
+	it.each(["print", "json"] as const)("still moves a child %s session's server to the background once it prints a local URL", async (mode) => {
+		const { manager, bash } = setup({}, true, undefined, mode);
+		const result = await bash({ command: LISTENING });
+		expect(text(result)).toMatch(/because it printed http:\/\/127\.0\.0\.1:\d+\/ and kept running/);
 		expect(manager.list()[0]).toMatchObject({ attached: false, status: "running" });
 	});
 

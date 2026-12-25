@@ -62,9 +62,9 @@ The extension replaces Pi's `bash` tool with the same tool (parameters, output t
 
 - it prints a local URL and is still running 2 s later (a dev server);
 - the user sends a message while it runs (typed or over RPC, after it has run 3 s);
-- in a top-level session, it runs 120 s without an explicit `timeout` and does not start with `sleep`.
+- in a top-level TUI or RPC session, it runs 120 s without an explicit `timeout` and does not start with `sleep`.
 
-In a child session (a subagent), elapsed time never moves a command, since a child that ends its turn reports without the result. Unless one of the other two triggers moves it, the command stays attached until it ends, or until its `timeout` or an abort kills it, so set `timeout` for a command that could hang.
+In a child session (a subagent), elapsed time never moves a command, since a child that ends its turn reports without the result. Unless one of the other two triggers moves it, the command stays attached until it ends, or until its `timeout` or an abort kills it, so set `timeout` for a command that could hang. In a top-level print or JSON session, nothing moves a command, since Pi quits when the turn ends and would kill it: the command stays attached until it exits, its `timeout`, or an abort.
 
 The result of a moved command keeps the output so far, drops `exit_code`, adds `process_id`, `process_name`, and `background_reason`, and says `Command still running; moved to the background as process <name> (<id>) because <reason>.` Its exit later arrives as a `process-event` notification. An explicit `timeout` and an abort still kill the process group. A `timeout` of 0 means no timeout, as if it were omitted, also in child sessions. Another extension that also overrides `bash` conflicts with this one.
 

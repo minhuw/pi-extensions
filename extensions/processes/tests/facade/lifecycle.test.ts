@@ -217,7 +217,8 @@ describe("manager lifecycle", () => {
 		type Session = Awaited<ReturnType<typeof open>>;
 		async function open(sessionId: string, reason: string) {
 			const pi = instance();
-			const ctx = createCtx(sessionId, { mode: "print", hasUI: false });
+			// RPC, not print: print and JSON keep bash attached, and these cases need a moved command. No UI, as before.
+			const ctx = createCtx(sessionId, { mode: "rpc", hasUI: false });
 			await pi.fire("session_start", { reason }, ctx);
 			return { pi, ctx, close: (why: string) => pi.fire("session_shutdown", { reason: why }, ctx) };
 		}
