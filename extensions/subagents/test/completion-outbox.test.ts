@@ -14,14 +14,16 @@ const item = (id: string): OutboxItem => ({ ids: [id], build: () => message(id) 
 
 describe("CompletionOutbox", () => {
   let running: boolean;
+  let blocked: boolean;
   let send: ReturnType<typeof vi.fn<(message: OutboxMessage) => void>>;
   let outbox: CompletionOutbox;
 
   beforeEach(() => {
     vi.useFakeTimers();
     running = false;
+    blocked = false;
     send = vi.fn<(message: OutboxMessage) => void>();
-    outbox = new CompletionOutbox(send, () => running);
+    outbox = new CompletionOutbox(send, () => running, () => blocked);
   });
 
   afterEach(() => {
@@ -170,6 +172,34 @@ describe("CompletionOutbox", () => {
     outbox.add(item("c"));
     vi.advanceTimersByTime(NOTIFICATION_HOLD_MS);
     expect(send.mock.calls[0][0].details).toEqual({ ...details("a"), others: [details("b"), details("c")] });
+  });
+
+  it("holds through several blocked timer rounds and sends once afterwards", () => {
+    blocked = true;
+    outbox.add(item("a"));
+    vi.advanceTimersByTime(NOTIFICATION_HOLD_MS * 3);
+    expect(send).not.toHaveBeenCalled();
+    blocked = false;
+    vi.advanceTimersByTime(NOTIFICATION_HOLD_MS * 3);
+    expect(send).toHaveBeenCalledExactlyOnceWith(message("a"));
+  });
+
+  it("does not send a completion consumed while blocked", () => {
+    blocked = true;
+    outbox.add(item("a"));
+    vi.advanceTimersByTime(NOTIFICATION_HOLD_MS * 2);
+    outbox.cancel("a");
+    blocked = false;
+    vi.advanceTimersByTime(NOTIFICATION_HOLD_MS * 2);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("ends the wait quietly when checking a stale context throws", () => {
+    outbox = new CompletionOutbox(send, () => false, () => { throw new Error("stale context"); });
+    outbox.add(item("a"));
+    expect(() => vi.advanceTimersByTime(NOTIFICATION_HOLD_MS * 3)).not.toThrow();
+    expect(send).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("survives a send that throws on a stale context", () => {

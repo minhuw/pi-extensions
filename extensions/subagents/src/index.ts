@@ -666,6 +666,7 @@ export default function (pi: ExtensionAPI) {
       details: message.details,
     }, { deliverAs: "steer", triggerTurn: true }),
     () => currentCtx?.signal !== undefined,
+    () => currentCtx !== undefined && !currentCtx.isIdle() && currentCtx.signal === undefined,
   );
   function sendIndividualNudge(record: AgentRecord) {
     agentActivity.delete(record.id);

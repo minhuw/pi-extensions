@@ -49,6 +49,8 @@ export class CompletionOutbox {
     private send: (message: OutboxMessage) => void,
     /** Whether the parent has a run in flight, so a `turn_end` is coming. */
     private parentRunning: () => boolean,
+    /** Whether Pi is compacting, summarizing a branch, or retrying outside a run. */
+    private parentBlocked: () => boolean = () => false,
   ) {}
 
   /**
@@ -107,6 +109,10 @@ export class CompletionOutbox {
   private arm(): void {
     this.timer ??= setTimeout(() => {
       this.timer = undefined;
+      if (this.items.length === 0) return;
+      try {
+        if (this.parentBlocked()) { this.arm(); return; }
+      } catch { return; /* stale context */ }
       this.flush();
     }, NOTIFICATION_HOLD_MS);
   }

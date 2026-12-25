@@ -17,7 +17,8 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CompletionOutbox } from "../src/completion-outbox.js";
 import { streamToOutputFile, writeInitialEntry } from "../src/output-file.js";
 import { fauxModelBackend } from "./helpers/faux-model-backend.js";
 import { registerFauxProvider } from "./helpers/pi-ai.js";
@@ -142,6 +143,78 @@ describe("output-file streaming across a real compaction (#145)", () => {
       expect(all.split(`answer-${i} `).length - 1).toBe(1);
     }
     expect(entries.length).toBe(writtenBeforeCompact + 2); // + final question + its answer
+  }, 30_000);
+
+  it("holds a background completion until a real manual compaction ends", async () => {
+    const cwd = tmp;
+    const faux = registerFauxProvider({ provider: "faux", models: [{ id: "faux-1", contextWindow: 200_000 }] });
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const compactStarted = new Promise<void>(resolve => { started = resolve; });
+    let requests = 0;
+    let outbox: CompletionOutbox | undefined;
+    const model = faux.getModel();
+    const backend = fauxModelBackend(model);
+    faux.setResponses(Array.from({ length: 20 }, () => (context: { messages: Array<{ content: unknown }> }) => {
+      requests++;
+      const text = JSON.stringify(context.messages.at(-1)?.content ?? "");
+      if (text.includes("conversation to summarize") || text.includes("PREFIX of a turn")) {
+        return fauxAssistantMessage([fauxText("summary of earlier conversation")]);
+      }
+      return fauxAssistantMessage([fauxText(`answer ${"filler ".repeat(200)}`)]);
+    }));
+    const agentDir = getAgentDir();
+    const loader = new DefaultResourceLoader({
+      cwd, agentDir,
+      extensionFactories: [(pi) => {
+        pi.on("session_before_compact", async (_event, ctx) => {
+          outbox = new CompletionOutbox(
+            message => pi.sendMessage({ customType: "subagent-notification", content: message.content, display: true, details: message.details }, { deliverAs: "steer", triggerTurn: true }),
+            () => ctx.signal !== undefined,
+            () => !ctx.isIdle() && ctx.signal === undefined,
+          );
+          outbox.add({ ids: ["a"], build: () => ({ content: "background completion", details: {
+            id: "a", type: "worker", displayName: "Worker", description: "task", status: "completed", toolUses: 0,
+            turnCount: 1, totalTokens: 0, durationMs: 1, resultPreview: "done",
+          } }) });
+          started();
+          await gate;
+        });
+      }],
+      systemPromptOverride: () => "You are a test agent.", appendSystemPromptOverride: () => [],
+      noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    });
+    await loader.reload();
+    const { session } = await createAgentSession({
+      cwd, agentDir, model, modelRegistry: backend.modelRegistry as never, modelRuntime: backend.modelRuntime as never,
+      resourceLoader: loader, sessionManager: SessionManager.inMemory(cwd),
+      settingsManager: SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 100 }, retry: { enabled: false } }),
+    } as Parameters<typeof createAgentSession>[0]);
+    let compacting: ReturnType<typeof session.compact> | undefined;
+    try {
+      for (let i = 0; i < 6; i++) await session.prompt(`question ${i}`);
+      const before = requests;
+      compacting = session.compact();
+      await compactStarted;
+      await new Promise(resolve => setTimeout(resolve, 650));
+      expect(requests).toBe(before);
+      release();
+      expect(await compacting).toBeDefined();
+      const afterCompaction = requests;
+      await vi.waitFor(() => expect(session.messages.filter(m => m.role === "custom" && m.customType === "subagent-notification")).toHaveLength(1));
+      await vi.waitFor(() => expect(session.isIdle).toBe(true));
+      expect(requests).toBe(afterCompaction + 1);
+      await new Promise(resolve => setTimeout(resolve, 300));
+      expect(session.messages.filter(m => m.role === "custom" && m.customType === "subagent-notification")).toHaveLength(1);
+    } finally {
+      release();
+      await compacting?.catch(() => {});
+      await session.waitForIdle();
+      outbox?.dispose();
+      session.dispose();
+      faux.unregister();
+    }
   }, 30_000);
 
   it("writes the spawn prompt once and keeps pi's system messages out", async () => {

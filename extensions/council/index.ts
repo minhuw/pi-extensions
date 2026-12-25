@@ -1060,9 +1060,12 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				const round2: CouncilRound2Entry[] = [];
 				const failures: CouncilMemberFailure[] = [...launchFailures];
 
-				const deliverReport = (content: string, details: Record<string, unknown>) => {
-					if (cancelled) return;
+				const deliverReport = async (content: string, details: Record<string, unknown>) => {
 					try {
+						while (!cancelled && !ctx.isIdle() && ctx.signal === undefined) {
+							await new Promise<void>((resolve) => setTimeout(resolve, 200));
+						}
+						if (cancelled) return;
 						pi.sendMessage?.(
 							{
 								customType: COUNCIL_REPORT_MESSAGE_TYPE,
@@ -1260,8 +1263,8 @@ export default function councilExtension(pi: ExtensionAPI): void {
 						failures,
 					});
 
-					cleanup();
-					deliverReport(report, {
+					releaseOwnedAgents();
+					await deliverReport(report, {
 						councilId,
 						status: "completed",
 						topic,
@@ -1273,10 +1276,10 @@ export default function councilExtension(pi: ExtensionAPI): void {
 						failures,
 					});
 				} catch (err) {
-					cleanup();
+					releaseOwnedAgents();
 					if (!cancelled) {
 						const errorMessage = err instanceof Error ? err.message : String(err);
-						deliverReport(
+						await deliverReport(
 							formatCouncilFailure({
 								councilId,
 								topic,

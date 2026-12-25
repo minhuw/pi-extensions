@@ -48,9 +48,9 @@ async function boot(settings: Record<string, unknown> = {}) {
   hermetic = hermeticDir({ settings: { outputTranscript: false, schedulingEnabled: false, ...settings } });
   booted = makePi();
   subagentsExtension(booted.pi);
-  const parent = { running: true };
+  const parent = { running: true, compacting: false };
   const signal = new AbortController().signal;
-  const parentCtx = ctx();
+  const parentCtx = ctx({ isIdle: () => !parent.running && !parent.compacting });
   Object.defineProperty(parentCtx, "signal", { get: () => (parent.running ? signal : undefined) });
   await booted.lifecycle.get("session_start")({ type: "session_start" }, parentCtx);
   return { ...booted, parent, parentCtx };
@@ -183,6 +183,24 @@ describe("completion delivery to a running parent", () => {
     b.lifecycle.get("agent_settled")?.({ type: "agent_settled", aborted: false });
     await vi.advanceTimersByTimeAsync(200);
 
+    expect(sentContents(b)).toEqual([expect.stringContaining("alpha done")]);
+  });
+
+  it("holds an aborted run's completion until manual compaction ends", async () => {
+    vi.useFakeTimers();
+    const runs = controllableRuns();
+    const b = await boot();
+    await spawn(b, b.parentCtx, "alpha");
+    runs.settle("alpha");
+    await vi.advanceTimersByTimeAsync(0);
+    turnEnd(b, "aborted");
+    b.parent.running = false;
+    b.parent.compacting = true;
+    b.lifecycle.get("agent_end")({ type: "agent_end", messages: [] });
+    await vi.advanceTimersByTimeAsync(800);
+    expect(b.pi.sendMessage).not.toHaveBeenCalled();
+    b.parent.compacting = false;
+    await vi.advanceTimersByTimeAsync(400);
     expect(sentContents(b)).toEqual([expect.stringContaining("alpha done")]);
   });
 

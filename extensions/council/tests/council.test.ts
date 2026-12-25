@@ -411,7 +411,7 @@ function bootCouncilHarness(opts: HarnessOptions = {}) {
 
 	let ctx: ExtensionContext;
 	if (opts.availableModels === null) {
-		ctx = { ui: { setStatus } } as unknown as ExtensionContext;
+		ctx = { ui: { setStatus }, isIdle: () => true } as unknown as ExtensionContext;
 	} else {
 		const registeredKeys = opts.availableModels ?? DEFAULT_COUNCIL_MODELS;
 		const unauthSet = new Set(opts.unauthenticatedModels ?? []);
@@ -436,7 +436,7 @@ function bootCouncilHarness(opts: HarnessOptions = {}) {
 				return registeredMap.has(key) && !unauthSet.has(key);
 			},
 		};
-		ctx = { modelRegistry, ui: { setStatus } } as unknown as ExtensionContext;
+		ctx = { modelRegistry, ui: { setStatus }, isIdle: () => true } as unknown as ExtensionContext;
 	}
 
 	return {
@@ -699,6 +699,59 @@ describe("pure council helpers", () => {
 });
 
 describe("council tool execution and RPC deliberation", () => {
+	it.each(["none", "stop", "shutdown"])("holds a report during compaction (cancellation: %s)", async (cancellation) => {
+		vi.useFakeTimers();
+		try {
+			const harness = bootCouncilHarness({ round1Handler: () => "hang" });
+			let idle = false;
+			harness.ctx.isIdle = () => idle;
+			const receipt = await callCouncil(harness, { topic: "Wait for compaction", rounds: 1 });
+			for (const spawn of harness.spawns) harness.settleAgent(spawn.id, { event: "completed", result: "proposal" });
+			await vi.advanceTimersByTimeAsync(600);
+			expect(harness.sentMessages).toHaveLength(0);
+			if (cancellation === "stop") await harness.command.handler(`stop ${receipt.details.councilId}`, { ui: { notify: vi.fn() } });
+			if (cancellation === "shutdown") await harness.emitPiEvent("session_shutdown");
+			idle = true;
+			await vi.advanceTimersByTimeAsync(400);
+			if (cancellation !== "none") {
+				expect(harness.sentMessages).toHaveLength(0);
+			} else {
+				expect(harness.sentMessages).toHaveLength(1);
+				expect(harness.sentMessages[0]).toMatchObject({
+					message: { customType: COUNCIL_REPORT_MESSAGE_TYPE, details: { councilId: receipt.details.councilId, status: "completed" } },
+					options: { triggerTurn: true, deliverAs: "followUp" },
+				});
+			}
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("sends immediately during an active run and stops waiting on a stale context", async () => {
+		vi.useFakeTimers();
+		try {
+			const active = bootCouncilHarness({ round1Handler: () => "hang" });
+			active.ctx.isIdle = () => false;
+			Object.defineProperty(active.ctx, "signal", { value: new AbortController().signal });
+			await callCouncil(active, { topic: "Active run", rounds: 1 });
+			for (const spawn of active.spawns) active.settleAgent(spawn.id, { event: "completed", result: "proposal" });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(active.sentMessages).toHaveLength(1);
+
+			const stale = bootCouncilHarness({ round1Handler: () => "hang" });
+			stale.ctx.isIdle = () => false;
+			await callCouncil(stale, { topic: "Stale session", rounds: 1 });
+			for (const spawn of stale.spawns) stale.settleAgent(spawn.id, { event: "completed", result: "proposal" });
+			await vi.advanceTimersByTimeAsync(0);
+			stale.ctx.isIdle = () => { throw new Error("stale context"); };
+			await vi.advanceTimersByTimeAsync(400);
+			expect(stale.sentMessages).toHaveLength(0);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("returns immediately while advisors run in the background, updates footer status, and delivers the completed report via followUp sendMessage", async () => {
 		const harness = bootCouncilHarness({
 			round1Handler: () => "hang",
@@ -1247,6 +1300,7 @@ describe("council tool execution and RPC deliberation", () => {
 
 	it("releases retained sessions across normal 2-round completion, Round 1 failure, and Round 2 failure", async () => {
 		const mockCtx = {
+			isIdle: () => true,
 			modelRegistry: {
 				find: (provider: string, id: string) => ({ provider, id }),
 			},
