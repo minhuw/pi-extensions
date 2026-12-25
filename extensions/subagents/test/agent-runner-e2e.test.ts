@@ -27,10 +27,10 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { createAgentSession, DefaultResourceLoader, getAgentDir, ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
+import { createAgentSession, DefaultResourceLoader, getAgentDir, ProjectTrustStore, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { extensionCanonicalName, resolveChildSessionRoot, runAgent } from "../src/agent-runner.js";
+import { extensionCanonicalName, resolveChildSessionRoot, resumeAgent as resumeSubagent, runAgent } from "../src/agent-runner.js";
 import { registerAgents } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
 import { resetPackageState, setPackageAgentsGate } from "../src/package-resources.js";
@@ -137,6 +137,79 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
     }
     return active;
   }
+
+  it("reports a resume error after real compaction moves the new messages below the old boundary", async () => {
+    const model = faux.getModel();
+    const backend = fauxModelBackend(model);
+    const fatal = "invalid request: provider rejected the resumed prompt";
+    const respond = (context: { messages: Array<{ role: string; content: unknown }> }) => {
+      const last = context.messages[context.messages.length - 1];
+      const text = typeof last?.content === "string"
+        ? last.content
+        : JSON.stringify(last?.content ?? "");
+      if (text.includes("conversation to summarize") || text.includes("PREFIX of a turn")) {
+        return fauxAssistantMessage([fauxText("summary of the earlier conversation")]);
+      }
+      if (text.includes("final resumed question")) {
+        return fauxAssistantMessage([fauxText("resumed partial")], { stopReason: "error", errorMessage: fatal });
+      }
+      const question = text.match(/earlier question (\d+)/);
+      if (last?.role === "user" && question) {
+        return fauxAssistantMessage([fauxText(`answer-${question[1]} ${"filler ".repeat(200)}`)]);
+      }
+      throw new Error(`unexpected faux request: ${text.slice(0, 120)}`);
+    };
+    faux.setResponses(Array.from({ length: 24 }, () => respond));
+
+    const agentDir = getAgentDir();
+    const loader = new DefaultResourceLoader({
+      cwd,
+      agentDir,
+      systemPromptOverride: () => "You are a test agent.",
+      appendSystemPromptOverride: () => [],
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    });
+    await loader.reload();
+    const { session } = await createAgentSession({
+      cwd,
+      agentDir,
+      model,
+      modelRegistry: backend.modelRegistry as never,
+      modelRuntime: backend.modelRuntime as never,
+      resourceLoader: loader,
+      sessionManager: SessionManager.inMemory(cwd),
+      settingsManager: SettingsManager.inMemory({
+        compaction: { enabled: false, keepRecentTokens: 100 },
+        retry: { enabled: false },
+      }),
+    } as Parameters<typeof createAgentSession>[0]);
+
+    try {
+      for (let i = 0; i < 6; i++) await session.prompt(`earlier question ${i}`);
+
+      const originalPrompt = session.prompt.bind(session);
+      let compacted = false;
+      session.prompt = (async (...args: Parameters<typeof session.prompt>) => {
+        if (!compacted) {
+          compacted = true;
+          const before = session.messages.length;
+          expect(await session.compact()).toBeDefined();
+          expect(session.messages.length).toBeLessThan(before);
+        }
+        return originalPrompt(...args);
+      }) as typeof session.prompt;
+
+      const result = await resumeSubagent(session, "final resumed question", { type: "recon" });
+
+      expect(compacted).toBe(true);
+      expect(result.failure).toBe(fatal);
+      expect(result.text).toBe("resumed partial");
+    } finally {
+      session.dispose();
+    }
+  });
 
   it("default extension discovery exposes FFF tools and honors explicit opt-outs", async () => {
     mkdirSync(join(cwd, ".pi", "extensions"), { recursive: true });

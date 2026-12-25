@@ -591,6 +591,70 @@ describe("agent-runner failed-final-turn detection (#144)", () => {
     expect(result.text).toBe(""); // NOT "PREVIOUS ANSWER"
   });
 
+  it("runAgent reopening a saved session reports the message_end failure after compaction shrinks history", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig());
+    const { session, listeners } = createSession("");
+    session.messages.push(
+      { role: "user", content: "earlier question" },
+      { role: "assistant", content: [{ type: "text", text: "EARLIER ANSWER" }], stopReason: "stop" },
+      { role: "user", content: "another question" },
+      { role: "assistant", content: [{ type: "text", text: "ANOTHER ANSWER" }], stopReason: "stop" },
+      { role: "user", content: "one more question" },
+      { role: "assistant", content: [{ type: "text", text: "ONE MORE ANSWER" }], stopReason: "stop" },
+    );
+    const failedMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: "saved partial" }],
+      stopReason: "error",
+      errorMessage: "saved resume failed after compaction",
+    };
+    session.prompt = vi.fn(async () => {
+      session.messages = [{ role: "user", content: "compaction summary" }];
+      session.messages.push({ role: "user", content: "follow-up" }, failedMessage);
+      for (const listener of listeners) listener({ type: "message_end", message: failedMessage });
+    }) as any;
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "recon", "follow-up", {
+      pi,
+      resumeSessionFile: "/sessions/recon.jsonl",
+    });
+
+    expect(result.failure).toBe("saved resume failed after compaction");
+    expect(result.responseText).toBe("saved partial");
+  });
+
+  it("a shrunk resume with no new assistant message never reports the earlier error or text", async () => {
+    const { session } = createSession("");
+    const earlierFailure = {
+      role: "assistant",
+      content: [{ type: "text", text: "EARLIER ERROR TEXT" }],
+      stopReason: "error",
+      errorMessage: "EARLIER FAILURE",
+    };
+    session.messages.push(
+      { role: "user", content: "first question" },
+      { role: "assistant", content: [{ type: "text", text: "PREVIOUS ANSWER" }], stopReason: "stop" },
+      { role: "user", content: "second question" },
+      earlierFailure,
+    );
+    session.prompt = vi.fn(async () => {
+      // Compaction replaced the earlier user messages with a summary, shifting
+      // the old failed assistant below the pre-prompt boundary. No assistant
+      // message from this run survives in the list.
+      session.messages = [
+        { role: "user", content: "compaction summary" },
+        earlierFailure,
+        { role: "user", content: "follow-up" },
+      ];
+    }) as any;
+
+    const result = await resumeAgent(session as any, "follow-up", { type: "recon" });
+
+    expect(result.failure).toBeUndefined();
+    expect(result.text).toBe("");
+  });
+
   it("resume that produces partial text before failing returns only THIS resume's text", async () => {
     const { session } = createSession("");
     session.messages.push(

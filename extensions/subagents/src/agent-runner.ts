@@ -652,11 +652,14 @@ export interface RunResult {
 }
 
 /**
- * Subscribe to a session and collect the last assistant message text.
+ * Subscribe to a session and collect the last assistant message text and the
+ * completed assistant messages of this run. The latter survive compaction,
+ * which replaces `session.messages` and can invalidate the pre-prompt index.
  * Returns an object with a `getText()` getter and an `unsubscribe` function.
  */
 function collectResponseText(session: AgentSession) {
   let text = "";
+  const messages: AgentSession["messages"] = [];
   const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
     // message_start also fires for user and toolResult messages — resetting on
     // those would wipe assistant text already collected. Reset only when a new
@@ -667,20 +670,25 @@ function collectResponseText(session: AgentSession) {
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
       text += event.assistantMessageEvent.delta;
     }
+    if (event.type === "message_end" && event.message.role === "assistant" && Array.isArray(event.message.content)) {
+      messages.push(event.message);
+    }
   });
-  return { getText: () => text, unsubscribe };
+  return { getText: () => text, messages, unsubscribe };
 }
 
 /**
  * Get the last non-empty assistant text produced during THIS invocation.
- * `startIndex` is the message count captured before the prompt, so the walk-back
- * never crosses into a previous turn: on a resume whose new turn failed empty,
- * this returns "" instead of the prior turn's answer (#144). Defaults to 0 (a
- * fresh spawn, where the whole history belongs to this run).
+ * `startIndex` bounds a scan of session history to the count captured before the
+ * prompt, so the walk-back never crosses into a previous turn: on a resume whose
+ * new turn failed empty, this returns "" instead of the prior turn's answer
+ * (#144). Completed `message_end` events from this run use startIndex 0 and do
+ * not depend on compaction-sensitive session indices. Defaults to 0 (a fresh
+ * spawn, where the whole history belongs to this run).
  */
-function getLastAssistantText(session: AgentSession, startIndex = 0): string {
-  for (let i = session.messages.length - 1; i >= startIndex; i--) {
-    const msg = session.messages[i];
+function getLastAssistantText(messages: AgentSession["messages"], startIndex = 0): string {
+  for (let i = messages.length - 1; i >= startIndex; i--) {
+    const msg = messages[i];
     if (msg.role !== "assistant") continue;
     const text = extractText(msg.content).trim();
     if (text) return text;
@@ -699,12 +707,13 @@ function getLastAssistantText(session: AgentSession, startIndex = 0): string {
  * Everything else completes: a clean "stop"/"toolUse" final, and — crucially — a
  * "length" stop that DID produce text (a legitimate truncated-but-useful answer).
  * "aborted" is handled by the manager's abort flag / "stopped" guard, not here.
- * Bounded by `startIndex` (like the text fallback) so a resume that produced no
- * assistant message of its own never inherits a PRIOR turn's stop reason.
+ * History scans are bounded by `startIndex` (like the text fallback) so a resume
+ * that produced no assistant message of its own never inherits a PRIOR turn's
+ * stop reason. Completed `message_end` events from this run need no such bound.
  */
-function finalTurnError(session: AgentSession, startIndex = 0): string | undefined {
-  for (let i = session.messages.length - 1; i >= startIndex; i--) {
-    const msg = session.messages[i];
+function finalTurnError(messages: AgentSession["messages"], startIndex = 0): string | undefined {
+  for (let i = messages.length - 1; i >= startIndex; i--) {
+    const msg = messages[i];
     if (msg.role !== "assistant") continue;
     if (msg.stopReason === "error") {
       return (msg as { errorMessage?: string }).errorMessage?.trim() || "provider error with no output";
@@ -1609,7 +1618,9 @@ export async function runAgent(
     cleanupAbort();
   }
 
-  const responseText = collector.getText().trim() || getLastAssistantText(session, startLen);
+  const responseMessages = collector.messages.length > 0 ? collector.messages : session.messages;
+  const responseStart = collector.messages.length > 0 ? 0 : startLen;
+  const responseText = collector.getText().trim() || getLastAssistantText(responseMessages, responseStart);
   // A child asked for structured output that never gave any has failed, however
   // articulate its prose was. Reported through `failure` so it travels the same
   // path as a provider error rather than arriving as a successful empty answer.
@@ -1623,7 +1634,7 @@ export async function runAgent(
     session,
     aborted: run.aborted,
     steered: run.steered,
-    failure: finalTurnError(session, startLen) ?? structuredFailure ?? toolUse.failure(),
+    failure: finalTurnError(responseMessages, responseStart) ?? structuredFailure ?? toolUse.failure(),
     ...(structuredCapture?.json !== undefined ? { structuredJson: structuredCapture.json } : {}),
     ...(structuredRetried ? { structuredRetried } : {}),
   };
@@ -1661,9 +1672,11 @@ export async function resumeAgent(
   }
 
   // No `require_tool_use` check: a resume may answer a follow-up in text alone.
+  const responseMessages = collector.messages.length > 0 ? collector.messages : session.messages;
+  const responseStart = collector.messages.length > 0 ? 0 : startLen;
   return {
-    text: collector.getText().trim() || getLastAssistantText(session, startLen),
-    failure: finalTurnError(session, startLen),
+    text: collector.getText().trim() || getLastAssistantText(responseMessages, responseStart),
+    failure: finalTurnError(responseMessages, responseStart),
     aborted: run.aborted,
     steered: run.steered,
   };
