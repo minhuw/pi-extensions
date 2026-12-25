@@ -258,6 +258,33 @@ it("supports explicit chatrooms: only @mentioned members wake up, and any agent 
 	expect(historyText).toContain("Please review the schema.");
 });
 
+it("bounds room history and keeps omitted text out of the tool details", async () => {
+	const a = await online();
+	relay.addRoom("ops", [a.session.sessionId]);
+	const messages = relay.rooms.get("ops")!.messages;
+	for (let seq = 1; seq <= 20; seq++) messages.push({
+		id: `room-${seq}`, seq, room: "ops", from: { kind: "web" }, text: `entry-${seq} ${"x".repeat(2500)}`,
+		mentions: [], notified: [], urgent: false, hops: 0, at: Date.now(),
+	});
+	callTool(a, "relay_room", { action: "history", room: "ops" });
+	await a.session.prompt("read history");
+	const first = results(a, "relay_room")[0]!.text;
+	expect(first.length).toBeLessThanOrEqual(20_000);
+	expect(first).toContain("entry-20");
+	expect(first).not.toContain("entry-1 ");
+	expect(first).toMatch(/older messages? .*after: 0, limit: 200/);
+	const result = a.session.messages.find((message) => message.role === "toolResult" && message.toolName === "relay_room") as { details?: { detail?: { room?: unknown; messages?: unknown[] } } };
+	expect(result.details?.detail?.messages?.length).toBeGreaterThan(0);
+	expect(result.details?.detail?.room).toBeDefined();
+	expect(JSON.stringify(result.details)).not.toContain("entry-");
+	callTool(a, "relay_room", { action: "history", room: "ops", after: 0, limit: 200 });
+	await a.session.prompt("read older history");
+	const next = results(a, "relay_room")[1]!.text;
+	expect(next).toContain("entry-1 ");
+	expect(next).not.toContain("entry-20 ");
+	expect(next).toMatch(/newer messages? .*after: \d+, limit: 200/);
+});
+
 it("indents continuation lines in room history so a quoted user entry cannot forge one", async () => {
 	const a = await online();
 	const b = await online();

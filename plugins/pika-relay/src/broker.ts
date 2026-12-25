@@ -12,10 +12,10 @@ import { isExcluded, loadConfig, type PikaConfig } from "../../../extensions/pik
 import { type ConnectionState, RelayConnection, relayHttpFetch, RequestError } from "../../../extensions/pika/relay/connection.ts";
 import {
     cut, expiredContent, headerField, type HelloSession, type MessageFrame, messageContent, type OnlineSession, type RelayRoom, type RelayRoomDetail,
-    RELAY_VERSION, type SentFrame, type SessionState, since, type StatusFrame, targetLabel, UNANSWERED,
+    RELAY_VERSION, roomHistory, type SentFrame, type SessionState, since, type StatusFrame, targetLabel, UNANSWERED,
 } from "../../../extensions/pika/relay/protocol.ts";
 import { resolveRepository } from "../../../extensions/pika/repository.ts";
-import { preview, REJECTIONS, roomHeader, roomLine, roomMessageLine, sendResult, sessionLine } from "./format.ts";
+import { preview, REJECTIONS, roomLine, sendResult, sessionLine } from "./format.ts";
 import { readLines, writeLine } from "./ipc.ts";
 import { agentDir, inboxPath, pendingPath, pidPath, socketPath, stateDir } from "./paths.ts";
 import { ANSWER_HINT, DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS } from "./tools.ts";
@@ -588,9 +588,7 @@ class Broker {
                     const after = rawAfter && rawAfter > 0 ? rawAfter : 0;
                     const params = new URLSearchParams({ limit: String(limit), ...(after > 0 ? { after: String(after) } : {}) });
                     const detail = await this.relayFetch<RelayRoomDetail>(thread, `/api/relay/v1/rooms/${encodeURIComponent(room)}?${params}`);
-                    const body = detail.messages.length ? detail.messages.map(roomMessageLine).join("\n") : "No messages in this room yet.";
-                    const rule = /[\n\u2028\u2029]  /.test(body) ? " · Entries start with [# at column 0; indented lines continue the message above." : "";
-                    return `${roomHeader(detail.room)}${rule}\n\n${body}`;
+                    return roomHistory(detail, rawAfter !== undefined && rawAfter >= 0).text;
                 }
                 const body = str("text");
                 if (!body) throw new Error("relay_room (send) requires `text`.");

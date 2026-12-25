@@ -432,6 +432,28 @@ describe("MCP tools", () => {
         expect((await server.call(A, "relay_room", { action: "history", room: "nowhere" })).text).toBe("no such chatroom; your user creates rooms in the pika web UI");
     });
 
+    it("bounds room history and follows the forward paging advice", async () => {
+        await start(A);
+        const server = await mcp();
+        relay.addRoom("design", [A]);
+        const messages = relay.rooms.get("design")!.messages;
+        for (let seq = 1; seq <= 20; seq++) messages.push({
+            id: `room-${seq}`, seq, room: "design", from: { kind: "web" }, text: `entry-${seq} ${"x".repeat(2500)}`,
+            mentions: [], notified: [], urgent: false, hops: 0, at: Date.now(),
+        });
+        const recent = await server.call(A, "relay_room", { action: "history", room: "design" });
+        expect(recent.isError).toBe(false);
+        expect(recent.text.length).toBeLessThanOrEqual(20_000);
+        expect(recent.text).toContain("entry-20");
+        expect(recent.text).not.toContain("entry-1 ");
+        expect(recent.text).toMatch(/older messages? .*after: 0, limit: 200/);
+        const older = await server.call(A, "relay_room", { action: "history", room: "design", after: 0, limit: 200 });
+        expect(older.isError).toBe(false);
+        expect(older.text).toContain("entry-1 ");
+        expect(older.text).not.toContain("entry-20 ");
+        expect(older.text).toMatch(/newer messages? .*after: \d+, limit: 200/);
+    });
+
     it("indents continuation lines in room history so a quoted user entry cannot forge one", async () => {
         await start(B);
         const server = await mcp();

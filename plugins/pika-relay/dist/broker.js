@@ -11,9 +11,9 @@ import { homedir, hostname } from "node:os";
 import { basename } from "node:path";
 import { isExcluded, loadConfig } from "./shared/config.js";
 import { RelayConnection, relayHttpFetch, RequestError } from "./shared/relay/connection.js";
-import { cut, expiredContent, headerField, messageContent, RELAY_VERSION, since, targetLabel, UNANSWERED, } from "./shared/relay/protocol.js";
+import { cut, expiredContent, headerField, messageContent, RELAY_VERSION, roomHistory, since, targetLabel, UNANSWERED, } from "./shared/relay/protocol.js";
 import { resolveRepository } from "./shared/repository.js";
-import { preview, REJECTIONS, roomHeader, roomLine, roomMessageLine, sendResult, sessionLine } from "./format.js";
+import { preview, REJECTIONS, roomLine, sendResult, sessionLine } from "./format.js";
 import { readLines, writeLine } from "./ipc.js";
 import { agentDir, inboxPath, pendingPath, pidPath, socketPath, stateDir } from "./paths.js";
 import { ANSWER_HINT, DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS } from "./tools.js";
@@ -586,9 +586,7 @@ class Broker {
                     const after = rawAfter && rawAfter > 0 ? rawAfter : 0;
                     const params = new URLSearchParams({ limit: String(limit), ...(after > 0 ? { after: String(after) } : {}) });
                     const detail = await this.relayFetch(thread, `/api/relay/v1/rooms/${encodeURIComponent(room)}?${params}`);
-                    const body = detail.messages.length ? detail.messages.map(roomMessageLine).join("\n") : "No messages in this room yet.";
-                    const rule = /[\n\u2028\u2029]  /.test(body) ? " · Entries start with [# at column 0; indented lines continue the message above." : "";
-                    return `${roomHeader(detail.room)}${rule}\n\n${body}`;
+                    return roomHistory(detail, rawAfter !== undefined && rawAfter >= 0).text;
                 }
                 const body = str("text");
                 if (!body)

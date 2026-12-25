@@ -3,8 +3,76 @@ import type { AddressInfo } from "node:net";
 import { expect, it } from "vitest";
 import { relayHttpFetch } from "../../relay/connection.ts";
 import {
-	ambiguousOf, BASE_REJECTIONS, expiredContent, headerField, memberLabel, messageContent, preview, roomHeader, roomLine, roomMessageLine, sanitize, sendResult, sessionLine, targetLabel, unmatchedOf,
+	ambiguousOf, BASE_REJECTIONS, expiredContent, headerField, memberLabel, messageContent, preview, roomHeader, roomHistory, roomLine, roomMessageLine, sanitize, sendResult, sessionLine, targetLabel, unmatchedOf,
+	type RelayRoomDetail, type RoomMessage,
 } from "../../relay/protocol.ts";
+
+it("pages bounded room history in both directions using the advice", () => {
+	const messages: RoomMessage[] = Array.from({ length: 50 }, (_, index) => ({
+		id: `msg-${index + 1}`, seq: index + 1, room: "ops", from: { kind: "web" }, text: `${index + 1}: ${"x".repeat(2000)}`,
+		mentions: [], notified: [], urgent: false, hops: 0, at: Date.now(),
+	}));
+	const detail: RelayRoomDetail = { room: { name: "ops", createdAt: 0, updatedAt: 0, messageCount: messages.length, members: [] }, messages };
+	const recent = roomHistory(detail, false);
+	expect(recent.text.length).toBeLessThanOrEqual(20_000);
+	expect(recent.messages.at(-1)!.seq).toBe(50);
+	const match = recent.text.match(/(\d+) older messages? (?:was|were) left out.*after: (\d+), limit: (\d+); stop before #(\d+)/)!;
+	expect(Number(match[1])).toBe(50 - recent.messages.length);
+	const stop = Number(match[4]);
+	let after = Number(match[2]);
+	const limit = Number(match[3]);
+	const seen: number[] = [];
+	for (let page = 0; page < 50; page++) {
+		const fetched = messages.filter((message) => message.seq > after).slice(-limit);
+		const result = roomHistory({ ...detail, messages: fetched }, true);
+		expect(result.text.length).toBeLessThanOrEqual(20_000);
+		seen.push(...result.messages.filter((message) => message.seq < stop).map((message) => message.seq));
+		if (result.messages.at(-1)!.seq >= stop - 1) break;
+		const next = result.text.match(/(\d+) newer messages? (?:was|were) left out.*after: (\d+), limit: (\d+)/)!;
+		expect(Number(next[1])).toBe(fetched.length - result.messages.length);
+		after = Number(next[2]);
+		expect(Number(next[3])).toBe(200);
+	}
+	seen.push(...recent.messages.map((message) => message.seq));
+	expect(seen).toEqual(messages.map((message) => message.seq));
+});
+
+it("cuts one oversized room message without splitting surrogate pairs and counts it as shown", () => {
+	const message: RoomMessage = { id: "big", seq: 7, room: "ops", from: { kind: "web" }, text: "😀".repeat(15_000), mentions: [], notified: [], urgent: false, hops: 0, at: Date.now() };
+	const detail: RelayRoomDetail = { room: { name: "ops", createdAt: 0, updatedAt: 0, messageCount: 1, members: [] }, messages: [message] };
+	for (const forward of [false, true]) {
+		const result = roomHistory(detail, forward);
+		expect(result.text.length).toBeLessThanOrEqual(20_000);
+		expect(result.messages.map((item) => item.seq)).toEqual([7]);
+		expect(result.text).toMatch(/Message #7 was cut: \d+ rendered characters missing/);
+		expect(result.text).not.toMatch(/[\uD800-\uDFFF]/u);
+		const body = result.text.split("\n\n")[1]!;
+		const missing = Number(result.text.match(/cut: (\d+) rendered characters missing/)![1]);
+		expect(body.length + missing).toBe(roomMessageLine(message).length);
+	}
+	const later = { ...message, id: "later", seq: 8, text: "later" };
+	const page = roomHistory({ ...detail, messages: [message, later] }, true);
+	expect(page.messages.map((item) => item.seq)).toEqual([7]);
+	expect(page.text).toContain("after: 7, limit: 200");
+	expect(roomHistory({ ...detail, messages: [later] }, true).messages.map((item) => item.seq)).toEqual([8]);
+});
+
+it("bounds an unusually long room header", () => {
+	const members = Array.from({ length: 200 }, (_, index) => ({ sessionId: `s-${index}`, name: "n".repeat(200), state: "offline" as const, online: false, joinedAt: 0 }));
+	const detail: RelayRoomDetail = { room: { name: "ops", createdAt: 0, updatedAt: 0, messageCount: 0, members }, messages: [] };
+	const result = roomHistory(detail, false);
+	expect(result.text.length).toBeLessThanOrEqual(20_000);
+	expect(result.text).toContain('Room header cut; read members with relay_room action: "list".');
+	expect(result.text).toContain("No messages in this room yet.");
+});
+
+it("leaves a room history just under the budget unchanged", () => {
+	const message: RoomMessage = { id: "m", seq: 1, room: "ops", from: { kind: "web" }, text: `first\n${"x".repeat(19_700)}`, mentions: [], notified: [], urgent: false, hops: 0, at: Date.now() };
+	const detail: RelayRoomDetail = { room: { name: "ops", createdAt: 0, updatedAt: 0, messageCount: 1, members: [] }, messages: [message] };
+	const expected = `${roomHeader(detail.room)} · Entries start with [# at column 0; indented lines continue the message above.\n\n${roomMessageLine(message)}`;
+	expect(expected.length).toBeLessThan(20_000);
+	for (const forward of [false, true]) expect(roomHistory(detail, forward).text).toBe(expected);
+});
 
 it.each([
 	["CSI", "a\x1b[31mred\x1b[0mb", "aredb"],

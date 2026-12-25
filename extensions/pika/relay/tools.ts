@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { headerField, type OnlineSession, type RelayRoom, type RelayRoomDetail, roomHeader, roomLine, roomMessageLine, type SentFrame, sessionLine } from "./protocol.ts";
+import { headerField, type OnlineSession, type RelayRoom, type RelayRoomDetail, roomHistory, roomLine, type SentFrame, sessionLine } from "./protocol.ts";
 import { resultLine, sendCall, sentSummary } from "./render.ts";
 import { guard, type RelayState, roomKey, SENT_SHOWN, type SendFn, type SendOptions, statusLines } from "./state.ts";
 
@@ -134,7 +134,7 @@ export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps)
 				after: Type.Optional(Type.Integer({ minimum: 0, description: "Only return messages with seq > after in 'history'" })),
 			}),
 			async execute(_id, params, signal) {
-				type RoomToolDetails = { rooms?: RelayRoom[]; detail?: RelayRoomDetail; sent?: SentFrame };
+				type RoomToolDetails = { rooms?: RelayRoom[]; detail?: { room: Pick<RelayRoom, "name">; messages: Pick<RelayRoomDetail["messages"][number], "id" | "seq">[] }; sent?: SentFrame };
 				if (params.action === "list") {
 					const items = await deps.relayRooms();
 					guard(() => deps.learnRooms(items));
@@ -149,14 +149,10 @@ export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps)
 					const limit = params.limit && params.limit > 0 ? Math.min(200, params.limit) : 50;
 					const after = params.after && params.after > 0 ? params.after : 0;
 					const detail = await deps.roomDetail(room, limit, after);
-					const body = detail.messages.length
-						? detail.messages.map(roomMessageLine).join("\n")
-						: "No messages in this room yet.";
-					const rule = /[\n\u2028\u2029]  /.test(body) ? " · Entries start with [# at column 0; indented lines continue the message above." : "";
-					const header = roomHeader(detail.room) + rule;
+					const history = roomHistory(detail, params.after !== undefined);
 					return {
-						content: [{ type: "text", text: `${header}\n\n${body}` }],
-						details: { detail } as RoomToolDetails,
+						content: [{ type: "text", text: history.text }],
+						details: { detail: { room: { name: detail.room.name }, messages: history.messages.map(({ id, seq }) => ({ id, seq })) } } as RoomToolDetails,
 					};
 				}
 				if (!params.text) throw new Error("relay_room (send) requires `text`.");

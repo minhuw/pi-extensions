@@ -392,6 +392,53 @@ export function roomMessageLine(msg: RoomMessage): string {
 	return `[#${msg.seq} · ${headerField(msg.id)} · ${since(msg.at)} ago] ${sender}${mentions}: ${text}`;
 }
 
+/** Render room history within a model-facing budget, preserving the direction needed for paging. */
+export function roomHistory(detail: RelayRoomDetail, forward: boolean): { text: string; messages: RoomMessage[] } {
+	const lines = detail.messages.map(roomMessageLine);
+	let header = roomHeader(detail.room);
+	const render = (body: string, note = "") => {
+		const rule = /[\n\u2028\u2029]  /.test(body) ? " · Entries start with [# at column 0; indented lines continue the message above." : "";
+		return `${header}${rule}\n\n${body}${note ? `\n\n${note}` : ""}`;
+	};
+	const full = render(lines.length ? lines.join("\n") : "No messages in this room yet.");
+	if (full.length <= 20_000) return { text: full, messages: detail.messages };
+	if (header.length > 5_000) {
+		let end = 5_000;
+		if (/[\uD800-\uDBFF]/.test(header[end - 1]!) && /[\uDC00-\uDFFF]/.test(header[end]!)) end--;
+		header = `${header.slice(0, end)}… [Room header cut; read members with relay_room action: "list".]`;
+		const shortened = render(lines.length ? lines.join("\n") : "No messages in this room yet.");
+		if (shortened.length <= 20_000) return { text: shortened, messages: detail.messages };
+	}
+
+	let start = forward ? 0 : lines.length;
+	let end = start;
+	const note = (first: number, last: number) => {
+		const omitted = lines.length - (last - first);
+		if (!omitted) return "";
+		if (forward) return `${omitted} newer message${omitted === 1 ? " was" : "s were"} left out. Continue with relay_room history after: ${detail.messages[last - 1]!.seq}, limit: 200.`;
+		return `${omitted} older message${omitted === 1 ? " was" : "s were"} left out. Read them with relay_room history after: ${Math.max(0, detail.messages[0]!.seq - 1)}, limit: 200; stop before #${detail.messages[first]!.seq}, which is already shown.`;
+	};
+	while (forward ? end < lines.length : start > 0) {
+		const first = forward ? start : start - 1;
+		const last = forward ? end + 1 : end;
+		if (render(lines.slice(first, last).join("\n"), note(first, last)).length > 20_000) break;
+		start = first;
+		end = last;
+	}
+	if (start === end && lines.length) {
+		start = forward ? 0 : lines.length - 1;
+		end = start + 1;
+		const line = lines[start]!;
+		// Leave room for the truncation and pagination notes, and never split a surrogate pair.
+		let length = Math.max(0, 20_000 - render("", note(start, end)).length - 200);
+		if (length > 0 && /[\uD800-\uDBFF]/.test(line[length - 1]!) && /[\uDC00-\uDFFF]/.test(line[length] ?? "")) length--;
+		const missing = line.length - length;
+		const truncation = `Message #${detail.messages[start]!.seq} was cut: ${missing} rendered characters missing. Check the pika web UI for the full message.`;
+		return { text: render(line.slice(0, length), [truncation, note(start, end)].filter(Boolean).join("\n")), messages: detail.messages.slice(start, end) };
+	}
+	return { text: render(lines.slice(start, end).join("\n"), note(start, end)), messages: detail.messages.slice(start, end) };
+}
+
 export function sendResult(answer: SentFrame & { status: "delivered" | "queued" }, label: string, ttlSeconds: number): string {
 	if (answer.room) {
 		const notified = answer.notified ?? [];
