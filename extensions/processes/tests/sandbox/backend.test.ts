@@ -58,6 +58,14 @@ describe.runIf(process.platform === "darwin")("native macOS write sandbox", () =
 		return run(prepare(policy, { ...shell(command, ...args), env }));
 	}
 
+	it("allows numbered /dev/fd descriptors in the profile", () => {
+		const launch = prepare(empty, shell("true"));
+		const profile = launch.args[launch.args.indexOf("-p") + 1];
+		expect(profile).toContain('(regex #"^/dev/fd/[0-9]+$")');
+		expect(profile).not.toContain('(literal "/dev/fd/1")');
+		expect(profile).not.toContain('(literal "/dev/fd/2")');
+	});
+
 	itOnHost("probes writable and read-only subtrees, exact files, sibling denial and fixed entries", async () => {
 		await expect(probe()).resolves.toBeUndefined();
 	});
@@ -178,7 +186,7 @@ describe.runIf(process.platform === "darwin")("native macOS write sandbox", () =
 		}
 	});
 
-	itOnHost("matches pipes, stream redirects, tee, dd and tty behavior without opening fd 3", () => {
+	itOnHost("matches pipes, stream redirects, tee, dd and tty behavior including fd 3", () => {
 		const streams = `set -e
 			printf 1 >/dev/stdout; printf 2 >/dev/stderr; printf 3 >/dev/fd/1; printf 4 >/dev/fd/2
 			printf 5 >/dev/zero; printf 6 | tee /dev/stderr /dev/null; printf 7 | dd of=/dev/stdout count=1 2>/dev/null`;
@@ -189,9 +197,32 @@ describe.runIf(process.platform === "darwin")("native macOS write sandbox", () =
 		expect(sandbox(tty)).toEqual(run({ ...shell(tty), env }));
 		const other = "exec 3>&1; printf t >/dev/fd/3";
 		expect(run({ ...shell(other), env }).status).toBe(0);
-		expect(sandbox(other).stderr).toContain("Operation not permitted");
+		expect(sandbox(other)).toEqual(run({ ...shell(other), env }));
 		expect(sandbox('printf ok | tee /dev/null "$HOME/denied"')).toMatchObject({ status: 1, stdout: "ok" });
 		expect(fs.existsSync(path.join(outside, "denied"))).toBe(false);
+	});
+
+	itOnHost("allows output process substitution inside writable directories", async () => {
+		const tee = "printf sub | tee >(cat)";
+		expect(sandbox(tee)).toMatchObject({ status: 0, stdout: "subsub" });
+		const script = "exec > >(tee build.log) 2>&1\nprintf 'recorded\\n'";
+		expect(sandbox(script)).toMatchObject({ status: 0, stdout: "recorded\n" });
+		const log = path.join(project, "build.log");
+		await vi.waitFor(() => expect(fs.readFileSync(log, "utf8")).toBe("recorded\n"), { timeout: 5000 });
+	});
+
+	itOnHost("denies output process substitution to an unwritable log path", () => {
+		const denied = sandbox('exec > >(tee "$HOME/build.log") 2>&1\nprintf denied');
+		expect(denied.stderr).toContain("Operation not permitted");
+		expect(fs.existsSync(path.join(outside, "build.log"))).toBe(false);
+	});
+
+	itOnHost("cannot write through a read-only descriptor on an outside file", () => {
+		const target = path.join(outside, "read-only");
+		fs.writeFileSync(target, "original");
+		const result = sandbox('exec 3<"$1"; printf changed >/dev/fd/3', target);
+		expect(result.status).not.toBe(0);
+		expect(fs.readFileSync(target, "utf8")).toBe("original");
 	});
 
 	const python = ["/opt/homebrew/bin/python3", "/Library/Developer/CommandLineTools/usr/bin/python3"].find(fs.existsSync);

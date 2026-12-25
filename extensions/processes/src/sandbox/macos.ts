@@ -43,7 +43,7 @@ function profile(policy: SandboxPolicy): string[] {
 		if (!stat.isCharacterDevice() || stat.rdev !== number) throw new Error(`Unexpected sandbox device ${device}.`);
 	}
 	rules.push(`(allow file-write-data (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty")
-		(literal "/dev/fd/1") (literal "/dev/fd/2") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9][0-9][0-9]$"))`);
+		(regex #"^/dev/fd/[0-9]+$") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9][0-9][0-9]$"))`);
 
 	// Seatbelt refuses setuid exec (EPERM) even with an ordinary process-exec allow.
 	// Only Apple's ps leaves the sandbox. Shell redirections and pipeline peers stay inside.

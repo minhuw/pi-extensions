@@ -69,7 +69,7 @@ If `<cwd>` has no `.git` of its own, a command can create one. `write` and `edit
 
 On macOS, Processes uses `/usr/bin/sandbox-exec` and sets `CLANG_MODULE_CACHE_PATH` to a temporary cache only when unset. The write profile leaves normal process visibility and signal permissions in place. Nested macOS sandboxes are unsupported, so tools that start their own sandbox can fail.
 
-For macOS compatibility, only the verified setuid system binary at `/bin/ps` runs outside the profile. Its caller, shell redirections and other pipeline commands stay protected. Pseudo-terminal data writes are allowed on `/dev/ptmx` and `/dev/ttys` followed by exactly three digits, which can include other terminals.
+For macOS compatibility, only the verified setuid system binary at `/bin/ps` runs outside the profile. Its caller, shell redirections and other pipeline commands stay protected. Data writes are allowed on `/dev/null`, `/dev/zero`, `/dev/tty`, `/dev/fd` followed by one or more digits, and `/dev/ptmx` and `/dev/ttys` followed by exactly three digits, which can include other terminals.
 
 ## External path confirmation
 
