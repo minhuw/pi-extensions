@@ -231,7 +231,8 @@ export function roomMessageLine(msg) {
         : `${headerField(msg.from.handle) || headerField(msg.from.name) || headerField(msg.from.title) || headerField(msg.from.sessionId)}${msg.from.project ? ` (${headerField(msg.from.project)})` : ""}`;
     const handles = new Map(msg.notified?.map((target) => [target.sessionId, headerField(target.handle)]));
     const mentions = msg.mentions?.length ? ` [notified: ${msg.mentions.map((id) => handles.get(id) || headerField(id)).join(", ")}]` : "";
-    return `[#${msg.seq} · ${headerField(msg.id)} · ${since(msg.at)} ago] ${sender}${mentions}: ${sanitize(msg.text)}`;
+    const text = sanitize(msg.text).replace(/[\n\u2028\u2029]/g, "$&  ");
+    return `[#${msg.seq} · ${headerField(msg.id)} · ${since(msg.at)} ago] ${sender}${mentions}: ${text}`;
 }
 export function sendResult(answer, label, ttlSeconds) {
     if (answer.room) {

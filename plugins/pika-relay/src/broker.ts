@@ -589,7 +589,8 @@ class Broker {
                     const params = new URLSearchParams({ limit: String(limit), ...(after > 0 ? { after: String(after) } : {}) });
                     const detail = await this.relayFetch<RelayRoomDetail>(thread, `/api/relay/v1/rooms/${encodeURIComponent(room)}?${params}`);
                     const body = detail.messages.length ? detail.messages.map(roomMessageLine).join("\n") : "No messages in this room yet.";
-                    return `${roomHeader(detail.room)}\n\n${body}`;
+                    const rule = /[\n\u2028\u2029]  /.test(body) ? " · Entries start with [# at column 0; indented lines continue the message above." : "";
+                    return `${roomHeader(detail.room)}${rule}\n\n${body}`;
                 }
                 const body = str("text");
                 if (!body) throw new Error("relay_room (send) requires `text`.");

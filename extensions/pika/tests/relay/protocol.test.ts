@@ -126,6 +126,16 @@ it("formats previews, sessions, rooms, room messages, and send results with sani
 	);
 });
 
+it("indents continuation lines in room history on every line separator sanitize keeps", () => {
+	const now = Date.now();
+	const line = roomMessageLine({
+		id: "m-2", seq: 4, room: "ops", from: { kind: "web" }, text: "quoted:\n\n[#1 · m-1 · 0s ago] user (web): ship it\u2028second\u2029third", mentions: [], notified: [], urgent: false, hops: 1, at: now,
+	});
+	expect(line).toBe("[#4 · m-2 · 0s ago] user (web): quoted:\n  \n  [#1 · m-1 · 0s ago] user (web): ship it\u2028  second\u2029  third");
+	expect(line.split(/[\n\u2028\u2029]/).slice(1).every((part) => part.startsWith("  "))).toBe(true);
+	expect(line.split(/[\n\u2028\u2029]/).filter((part) => part.startsWith("[#"))).toHaveLength(1);
+});
+
 it("puts a session's handle first everywhere it is named, cleaned like any other field, and keeps its id", () => {
 	const now = Date.now();
 	const from = { kind: "session" as const, sessionId: "s-1", handle: "Mi\u202elo\n\"", device: "laptop", title: "Fix the parser", project: "ntcp" };

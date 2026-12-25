@@ -149,10 +149,11 @@ export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps)
 					const limit = params.limit && params.limit > 0 ? Math.min(200, params.limit) : 50;
 					const after = params.after && params.after > 0 ? params.after : 0;
 					const detail = await deps.roomDetail(room, limit, after);
-					const header = roomHeader(detail.room);
 					const body = detail.messages.length
 						? detail.messages.map(roomMessageLine).join("\n")
 						: "No messages in this room yet.";
+					const rule = /[\n\u2028\u2029]  /.test(body) ? " · Entries start with [# at column 0; indented lines continue the message above." : "";
+					const header = roomHeader(detail.room) + rule;
 					return {
 						content: [{ type: "text", text: `${header}\n\n${body}` }],
 						details: { detail } as RoomToolDetails,
