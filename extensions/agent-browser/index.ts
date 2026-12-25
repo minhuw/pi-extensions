@@ -82,28 +82,54 @@ export interface ParsedAgentBrowserArgv {
 	screenshotBase64: boolean;
 }
 
+/**
+ * Every `agent-browser --help` global option that takes a value, plus `-s` (a selector, never a
+ * session). `--restore [name]` and `--hide-scrollbars <bool>` take an optional value and are
+ * handled separately. Kept equal to `AGENT_BROWSER_GLOBAL_VALUE_FLAGS` in
+ * `extensions/workspace/policy.ts`.
+ */
 const GLOBAL_VALUE_FLAGS = new Set([
 	"--session",
 	"-s",
 	"--session-name",
+	"--restore-save",
+	"--restore-check-url",
+	"--restore-check-text",
+	"--restore-check-fn",
 	"--cdp",
+	"--cdp-headers",
 	"--provider",
 	"-p",
+	"--device",
 	"--engine",
 	"--config",
 	"--namespace",
 	"--profile",
-	"--allowed-domains",
-	"--idle-timeout",
+	"--state",
+	"--headers",
+	"--executable-path",
+	"--extension",
+	"--extensions",
+	"--init-script",
+	"--enable",
+	"--args",
 	"--user-agent",
 	"--proxy",
 	"--proxy-bypass",
-	"--headers",
-	"--executable-path",
-	"--extensions",
-	"--args",
-	"--state",
+	"--ca-cert",
+	"--allowed-domains",
+	"--idle-timeout",
+	"--max-output",
+	"--capture",
+	"--action-policy",
+	"--confirm-actions",
+	"--color-scheme",
+	"--input-mode",
+	"--screenshot-dir",
+	"--screenshot-quality",
+	"--screenshot-format",
 	"--download-path",
+	"--model",
 ]);
 
 const SCREENSHOT_VALUE_FLAGS = new Set([
@@ -111,9 +137,54 @@ const SCREENSHOT_VALUE_FLAGS = new Set([
 	"-S",
 	"--format",
 	"--quality",
-	"-q",
 	"--clip",
+	"--threshold",
 ]);
+
+/**
+ * Commands `--restore [name]` never swallows: the ones with a guarded output path and the meta
+ * subcommands. Kept equal to `AGENT_BROWSER_RESTORE_COMMANDS` in `extensions/workspace/policy.ts`.
+ */
+const RESTORE_COMMANDS = new Set([
+	"screenshot",
+	"pdf",
+	"trace",
+	"state",
+	"download",
+	"record",
+	"network",
+	"profiler",
+	"diff",
+	"close",
+	"skills",
+	"doctor",
+	"install",
+	"upgrade",
+	"help",
+	"version",
+]);
+
+const SCREENSHOT_IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp"];
+
+/**
+ * `screenshot [selector] [path]`, as the CLI reads it: with two positionals the second one is the
+ * path. With one, it is a selector (and the screenshot goes to a temporary directory) when it
+ * starts with `.`, `#` or `@` without being a relative path, or when it cannot be a path.
+ */
+function screenshotPathFromPositionals(positionals: readonly string[]): string | undefined {
+	const first = positionals[0];
+	if (first === undefined) return undefined;
+	const second = positionals[1];
+	if (second !== undefined) return second;
+	const isRelativePath = first.startsWith("./") || first.startsWith("../");
+	const isSelector =
+		!isRelativePath && (first.startsWith(".") || first.startsWith("#") || first.startsWith("@"));
+	const isPath =
+		isRelativePath ||
+		first.includes("/") ||
+		SCREENSHOT_IMAGE_EXTENSIONS.some((ext) => first.toLowerCase().endsWith(ext));
+	return isSelector || !isPath ? undefined : first;
+}
 
 const META_SUBCOMMANDS = new Set([
 	"close",
@@ -136,10 +207,10 @@ export const deriveBrowserSessionId = deriveSessionId;
 export function parseAgentBrowserArgv(argv: readonly string[]): ParsedAgentBrowserArgv {
 	let explicitSession: string | undefined;
 	let subcommand: string | undefined;
-	let screenshotPath: string | undefined;
 	let screenshotBase64 = false;
 	let endOfFlags = false;
 	let isHelp = false;
+	const screenshotPositionals: string[] = [];
 
 	for (let i = 0; i < argv.length; i++) {
 		const token = argv[i]!;
@@ -147,6 +218,8 @@ export function parseAgentBrowserArgv(argv: readonly string[]): ParsedAgentBrows
 		if (!endOfFlags) {
 			if (token === "--") {
 				endOfFlags = true;
+				// The CLI keeps `--` itself as a positional of the command that precedes it.
+				if (subcommand === "screenshot") screenshotPositionals.push(token);
 				continue;
 			}
 			if (token === "--session") {
@@ -173,7 +246,7 @@ export function parseAgentBrowserArgv(argv: readonly string[]): ParsedAgentBrows
 			if (token === "--help" || token === "-h") {
 				isHelp = true;
 				subcommand = token;
-				screenshotPath = undefined;
+				screenshotPositionals.length = 0;
 				screenshotBase64 = false;
 				continue;
 			}
@@ -185,7 +258,23 @@ export function parseAgentBrowserArgv(argv: readonly string[]): ParsedAgentBrows
 				screenshotBase64 = true;
 				continue;
 			}
+			if (token === "--restore") {
+				// `--restore [name]`: the name is optional and never swallows a command.
+				const next = argv[i + 1];
+				if (
+					subcommand === undefined &&
+					typeof next === "string" &&
+					!next.startsWith("-") &&
+					!RESTORE_COMMANDS.has(next)
+				) {
+					i++;
+				}
+				continue;
+			}
 			if (token.startsWith("-")) {
+				// Boolean flags accept an optional `true`/`false` value.
+				const next = argv[i + 1];
+				if (next === "true" || next === "false") i++;
 				continue;
 			}
 		}
@@ -199,15 +288,15 @@ export function parseAgentBrowserArgv(argv: readonly string[]): ParsedAgentBrows
 			continue;
 		}
 
-		if (subcommand === "screenshot" && screenshotPath === undefined) {
-			screenshotPath = token;
+		if (subcommand === "screenshot") {
+			screenshotPositionals.push(token);
 		}
 	}
 
 	return {
 		explicitSession,
 		subcommand,
-		screenshotPath,
+		screenshotPath: screenshotPathFromPositionals(screenshotPositionals),
 		screenshotBase64,
 	};
 }

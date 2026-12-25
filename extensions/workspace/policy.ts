@@ -480,6 +480,12 @@ interface CliWriteArgvSpec {
 	subcommandValueFlags: Readonly<Record<string, ReadonlySet<string>>>;
 	ignoreHelpFlags: boolean;
 	extraCaptureFlags?: Readonly<Record<string, ReadonlySet<string>>>;
+	/** A flag that takes no known value consumes a following `true`/`false` (optional boolean value). */
+	optionalBooleanValues?: boolean;
+	/** Flags with an optional value, consumed only before the subcommand and never when it names a command. */
+	optionalNameFlags?: ReadonlySet<string>;
+	/** Commands never consumed as an optional name value. */
+	optionalNameCommands?: ReadonlySet<string>;
 }
 
 interface CliWriteArgvScan {
@@ -488,6 +494,8 @@ interface CliWriteArgvScan {
 	flagWriteTargets: string[];
 	capturedFlags: Map<string, string>;
 	helpRequested: boolean;
+	/** `--` came after the subcommand; the CLI keeps it as a positional of that command. */
+	endOfFlagsAfterSubcommand: boolean;
 }
 
 function extractEqualsFlagEntry(
@@ -509,6 +517,7 @@ function scanCliWriteArgv(tokens: readonly string[], spec: CliWriteArgvSpec): Cl
 	let valueFlags: ReadonlySet<string> = EMPTY_FLAGS;
 	let captureFlags: ReadonlySet<string> = EMPTY_FLAGS;
 	let helpRequested = false;
+	let endOfFlagsAfterSubcommand = false;
 
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i]!;
@@ -521,6 +530,7 @@ function scanCliWriteArgv(tokens: readonly string[], spec: CliWriteArgvSpec): Cl
 					}
 				}
 			} else {
+				endOfFlagsAfterSubcommand = true;
 				positionals.push(...tokens.slice(i + 1));
 			}
 			break;
@@ -563,7 +573,23 @@ function scanCliWriteArgv(tokens: readonly string[], spec: CliWriteArgvSpec): Cl
 			i++;
 			continue;
 		}
+		if (spec.optionalNameFlags?.has(token)) {
+			const next = tokens[i + 1];
+			if (
+				subcommand === undefined &&
+				typeof next === "string" &&
+				!next.startsWith("-") &&
+				!spec.optionalNameCommands?.has(next)
+			) {
+				i++;
+			}
+			continue;
+		}
 		if (token.startsWith("-")) {
+			if (spec.optionalBooleanValues === true) {
+				const next = tokens[i + 1];
+				if (next === "true" || next === "false") i++;
+			}
 			continue;
 		}
 		if (subcommand === undefined) {
@@ -583,31 +609,56 @@ function scanCliWriteArgv(tokens: readonly string[], spec: CliWriteArgvSpec): Cl
 		}
 	}
 
-	return { subcommand, positionals, flagWriteTargets, capturedFlags, helpRequested };
+	return { subcommand, positionals, flagWriteTargets, capturedFlags, helpRequested, endOfFlagsAfterSubcommand };
 }
 
+/**
+ * Every `agent-browser --help` global option that takes a value, plus `-s` (a selector, never a
+ * session). `--restore [name]` and `--hide-scrollbars <bool>` take an optional value and are
+ * handled separately. Kept equal to `GLOBAL_VALUE_FLAGS` in `extensions/agent-browser/index.ts`.
+ */
 const AGENT_BROWSER_GLOBAL_VALUE_FLAGS = new Set([
 	"--session",
 	"-s",
+	"--session-name",
+	"--restore-save",
+	"--restore-check-url",
+	"--restore-check-text",
+	"--restore-check-fn",
 	"--cdp",
+	"--cdp-headers",
 	"--provider",
 	"-p",
+	"--device",
 	"--engine",
 	"--config",
 	"--namespace",
 	"--profile",
-	"--allowed-domains",
-	"--idle-timeout",
+	"--state",
+	"--headers",
+	"--executable-path",
+	"--extension",
+	"--extensions",
+	"--init-script",
+	"--enable",
+	"--args",
 	"--user-agent",
 	"--proxy",
-	"--headers",
-	"--session-name",
-	"--executable-path",
-	"--extensions",
-	"--args",
 	"--proxy-bypass",
-	"--state",
+	"--ca-cert",
+	"--allowed-domains",
+	"--idle-timeout",
+	"--max-output",
+	"--capture",
+	"--action-policy",
+	"--confirm-actions",
+	"--color-scheme",
+	"--input-mode",
+	"--screenshot-dir",
+	"--screenshot-quality",
+	"--screenshot-format",
 	"--download-path",
+	"--model",
 ]);
 
 const AGENT_BROWSER_SCREENSHOT_VALUE_FLAGS = new Set([
@@ -615,8 +666,35 @@ const AGENT_BROWSER_SCREENSHOT_VALUE_FLAGS = new Set([
 	"-S",
 	"--format",
 	"--quality",
-	"-q",
 	"--clip",
+	"--threshold",
+]);
+
+const AGENT_BROWSER_RECORD_VALUE_FLAGS = new Set(["--fps", "--contact-sheet-threshold"]);
+
+const AGENT_BROWSER_WRITE_VALUE_FLAGS = new Set(["--profile", "--download-path", "--screenshot-dir"]);
+
+/**
+ * Commands `--restore [name]` never swallows: the ones with a guarded output path and the meta
+ * subcommands. Kept equal to `RESTORE_COMMANDS` in `extensions/agent-browser/index.ts`.
+ */
+const AGENT_BROWSER_RESTORE_COMMANDS = new Set([
+	"screenshot",
+	"pdf",
+	"trace",
+	"state",
+	"download",
+	"record",
+	"network",
+	"profiler",
+	"diff",
+	"close",
+	"skills",
+	"doctor",
+	"install",
+	"upgrade",
+	"help",
+	"version",
 ]);
 
 const AGENT_BROWSER_PDF_VALUE_FLAGS = new Set([
@@ -630,28 +708,70 @@ const AGENT_BROWSER_PDF_VALUE_FLAGS = new Set([
 	"--page-ranges",
 ]);
 
-const AGENT_BROWSER_WRITE_VALUE_FLAGS = new Set(["--profile", "--download-path"]);
-
 const AGENT_BROWSER_ARGV_SPEC: CliWriteArgvSpec = {
 	globalValueFlags: AGENT_BROWSER_GLOBAL_VALUE_FLAGS,
 	writeValueFlags: AGENT_BROWSER_WRITE_VALUE_FLAGS,
 	subcommandValueFlags: {
 		screenshot: AGENT_BROWSER_SCREENSHOT_VALUE_FLAGS,
 		pdf: AGENT_BROWSER_PDF_VALUE_FLAGS,
+		record: AGENT_BROWSER_RECORD_VALUE_FLAGS,
 	},
 	ignoreHelpFlags: false,
+	extraCaptureFlags: {
+		diff: new Set(["--output", "-o"]),
+	},
+	optionalBooleanValues: true,
+	optionalNameFlags: new Set(["--restore"]),
+	optionalNameCommands: AGENT_BROWSER_RESTORE_COMMANDS,
 };
+
+const AGENT_BROWSER_SCREENSHOT_IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp"];
+
+/**
+ * `screenshot [selector] [path]`: with two positionals the second one is the path. With one, the
+ * CLI reads it as a selector unless it looks like a path, so `#main` and `@e3` write to a
+ * temporary directory. A bare dot-name such as `.git` or anything else unclear stays a checked
+ * path, because it can name a file the guard protects.
+ */
+function agentBrowserScreenshotPath(positionals: readonly string[]): string | undefined {
+	const first = positionals[0];
+	if (first === undefined) return undefined;
+	const second = positionals[1];
+	if (second !== undefined) return second;
+	if (first.includes("/")) return first;
+	if (AGENT_BROWSER_SCREENSHOT_IMAGE_EXTENSIONS.some((ext) => first.toLowerCase().endsWith(ext))) return first;
+	if (first.startsWith("#") || first.startsWith("@")) return undefined;
+	return first;
+}
 
 /**
  * Extracts resolved file-writing target paths from an `agent_browser` CLI `argv` array
  * relative to `cwd` (without importing the `agent-browser` extension).
  */
 export function extractAgentBrowserWriteTargets(argv: readonly string[], cwd: string, mode?: "entry"): string[] {
-	const { subcommand, positionals, flagWriteTargets } = scanCliWriteArgv(argv, AGENT_BROWSER_ARGV_SPEC);
+	const { subcommand, positionals, flagWriteTargets, capturedFlags, endOfFlagsAfterSubcommand } =
+		scanCliWriteArgv(argv, AGENT_BROWSER_ARGV_SPEC);
 	const rawTargets = [...flagWriteTargets];
 
-	if (subcommand === "screenshot" || subcommand === "pdf") {
+	if (subcommand === "screenshot") {
+		// The CLI keeps `--` itself as a positional, so the path is the token right after it.
+		const shotPath = agentBrowserScreenshotPath(
+			endOfFlagsAfterSubcommand ? ["--", ...positionals] : positionals,
+		);
+		if (shotPath) rawTargets.push(shotPath);
+	} else if (subcommand === "pdf") {
 		if (positionals[0]) rawTargets.push(positionals[0]);
+	} else if (subcommand === "diff") {
+		// `diff screenshot --output <file>` / `-o <file>`; `--baseline` is only read.
+		for (const output of capturedFlags.values()) rawTargets.push(output);
+	} else if (subcommand === "network") {
+		if (positionals[0] === "har" && positionals[1] === "stop" && positionals[2]) {
+			rawTargets.push(positionals[2]);
+		}
+	} else if (subcommand === "profiler") {
+		if (positionals[0] === "stop" && positionals[1]) {
+			rawTargets.push(positionals[1]);
+		}
 	} else if (subcommand === "trace") {
 		if ((positionals[0] === "start" || positionals[0] === "stop") && positionals[1]) {
 			rawTargets.push(positionals[1]);

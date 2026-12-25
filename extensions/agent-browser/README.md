@@ -58,7 +58,7 @@ A call settles at most `100` ms after the `agent-browser` process exits or is te
 
 ### Inline screenshots
 
-When `agent_browser` runs a `screenshot` command (`argv: ["screenshot"]` or `argv: ["screenshot", "path/to/shot.png"]`) that exits `0`:
+When `agent_browser` runs a `screenshot` command (`argv: ["screenshot"]`, `argv: ["screenshot", "#main"]`, or `argv: ["screenshot", "path/to/shot.png"]`) that exits `0`:
 
 - If no output file path (and no `--base64` flag) is passed in `argv`, the extension creates a temporary `.png` path, appends it to the spawned `argv`, reads the image bytes, and deletes the temporary directory in `finally`.
 - If an explicit file path is passed in `argv`, the extension keeps the file on disk and reads it from `cwd`.

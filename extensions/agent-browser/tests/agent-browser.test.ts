@@ -60,12 +60,20 @@ fs.appendFileSync(logFile, JSON.stringify(record) + "\\n", "utf8");
 
 // Parse flags and subcommand
 const valueFlags = new Set([
-	"--session", "-s", "--session-name", "--cdp", "--provider", "-p", "--engine", "--config",
-	"--namespace", "--profile", "--allowed-domains", "--idle-timeout",
-	"--user-agent", "--proxy", "--proxy-bypass", "--headers",
-	"--executable-path", "--extensions", "--args", "--state", "--download-path",
+	"--session", "-s", "--session-name", "--restore-save", "--restore-check-url",
+	"--restore-check-text", "--restore-check-fn", "--cdp", "--cdp-headers", "--provider", "-p",
+	"--device", "--engine", "--config", "--namespace", "--profile", "--state", "--headers",
+	"--executable-path", "--extension", "--extensions", "--init-script", "--enable", "--args",
+	"--user-agent", "--proxy", "--proxy-bypass", "--ca-cert", "--allowed-domains",
+	"--idle-timeout", "--max-output", "--capture", "--action-policy", "--confirm-actions",
+	"--color-scheme", "--input-mode", "--screenshot-dir", "--screenshot-quality",
+	"--screenshot-format", "--download-path", "--model",
 ]);
-const shotValueFlags = new Set(["--selector", "-S", "--format", "--quality", "-q", "--clip"]);
+const shotValueFlags = new Set(["--selector", "-S", "--format", "--quality", "--clip", "--threshold"]);
+const restoreCommands = new Set([
+	"screenshot", "pdf", "trace", "state", "download", "record", "network", "profiler", "diff",
+	"close", "skills", "doctor", "install", "upgrade", "help", "version",
+]);
 
 let subcommand;
 let subIdx = -1;
@@ -90,7 +98,17 @@ for (let i = 0; i < argv.length; i++) {
 			isHelp = true;
 			continue;
 		}
-		if (tok.startsWith("-")) continue;
+		if (tok === "--restore") {
+			const next = argv[i + 1];
+			if (subcommand === undefined && typeof next === "string" && !next.startsWith("-") && !restoreCommands.has(next)) {
+				i++;
+			}
+			continue;
+		}
+		if (tok.startsWith("-")) {
+			if (argv[i + 1] === "true" || argv[i + 1] === "false") i++;
+			continue;
+		}
 	}
 	if (subcommand === undefined) {
 		subcommand = tok;
@@ -119,23 +137,38 @@ if (isHelp) {
 } else if (subcommand === "skills") {
 	process.stdout.write("# agent-browser core skill\\nopen -> snapshot -i -> click @e1 -> screenshot -> close\\n");
 } else if (subcommand === "screenshot") {
-	let targetPath;
+	// screenshot [selector] [path]: the CLI keeps "--" itself as a positional.
+	const positionals = [];
 	let shotEndOfFlags = false;
 	for (let i = subIdx + 1; i < argv.length; i++) {
 		const tok = argv[i];
 		if (!shotEndOfFlags) {
 			if (tok === "--") {
 				shotEndOfFlags = true;
+				positionals.push(tok);
 				continue;
 			}
 			if (valueFlags.has(tok) || shotValueFlags.has(tok)) {
 				i++;
 				continue;
 			}
-			if (tok.startsWith("-")) continue;
+			if (tok.startsWith("-")) {
+				if (argv[i + 1] === "true" || argv[i + 1] === "false") i++;
+				continue;
+			}
 		}
-		targetPath = tok;
-		break;
+		positionals.push(tok);
+	}
+	let targetPath;
+	if (positionals.length >= 2) {
+		targetPath = positionals[1];
+	} else if (positionals.length === 1) {
+		const first = positionals[0];
+		const isRelativePath = first.startsWith("./") || first.startsWith("../");
+		const isSelector = !isRelativePath && (first.startsWith(".") || first.startsWith("#") || first.startsWith("@"));
+		const hasPathExtension = [".png", ".jpg", ".jpeg", ".webp"].some((ext) => first.toLowerCase().endsWith(ext));
+		const isPath = isRelativePath || first.includes("/") || hasPathExtension;
+		targetPath = isSelector || !isPath ? undefined : first;
 	}
 	if (targetPath) {
 		const resolved = path.resolve(process.cwd(), targetPath);
@@ -318,15 +351,48 @@ describe("AC-2 & AC-3 — Direct argv execution, session isolation, and inline s
 		});
 	});
 
-	it("consumes values for all 7 additional global value flags before and after subcommands", async () => {
+	it("consumes values for every global value flag before and after subcommands", async () => {
 		const flagCases: ReadonlyArray<readonly [flag: string, value: string]> = [
+			["-s", "#main"],
 			["--session-name", "persisted-auth"],
-			["--executable-path", "/usr/bin/chromium"],
-			["--extensions", "/ext/one,/ext/two"],
-			["--args", "--disable-gpu,--no-sandbox"],
-			["--proxy-bypass", "localhost,127.0.0.1"],
+			["--restore-save", "always"],
+			["--restore-check-url", "**/app"],
+			["--restore-check-text", "Dashboard"],
+			["--restore-check-fn", "window.ready"],
+			["--cdp", "9222"],
+			["--cdp-headers", '{"Authorization":"Bearer x"}'],
+			["--provider", "browserbase"],
+			["-p", "ios"],
+			["--device", "iPhone 15"],
+			["--engine", "chrome"],
+			["--config", "agent-browser.json"],
+			["--namespace", "team-a"],
+			["--profile", "Default"],
 			["--state", "auth/state.json"],
+			["--headers", '{"Authorization":"Bearer x"}'],
+			["--executable-path", "/usr/bin/chromium"],
+			["--extension", "/ext/one"],
+			["--extensions", "/ext/one,/ext/two"],
+			["--init-script", "scripts/init.js"],
+			["--enable", "react-devtools"],
+			["--args", "--disable-gpu,--no-sandbox"],
+			["--user-agent", "my-agent/1.0"],
+			["--proxy", "http://127.0.0.1:7890"],
+			["--proxy-bypass", "localhost,127.0.0.1"],
+			["--ca-cert", "certs/ca.pem"],
+			["--allowed-domains", "example.com"],
+			["--idle-timeout", "10m"],
+			["--max-output", "5000"],
+			["--capture", "flow"],
+			["--action-policy", "policy.json"],
+			["--confirm-actions", "download"],
+			["--color-scheme", "dark"],
+			["--input-mode", "human"],
+			["--screenshot-dir", "shots"],
+			["--screenshot-quality", "80"],
+			["--screenshot-format", "jpeg"],
 			["--download-path", "/tmp/downloads"],
+			["--model", "gpt-5"],
 		];
 
 		for (const [flag, value] of flagCases) {
@@ -442,6 +508,102 @@ describe("AC-2 & AC-3 — Direct argv execution, session isolation, and inline s
 			"persisted-auth",
 			"close",
 		]);
+	});
+
+	it("parses screenshot [selector] [path], --restore [name], and optional boolean values like the CLI", async () => {
+		// Two positionals: the first is a selector, the second is the path.
+		expect(parseAgentBrowserArgv(["screenshot", "#main", "out/sel.png"])).toEqual({
+			explicitSession: undefined,
+			subcommand: "screenshot",
+			screenshotPath: "out/sel.png",
+			screenshotBase64: false,
+		});
+		// One positional: a plain selector writes to a temporary directory.
+		for (const selector of ["#main", ".card", "@e3"]) {
+			expect(parseAgentBrowserArgv(["screenshot", selector]), selector).toEqual({
+				explicitSession: undefined,
+				subcommand: "screenshot",
+				screenshotPath: undefined,
+				screenshotBase64: false,
+			});
+		}
+		expect(parseAgentBrowserArgv(["screenshot", "out/shot.png"])).toMatchObject({ screenshotPath: "out/shot.png" });
+		expect(parseAgentBrowserArgv(["screenshot", "shot.png"])).toMatchObject({ screenshotPath: "shot.png" });
+		expect(parseAgentBrowserArgv(["screenshot", "./shot"])).toMatchObject({ screenshotPath: "./shot" });
+
+		// `--restore [name]` never swallows a command, and a `--restore` after the command takes no name.
+		expect(parseAgentBrowserArgv(["--restore", "screenshot", "out/shot.png"])).toMatchObject({
+			subcommand: "screenshot",
+			screenshotPath: "out/shot.png",
+		});
+		expect(parseAgentBrowserArgv(["--restore", "my-key", "screenshot", "out/shot.png"])).toMatchObject({
+			subcommand: "screenshot",
+			screenshotPath: "out/shot.png",
+		});
+		expect(parseAgentBrowserArgv(["--restore=my-key", "screenshot", "out/shot.png"])).toMatchObject({
+			subcommand: "screenshot",
+			screenshotPath: "out/shot.png",
+		});
+		expect(parseAgentBrowserArgv(["screenshot", "#main", "out/shot.png", "--restore", "my-key"])).toMatchObject({
+			subcommand: "screenshot",
+			screenshotPath: "out/shot.png",
+		});
+		expect(parseAgentBrowserArgv(["--restore", "close"])).toMatchObject({ subcommand: "close" });
+		expect(parseAgentBrowserArgv(["--restore", "my-key", "close"])).toMatchObject({ subcommand: "close" });
+
+		// Boolean flags take an optional `true`/`false` value that is never the command.
+		expect(parseAgentBrowserArgv(["--hide-scrollbars", "false", "screenshot", "out/shot.png"])).toMatchObject({
+			subcommand: "screenshot",
+			screenshotPath: "out/shot.png",
+		});
+		expect(parseAgentBrowserArgv(["--headed", "true", "screenshot"])).toMatchObject({
+			subcommand: "screenshot",
+			screenshotPath: undefined,
+		});
+		// `-q` is the global quiet flag, so the next token is the path.
+		expect(parseAgentBrowserArgv(["screenshot", "-q", "out/shot.png"])).toMatchObject({ screenshotPath: "out/shot.png" });
+
+		// Execution: a selector-only screenshot still gets a temporary path appended after the selector.
+		const selectorShot = await runAgentBrowser({
+			argv: ["screenshot", "#main"],
+			session: "pi-selector-test",
+			cwd: projectCwd,
+		});
+		expect(selectorShot.ok).toBe(true);
+		expect(selectorShot.subcommand).toBe("screenshot");
+		expect(selectorShot.image).toBeDefined();
+		expect(selectorShot.image!.data).toBe(ONE_BY_ONE_PNG_BASE64);
+		expect(fs.existsSync(selectorShot.image!.path)).toBe(false);
+		const selectorInvocation = (await readInvocations()).at(-1)!;
+		expect(selectorInvocation.argv.slice(0, 2)).toEqual(["screenshot", "#main"]);
+		expect(selectorInvocation.argv).toHaveLength(3);
+		expect(selectorInvocation.argv[2]).toBe(selectorShot.image!.path);
+
+		// Execution: with a selector and a path, the path is the second positional and stays on disk.
+		const selectorPathShot = await runAgentBrowser({
+			argv: ["screenshot", ".card", "artifacts/sel.png"],
+			session: "pi-selector-test",
+			cwd: projectCwd,
+		});
+		expect(selectorPathShot.image?.path).toBe(path.join(projectCwd, "artifacts/sel.png"));
+		expect(fs.existsSync(path.join(projectCwd, "artifacts/sel.png"))).toBe(true);
+
+		// Execution: an unlisted value flag no longer turns its value into the subcommand.
+		const flaggedShot = await runAgentBrowser({
+			argv: ["--color-scheme", "dark", "screenshot", "artifacts/flagged.png"],
+			session: "pi-selector-test",
+			cwd: projectCwd,
+		});
+		expect(flaggedShot.subcommand).toBe("screenshot");
+		expect(flaggedShot.image?.path).toBe(path.join(projectCwd, "artifacts/flagged.png"));
+
+		const restoreShot = await runAgentBrowser({
+			argv: ["--restore", "my-key", "screenshot"],
+			session: "pi-selector-test",
+			cwd: projectCwd,
+		});
+		expect(restoreShot.subcommand).toBe("screenshot");
+		expect(restoreShot.image).toBeDefined();
 	});
 
 	it("executes agent-browser without shell expansion, isolates AGENT_BROWSER_SESSION, and enforces timeout, truncation, and ENOENT install hints", async () => {

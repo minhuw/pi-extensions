@@ -1567,6 +1567,182 @@ describe("AC-10: agent_browser and agent_desktop external-path guards", () => {
 		expect(overQuotaBrowser?.reason).toContain("browser-over");
 	});
 
+	it("checks every agent_browser output path form alone, in its = form, and after a value-taking global flag", async () => {
+		const canonicalOutside = resolveCanonicalPath(outsideDir);
+		const canonicalProject = resolveCanonicalPath(projectCwd);
+		const toolCall = loadToolCallHandler();
+		const outsideTarget = path.join(canonicalOutside, "shot.png");
+
+		const forms: ReadonlyArray<readonly [label: string, build: (target: string) => string[]]> = [
+			["network har stop <path>", (target) => ["network", "har", "stop", target]],
+			["profiler stop <path>", (target) => ["profiler", "stop", target]],
+			[
+				"diff screenshot --output <file>",
+				(target) => ["diff", "screenshot", "--baseline", "base.png", "--output", target],
+			],
+			["diff screenshot -o <file>", (target) => ["diff", "screenshot", "-b", "base.png", "-o", target]],
+			[
+				"diff screenshot --output=<file>",
+				(target) => ["diff", "screenshot", "--baseline=base.png", `--output=${target}`],
+			],
+			["diff screenshot -o=<file>", (target) => ["diff", "screenshot", "-b", "base.png", `-o=${target}`]],
+			["--screenshot-dir <dir>", (target) => ["--screenshot-dir", target, "screenshot"]],
+			["--screenshot-dir=<dir>", (target) => [`--screenshot-dir=${target}`, "screenshot"]],
+			["screenshot --screenshot-dir <dir>", (target) => ["screenshot", "--screenshot-dir", target]],
+			["screenshot <path>", (target) => ["screenshot", target]],
+			["screenshot <selector> <path>", (target) => ["screenshot", "#main", target]],
+		];
+
+		for (const [label, build] of forms) {
+			for (const prefix of [[], ["--color-scheme", "dark"]]) {
+				const name = `${label} ${JSON.stringify(prefix)}`;
+				const outsideArgv = [...prefix, ...build(`${outsideDir}/shot.png`)];
+				expect(extractAgentBrowserWriteTargets(outsideArgv, projectCwd), name).toContain(outsideTarget);
+				expect(agentBrowserExternalPaths(outsideArgv, projectCwd), name).toEqual([outsideTarget]);
+
+				const headlessPrompts: string[] = [];
+				const blocked = await toolCall(
+					{ toolName: "agent_browser", input: { argv: outsideArgv } },
+					makeCtx({ hasUI: false, prompts: headlessPrompts }),
+				);
+				expect(blocked, name).toMatchObject({ block: true });
+				expect(blocked?.reason, name).toContain(outsideTarget);
+				expect(headlessPrompts, name).toEqual([]);
+
+				const uiPrompts: string[] = [];
+				const denied = await toolCall(
+					{ toolName: "agent_browser", input: { argv: outsideArgv } },
+					makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
+				);
+				expect(denied, name).toMatchObject({ block: true });
+				expect(uiPrompts, name).toEqual([`Allow write outside workspace (${outsideTarget})?`]);
+
+				const insideArgv = [...prefix, ...build("artifacts/shot.png")];
+				expect(agentBrowserExternalPaths(insideArgv, projectCwd), name).toEqual([]);
+				const insidePrompts: string[] = [];
+				const allowed = await toolCall(
+					{ toolName: "agent_browser", input: { argv: insideArgv } },
+					makeCtx({ hasUI: true, prompts: insidePrompts, choice: "Deny" }),
+				);
+				expect(allowed, name).toBeUndefined();
+				expect(insidePrompts, name).toEqual([]);
+			}
+		}
+
+		// A selector-only screenshot writes to a temporary directory: nothing to check, no prompt.
+		for (const argv of [
+			["screenshot", "#main"],
+			["screenshot", "@e3"],
+			["screenshot", "--full", "#main"],
+			["--color-scheme", "dark", "screenshot", "#main"],
+			["--restore", "my-key", "screenshot", "#main"],
+		]) {
+			expect(extractAgentBrowserWriteTargets(argv, projectCwd), JSON.stringify(argv)).toEqual([]);
+			const prompts: string[] = [];
+			const res = await toolCall(
+				{ toolName: "agent_browser", input: { argv } },
+				makeCtx({ hasUI: true, prompts, choice: "Deny" }),
+			);
+			expect(res, JSON.stringify(argv)).toBeUndefined();
+			expect(prompts, JSON.stringify(argv)).toEqual([]);
+		}
+
+		// A bare dot-name is unclear, so it stays a checked path; inside the project it prompts for nothing.
+		expect(extractAgentBrowserWriteTargets(["screenshot", ".card"], projectCwd)).toEqual([
+			path.join(canonicalProject, ".card"),
+		]);
+		const dotPrompts: string[] = [];
+		expect(
+			await toolCall(
+				{ toolName: "agent_browser", input: { argv: ["screenshot", ".card"] } },
+				makeCtx({ hasUI: true, prompts: dotPrompts, choice: "Deny" }),
+			),
+		).toBeUndefined();
+		expect(dotPrompts).toEqual([]);
+
+		// `--restore [name]`: the optional name never swallows a command, and a later `--restore` takes none.
+		for (const argv of [
+			["--restore", "screenshot", `${outsideDir}/shot.png`],
+			["--restore", "my-key", "screenshot", `${outsideDir}/shot.png`],
+			["--restore=my-key", "screenshot", `${outsideDir}/shot.png`],
+			["--restore", "network", "har", "stop", `${outsideDir}/shot.png`],
+			["--restore", "--color-scheme", "dark", "screenshot", `${outsideDir}/shot.png`],
+			["screenshot", "#main", `${outsideDir}/shot.png`, "--restore", "my-key"],
+		]) {
+			expect(extractAgentBrowserWriteTargets(argv, projectCwd), JSON.stringify(argv)).toContain(outsideTarget);
+		}
+		expect(extractAgentBrowserWriteTargets(["--restore", "open", "https://example.com"], projectCwd)).toEqual([]);
+		expect(extractAgentBrowserWriteTargets(["--restore"], projectCwd)).toEqual([]);
+
+		// Boolean flags take an optional `true`/`false` value that is never the command.
+		for (const flag of ["--hide-scrollbars", "--headed", "--json", "-q"]) {
+			for (const argv of [
+				[flag, "false", "screenshot", `${outsideDir}/shot.png`],
+				[flag, "screenshot", `${outsideDir}/shot.png`],
+				["screenshot", flag, `${outsideDir}/shot.png`],
+			]) {
+				expect(extractAgentBrowserWriteTargets(argv, projectCwd), JSON.stringify(argv)).toEqual([outsideTarget]);
+			}
+		}
+
+		// Every `agent-browser --help` global option that takes a value, plus `-s` (a selector):
+		// its value never becomes the command, so a later path stays checked.
+		const globalValueFlags = [
+			"--session",
+			"-s",
+			"--session-name",
+			"--restore-save",
+			"--restore-check-url",
+			"--restore-check-text",
+			"--restore-check-fn",
+			"--cdp",
+			"--cdp-headers",
+			"--provider",
+			"-p",
+			"--device",
+			"--engine",
+			"--config",
+			"--namespace",
+			"--profile",
+			"--state",
+			"--headers",
+			"--executable-path",
+			"--extension",
+			"--init-script",
+			"--enable",
+			"--args",
+			"--user-agent",
+			"--proxy",
+			"--proxy-bypass",
+			"--ca-cert",
+			"--allowed-domains",
+			"--idle-timeout",
+			"--max-output",
+			"--capture",
+			"--action-policy",
+			"--confirm-actions",
+			"--color-scheme",
+			"--input-mode",
+			"--screenshot-dir",
+			"--screenshot-quality",
+			"--screenshot-format",
+			"--download-path",
+			"--model",
+		];
+		for (const flag of globalValueFlags) {
+			for (const argv of [
+				[flag, "value", "screenshot", `${outsideDir}/shot.png`],
+				[`${flag}=value`, "screenshot", `${outsideDir}/shot.png`],
+				[flag, "value", "network", "har", "stop", `${outsideDir}/shot.png`],
+				["screenshot", flag, "value", `${outsideDir}/shot.png`],
+			]) {
+				expect(extractAgentBrowserWriteTargets(argv, projectCwd), `${flag} ${JSON.stringify(argv)}`).toContain(
+					outsideTarget,
+				);
+			}
+		}
+	});
+
 	it("extracts and guards agent_desktop file-writing options while leaving read-only calls unaffected", async () => {
 		const canonicalProject = resolveCanonicalPath(projectCwd);
 		const canonicalOutside = resolveCanonicalPath(outsideDir);
