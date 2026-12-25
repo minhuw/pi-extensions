@@ -8,8 +8,8 @@ import { processStart, processStartSync } from "../../process-start.ts";
 import { runWorkspaceGc } from "../gc.ts";
 import { holdRetention, pruneStaleHolds, type WorkspaceHold } from "../holds.ts";
 import {
-	markSessionWorkspacesClosed, outsideRegistryLock, readRegistry, releaseWorkspace, syncWorkspaces, touchWorkspace,
-	withRegistryLock, workspaceRetention, writeRegistry, type WorkspaceEntry,
+	markSessionWorkspacesClosed, outsideRegistryLock, readRegistry, releaseWorkspace, setWorkspacePin, syncWorkspaces,
+	touchWorkspace, withRegistryLock, workspaceRetention, writeRegistry, type WorkspaceEntry,
 } from "../registry.ts";
 import {
 	authorizedWorkspaceRoots, commitWorkspaceLaunch, reopenOwnedWorkspaces, touchAuthorizedWorkspace, WorkspaceClaimRequiredError,
@@ -258,5 +258,108 @@ describe("workspace leases", () => {
 			expect(await readRegistry(cwd)).toEqual(before);
 			await expect(releaseWorkspace(cwd, "root", undefined, undefined, { sessionId: "other" })).rejects.toThrow(/another running process/);
 		}
+	});
+});
+
+describe("retention after the owning session ends", () => {
+	const ttlMs = 60_000;
+	const deadLease = async (name: string, pid = exitedPid()!) => {
+		const { entry: created } = await touchWorkspace(cwd, { name, source: "tool", sessionId: "gone", ttlMs, now: new Date(0) });
+		await writeRegistry(cwd, (await readRegistry(cwd)).map((item) => item.name === name ? {
+			...created, pid, pidStart: { pid, start: EARLIER }, lastAccessedAt: new Date(0).toISOString(),
+		} : item));
+	};
+
+	it("keeps a dead owner's non-zero TTL from the sweep that notices the death", async () => {
+		await deadLease("crash");
+		const noticed = 1_000_000;
+		const first = await runWorkspaceGc({ cwd, now: noticed });
+		expect(first.removed).toEqual([]);
+		expect(first.kept).toMatchObject([{ status: "ACTIVE", reasons: ["within retention TTL"], entry: { closedAt: new Date(noticed).toISOString() } }]);
+		expect(await entry("crash")).toMatchObject({ closedAt: new Date(noticed).toISOString() });
+		expect(await entry("crash")).not.toHaveProperty("pid");
+		expect(await entry("crash")).not.toHaveProperty("pidStart");
+
+		const held = await runWorkspaceGc({ cwd, now: noticed + ttlMs - 1 });
+		expect(held.removed).toEqual([]);
+		expect((await entry("crash")).closedAt).toBe(new Date(noticed).toISOString());
+		expect((await runWorkspaceGc({ cwd, now: noticed + ttlMs })).removed.map((report) => report.entry.name)).toEqual(["crash"]);
+	});
+
+	it("reopens a stamped lease when its session resumes", async () => {
+		await touchAuthorizedWorkspace(cwd, { name: "crash", source: "tool", ttlMs }, access);
+		const pid = exitedPid()!;
+		await writeRegistry(cwd, (await readRegistry(cwd)).map((item) => ({ ...item, pid, pidStart: { pid, start: EARLIER }, lastAccessedAt: new Date(0).toISOString() })));
+		await syncWorkspaces(cwd, new Date(5_000));
+		expect(await entry("crash")).toMatchObject({ closedAt: new Date(5_000).toISOString() });
+		expect(await entry("crash")).not.toHaveProperty("pid");
+		await reopenOwnedWorkspaces(cwd, access);
+		expect(await roots()).toEqual([dir("crash")]);
+		expect(await entry("crash")).toMatchObject({ pid: process.pid });
+		expect((await entry("crash")).closedAt).toBeUndefined();
+	});
+
+	it("does not stamp a live owner, an inconclusive probe, or a lease with no recorded pid", async () => {
+		const live = (await group()).pid!;
+		await touchWorkspace(cwd, { name: "live", source: "tool", ttlMs, pid: live, now: new Date(0) });
+		await deadLease("unknown");
+		await touchWorkspace(cwd, { name: "untouched", source: "tool", ttlMs, now: new Date(0) });
+		const dead = (await entry("unknown")).pid!;
+		const kill = process.kill;
+		const probe = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+			if (pid === dead) throw Object.assign(new Error("unknown owner"), { code: "EIO" });
+			return kill(pid, signal);
+		});
+		try {
+			const before = await readRegistry(cwd);
+			await syncWorkspaces(cwd, new Date(10_000));
+			expect(await readRegistry(cwd)).toEqual(before);
+		} finally {
+			probe.mockRestore();
+		}
+		await syncWorkspaces(cwd, new Date(10_000));
+		expect(await entry("live")).toMatchObject({ pid: live });
+		expect((await entry("live")).closedAt).toBeUndefined();
+		expect(await entry("unknown")).toMatchObject({ closedAt: new Date(10_000).toISOString() });
+		expect(await entry("unknown")).not.toHaveProperty("pid");
+		expect((await entry("untouched")).closedAt).toBeUndefined();
+		expect(workspaceRetention(await entry("untouched"), { now: ttlMs })).toBeUndefined();
+	});
+
+	it("keeps a full TTL after unpin when the close is older", async () => {
+		await touchWorkspace(cwd, { name: "pinned", source: "tool", sessionId: "s", ttlMs, pinned: true, now: new Date(0) });
+		await markSessionWorkspacesClosed(cwd, "s", new Date(1_000));
+		const unpinned = await setWorkspacePin(cwd, "pinned", false);
+		expect(unpinned?.pinned).toBe(false);
+		const accessed = Date.parse(unpinned!.lastAccessedAt);
+		expect(accessed).toBeGreaterThan(1_000 + ttlMs);
+		expect((await runWorkspaceGc({ cwd, now: accessed + ttlMs - 1 })).removed).toEqual([]);
+		expect((await runWorkspaceGc({ cwd, now: accessed + ttlMs - 1 })).kept).toMatchObject([{ status: "ACTIVE", reasons: ["within retention TTL"] }]);
+		expect((await runWorkspaceGc({ cwd, now: accessed + ttlMs })).removed.map((report) => report.entry.name)).toEqual(["pinned"]);
+	});
+
+	it("refreshes closedAt when the session closes again and does not move a release", async () => {
+		await touchWorkspace(cwd, { name: "bash", source: "tool", sessionId: "s", ttlMs, now: new Date(0) });
+		await touchWorkspace(cwd, { name: "gone", source: "tool", sessionId: "s", ttlMs: 0, now: new Date(0) });
+		await releaseWorkspace(cwd, "gone", new Date(2_000), undefined, { sessionId: "s" });
+		await markSessionWorkspacesClosed(cwd, "s", new Date(1_000));
+		await markSessionWorkspacesClosed(cwd, "s", new Date(80_000));
+		expect(await entry("bash")).toMatchObject({ closedAt: new Date(80_000).toISOString() });
+		expect((await entry("bash")).releasedAt).toBeUndefined();
+		expect(await entry("gone")).toMatchObject({ closedAt: new Date(2_000).toISOString(), releasedAt: new Date(2_000).toISOString() });
+		expect((await runWorkspaceGc({ cwd, now: 80_000 })).removed.map((report) => report.entry.name)).toEqual(["gone"]);
+		expect((await entry("bash")).closedAt).toBe(new Date(80_000).toISOString());
+		expect((await runWorkspaceGc({ cwd, now: 80_000 + ttlMs - 1 })).removed).toEqual([]);
+		expect((await runWorkspaceGc({ cwd, now: 80_000 + ttlMs })).removed.map((report) => report.entry.name)).toEqual(["bash"]);
+	});
+
+	it("refreshes the owner's close and leaves a different owner's close", async () => {
+		await touchAuthorizedWorkspace(cwd, { name: "owned", source: "tool", ttlMs }, access);
+		await markSessionWorkspacesClosed(cwd, session.id, new Date(3_000), undefined, session.owner);
+		await markSessionWorkspacesClosed(cwd, session.id, new Date(90_000), undefined, "copy");
+		expect(await entry("owned")).toMatchObject({ closedAt: new Date(3_000).toISOString(), owner: session.owner });
+		await markSessionWorkspacesClosed(cwd, session.id, new Date(90_000), undefined, session.owner);
+		expect(await entry("owned")).toMatchObject({ closedAt: new Date(90_000).toISOString(), owner: session.owner });
+		expect(await entry("owned")).not.toHaveProperty("pid");
 	});
 });

@@ -704,6 +704,15 @@ async function syncWorkspacesUnlocked(cwd: string, now?: Date, agentDir?: string
 		}
 	}
 
+	// A dead owner never got a shutdown close. Retention starts when that is first noticed, which is not
+	// earlier than its last command, and only a persisted close stops the next sweep from restarting it.
+	for (const entry of synced) {
+		if (entry.closedAt || entry.pid === undefined || isOwnerAlive(entry)) continue;
+		entry.closedAt = nowIso;
+		setOwnerPid(entry);
+		changed = true;
+	}
+
 	if (changed || pruned) {
 		writeRegistryStateUnlocked(cwd, { ...state, entries: synced });
 		if (changed) await registerProjectInIndex(cwd, agentDir);
@@ -808,12 +817,22 @@ export async function markSessionWorkspacesClosed(
 		let changed = false;
 		const nowIso = (now ?? new Date()).toISOString();
 		for (const entry of state.entries) {
-			if (entry.sessionId !== sessionId || entry.closedAt) continue;
-			if ((owner || entry.owner) && liveOwnerPid(entry)) continue;
-			if (entry.owner && (!entry.pid || (owner && owner !== entry.owner))) continue;
-			entry.closedAt = nowIso;
-			setOwnerPid(entry);
-			changed = true;
+			if (entry.sessionId !== sessionId || entry.releasedAt) continue;
+			// An existing close is refreshed too. A resumed session can keep working without clearing it.
+			if (!entry.closedAt) {
+				if ((owner || entry.owner) && liveOwnerPid(entry)) continue;
+				if (entry.owner && (!entry.pid || (owner && owner !== entry.owner))) continue;
+			} else if (entry.owner && owner && owner !== entry.owner) {
+				continue;
+			}
+			if (entry.closedAt !== nowIso) {
+				entry.closedAt = nowIso;
+				changed = true;
+			}
+			if (entry.pid !== undefined || entry.pidStart !== undefined) {
+				setOwnerPid(entry);
+				changed = true;
+			}
 		}
 		if (changed) {
 			if (state.entries.some((entry) => entry.holds?.length)) writeRegistryStateUnlocked(cwd, state);
@@ -849,7 +868,9 @@ export function workspaceRetention(
 	if (ownerPid !== undefined) {
 		return { status: "ACTIVE", reasons: [`owning process (pid ${ownerPid}) is still running`] };
 	}
-	const refTime = Date.parse(entry.closedAt ?? entry.lastAccessedAt);
+	// A later unpin or close must not lose to the older of the two.
+	let refTime = Date.parse(entry.lastAccessedAt);
+	if (entry.closedAt !== undefined) refTime = Math.max(refTime, Date.parse(entry.closedAt));
 	if (entry.ttlMs > 0 && (options?.now ?? Date.now()) - refTime < entry.ttlMs) {
 		return { status: "ACTIVE", reasons: ["within retention TTL"] };
 	}
