@@ -1289,7 +1289,7 @@ function refreshGitStat(cwd: string, state: SessionState) {
 		porcelain = err ? undefined : parseGitPorcelain(stdout);
 		finish();
 	});
-	execFile("git", ["diff", "--shortstat", "HEAD"], opts, (err, stdout) => {
+	execFile("git", ["-c", "diff.autoRefreshIndex=false", "diff", "--shortstat", "HEAD"], opts, (err, stdout) => {
 		shortstat = err ? undefined : parseGitShortstat(stdout);
 		finish();
 	});

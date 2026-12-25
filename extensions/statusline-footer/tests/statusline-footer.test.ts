@@ -5,7 +5,7 @@ import type {
 import { createEventBus } from "@earendil-works/pi-coding-agent";
 import { PROCESS_STATUS_KEY, readyServices, summarizeProcesses } from "../processes.ts";
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -599,7 +599,7 @@ describe("statusline footer rendering", () => {
 			const complete = () => {
 				const cb = callback as (error: Error | null, stdout: string) => void;
 				if (args?.[1] === "status") cb(statusError ? new Error("git unavailable") : null, statusOutput);
-				else if (args?.[0] === "diff") cb(null, "");
+				else if (args?.includes("--shortstat")) cb(null, "");
 				else cb(new Error("no upstream"), "");
 			};
 			if (defer) pendingCallbacks.push(complete);
@@ -2750,7 +2750,7 @@ describe("statusline footer powerline style", () => {
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 			vi.mocked(execFile).mockImplementation((_file, args, _options, callback) => {
 				const output = args?.[1] === "status" ? " M src/a.ts\n"
-					: args?.[0] === "diff" ? "2 files changed, 42 insertions(+), 17 deletions(-)"
+					: args?.includes("--shortstat") ? "2 files changed, 42 insertions(+), 17 deletions(-)"
 					: "1\t2";
 				(callback as (error: null, stdout: string) => void)(null, output);
 				return {} as ReturnType<typeof execFile>;
@@ -4264,7 +4264,7 @@ describe("statusline footer width tiers", () => {
 		const held: Array<() => void> = [];
 		vi.mocked(execFile).mockImplementation((_file, args, _options, callback) => {
 			const output = args?.[1] === "status" ? " M src/a.ts\n"
-				: args?.[0] === "diff" ? "2 files changed, 42 insertions(+), 17 deletions(-)"
+				: args?.includes("--shortstat") ? "2 files changed, 42 insertions(+), 17 deletions(-)"
 				: "1\t2";
 			const complete = () => (callback as (error: null, stdout: string) => void)(null, output);
 			if (hold) held.push(complete);
@@ -6283,6 +6283,70 @@ describe("statusline footer three-row refinements", () => {
 		}
 	});
 
+	it("reads git diff stats without refreshing the index and still counts content changes", async () => {
+		const { execFileSync } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+		const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "statusline-git-index-"));
+		const repo = path.join(tmpRoot, "repo");
+		mkdirSync(repo, { recursive: true });
+		const gitEnv: NodeJS.ProcessEnv = {
+			...process.env,
+			GIT_CONFIG_GLOBAL: path.join(tmpRoot, "gitconfig"),
+			GIT_CONFIG_SYSTEM: path.join(tmpRoot, "gitconfig"),
+			GIT_AUTHOR_NAME: "Test",
+			GIT_AUTHOR_EMAIL: "test@example.invalid",
+			GIT_COMMITTER_NAME: "Test",
+			GIT_COMMITTER_EMAIL: "test@example.invalid",
+		};
+		delete gitEnv.GIT_DIR;
+		delete gitEnv.GIT_WORK_TREE;
+		delete gitEnv.GIT_INDEX_FILE;
+		const git = (args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8", env: gitEnv });
+		const harness = createHarness("git-no-index-refresh", "tui", { cwd: repo, extensionStatuses: [] });
+		try {
+			git(["init", "--quiet"]);
+			git(["config", "commit.gpgsign", "false"]);
+			const tracked = path.join(repo, "tracked.txt");
+			writeFileSync(tracked, "one\ntwo\n");
+			git(["add", "tracked.txt"]);
+			git(["commit", "--quiet", "-m", "initial"]);
+
+			const indexPath = path.join(repo, ".git", "index");
+			utimesSync(tracked, new Date(Date.now() - 10_000), new Date(Date.now() - 10_000));
+			const indexBefore = readFileSync(indexPath);
+			const indexMtimeBefore = statSync(indexPath).mtimeMs;
+
+			vi.mocked(execFile).mockImplementation(((_file: unknown, args: readonly string[], _opts: unknown, cb: (error: Error | null, stdout: string) => void) => {
+				try {
+					cb(null, execFileSync("git", args as string[], { cwd: repo, encoding: "utf8", env: gitEnv }));
+				} catch (error) {
+					cb(error as Error, "");
+				}
+				return {};
+			}) as unknown as typeof execFile);
+
+			statuslineFooter(harness.pi);
+			await harness.emit("session_start", { reason: "startup" });
+			const timestampOnly = strip(harness.getFooter()!.render(220).at(-1)!);
+			expect(timestampOnly).toContain("clean");
+			expect(readFileSync(indexPath)).toEqual(indexBefore);
+			expect(statSync(indexPath).mtimeMs).toBe(indexMtimeBefore);
+
+			writeFileSync(tracked, "one\ntwo\nthree\n");
+			await harness.emit("tool_execution_end", {
+				type: "tool_execution_end",
+				toolCallId: "edit-index-test",
+				toolName: "edit",
+				result: {},
+				isError: false,
+			});
+			const changed = strip(harness.getFooter()!.render(220).at(-1)!);
+			expect(changed).toContain("+1 −0");
+		} finally {
+			harness.disposeFooter();
+			rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
 	it("parses git porcelain details, renders staged/untracked/unstaged/conflicts, and detects linked worktrees", async () => {
 		expect(parseGitPorcelain("")).toEqual({ status: "clean", staged: 0, unstaged: 0, untracked: 0, conflicts: 0 });
 		expect(parseGitPorcelain("M  a.ts\nA  b.ts\n?? c.ts\n M d.ts\nMM e.ts\nUU f.ts\nAA g.ts\n")).toEqual({
@@ -6317,7 +6381,7 @@ describe("statusline footer three-row refinements", () => {
 				vi.mocked(execFile).mockImplementation((_file, args, _options, callback) => {
 					const cb = callback as (error: Error | null, stdout: string) => void;
 					if (args?.[1] === "status") cb(null, porcelain);
-					else if (args?.[0] === "diff") cb(null, shortstat);
+					else if (args?.includes("--shortstat")) cb(null, shortstat);
 					else cb(new Error("no upstream"), "");
 					return {} as ReturnType<typeof execFile>;
 				});
