@@ -2,10 +2,11 @@ import * as fs from "node:fs";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { normalizeFileToolPath, resolveCanonicalPath } from "../policy.ts";
+import { editFileToolPath, normalizeFileToolPath, resolveCanonicalPath } from "../policy.ts";
 import { readRegistry } from "../registry.ts";
 import {
 	createWorkspaceSandbox,
@@ -219,6 +220,187 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 			const result = await toolCall({ toolName: "write", input: { path: spelling } }, handlerContext());
 			expect(result, spelling).toMatchObject({ block: true });
 			expect(result?.reason, spelling).toContain(`Blocked write outside project working directory: "${target}"`);
+		}
+	});
+
+	it.each(["outside", "inside"] as const)("edits the first existing alternate spelling %s the project", async (location) => {
+		vi.stubEnv("HOME", sandboxRoot);
+		const cases = [
+			{ input: "@my\u00a0notes/f.txt", found: "@my notes/f.txt" },
+			{ input: "it's/f.txt", found: "it’s/f.txt" },
+			{ input: "Screenshot 1.00.00 PM.txt", found: "Screenshot 1.00.00\u202FPM.txt" },
+			{ input: "café/f.txt", found: "cafe\u0301/f.txt" },
+			{ input: `~/${path.basename(projectCwd)}/home's/f.txt`, found: "home’s/f.txt" },
+			{ input: pathToFileURL(path.join(projectCwd, "url's/f.txt")).href, found: "url’s/f.txt" },
+		];
+		for (const [index, { found }] of cases.entries()) {
+			const entry = path.join(projectCwd, found);
+			if (location === "outside" && path.dirname(found) !== ".") {
+				const targetDir = path.join(outsideDir, String(index));
+				await mkdir(targetDir);
+				await writeFile(path.join(targetDir, "f.txt"), "original\n");
+				await symlink(targetDir, path.dirname(entry));
+			} else {
+				await mkdir(path.dirname(entry), { recursive: true });
+				if (location === "outside") {
+					const target = path.join(outsideDir, `${index}.txt`);
+					await writeFile(target, "original\n");
+					await symlink(target, entry);
+				} else {
+					await writeFile(entry, "original\n");
+				}
+			}
+		}
+		const h = await startWorkspaceSession({ sandbox: false, cwd: projectCwd, agentDir, sessionDir, binding: "ui", choices: ["Deny"], settleSweeps: false });
+		try {
+			h.faux.setResponses([
+				fauxAssistantMessage(cases.map(({ input }) => fauxToolCall("edit", { path: input, edits: [{ oldText: "original", newText: "changed" }] }))),
+				fauxAssistantMessage("done"),
+			]);
+			await h.session.prompt("edit alternate spellings");
+			expect(h.toolResults()).toHaveLength(cases.length);
+			for (const [index, { input, found }] of cases.entries()) {
+				const result = h.toolResults()[index]!;
+				if (location === "outside") {
+					const target = resolveCanonicalPath(path.dirname(found) === "."
+						? path.join(outsideDir, `${index}.txt`) : path.join(outsideDir, String(index), "f.txt"));
+					expect(result.isError, input).toBe(true);
+					expect(result.text, input).toContain(`Blocked write outside project working directory: "${target}"`);
+					expect(await readFile(target, "utf8"), input).toBe("original\n");
+					expect(h.prompts[index], input).toBe(`Allow write outside workspace (${target})?`);
+				} else {
+					expect(result.isError, input).toBe(false);
+					expect(await readFile(path.join(projectCwd, found), "utf8"), input).toBe("changed\n");
+				}
+			}
+			expect(h.prompts).toHaveLength(location === "outside" ? cases.length : 0);
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("allows the selected external spelling once without prompting for an absent legacy name", async () => {
+		const target = path.join(outsideDir, "it’s.txt");
+		await writeFile(target, "original\n");
+		const h = await startWorkspaceSession({ sandbox: false, cwd: projectCwd, agentDir, sessionDir, binding: "ui", choices: ["Allow once"], settleSweeps: false });
+		try {
+			h.faux.setResponses([
+				fauxAssistantMessage([fauxToolCall("edit", { path: "../outside/it's.txt", edits: [{ oldText: "original", newText: "changed" }] })]),
+				fauxAssistantMessage("done"),
+			]);
+			await h.session.prompt("edit the outside file");
+			expect(h.prompts).toEqual([`Allow write outside workspace (${resolveCanonicalPath(target)})?`]);
+			expect(h.toolResults()[0]!.isError).toBe(false);
+			expect(await readFile(target, "utf8")).toBe("changed\n");
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("agrees with the real edit tool on candidate precedence", async () => {
+		const cases = [
+			{ input: "one/it's 1.00 PM.txt", names: ["it's 1.00\u202FPM.txt", "it’s 1.00 PM.txt"] },
+			{ input: "two/café's.txt", names: ["cafe\u0301's.txt", "café’s.txt"] },
+			{ input: "three/café's.txt", names: ["cafe\u0301’s.txt"] },
+			{ input: "four/it's\u00a0note.txt", names: ["it’s note.txt"] },
+		];
+		for (const { input, names } of cases) {
+			const dir = path.join(projectCwd, path.dirname(input));
+			await mkdir(dir);
+			for (const name of names) await writeFile(path.join(dir, name), "original\n");
+		}
+		const h = await startHeadlessSession();
+		try {
+			h.faux.setResponses([
+				fauxAssistantMessage(cases.map(({ input }) => fauxToolCall("edit", { path: input, edits: [{ oldText: "original", newText: "changed" }] }))),
+				fauxAssistantMessage("done"),
+			]);
+			await h.session.prompt("edit the first candidate");
+			expect(h.toolResults().filter((result) => result.isError)).toEqual([]);
+			for (const { input, names } of cases) {
+				const selected = path.resolve(projectCwd, editFileToolPath(input, projectCwd));
+				const changed = names.filter((name) => fs.readFileSync(path.join(projectCwd, path.dirname(input), name), "utf8") === "changed\n");
+				expect(changed, input).toHaveLength(1);
+				expect(fs.statSync(selected).ino, input).toBe(fs.statSync(path.join(projectCwd, path.dirname(input), changed[0]!)).ino);
+			}
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("protects managed files and registers workspaces reached by an alternate spelling", async () => {
+		await writeFile(path.join(projectCwd, ".git"), "original\n");
+		await symlink(".git", path.join(projectCwd, "git’s"));
+		await mkdir(path.join(projectCwd, ".pi/workspaces"), { recursive: true });
+		await writeFile(path.join(projectCwd, ".pi/workspaces/policy.json"), '{"allowedPaths":[]}\n');
+		await symlink(".pi/workspaces/policy.json", path.join(projectCwd, "policy’s"));
+		const workspaceFile = path.join(projectCwd, ".pi/workspaces/it’s/f.txt");
+		await mkdir(path.dirname(workspaceFile), { recursive: true });
+		await writeFile(workspaceFile, "original\n");
+		const h = await startHeadlessSession();
+		try {
+			h.faux.setResponses([
+				fauxAssistantMessage([
+					fauxToolCall("edit", { path: "git's", edits: [{ oldText: "original", newText: "changed" }] }),
+					fauxToolCall("edit", { path: "policy's", edits: [{ oldText: "allowedPaths", newText: "changed" }] }),
+					fauxToolCall("edit", { path: ".pi/workspaces/it's/f.txt", edits: [{ oldText: "original", newText: "changed" }] }),
+				]),
+				fauxAssistantMessage("done"),
+			]);
+			await h.session.prompt("edit the selected entries");
+			expect(h.toolResults()[0]!.text).toContain('modifying the workspace ".git" entry directly is not allowed');
+			expect(await readFile(path.join(projectCwd, ".git"), "utf8")).toBe("original\n");
+			expect(h.toolResults()[1]!.text).toContain("this file is managed by the workspace extension");
+			expect(await readFile(path.join(projectCwd, ".pi/workspaces/policy.json"), "utf8")).toBe('{"allowedPaths":[]}\n');
+			expect(h.toolResults()[2]!.isError).toBe(false);
+			expect(await readFile(workspaceFile, "utf8")).toBe("changed\n");
+			expect((await readRegistry(projectCwd)).map((entry) => entry.name)).toContain("it’s");
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("stops looking when a candidate fails with ENOTDIR", async () => {
+		await writeFile(path.join(projectCwd, "it's"), "not a directory\n");
+		await writeFile(path.join(outsideDir, "f.txt"), "original\n");
+		await symlink(outsideDir, path.join(projectCwd, "it’s"));
+		const h = await startWorkspaceSession({ sandbox: false, cwd: projectCwd, agentDir, sessionDir, binding: "ui", choices: ["Deny"], settleSweeps: false });
+		try {
+			h.faux.setResponses([
+				fauxAssistantMessage([fauxToolCall("edit", { path: "it's/f.txt", edits: [{ oldText: "original", newText: "changed" }] })]),
+				fauxAssistantMessage("done"),
+			]);
+			await h.session.prompt("edit the path");
+			expect(h.prompts).toEqual([]);
+			expect(h.toolResults()[0]!.isError).toBe(true);
+			expect(await readFile(path.join(outsideDir, "f.txt"), "utf8")).toBe("original\n");
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("matches Pi's chosen spelling and ignores later outside candidates", async () => {
+		const input = "it's 1.00 PM.txt";
+		const written = path.join(projectCwd, input);
+		const later = path.join(projectCwd, "it’s 1.00 PM.txt");
+		const target = path.join(outsideDir, "later.txt");
+		await writeFile(written, "original\n");
+		await writeFile(target, "original\n");
+		await symlink(target, later);
+		const h = await startWorkspaceSession({ sandbox: false, cwd: projectCwd, agentDir, sessionDir, binding: "ui", choices: ["Deny"], settleSweeps: false });
+		try {
+			h.faux.setResponses([
+				fauxAssistantMessage([fauxToolCall("edit", { path: input, edits: [{ oldText: "original", newText: "changed" }] })]),
+				fauxAssistantMessage("done"),
+			]);
+			await h.session.prompt("edit the existing spelling");
+			expect(path.resolve(projectCwd, editFileToolPath(input, projectCwd))).toBe(written);
+			expect(h.prompts).toEqual([]);
+			expect(h.toolResults()[0]!.isError).toBe(false);
+			expect(await readFile(written, "utf8")).toBe("changed\n");
+			expect(await readFile(target, "utf8")).toBe("original\n");
+		} finally {
+			await h.dispose();
 		}
 	});
 

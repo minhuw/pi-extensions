@@ -135,6 +135,28 @@ export function fileToolPathSpellings(rawPath: string): string[] {
 	return current === legacy ? [legacy] : [legacy, current];
 }
 
+/** The first entry Pi's edit lookup finds, varying only the supplied path, before expanding `~`. */
+export function editFileToolPath(rawPath: string, cwd: string): string {
+	const input = /^file:\/\//.test(rawPath) ? fileURLToPath(rawPath) : rawPath;
+	const variants = (value: string) => {
+		const nfd = value.normalize("NFD");
+		return [value, value.replace(/ (AM|PM)\./gi, "\u202F$1."), nfd, value.replace(/'/g, "’"), nfd.replace(/'/g, "’")];
+	};
+	const candidates = [...variants(input), ...variants(input.replace(UNICODE_SPACES, " "))];
+	const expand = (value: string) => value === "~" ? os.homedir()
+		: value.startsWith("~/") ? path.join(os.homedir(), value.slice(2)) : value;
+	for (const candidate of candidates) {
+		const expanded = expand(candidate);
+		try {
+			fs.lstatSync(path.resolve(cwd, expanded));
+			return expanded;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return expanded;
+		}
+	}
+	return expand(input);
+}
+
 export function workspacesDir(cwd: string): string {
 	return path.join(resolveCanonicalPath(cwd), ".pi", "workspaces");
 }

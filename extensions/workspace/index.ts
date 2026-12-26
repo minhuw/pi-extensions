@@ -14,6 +14,7 @@ import {
 	denyProjectPath,
 	ensureWorkspacesClosure,
 	evaluatePathAccess,
+	editFileToolPath,
 	expandHomeTokens,
 	extractAgentBrowserWriteTargets,
 	extractAgentDesktopWriteTargets,
@@ -483,11 +484,23 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 			const input = event.input as { path?: unknown; file_path?: unknown } | undefined;
 			const rawPath = typeof input?.path === "string" ? input.path : typeof input?.file_path === "string" ? input.file_path : undefined;
 			if (!rawPath) return undefined;
-			// Pi 1.11 keeps a leading `@` and Unicode spaces; older versions strip them. Check both
-			// when they differ, and ask for approval if either leads outside the allowed paths.
+			// Check the legacy target and the target current Pi actually writes.
 			let filePaths: string[];
 			try {
 				filePaths = fileToolPathSpellings(rawPath);
+				if (event.toolName === "edit") {
+					const selected = editFileToolPath(rawPath, ctx.cwd);
+					let legacy = filePaths[0]!;
+					if (selected !== filePaths[filePaths.length - 1] && selected !== legacy) {
+						try {
+							fs.lstatSync(resolve(ctx.cwd, legacy));
+						} catch (error) {
+							// An absent legacy entry cannot be edited; don't prompt for it before the real target.
+							if ((error as NodeJS.ErrnoException).code === "ENOENT") legacy = selected;
+						}
+					}
+					filePaths = [...new Set([legacy, selected])];
+				}
 			} catch (error) {
 				return {
 					block: true,
