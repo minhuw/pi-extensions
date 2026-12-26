@@ -12,6 +12,11 @@ import { createNotifier } from "../../src/notify.ts";
 import type { ManagerOptions, ProcessEvent, ProcessInfo, ProcessManager } from "../../src/types.ts";
 import { createCtx, createPi, FakeManager, resetShared, testGate } from "./fakes.ts";
 
+vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
+	const sdk = await importOriginal<typeof import("@earendil-works/pi-coding-agent")>();
+	return { ...sdk, getShellConfig: vi.fn(sdk.getShellConfig) };
+});
+
 const NODE = JSON.stringify(process.execPath);
 const LISTENING = `${NODE} -e 'require("http").createServer((q,r)=>r.end("ok")).listen(0,"127.0.0.1",function(){console.log("Local: http://127.0.0.1:"+this.address().port+"/")})'`;
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -539,6 +544,7 @@ function shellSession(settings: { shellPath?: string; shellCommandPrefix?: strin
 	const pi = createPi();
 	pi.api.getSettings = () => settings;
 	let options: ManagerOptions | undefined;
+	let manager: ProcessManager;
 	const ctx = createCtx("session-a", { cwd });
 	cleanups.push(async () => {
 		try {
@@ -550,14 +556,68 @@ function shellSession(settings: { shellPath?: string; shellCommandPrefix?: strin
 	});
 	registerProcesses(pi.api, (given) => {
 		options = given;
-		return createProcessManager({ ...given, stateDir: path.join(cwd, "state") });
+		return manager = createProcessManager({ ...given, stateDir: path.join(cwd, "state") });
 	});
 	const start = () => pi.fire("session_start", { reason: "startup" }, ctx);
 	const bash = (params: { command: string; timeout?: number }, signal?: AbortSignal) => pi.tools.get("bash")!.execute("call-1", params, signal, undefined, ctx);
-	return { cwd, pi, start, bash, options: () => options };
+	const processStart = (command: string) => pi.tools.get("process_start")!.execute("call-2", { command, kind: "task" }, undefined, undefined, ctx);
+	return { cwd, pi, start, bash, processStart, options: () => options, manager: () => manager, gate: () => testGate(pi, ctx, manager)(ctx) };
 }
 
 describe("shell settings on the main bash tool", () => {
+	it("uses the current shell and returns to Pi's default after the setting is removed", async () => {
+		const session = shellSession();
+		const marker = path.join(session.cwd, "marker");
+		const initial = path.join(session.cwd, "initial-shell");
+		const changed = path.join(session.cwd, "changed-shell");
+		for (const [file, label] of [[initial, "initial"], [changed, "changed"]]) {
+			fs.writeFileSync(file!, `#!/bin/sh\nprintf '%s\\n' ${label} >> '${marker}'\nexec /bin/sh "$@"\n`, { mode: 0o755 });
+		}
+		session.pi.api.getSettings = () => ({ shellPath: initial });
+		await session.start();
+		expect(text(await session.bash({ command: "echo first" }))).toContain("first");
+		session.pi.api.getSettings = () => ({ shellPath: changed, shellCommandPrefix: "export MARKER=prefix" });
+		expect(text(await session.bash({ command: 'echo "$MARKER"' }))).toContain("prefix");
+		session.pi.api.getSettings = () => ({});
+		expect(text(await session.bash({ command: "echo default" }))).toContain("default");
+		expect(fs.readFileSync(marker, "utf8")).toBe("initial\nchanged\n");
+		await session.processStart("echo managed");
+		expect(fs.readFileSync(marker, "utf8")).toBe("initial\nchanged\ninitial\n");
+		expect(session.options()?.shell.shell).toBe(initial);
+	});
+
+	it("rejects a missing shell only for that call", async () => {
+		const session = shellSession();
+		await session.start();
+		const missing = path.join(session.cwd, "missing-shell");
+		session.pi.api.getSettings = () => ({ shellPath: missing });
+		await expect(session.bash({ command: "echo rejected" })).rejects.toThrow(`Custom shell path not found: ${missing}`);
+		session.pi.api.getSettings = () => ({});
+		expect(text(await session.bash({ command: "echo recovered" }))).toContain("recovered");
+	});
+
+	it("rejects a shell that takes commands on stdin", async () => {
+		const session = shellSession();
+		await session.start();
+		vi.mocked(getShellConfig).mockReturnValueOnce({ shell: "stdin-shell", args: ["-s"], commandTransport: "stdin" });
+		await expect(session.bash({ command: "echo rejected" })).rejects.toThrow("processes: shell stdin-shell takes commands on stdin, which process_start does not support.");
+		expect(text(await session.bash({ command: "echo recovered" }))).toContain("recovered");
+	});
+
+	it("restarts a backgrounded bash run with its original shell", async () => {
+		const session = shellSession();
+		await session.start();
+		const marker = path.join(session.cwd, "marker");
+		const wrapper = path.join(session.cwd, "shell");
+		fs.writeFileSync(wrapper, `#!/bin/sh\nprintf 'ran\\n' >> '${marker}'\nexec /bin/sh "$@"\n`, { mode: 0o755 });
+		session.pi.api.getSettings = () => ({ shellPath: wrapper });
+		const result = await session.bash({ command: "echo http://127.0.0.1:9/; sleep 30" });
+		const id = result.structuredContent.process_id as string;
+		expect(id).toMatch(/^p_/);
+		session.pi.api.getSettings = () => ({});
+		await session.manager().restart(id, session.gate());
+		expect(fs.readFileSync(marker, "utf8")).toBe("ran\nran\n");
+	});
 	it("runs commands with the configured shellPath", async () => {
 		const session = shellSession();
 		const marker = path.join(session.cwd, "marker");

@@ -34,6 +34,8 @@ export interface StartOptions {
 	/** Text the default name comes from instead of `command`, which may start with Pi's `shellCommandPrefix`. */
 	nameFrom?: string;
 	command: string;
+	/** Shell for this run and its restarts; defaults to the manager's shell. */
+	shell?: ManagerOptions["shell"];
 	/** Absolute directory; the facade resolves and validates it. */
 	cwd: string;
 	env?: Record<string, string>;

@@ -4,6 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { LaunchGate } from "../../../sandbox-contract.ts";
 import { groupAlive, pidAlive } from "../../src/core/group.ts";
 import { createProcessManager, createProcessManagerForTest } from "../../src/manager.ts";
 import { isLiveStatus, type ManagerOptions, type ProcessEvent, type ProcessManager, type StartOptions } from "../../src/types.ts";
@@ -90,6 +91,16 @@ setTimeout(() => require("node:http").createServer((_, res) => res.end("ok")).li
 }
 
 describe("lifecycle", () => {
+	it("passes the start option's shell and arguments to the launch gate", async () => {
+		const { manager, cwd } = setup();
+		const command = "echo gated";
+		const prepare = vi.fn<LaunchGate["prepare"]>(async (_operation, launch) => ({ key: "test", launch, commit: async (spawn) => spawn() }));
+		const gate = { owner: "test", prepare };
+		const { process: info } = await manager.start({ command, cwd, owner: "test", ready: false, shell: { shell: "/bin/bash", args: ["--noprofile", "-c"] } }, gate);
+		expect(prepare).toHaveBeenCalledWith({ kind: "start", command, cwd }, expect.objectContaining({ file: "/bin/bash", args: ["--noprofile", "-c", command] }));
+		expect((await manager.logs(info.id)).lines).toContain("gated");
+	});
+
 	it("records the exit code and emits one exit event with the tail", async () => {
 		const { start, events } = setup();
 		const { process: info } = await start("echo hello; sleep 0.3; exit 7", { ready: false });

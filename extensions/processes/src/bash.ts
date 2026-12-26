@@ -8,11 +8,11 @@
 // kill the command. A child keeps its own rules when it reports one of those modes.
 import { realpathSync } from "node:fs";
 import { constants } from "node:os";
-import { createBashToolDefinition, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, getShellConfig, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { LaunchGate } from "../../sandbox-contract.ts";
 import { assertTimerLimit } from "./core/timeout.ts";
 import type { GateFor } from "./sandbox/adapter.ts";
-import type { ProcessInfo, ProcessManager } from "./types.ts";
+import type { ManagerOptions, ProcessInfo, ProcessManager } from "./types.ts";
 
 export interface BashTiming {
 	/** In a top-level TUI or RPC session, a command without an explicit timeout moves to the background after this long. */
@@ -56,7 +56,7 @@ function discardIfPresent(processes: ProcessManager, id: string): void {
 }
 
 /** Runs commands for one bash call; `promoted` is set when the command was detached instead of finishing. `written` is the command the model sent; Pi may prepend `shellCommandPrefix` before `exec`. */
-function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: LaunchGate, child: boolean, timing: BashTiming, calls: Set<Foreground>, call: { promoted?: Promotion }, written: string): BashOperations {
+function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: LaunchGate, child: boolean, timing: BashTiming, calls: Set<Foreground>, call: { promoted?: Promotion }, written: string, shell: ManagerOptions["shell"]): BashOperations {
 	// Mode belongs to this call, not to registration: a child may itself be print or JSON and must still detach.
 	const stayAttached = !child && (ctx.mode === "print" || ctx.mode === "json");
 	return {
@@ -158,6 +158,7 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, gate: 
 				processes
 					.start({
 						command,
+						shell,
 						nameFrom: written,
 						cwd: directory,
 						env: Object.fromEntries(Object.entries(env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined)),
@@ -206,9 +207,11 @@ export function registerBash(pi: ExtensionAPI, manager: () => ProcessManager, ga
 		description: `${base.description} A command that keeps running (the user sends a message, it prints a local URL and stays up, or, in a top-level TUI or RPC session, it passes ${Math.round(timing.promoteAfterMs / 1000)}s without a timeout) moves to the background as a managed process; the result says so and you are notified when it exits. An explicit timeout still kills the command. In a child session (a subagent), elapsed time never moves a command: set \`timeout\` for one that could hang. In a top-level print or JSON session, nothing moves a command: it stays attached until it exits, its timeout, or an abort.`,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const call: { promoted?: Promotion } = {};
-			const { shellCommandPrefix } = pi.getSettings();
+			const { shellCommandPrefix, shellPath } = pi.getSettings();
+			const shell = getShellConfig(shellPath);
+			if (shell.commandTransport === "stdin") throw new Error(`processes: shell ${shell.shell} takes commands on stdin, which process_start does not support.`);
 			const definition = createBashToolDefinition(ctx.cwd, {
-				operations: operations(manager, ctx, gateFor(ctx, signal), isChild(), timing, calls, call, params.command),
+				operations: operations(manager, ctx, gateFor(ctx, signal), isChild(), timing, calls, call, params.command, shell),
 				commandPrefix: shellCommandPrefix,
 			});
 			const result = await definition.execute(toolCallId, params, signal, onUpdate, ctx);

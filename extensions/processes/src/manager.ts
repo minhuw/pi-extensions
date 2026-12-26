@@ -270,7 +270,8 @@ function createManagerCore(options: ManagerOptions) {
 			}
 		};
 		try {
-			let shell: ShellLaunch = { file: options.shell.shell, args: [...options.shell.args, command], env: { ...process.env, ...input.env } };
+			const configuredShell = input.shell ?? options.shell;
+			let shell: ShellLaunch = { file: configuredShell.shell, args: [...configuredShell.args, command], env: { ...process.env, ...input.env } };
 			let permit: PreparedLaunch | undefined;
 			if (gate) {
 				const prepared = await preflight(gate.prepare({ kind, command, cwd }, shell));
