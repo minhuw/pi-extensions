@@ -1,4 +1,53 @@
-import { data, isText as text, parseActivity, type Activity } from "./plugin/src/protocol.ts";
+export interface Activity {
+	id: string;
+	label: string;
+	kind?: "agent" | "workflow" | "step";
+	state?: "running" | "waiting";
+	startedAt?: number;
+	model?: string;
+	progress?: { completed: number; total: number };
+}
+
+const text = (value: unknown, max: number): value is string =>
+	typeof value === "string" && value.trim().length > 0 && value.length <= max && !/[\x00-\x1f\x7f-\x9f]/.test(value);
+const timestamp = (value: unknown): value is number =>
+	typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+// Read data properties only: malformed extension messages must not execute getters.
+function data(value: unknown, key: string): unknown {
+	if (!value || typeof value !== "object") return undefined;
+	const descriptor = Object.getOwnPropertyDescriptor(value, key);
+	return descriptor && "value" in descriptor ? descriptor.value : undefined;
+}
+
+function parseActivity(value: unknown): Activity | undefined {
+	const id = data(value, "id"), label = data(value, "label");
+	if (!text(id, 160) || !text(label, 240)) return;
+	const row: Activity = { id, label };
+	const kind = data(value, "kind"), state = data(value, "state"), startedAt = data(value, "startedAt"), model = data(value, "model"), progress = data(value, "progress");
+	if (kind !== undefined) {
+		if (kind !== "agent" && kind !== "workflow" && kind !== "step") return;
+		row.kind = kind;
+	}
+	if (state !== undefined) {
+		if (state !== "running" && state !== "waiting") return;
+		row.state = state;
+	}
+	if (startedAt !== undefined) {
+		if (!timestamp(startedAt)) return;
+		row.startedAt = startedAt;
+	}
+	if (model !== undefined) {
+		if (!text(model, 240)) return;
+		row.model = model;
+	}
+	if (progress !== undefined) {
+		const completed = data(progress, "completed"), total = data(progress, "total");
+		if (!timestamp(completed) || !timestamp(total) || total < 1 || completed > total) return;
+		row.progress = { completed, total };
+	}
+	return row;
+}
 
 /** Bounded source snapshots; rejected updates leave the previous snapshot intact. */
 export interface Snapshot { source: string; activities: Activity[] }

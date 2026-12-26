@@ -28,7 +28,7 @@
 		"test:processes": "vitest run extensions/processes",
 		"test:council": "vitest run extensions/council",
 		"test:workspace": "vitest run extensions/workspace",
-		"test:orca-bridge": "vitest run --config extensions/orca-bridge/vitest.config.ts",
+		"test:orca-bridge": "vitest run extensions/orca-bridge",
 		"test:pika-node-bridge": "vitest run extensions/pika-node-bridge",
 		"test:magpie-provider": "vitest run extensions/magpie-provider",
 		"test:commit": "vitest run extensions/commit",

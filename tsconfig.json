@@ -7,8 +7,6 @@
 		"moduleResolution": "nodenext",
 		"target": "es2023",
 		"allowImportingTsExtensions": true,
-		"jsx": "react-jsx",
-		"jsxImportSource": "orca",
 		"types": ["node"]
 	},
 	"include": ["extensions", "plugins/pika-relay/src", "plugins/pika-relay/tests", "tests"],

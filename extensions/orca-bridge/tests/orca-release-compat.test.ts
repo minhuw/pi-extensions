@@ -17,7 +17,6 @@ let root: string;
 const flush = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
 beforeEach(() => {
 	oldEnv = { ...process.env };
-	process.env.PI_ORCA_COMPANION = "off";
 	for (const key of Object.keys(process.env)) if (key.startsWith("ORCA_")) delete process.env[key];
 	Object.assign(process.env, { ORCA_PANE_KEY: "compat-pane", ORCA_AGENT_HOOK_PORT: "12345", ORCA_AGENT_HOOK_TOKEN: "fixture-token" });
 	descriptors = keys.map(key => Object.getOwnPropertyDescriptor(globalThis, key));
