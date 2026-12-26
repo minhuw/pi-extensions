@@ -84,29 +84,17 @@ export async function reopenOwnedWorkspaces(cwd: string, access: WorkspaceAccess
 		const state = await readRegistryState(cwd);
 		const root = checkWorkspaceRoot(cwd);
 		const session = caller(access);
-		const candidates: WorkspaceEntry[] = [];
-		// Closed leases already count as held. Reserve slots for open leases before restoring
-		// any others, even if a previously pinned workspace has since been unpinned.
-		let open = 0;
+		let changed = false;
+		// Closed leases already count as held, so the quota does not apply here. A lease left closed would
+		// keep its old close time, and a crash of the resumed session would then get it removed too early.
 		for (const entry of state.entries) {
 			if (entry.sessionId !== session.id || entry.releasedAt) continue;
-			if (!entry.closedAt && (!entry.pid || isOwnerAlive(entry))) {
-				if (!entry.pinned) open++;
-				continue;
-			}
+			if (!entry.closedAt && (!entry.pid || isOwnerAlive(entry))) continue;
 			if (entry.owner && (entry.owner !== session.owner || !entry.directoryId)) continue;
 			if (holdRetention(entry)) continue;
 			if (!currentDirectory(root, entry, !entry.owner)) continue;
 			const directoryId = identity(entry.path);
 			if (state.entries.some((other) => other !== entry && sameDirectory(other.directoryId, directoryId))) continue;
-			candidates.push(entry);
-		}
-		let changed = false;
-		for (const entry of candidates) {
-			if (!entry.pinned) {
-				if (open >= WORKSPACE_LIMITS.maxHeldPerSession) continue;
-				open++;
-			}
 			setOwnerPid(entry, process.pid);
 			delete entry.closedAt;
 			changed = true;

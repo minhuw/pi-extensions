@@ -361,7 +361,7 @@ describe("resuming protected leases", () => {
 		expect((await register()).roots).toEqual([]);
 	});
 
-	it("reserves quota for already open roots and resumes pins outside the limit", async () => {
+	it("resumes every lease, also when an unpin left more than the quota, and still refuses a new one", async () => {
 		await register("a", "b", "c");
 		await setWorkspacePin(cwd, "a", true);
 		await setWorkspacePin(cwd, "b", true);
@@ -374,11 +374,11 @@ describe("resuming protected leases", () => {
 		await writeRegistry(cwd, entries);
 		await reopen();
 		await reopen();
-		expect((await register()).roots).toEqual(["a", "b", "c", "open"].map(workspace));
+		expect((await register()).roots).toEqual(["a", "b", "c", "d", "open"].map(workspace));
 		await expect(register("extra")).rejects.toBeInstanceOf(WorkspaceQuotaError);
 	});
 
-	it("applies the existing resume quota to ownerless entries and still reopens pins", async () => {
+	it("reopens ownerless entries over the quota without holding more or granting access", async () => {
 		await register("a", "b", "c");
 		await touchWorkspace(cwd, { name: "legacy", sessionId: parent.id, pinned: true });
 		await touchWorkspace(cwd, { name: "pin", sessionId: parent.id, pinned: true });
@@ -390,9 +390,12 @@ describe("resuming protected leases", () => {
 		await reopen();
 		const after = await readRegistry(cwd);
 		expect(heldWorkspaceNames(after, parent.id)).toEqual(held);
-		expect(after.find((entry) => entry.name === "legacy")).toEqual(entries.find((entry) => entry.name === "legacy"));
-		expect(after.find((entry) => entry.name === "pin")).toMatchObject({ pid: process.pid });
-		expect(after.find((entry) => entry.name === "pin")!.closedAt).toBeUndefined();
+		for (const name of ["legacy", "pin"]) {
+			const entry = after.find((item) => item.name === name)!;
+			expect(entry).toMatchObject({ pid: process.pid });
+			expect(entry.closedAt).toBeUndefined();
+			expect(entry.owner).toBeUndefined();
+		}
 		expect((await register()).roots).toEqual(["a", "b", "c"].map(workspace));
 	});
 

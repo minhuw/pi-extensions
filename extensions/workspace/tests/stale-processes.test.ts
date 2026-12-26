@@ -338,6 +338,24 @@ describe("retention after the owning session ends", () => {
 		expect((await runWorkspaceGc({ cwd, now: noticed + ttlMs })).removed.map((report) => report.entry.name)).toEqual(["bash"]);
 	});
 
+	it("restarts retention for every workspace of a resumed session that holds more than its quota", async () => {
+		const names = ["one", "two", "three", "four"];
+		const create = (name: string) => touchAuthorizedWorkspace(cwd, { name, source: "tool", ttlMs, now: new Date(0) }, access);
+		await create("one");
+		await setWorkspacePin(cwd, "one", true);
+		for (const name of names.slice(1)) await create(name);
+		await markSessionWorkspacesClosed(cwd, session.id, new Date(1_000), undefined, session.owner);
+		await setWorkspacePin(cwd, "one", false);
+		await reopenOwnedWorkspaces(cwd, access);
+		expect(await roots()).toEqual(names.map(dir));
+		const pid = exitedPid()!;
+		await writeRegistry(cwd, (await readRegistry(cwd)).map((item) => ({ ...item, pid, pidStart: { pid, start: EARLIER }, lastAccessedAt: new Date(0).toISOString() })));
+		const noticed = 100_000;
+		expect((await runWorkspaceGc({ cwd, now: noticed })).removed).toEqual([]);
+		expect((await runWorkspaceGc({ cwd, now: noticed + ttlMs - 1 })).removed).toEqual([]);
+		expect((await runWorkspaceGc({ cwd, now: noticed + ttlMs })).removed.map((report) => report.entry.name)).toEqual(names);
+	});
+
 	it("closes an ownerless workspace again after resume", async () => {
 		await touchWorkspace(cwd, { name: "bash", source: "tool", sessionId: session.id, pid: process.pid, ttlMs, now: new Date(0) });
 		await markSessionWorkspacesClosed(cwd, session.id, new Date(1_000), undefined, session.owner);
