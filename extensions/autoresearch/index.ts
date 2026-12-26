@@ -40,15 +40,7 @@ export default function autoresearchExtension(pi: ExtensionAPI): void {
 		r.ctx.ui.setStatus(STATUS_KEY, text);
 	};
 	function save(r: Runtime, next: State): void {
-		const snapshot = structuredClone(next);
-		try { pi.appendEntry(SNAPSHOT, snapshot); }
-		catch (error) {
-			// Pi before 1.5 advances its branch before I/O and holds this payload by reference,
-			// so a failed append must restore the prior payload in that in-memory entry. Pi >=1.5
-			// drops the unsaved entry; this clone is then unreferenced and the rewrite is a no-op.
-			Object.assign(snapshot, r.invalid ? { ...emptyState(), version: 0 } : structuredClone(r.state));
-			throw error;
-		}
+		pi.appendEntry(SNAPSHOT, structuredClone(next));
 		r.state = next;
 		publish(r);
 	}

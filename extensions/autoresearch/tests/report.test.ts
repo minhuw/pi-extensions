@@ -182,7 +182,7 @@ function realManager(h: ReturnType<typeof harness>) {
 	return manager;
 }
 
-// Pi >=1.5 drops an entry whose write failed, so the leaf and the earlier saved snapshot stay untouched.
+// Pi drops an entry whose write failed, so the leaf and the earlier saved snapshot stay untouched.
 it.each(["update", "clear"])("rejects a failed %s without disturbing the previously saved entry when real Pi keeps its leaf", async action => {
 	const h = harness(); const manager = realManager(h);
 	await h.emit("session_start"); await h.update(baseline);
@@ -195,20 +195,6 @@ it.each(["update", "clear"])("rejects a failed %s without disturbing the previou
 		expect(manager.getEntry(previousLeaf!)).toEqual(previousEntry);
 		await expectPreviousReportSurvives(h);
 	} finally { persist.mockRestore(); }
-});
-
-// Pi <1.5 advanced its in-memory branch and kept the payload by reference although the write failed.
-it.each(["update", "clear"])("rolls back a failed %s when Pi <1.5 has already advanced its in-memory branch", async action => {
-	const h = harness(); const manager = realManager(h);
-	await h.emit("session_start"); await h.update(baseline);
-	const previousLeaf = manager.getLeafId();
-	vi.mocked(h.pi.appendEntry).mockImplementationOnce((type, data) => {
-		manager.appendCustomEntry(type, data);
-		throw new Error("disk full");
-	});
-	await expect(failedWrite(action, h)).rejects.toThrow("disk full");
-	expect(manager.getLeafId()).not.toBe(previousLeaf);
-	await expectPreviousReportSurvives(h);
 });
 
 it("isolates child sessions and supports headless reporting without changing the parent's UI", async () => {

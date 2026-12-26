@@ -1,6 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
-import { buildSessionContext, type CustomEntry, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { type CustomEntry, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { findExecutable } from "../cli-path.ts";
 import { JJ_PRINCIPLES } from "./principles.ts";
 
@@ -104,7 +104,7 @@ export default function vcsExtension(pi: ExtensionAPI): void {
 		const root = await effectiveRoot(ctx, branch);
 		if (!root && !branch.some((e) => e.type === "custom_message" && e.customType === "vcs")) return;
 		// The switch survives compaction, but its hidden message may have left the model's context.
-		const { messages } = ctx.sessionManager.buildSessionProjection?.() ?? buildSessionContext(branch);
+		const { messages } = ctx.sessionManager.buildSessionProjection();
 		const last = messages.findLast((m) => m.role === "custom" && m.customType === "vcs");
 		const seen = last?.role === "custom" ? last.content : OFF;
 		const content = root

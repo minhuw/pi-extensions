@@ -38,7 +38,7 @@ describe("workspace recovery guard", () => {
 		try {
 			const calls: [string, Record<string, unknown>][] = [
 				["write", { path: recovery }],
-				["edit", { path: `@${manifest.toUpperCase()}` }],
+				["edit", { path: manifest.toUpperCase() }],
 				["write", { path: `file://${root}/copy/files/new` }],
 				["edit", { path: "copies/copy/files/nested/output" }],
 				["write", { path: "missing-link" }],

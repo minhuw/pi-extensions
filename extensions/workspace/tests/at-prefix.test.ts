@@ -36,10 +36,8 @@ afterEach(async () => {
 function outsideSpellings(): { spelling: string; target: string }[] {
 	const target = (name: string) => path.join(outsideDir, name);
 	return [
-		{ spelling: `@${target("at-absolute.txt")}`, target: target("at-absolute.txt") },
-		{ spelling: "@../outside/at-parent.txt", target: target("at-parent.txt") },
 		{ spelling: `file://${target("file-url.txt")}`, target: target("file-url.txt") },
-		{ spelling: `@file://${target("at-file-url.txt")}`, target: target("at-file-url.txt") },
+		{ spelling: `~/${path.basename(outsideDir)}/home.txt`, target: target("home.txt") },
 	];
 }
 
@@ -69,8 +67,9 @@ function handlerContext(select?: (title: string) => Promise<string>): ExtensionC
 
 describe("workspace write guard — paths Pi's write and edit tools resolve differently from a plain path", () => {
 	it.each(["write", "edit"] as const)(
-		"blocks %s calls whose @ or file:// path leaves the project, naming the real target",
+		"blocks %s calls whose ~ or file:// path leaves the project, naming the real target",
 		async (toolName) => {
+			vi.stubEnv("HOME", path.dirname(outsideDir));
 			const cases = outsideSpellings();
 			for (const { target } of cases) {
 				await writeFile(target, "original\n", "utf8");
@@ -108,18 +107,18 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 		},
 	);
 
-	it("blocks @~ write and edit calls exactly like their plain home paths", async () => {
+	it("expands ~ only at the start, so @~ names a file in the project", async () => {
 		const toolCall = loadToolCallHandler();
 		const home = resolveCanonicalPath(os.homedir());
 		for (const toolName of ["write", "edit"]) {
 			for (const [spelling, target] of [
-				["@~/pi-workspace-at-prefix/f.txt", path.join(home, "pi-workspace-at-prefix", "f.txt")],
-				["@~", home],
+				["~/pi-workspace-at-prefix/f.txt", path.join(home, "pi-workspace-at-prefix", "f.txt")],
+				["~", home],
 			] as const) {
 				const result = await toolCall({ toolName, input: { path: spelling } }, handlerContext());
 				expect(result, `${toolName} ${spelling}`).toMatchObject({ block: true });
 				expect(result?.reason).toContain(`Blocked write outside project working directory: "${target}"`);
-				expect(result).toEqual(await toolCall({ toolName, input: { path: spelling.slice(1) } }, handlerContext()));
+				expect(await toolCall({ toolName, input: { path: `@${spelling}` } }, handlerContext()), `${toolName} @${spelling}`).toBeUndefined();
 			}
 		}
 	});
@@ -133,11 +132,11 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 		});
 		const canonicalOutside = resolveCanonicalPath(outsideDir);
 
-		expect(await toolCall({ toolName: "write", input: { path: `@${outsideDir}/allowed.txt` } }, ctx)).toBeUndefined();
+		expect(await toolCall({ toolName: "write", input: { path: `file://${outsideDir}/allowed.txt` } }, ctx)).toBeUndefined();
 		expect(titles).toEqual([`Allow write outside workspace (${path.join(canonicalOutside, "allowed.txt")})?`]);
 
 		// The session allowlist holds the real file, so other spellings of it pass unprompted.
-		for (const spelling of [path.join(outsideDir, "allowed.txt"), `file://${outsideDir}/allowed.txt`]) {
+		for (const spelling of [path.join(outsideDir, "allowed.txt"), "../outside/allowed.txt"]) {
 			expect(await toolCall({ toolName: "edit", input: { path: spelling } }, ctx), spelling).toBeUndefined();
 		}
 		expect(titles).toHaveLength(1);
@@ -155,24 +154,14 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 		}
 	});
 
-	it("keeps the pre-1.11 spelling: one leading @ dropped and Unicode spaces made plain", () => {
+	it("expands ~ and file:// URLs and keeps everything else as written", () => {
 		const home = os.homedir();
 		for (const [raw, normalized] of [
 			["src/plain.txt", "src/plain.txt"],
-			["@src/plain.txt", "src/plain.txt"],
-			["@/abs/f.txt", "/abs/f.txt"],
-			["@../f.txt", "../f.txt"],
-			["@~", home],
-			["@~/f.txt", path.join(home, "f.txt")],
+			["~", home],
+			["~/f.txt", path.join(home, "f.txt")],
 			["file:///abs/with%20space.txt", "/abs/with space.txt"],
-			["@file:///abs/f.txt", "/abs/f.txt"],
-			// Only one leading `@` is dropped, and only when it is the very first character.
-			["@@/abs/f.txt", "@/abs/f.txt"],
-			[" @/abs/f.txt", " @/abs/f.txt"],
-			// Unicode spaces become plain spaces before the `@` check.
-			["\u00A0@/abs/f.txt", " @/abs/f.txt"],
-			["@src/screen\u202Fshot.txt", "src/screen shot.txt"],
-			["FILE:///abs/f.txt", "FILE:///abs/f.txt"],
+			...["@src/plain.txt", "@/abs/f.txt", "@~/f.txt", "@file:///abs/f.txt", " ~/f.txt", "src/screen\u202Fshot.txt", "FILE:///abs/f.txt"].map((literal) => [literal, literal] as const),
 		]) {
 			expect(normalizeFileToolPath(raw), JSON.stringify(raw)).toBe(normalized);
 		}
@@ -185,7 +174,7 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 				fauxAssistantMessage([
 					fauxToolCall("write", { path: "@src/at-relative.txt", content: "v1\n" }),
 					fauxToolCall("write", { path: "@.pi/workspaces/at-ws/notes.txt", content: "notes\n" }),
-					fauxToolCall("write", { path: `@@${outsideDir}/double-at.txt`, content: "double\n" }),
+					fauxToolCall("write", { path: `@${outsideDir}/at.txt`, content: "at\n" }),
 					fauxToolCall("write", { path: ` @${outsideDir}/spaced.txt`, content: "spaced\n" }),
 				]),
 				fauxAssistantMessage([
@@ -196,13 +185,13 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 			await h.session.prompt("write and edit inside the project");
 
 			expect(h.toolResults().filter((result) => result.isError)).toEqual([]);
-			// Pi 1.11 keeps the leading `@`, so these files are not the stripped spellings.
+			// Pi keeps the leading `@` as part of the name.
 			expect(await readFile(path.join(projectCwd, "@src", "at-relative.txt"), "utf8")).toBe("v2\n");
 			expect(await readFile(path.join(projectCwd, "@.pi", "workspaces", "at-ws", "notes.txt"), "utf8")).toBe("notes\n");
-			// The older spelling of `@.pi/workspaces/<name>` is still a workspace path, so the guard registers it too.
-			expect((await readRegistry(projectCwd)).map((entry) => entry.name)).toEqual(["at-ws"]);
-			// `@@/abs/...` and a leading space stay relative: Pi writes these inside the project.
-			expect(await readFile(path.join(projectCwd, `@@${outsideDir}`, "double-at.txt"), "utf8")).toBe("double\n");
+			// `@.pi/workspaces/<name>` is no workspace.
+			expect(await readRegistry(projectCwd)).toEqual([]);
+			// `@/abs/...` and a leading space stay relative: Pi writes these inside the project.
+			expect(await readFile(path.join(projectCwd, `@${outsideDir}`, "at.txt"), "utf8")).toBe("at\n");
 			expect(await readFile(path.join(projectCwd, ` @${outsideDir}`, "spaced.txt"), "utf8")).toBe("spaced\n");
 			expect(fs.readdirSync(outsideDir)).toEqual([]);
 		} finally {
@@ -210,7 +199,7 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 		}
 	});
 
-	it("checks the Unicode-space spelling Pi 1.11 opens, also behind ~", async () => {
+	it("checks the Unicode-space spelling Pi opens, also behind ~", async () => {
 		vi.stubEnv("HOME", path.dirname(projectCwd));
 		await symlink(outsideDir, path.join(projectCwd, "my\u00a0notes"));
 		await mkdir(path.join(projectCwd, "my notes"));
@@ -279,7 +268,7 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 		}
 	});
 
-	it("allows the selected external spelling once without prompting for an absent legacy name", async () => {
+	it("allows the selected external spelling once", async () => {
 		const target = path.join(outsideDir, "it’s.txt");
 		await writeFile(target, "original\n");
 		const h = await startWorkspaceSession({ sandbox: false, cwd: projectCwd, agentDir, sessionDir, binding: "ui", choices: ["Allow once"], settleSweeps: false });
@@ -542,8 +531,6 @@ describe("workspace write guard — a write or edit path is taken literally once
 		await symlink(path.join(outsideDir, "via-trailing.txt"), path.join(projectCwd, "dir", " "));
 		const cases: [spelling: string, target: string][] = [
 			[" ", path.join(canonicalRoot, "outside", "via-blank.txt")],
-			// Pi turns a Unicode space into a plain one.
-			["\u00A0", path.join(canonicalRoot, "outside", "via-blank.txt")],
 			["dir/ ", path.join(canonicalRoot, "outside", "via-trailing.txt")],
 		];
 		const h = await startHeadlessSession();
@@ -621,19 +608,16 @@ describe("workspace write guard — a write or edit path is taken literally once
 
 		// A temp path outside this sandbox is allowed by its absolute spelling, but not by climbing out with `../`.
 		expect(await toolCall({ toolName: "write", input: { path: target } }, handlerContext())).toBeUndefined();
-		for (const spelling of [`../../${sibling}/f.txt`, `@../../${sibling}/f.txt`]) {
-			for (const toolName of ["write", "edit"]) {
-				const result = await toolCall({ toolName, input: { path: spelling } }, handlerContext());
-				expect(result, `${toolName} ${spelling}`).toMatchObject({ block: true });
-				expect(result?.reason, `${toolName} ${spelling}`).toContain(
-					`Blocked write outside project working directory: "${target}"`,
-				);
-			}
+		const climbing = `../../${sibling}/f.txt`;
+		for (const toolName of ["write", "edit"]) {
+			const result = await toolCall({ toolName, input: { path: climbing } }, handlerContext());
+			expect(result, toolName).toMatchObject({ block: true });
+			expect(result?.reason, toolName).toContain(`Blocked write outside project working directory: "${target}"`);
 		}
-		// With a leading space the first segment is a directory named ` ..`, so Pi stays inside the project.
-		expect(
-			await toolCall({ toolName: "write", input: { path: ` ../../${sibling}/f.txt` } }, handlerContext()),
-		).toBeUndefined();
+		// With a leading space or `@` the first segment is a directory named ` ..` or `@..`, so Pi stays inside the project.
+		for (const prefix of [" ", "@"]) {
+			expect(await toolCall({ toolName: "write", input: { path: `${prefix}${climbing}` } }, handlerContext()), prefix).toBeUndefined();
+		}
 	});
 
 	it("follows a dangling symlink's target text the way the OS does", async () => {

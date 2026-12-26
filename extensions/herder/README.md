@@ -24,7 +24,7 @@ Agents work in disposable git worktrees, and writing steps produce commits on hi
 ## Requirements
 
 - Git 2.38 or newer (`git merge-tree --write-tree`). Herder checks the version and fails with a clear message.
-- Node >=22.19.0 and Pi >=1.3.0.
+- Node >=22.19.0 and Pi >=1.11.0.
 - A git repository with at least one commit.
 - An interactive session (TUI or RPC) for user confirmations: approving the goal, confirming delivery, and confirming a model-initiated abort. All three are refused in print and JSON modes.
 

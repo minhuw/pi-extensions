@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 
 type Frame = Record<string, unknown>;
-it("uses Pi 1.3's real RPC transport without a model call or a terminal hook", async () => {
+it("uses Pi's real RPC transport without a model call or a terminal hook", async () => {
 	const root = mkdtempSync(join(tmpdir(), "orca-pi-rpc-compat-"));
 	const agentDir = join(root, "agent");
 	mkdirSync(agentDir);

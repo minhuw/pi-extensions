@@ -107,32 +107,13 @@ export function resolveLiteralPath(targetPath: string, baseCwd: string, mode?: "
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
 /**
- * The spelling Pi's file tools used before 1.11: Unicode spaces become plain spaces, one leading
- * `@` is dropped, `~` is expanded, and a `file://` URL becomes its filesystem path (throwing when
- * the URL names no local file).
+ * The path Pi's `write` tool creates: `~` is expanded and a `file://` URL becomes its filesystem path
+ * (throwing when the URL names no local file). Everything else, such as a leading `@`, is literal.
  */
 export function normalizeFileToolPath(rawPath: string): string {
-	let normalized = rawPath.replace(UNICODE_SPACES, " ");
-	if (normalized.startsWith("@")) {
-		normalized = normalized.slice(1);
-	}
-	if (normalized === "~") return os.homedir();
-	if (normalized.startsWith("~/")) return path.join(os.homedir(), normalized.slice(2));
-	return /^file:\/\//.test(normalized) ? fileURLToPath(normalized) : normalized;
-}
-
-/**
- * Spellings a `write` / `edit` path can name. Pi 1.11 keeps a leading `@` and Unicode spaces; older
- * versions use `normalizeFileToolPath`. `~` and `file://` are expanded either way. Both are returned
- * when they differ, legacy first, so a guard can cover the path either version writes.
- */
-export function fileToolPathSpellings(rawPath: string): string[] {
-	const legacy = normalizeFileToolPath(rawPath);
-	let current = rawPath;
-	if (current === "~") current = os.homedir();
-	else if (current.startsWith("~/")) current = path.join(os.homedir(), current.slice(2));
-	else if (/^file:\/\//.test(current)) current = fileURLToPath(current);
-	return current === legacy ? [legacy] : [legacy, current];
+	if (rawPath === "~") return os.homedir();
+	if (rawPath.startsWith("~/")) return path.join(os.homedir(), rawPath.slice(2));
+	return /^file:\/\//.test(rawPath) ? fileURLToPath(rawPath) : rawPath;
 }
 
 /** The first entry Pi's edit lookup finds, varying only the supplied path, before expanding `~`. */
@@ -143,10 +124,8 @@ export function editFileToolPath(rawPath: string, cwd: string): string {
 		return [value, value.replace(/ (AM|PM)\./gi, "\u202F$1."), nfd, value.replace(/'/g, "’"), nfd.replace(/'/g, "’")];
 	};
 	const candidates = [...variants(input), ...variants(input.replace(UNICODE_SPACES, " "))];
-	const expand = (value: string) => value === "~" ? os.homedir()
-		: value.startsWith("~/") ? path.join(os.homedir(), value.slice(2)) : value;
 	for (const candidate of candidates) {
-		const expanded = expand(candidate);
+		const expanded = normalizeFileToolPath(candidate);
 		try {
 			fs.lstatSync(path.resolve(cwd, expanded));
 			return expanded;
@@ -154,7 +133,7 @@ export function editFileToolPath(rawPath: string, cwd: string): string {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return expanded;
 		}
 	}
-	return expand(input);
+	return normalizeFileToolPath(rawPath);
 }
 
 export function workspacesDir(cwd: string): string {

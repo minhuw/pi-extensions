@@ -54,7 +54,7 @@ The [pika server](services/pika/README.md) serves this documentation publicly at
 
 ## Install
 
-You need Node 22.19.0 or newer and Pi 1.3.0 or newer. Herder also needs git 2.38 or newer.
+You need Node 22.19.0 or newer and Pi 1.11.0 or newer. Herder also needs git 2.38 or newer.
 
 ```bash
 pi install git:github.com/minhuw/pi-extensions
@@ -87,7 +87,7 @@ npm test           # offline tests for every extension
 npm run typecheck
 ```
 
-Development dependencies target Pi SDK 1.11.0. Runtime compatibility starts at Pi 1.3.0. [AGENTS.md](AGENTS.md) lists the test command for each extension.
+Development dependencies target Pi SDK 1.11.0, the oldest supported version. [AGENTS.md](AGENTS.md) lists the test command for each extension.
 
 To work on an extension, install your local checkout as shown above and edit it in place. Pi loads the TypeScript directly; run `/reload` to pick up changes.
 

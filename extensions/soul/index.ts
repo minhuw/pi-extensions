@@ -262,25 +262,15 @@ const stateOf = (content: unknown): boolean | undefined =>
 
 /**
  * What the model sees on the next request: the latest `soul` message in Pi's session projection, else `base`.
- * Compaction or context edits can drop an earlier switch message from the projection; undefined on Pi 1.3 and 1.4.
+ * Compaction or context edits can drop an earlier switch message from the projection.
  */
-function readSeen(ctx: ExtensionContext, base: boolean): boolean | undefined {
-	if (typeof ctx.sessionManager.buildSessionProjection !== "function") return undefined;
+function readSeen(ctx: ExtensionContext, base: boolean): boolean {
 	let seen: boolean | undefined;
 	for (const { sourceEntry, messages } of ctx.sessionManager.buildSessionProjection().entries) {
 		if (sourceEntry.type !== "custom_message" || sourceEntry.customType !== ENTRY) continue;
 		for (const message of messages) seen = stateOf("content" in message ? message.content : undefined) ?? seen;
 	}
 	return seen ?? base;
-}
-
-/** What the model was last told on the branch, whether compacted away or not (for Pi 1.3 and 1.4). */
-function readTold(ctx: ExtensionContext, base: boolean): boolean {
-	let told: boolean | undefined;
-	for (const entry of ctx.sessionManager.getBranch()) {
-		if (entry.type === "custom_message" && entry.customType === ENTRY) told = stateOf(entry.content) ?? told;
-	}
-	return told ?? base;
 }
 
 function parseBoolArg(value: string): boolean | undefined {
@@ -391,10 +381,7 @@ export default function soulExtension(pi: ExtensionAPI): void {
 
 		// Set on every run: Pi diffs each run's sections against the transcript, so a missing one would be removed.
 		if (state.base) event.systemPromptOptions.sections.soul = SECTION_TEXT;
-		const base = state.base ?? false;
-		const seen = readSeen(ctx, base);
-		const send = seen === undefined ? active !== base || readTold(ctx, base) !== active : seen !== active;
-		return send ? hidden(active ? ON_TEXT : OFF_TEXT) : undefined;
+		return readSeen(ctx, state.base ?? false) !== active ? hidden(active ? ON_TEXT : OFF_TEXT) : undefined;
 	});
 
 	pi.registerCommand("soul", {

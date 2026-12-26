@@ -327,17 +327,9 @@ export class SandboxSession {
 		const content = root.failure
 			? "Command launches are blocked until the user fixes the sandbox setting."
 			: modeText(root.setting.enabled);
-		if (typeof this.manager.buildSessionProjection === "function") {
-			const entries = this.manager.buildSessionProjection().entries;
-			const seen = entries.findLast(({ sourceEntry, messages }) =>
-				sourceEntry.type === "custom_message" && sourceEntry.customType === SANDBOX_ENTRY && messages.length > 0);
-			if (seen?.messages.some((message) => "content" in message && message.content === content)) return;
-		} else {
-			// Pi 1.3 and 1.4 predate projections and context edits.
-			const entries = this.manager.buildContextEntries?.() ?? this.manager.getBranch();
-			const seen = entries.findLast((entry) => entry.type === "custom_message" && entry.customType === SANDBOX_ENTRY);
-			if (seen?.type === "custom_message" && seen.content === content) return;
-		}
+		const seen = this.manager.buildSessionProjection().entries.findLast(({ sourceEntry, messages }) =>
+			sourceEntry.type === "custom_message" && sourceEntry.customType === SANDBOX_ENTRY && messages.length > 0);
+		if (seen?.messages.some((message) => "content" in message && message.content === content)) return;
 		return { message: { customType: SANDBOX_ENTRY, content, display: false } };
 	}
 

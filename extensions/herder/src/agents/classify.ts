@@ -1,5 +1,4 @@
-import * as piAi from "@earendil-works/pi-ai";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { type AssistantMessage, isRetryableAssistantError } from "@earendil-works/pi-ai";
 import { AgentError, type ErrorClass } from "../types.ts";
 
 // Order matters: a per-minute/second quota is a rate limit; any other quota exhaustion often arrives as a 429 and must not be retried.
@@ -10,9 +9,6 @@ const MESSAGE_RULES: [ErrorClass, RegExp][] = [
 	["auth", /\b40[13]\b|unauthori[sz]ed|forbidden|authentication|invalid[_ ](?:api[_ ]?key|x-api-key|token|credentials?)|incorrect api key|(?:missing|no) api key|api key (?:is )?(?:missing|invalid|not (?:found|set|configured))|no (?:model )?credentials|not logged in|(?:oauth )?token (?:has )?expired/i],
 	["transient", /\b(?:500|502|503|504|520|522|524|529)\b|overloaded|internal server error|bad gateway|service unavailable|gateway time-?out|temporarily unavailable|econnreset|econnrefused|econnaborted|etimedout|epipe|eai_again|enotfound|socket hang up|fetch failed|network error|connection (?:reset|closed|refused|error|terminated)|premature close|stream (?:ended|closed|interrupted|disconnected)|ended without|timed out|timeout|\bterminated\b|other side closed|provider returned (?:an )?error|server[_ ]error|internal error/i],
 ];
-
-// Absent from older pi-ai releases; a namespace read keeps the module loadable there.
-const { isRetryableAssistantError } = piAi as Partial<Pick<typeof piAi, "isRetryableAssistantError">>;
 
 function statusClass(status: number): ErrorClass | undefined {
 	if (status === 429) return "rate_limit";
@@ -26,7 +22,7 @@ function statusClass(status: number): ErrorClass | undefined {
 export function classifyMessage(message: string): ErrorClass {
 	const matched = MESSAGE_RULES.find(([, pattern]) => pattern.test(message))?.[0];
 	if (matched) return matched;
-	return isRetryableAssistantError?.({ stopReason: "error", errorMessage: message } as AssistantMessage) ? "transient" : "fatal";
+	return isRetryableAssistantError({ stopReason: "error", errorMessage: message } as AssistantMessage) ? "transient" : "fatal";
 }
 
 /** `AgentError` keeps its class; other errors are classified by HTTP status and message. */

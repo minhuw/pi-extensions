@@ -146,26 +146,15 @@ const stateOf = (content: unknown) => typeof content !== "string" ? undefined
 /**
  * The state the model sees: what the latest swarm message in the context Pi builds from the branch says, else the
  * section's. Pi's projection leaves out what the latest compaction replaced with its summary (the entries before its
- * kept range) and what a context edit omits, so a message on the branch can be gone from it. Undefined in Pi 1.3 and
- * 1.4, which have no projection.
+ * kept range) and what a context edit omits, so a message on the branch can be gone from it.
  */
-function readSeen(ctx: ExtensionContext, base: string): string | undefined {
-	if (typeof ctx.sessionManager.buildSessionProjection !== "function") return undefined;
+function readSeen(ctx: ExtensionContext, base: string): string {
 	let seen: string | undefined;
 	for (const { sourceEntry, messages } of ctx.sessionManager.buildSessionProjection().entries) {
 		if (sourceEntry.type !== "custom_message" || sourceEntry.customType !== NAME) continue;
 		for (const message of messages) seen = stateOf("content" in message ? message.content : undefined) ?? seen;
 	}
 	return seen ?? base;
-}
-
-/** What the model was last told on the branch, whether it still sees it or not: the latest swarm message, else the section. */
-function readTold(ctx: ExtensionContext, base: string): string {
-	let told: string | undefined;
-	for (const entry of ctx.sessionManager.getBranch()) {
-		if (entry.type === "custom_message" && entry.customType === NAME) told = stateOf(entry.content) ?? told;
-	}
-	return told ?? base;
 }
 
 const configPath = () => join(getAgentDir(), "swarm.json");
@@ -308,14 +297,11 @@ export function registerSwarm(pi: ExtensionAPI, arenaActivity?: (ctx: ExtensionC
 		}
 		// Set on every run: Pi diffs each run's sections against the transcript, so a missing one would be removed.
 		if (state.base) event.systemPromptOptions.sections[NAME] = SECTION_TEXT;
-		const base = state.base ? ON_TEXT : OFF_TEXT;
 		const next = state.active === NAME ? ON_TEXT : state.active === "off" ? OFF_TEXT : foremanPrompt(state.active, arenaConcurrency(ctx));
-		const seen = readSeen(ctx, base);
-		// Without a projection, repeat while the switch differs from the section, so a compaction cannot drop it for long.
-		const told = seen ?? readTold(ctx, base);
-		if (told === next && (seen !== undefined || next === base)) return undefined;
+		const seen = readSeen(ctx, state.base ? ON_TEXT : OFF_TEXT);
+		if (seen === next) return undefined;
 		// The legacy section grants precedence to a later swarm mode message. Keep that custom type for both modes.
-		if (told.startsWith(FOREMAN_PREFIX) && typeof state.active !== "object") {
+		if (seen.startsWith(FOREMAN_PREFIX) && typeof state.active !== "object") {
 			return hidden(`${next} Foreman mode is off. Ignore earlier Foreman instructions and worker slots.`);
 		}
 		return hidden(next);

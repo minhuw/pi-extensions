@@ -146,19 +146,6 @@ async function reopen(h: Harness, mode?: ExtensionContext["mode"]) {
 /** The latest user message on the branch. */
 const lastPrompt = (h: Harness) => h.session.sessionManager.getBranch().filter((entry) => entry.type === "message" && entry.message.role === "user").at(-1)!;
 
-/** Take `buildSessionProjection` away from the extensions' `ctx.sessionManager`, as in Pi 1.3 and 1.4. Pi keeps its own reference. */
-function withoutProjection(h: Harness) {
-	const runner = h.session.extensionRunner as unknown as { sessionManager: SessionManager };
-	runner.sessionManager = new Proxy(runner.sessionManager, {
-		get: (target, property) => {
-			if (property === "buildSessionProjection") return undefined;
-			const value: unknown = Reflect.get(target, property, target);
-			return typeof value === "function" ? value.bind(target) : value;
-		},
-		has: (target, property) => property !== "buildSessionProjection" && Reflect.has(target, property),
-	});
-}
-
 /** Answer the next requests with `reply`, called while the request is in flight. */
 const script = (h: Harness, reply: (call: number) => ReturnType<FauxResponseFactory>) => {
 	let call = 0;
@@ -562,42 +549,6 @@ describe("sessions that predate the extension", () => {
 		expectSamePrefix(second, first);
 		expect(afterPrompt(second, "two")).toEqual([]);
 		expect(swarmMessages(second)).toEqual([ON_MESSAGE]);
-	});
-});
-
-describe("in Pi 1.3 and 1.4, without a session projection", () => {
-	it("repeats the on message with every run while the switch differs from the section, and sends one off message on return", async () => {
-		const projections: string[] = [];
-		const h = await start({ register: (pi) => { pi.on("before_agent_start", (_event, ctx) => { projections.push(typeof ctx.sessionManager.buildSessionProjection); }); } });
-		withoutProjection(h);
-		await h.run("one");
-		await h.command("/swarm on");
-		const on = await h.run("two");
-		expect(afterPrompt(on, "two")).toEqual([ON_MESSAGE]);
-		const again = await h.run("three");
-		expectSamePrefix(again, on);
-		expect(afterPrompt(again, "three")).toEqual([ON_MESSAGE]);
-		await h.session.compact();
-		expect(afterPrompt(await h.run("four"), "four")).toEqual([ON_MESSAGE]);
-		await h.command("/swarm off");
-		expect(afterPrompt(await h.run("five"), "five")).toEqual([OFF_MESSAGE]);
-		expect(afterPrompt(await h.run("six"), "six")).toEqual([]);
-		expect(projections).toEqual(Array(6).fill("undefined"));
-		expect(h.errors).toEqual([]);
-	});
-
-	it("repeats the off message with every run in a session whose section carries swarm mode", async () => {
-		const h = await start();
-		withoutProjection(h);
-		await h.command("/swarm on");
-		expect((await h.run("one")).system).toContain(SECTION);
-		await h.command("/swarm off");
-		expect(afterPrompt(await h.run("two"), "two")).toEqual([OFF_MESSAGE]);
-		expect(afterPrompt(await h.run("three"), "three")).toEqual([OFF_MESSAGE]);
-		await h.command("/swarm on");
-		expect(afterPrompt(await h.run("four"), "four")).toEqual([ON_MESSAGE]);
-		expect(afterPrompt(await h.run("five"), "five")).toEqual([]);
-		expect(h.errors).toEqual([]);
 	});
 });
 

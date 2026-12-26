@@ -20,7 +20,7 @@ import {
 	extractAgentDesktopWriteTargets,
 	extractWorkspaceNameFromPath,
 	normalizeAgentDesktopCwd,
-	fileToolPathSpellings,
+	normalizeFileToolPath,
 	policyFilePath,
 	type ProjectPolicy,
 	readProjectPolicy,
@@ -484,32 +484,18 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 			const input = event.input as { path?: unknown; file_path?: unknown } | undefined;
 			const rawPath = typeof input?.path === "string" ? input.path : typeof input?.file_path === "string" ? input.file_path : undefined;
 			if (!rawPath) return undefined;
-			// Check the legacy target and the target current Pi actually writes.
-			let filePaths: string[];
+			let filePath: string;
 			try {
-				filePaths = fileToolPathSpellings(rawPath);
-				if (event.toolName === "edit") {
-					const selected = editFileToolPath(rawPath, ctx.cwd);
-					let legacy = filePaths[0]!;
-					if (selected !== filePaths[filePaths.length - 1] && selected !== legacy) {
-						try {
-							fs.lstatSync(resolve(ctx.cwd, legacy));
-						} catch (error) {
-							// An absent legacy entry cannot be edited; don't prompt for it before the real target.
-							if ((error as NodeJS.ErrnoException).code === "ENOENT") legacy = selected;
-						}
-					}
-					filePaths = [...new Set([legacy, selected])];
-				}
+				filePath = event.toolName === "edit" ? editFileToolPath(rawPath, ctx.cwd) : normalizeFileToolPath(rawPath);
 			} catch (error) {
 				return {
 					block: true,
 					reason: `Blocked write to "${rawPath}": ${error instanceof Error ? error.message : String(error)}`,
 				};
 			}
-			targetPaths = filePaths;
-			localWritePaths = filePaths.map((filePath) => resolveLiteralPath(filePath, ctx.cwd, "entry"));
-			workspaceTouchPaths = filePaths;
+			targetPaths = [filePath];
+			localWritePaths = [resolveLiteralPath(filePath, ctx.cwd, "entry")];
+			workspaceTouchPaths = [filePath];
 		} else if (event.toolName === "agent_browser") {
 			const input = event.input as { argv?: unknown; cwd?: unknown } | undefined;
 			const argv = Array.isArray(input?.argv)

@@ -1,6 +1,6 @@
 # Subagents (vendored)
 
-Subagents delegates tasks to a configurable fleet of Pi agents. This collection maintains an editable fork of [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents), with individual agents available by default and scripted workflows available after explicit opt-in. Requires **Pi >=1.3.0**.
+Subagents delegates tasks to a configurable fleet of Pi agents. This collection maintains an editable fork of [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents), with individual agents available by default and scripted workflows available after explicit opt-in. Requires **Pi >=1.11.0**.
 
 ## Upstream pin
 

@@ -2106,47 +2106,6 @@ describe("control characters in a name", () => {
 	});
 });
 
-describe("a Pi without session projections", () => {
-	/** `pi` whose handlers get a session manager with no `buildSessionProjection`, as in Pi 1.3 and 1.4. Pi keeps its own. */
-	const withoutProjection = (pi: ExtensionAPI, hidden: { count: number }): ExtensionAPI => {
-		const bound = <T extends object>(target: T, key: string | symbol) => {
-			const value = Reflect.get(target, key) as unknown;
-			return typeof value === "function" ? value.bind(target) : value;
-		};
-		const hide = (ctx: ExtensionContext) => new Proxy(ctx, {
-			get: (target, key) => key !== "sessionManager" ? bound(target, key) : new Proxy(target.sessionManager, {
-				get: (manager, name) => {
-					if (name !== "buildSessionProjection") return bound(manager, name);
-					hidden.count++;
-					return undefined;
-				},
-			}),
-		});
-		return new Proxy(pi, {
-			get: (target, key) => key !== "on" ? bound(target, key)
-				: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) => target.on(event as never, ((payload: unknown, ctx: ExtensionContext) => handler(payload, hide(ctx))) as never),
-		});
-	};
-
-	it("sends the switch message to every run, and the reset once", async () => {
-		await writeConfig({ default: "English" });
-		const hidden = { count: 0 };
-		const h = await start({ extension: false, register: (pi) => { languageExtension(withoutProjection(pi, hidden)); } });
-		await h.run("one");
-		await h.command("/language Deutsch");
-		expect(afterPrompt(await h.run("two"), "two")).toEqual([switchMessage("Deutsch")]);
-		const third = await h.run("three");
-		expect(afterPrompt(third, "three")).toEqual([switchMessage("Deutsch")]);
-		expect(languageMessages(third)).toEqual([switchMessage("Deutsch"), switchMessage("Deutsch")]);
-		expect(hidden.count).toBeGreaterThanOrEqual(2);
-		await h.command("/language reset");
-		expect(afterPrompt(await h.run("four"), "four")).toEqual([resetMessage("English")]);
-		expect(afterPrompt(await h.run("five"), "five")).toEqual([]);
-		expect(third.system).toContain(section("English"));
-		expect(h.errors).toEqual([]);
-	});
-});
-
 it("leaves the system prompt to Pi and imports no other extension", async () => {
 	const source = await readFile(extensionPath, "utf8");
 	expect(source).not.toMatch(/forceSystemPrompt|\bsystemPrompt\s*:/);

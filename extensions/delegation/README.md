@@ -91,7 +91,7 @@ Each session decides at its first prompt whether its system prompt carries swarm
 - Turning it off in a session whose section carries it sends a hidden "mode is off" message with the next prompt.
 - Returning to the section's state sends one hidden message that cancels the earlier ones.
 
-Appending a message leaves Magpie's cached prefix intact; changing a section would require caching the context again. Each hidden message is sent once and again only when the model can no longer see it: after a compaction drops it, or after `/tree` or a fork moves to a branch that does not hold it. Pi 1.3 and 1.4 cannot show the extension what a compaction dropped, so there the message goes with every prompt while the switch differs from the section.
+Appending a message leaves Magpie's cached prefix intact; changing a section would require caching the context again. Each hidden message is sent once and again only when the model can no longer see it: after a compaction drops it, or after `/tree` or a fork moves to a branch that does not hold it.
 
 - A switch takes effect with the next prompt.
 - The state is stored in the session file, so it survives `/reload` and resuming. `/tree` and forks take the state of the point they land on.

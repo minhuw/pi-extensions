@@ -1,6 +1,6 @@
 # Installation
 
-Install the collection as one Pi package to load its extensions, prompts, and skills. You need Node.js **22.19.0 or newer** and **Pi 1.3.0 or newer**. [Herder](../extensions/herder/README.md) additionally needs Git **2.38 or newer** and a repository with at least one commit.
+Install the collection as one Pi package to load its extensions, prompts, and skills. You need Node.js **22.19.0 or newer** and **Pi 1.11.0 or newer**. [Herder](../extensions/herder/README.md) additionally needs Git **2.38 or newer** and a repository with at least one commit.
 
 ## Install in Pi
 

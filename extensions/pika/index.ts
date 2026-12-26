@@ -247,7 +247,6 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		return undefined;
 	});
 
-	// Older Pi versions without these events keep the handlers and never call them.
 	pi.on("after_provider_response", (_event, ctx) => {
 		guard(() => owned(ctx)?.onResponse());
 	});

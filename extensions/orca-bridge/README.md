@@ -1,6 +1,6 @@
 # Orca bridge
 
-Keep an Orca terminal pane marked busy while Pi's main agent or background extension work remains active. This Pi ≥1.3 extension maintains Orca-compatible terminal titles, provides `/orca-status` diagnostics, and adds `/orca-open` and `/orca-diff` navigation commands. An optional [Pi Activity companion plugin](plugin/README.md) adds a native Orca sidebar and status bar with session state, background agents, and workflow progress. The bridge has no runtime dependency on Subagents.
+Keep an Orca terminal pane marked busy while Pi's main agent or background extension work remains active. This extension maintains Orca-compatible terminal titles, provides `/orca-status` diagnostics, and adds `/orca-open` and `/orca-diff` navigation commands. An optional [Pi Activity companion plugin](plugin/README.md) adds a native Orca sidebar and status bar with session state, background agents, and workflow progress. The bridge has no runtime dependency on Subagents.
 
 The collection registers this extension automatically. It activates only inside an Orca pane. Load `extensions/orca-bridge/index.ts` through Pi's extension configuration when using it separately, or try it directly:
 
