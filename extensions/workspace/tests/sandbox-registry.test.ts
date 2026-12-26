@@ -196,15 +196,54 @@ describe("resuming protected leases", () => {
 		const entries = await readRegistry(cwd);
 		delete entries[1].closedAt; // Neither a close nor a known dead pid.
 		await writeRegistry(cwd, entries);
-		await touchWorkspace(cwd, { name: "legacy", source: "tool", sessionId: parent.id, pinned: true });
-		await close();
 		const before = await readRegistry(cwd);
 		await reopenOwnedWorkspaces(cwd, access(child, parent));
 		await reopenOwnedWorkspaces(cwd, access({ ...parent, owner: "copy" }));
 		expect(await readRegistry(cwd)).toEqual(before);
+		await touchWorkspace(cwd, { name: "legacy", source: "tool", sessionId: parent.id, pinned: true });
+		await close();
+		const legacy = (await readRegistry(cwd))[2];
 		await reopen();
 		expect((await register()).roots).toEqual([workspace("owned")]);
-		expect((await readRegistry(cwd)).slice(1)).toEqual(before.slice(1));
+		const after = await readRegistry(cwd);
+		expect(after[1]).toEqual(before[1]);
+		expect(after[2]).toEqual({ ...legacy, pid: process.pid, pidStart: after[2].pidStart, closedAt: undefined });
+		expect(after[2].owner).toBeUndefined();
+	});
+
+	it("reopens only eligible ownerless entries without granting access", async () => {
+		for (const name of ["valid", "identified", "released", "other", "held", "moved", "replaced", "missing", "link", "live", "unknown"]) {
+			await touchWorkspace(cwd, { name, sessionId: parent.id, pinned: true });
+		}
+		await close();
+		const entries = await readRegistry(cwd);
+		const byName = (name: string) => entries.find((entry) => entry.name === name)!;
+		byName("identified").directoryId = directoryIdentity(workspace("identified"));
+		byName("released").releasedAt = byName("released").closedAt;
+		byName("other").sessionId = stranger.id;
+		byName("held").directoryId = directoryIdentity(workspace("held"));
+		byName("held").holds = [{ id: "hold", hostPid: process.pid }];
+		byName("moved").path = workspace("valid");
+		byName("replaced").directoryId = directoryIdentity(workspace("replaced"));
+		fs.renameSync(workspace("replaced"), path.join(cwd, "old"));
+		fs.mkdirSync(workspace("replaced"));
+		fs.rmdirSync(workspace("missing"));
+		fs.rmdirSync(workspace("link"));
+		fs.symlinkSync(workspace("valid"), workspace("link"));
+		delete byName("live").closedAt;
+		byName("live").pid = process.ppid;
+		delete byName("unknown").closedAt;
+		await writeRegistry(cwd, entries);
+		await reopen();
+		const after = await readRegistry(cwd);
+		for (const name of ["valid", "identified"]) {
+			const entry = after.find((item) => item.name === name)!;
+			expect(entry.pid).toBe(process.pid);
+			expect(entry.closedAt).toBeUndefined();
+			expect(entry.owner).toBeUndefined();
+		}
+		expect(after.slice(2)).toEqual(entries.slice(2));
+		expect((await register()).roots).toEqual([]);
 	});
 
 	it("checks the caller after waiting for the registry lock and never reopens a deactivated session", async () => {
@@ -337,6 +376,24 @@ describe("resuming protected leases", () => {
 		await reopen();
 		expect((await register()).roots).toEqual(["a", "b", "c", "open"].map(workspace));
 		await expect(register("extra")).rejects.toBeInstanceOf(WorkspaceQuotaError);
+	});
+
+	it("applies the existing resume quota to ownerless entries and still reopens pins", async () => {
+		await register("a", "b", "c");
+		await touchWorkspace(cwd, { name: "legacy", sessionId: parent.id, pinned: true });
+		await touchWorkspace(cwd, { name: "pin", sessionId: parent.id, pinned: true });
+		await close();
+		const entries = await readRegistry(cwd);
+		entries.find((entry) => entry.name === "legacy")!.pinned = false;
+		await writeRegistry(cwd, entries);
+		const held = heldWorkspaceNames(entries, parent.id);
+		await reopen();
+		const after = await readRegistry(cwd);
+		expect(heldWorkspaceNames(after, parent.id)).toEqual(held);
+		expect(after.find((entry) => entry.name === "legacy")).toEqual(entries.find((entry) => entry.name === "legacy"));
+		expect(after.find((entry) => entry.name === "pin")).toMatchObject({ pid: process.pid });
+		expect(after.find((entry) => entry.name === "pin")!.closedAt).toBeUndefined();
+		expect((await register()).roots).toEqual(["a", "b", "c"].map(workspace));
 	});
 
 	it("preserves running and uncertain holds through close and resume until confirmed exit", async () => {

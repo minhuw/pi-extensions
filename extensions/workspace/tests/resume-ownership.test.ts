@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -5,8 +6,9 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/provid
 import { createEventBus, SessionManager, type EventBus } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SANDBOX_EVENT, type SandboxAuthority, type SandboxRequest } from "../../sandbox-contract.ts";
+import { runWorkspaceGc } from "../gc.ts";
 import { workspacesDir } from "../policy.ts";
-import { readRegistry, touchWorkspace } from "../registry.ts";
+import { readRegistry, touchWorkspace, writeRegistry } from "../registry.ts";
 import { createWorkspaceSandbox, startWorkspaceSession, type WorkspaceSandbox, type WorkspaceSessionHarness } from "./support/session-harness.ts";
 
 let fixture: WorkspaceSandbox;
@@ -26,10 +28,10 @@ afterEach(async () => {
 	await fixture.cleanup();
 });
 
-async function start(file?: string) {
+async function start(file?: string, sandbox = true) {
 	const { agentDir, sessionDir } = fixture;
 	const h = await startWorkspaceSession({ cwd, agentDir, sessionDir, eventBus: bus,
-		...(file ? { sessionManager: SessionManager.open(file, sessionDir) } : { sandbox: true }) });
+		...(file ? { sessionManager: SessionManager.open(file, sessionDir) } : { sandbox }) });
 	sessions.push(h);
 	expect(h.errors).toEqual([]);
 	return h;
@@ -92,6 +94,36 @@ it("claims a legacy pin only after confirmation, then restores it and a managed 
 	expect((await workspace(resumed, "create", "legacy")).isError).toBe(false);
 	expect(prompt).not.toHaveBeenCalled();
 	expect(resumed.prompts).toEqual([]);
+});
+
+it("retains an ownerless workspace after an off-sandbox session resumes, runs Bash, and crashes", async () => {
+	const first = await start(undefined, false);
+	expect((await workspace(first, "create", "bash")).isError).toBe(false);
+	const file = first.session.sessionManager.getSessionFile()!;
+	await first.dispose();
+	const ttlMs = 60_000;
+	const old = new Date(Date.now() - 2 * ttlMs).toISOString();
+	await writeRegistry(cwd, (await readRegistry(cwd)).map((entry) => ({ ...entry, ttlMs, closedAt: old, lastAccessedAt: old })));
+
+	const resumed = await start(file);
+	const reopened = (await readRegistry(cwd))[0];
+	expect(reopened).toMatchObject({ pid: process.pid });
+	expect(reopened.closedAt).toBeUndefined();
+	expect(reopened.owner).toBeUndefined();
+	resumed.faux.setResponses([
+		fauxAssistantMessage([fauxToolCall("bash", { command: `printf work > ${JSON.stringify(join(root("bash"), "result"))}` })]),
+		fauxAssistantMessage("done"),
+	]);
+	await resumed.session.prompt("work");
+	expect(resumed.toolResults().at(-1)!.isError).toBe(false);
+	expect(await readFile(join(root("bash"), "result"), "utf8")).toBe("work");
+	const pid = spawnSync(process.execPath, ["-e", ""]).pid!;
+	await writeRegistry(cwd, (await readRegistry(cwd)).map((entry) => ({ ...entry, pid, pidStart: { pid, start: "1" } })));
+	const noticed = Date.now();
+	expect((await runWorkspaceGc({ cwd, now: noticed })).removed).toEqual([]);
+	expect((await readRegistry(cwd))[0].closedAt).toBe(new Date(noticed).toISOString());
+	expect((await runWorkspaceGc({ cwd, now: noticed + ttlMs - 1 })).removed).toEqual([]);
+	expect((await runWorkspaceGc({ cwd, now: noticed + ttlMs })).removed.map(({ entry }) => entry.name)).toEqual(["bash"]);
 });
 
 it("denies a same-ID session copy and keeps released or replaced roots out of both authorization paths on genuine resume", async () => {

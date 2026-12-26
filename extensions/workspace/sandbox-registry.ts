@@ -65,17 +65,19 @@ function identity(dir: string): string {
 	return id;
 }
 
-function currentDirectory(root: string, entry: WorkspaceEntry): boolean {
+function currentDirectory(root: string, entry: WorkspaceEntry, allowMissingId = false): boolean {
 	if (entry.path !== path.join(root, entry.name) || entry.name.toLowerCase() === "policy.json") return false;
 	try {
-		return validateWorkspaceName(entry.name) === entry.name && sameDirectory(entry.directoryId, identity(entry.path));
+		const directoryId = identity(entry.path);
+		return validateWorkspaceName(entry.name) === entry.name &&
+			(entry.directoryId ? sameDirectory(entry.directoryId, directoryId) : allowMissingId);
 	} catch {
 		// Missing, replaced or unverifiable directories confer no access, even for the original owner.
 		return false;
 	}
 }
 
-/** Resume only the caller's verified leases. An ancestor must reopen its own workspaces. */
+/** Resume the caller's verified leases, and its ownerless entries for retention only. An ancestor must reopen its own workspaces. */
 export async function reopenOwnedWorkspaces(cwd: string, access: WorkspaceAccess): Promise<void> {
 	if (!fs.lstatSync(registryFilePath(cwd), { throwIfNoEntry: false })) return;
 	await withRegistryLock(cwd, async () => {
@@ -92,8 +94,9 @@ export async function reopenOwnedWorkspaces(cwd: string, access: WorkspaceAccess
 				if (!entry.pinned) open++;
 				continue;
 			}
-			if (entry.owner !== session.owner || !entry.directoryId || holdRetention(entry)) continue;
-			if (!currentDirectory(root, entry)) continue;
+			if (entry.owner && (entry.owner !== session.owner || !entry.directoryId)) continue;
+			if (holdRetention(entry)) continue;
+			if (!currentDirectory(root, entry, !entry.owner)) continue;
 			const directoryId = identity(entry.path);
 			if (state.entries.some((other) => other !== entry && sameDirectory(other.directoryId, directoryId))) continue;
 			candidates.push(entry);

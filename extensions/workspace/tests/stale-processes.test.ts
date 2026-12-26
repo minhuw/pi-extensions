@@ -299,6 +299,57 @@ describe("retention after the owning session ends", () => {
 		expect((await entry("crash")).closedAt).toBeUndefined();
 	});
 
+	it("restarts retention after an ownerless workspace is resumed and its session crashes after Bash", async () => {
+		await touchWorkspace(cwd, { name: "bash", source: "tool", sessionId: session.id, pid: process.pid, ttlMs, now: new Date(0) });
+		await markSessionWorkspacesClosed(cwd, session.id, new Date(1_000), undefined, session.owner);
+		await reopenOwnedWorkspaces(cwd, access); // The previous close is more than a TTL old.
+		expect(await entry("bash")).toMatchObject({ pid: process.pid });
+		expect(await entry("bash")).not.toHaveProperty("closedAt");
+		expect(await entry("bash")).not.toHaveProperty("owner");
+		expect(await roots()).toEqual([]);
+		const bash = spawnSync("/bin/bash", ["-c", "printf work > result"], { cwd: dir("bash") });
+		expect(bash.status).toBe(0);
+		const pid = exitedPid()!;
+		await writeRegistry(cwd, (await readRegistry(cwd)).map((item) => ({ ...item, pid, pidStart: { pid, start: EARLIER } })));
+		const noticed = 100_000;
+		const first = await runWorkspaceGc({ cwd, now: noticed });
+		expect(first.removed).toEqual([]);
+		expect(first.kept).toMatchObject([{ status: "ACTIVE", entry: { closedAt: new Date(noticed).toISOString() } }]);
+		expect(fs.readFileSync(path.join(dir("bash"), "result"), "utf8")).toBe("work");
+		expect((await runWorkspaceGc({ cwd, now: noticed + ttlMs - 1 })).removed).toEqual([]);
+		expect((await runWorkspaceGc({ cwd, now: noticed + ttlMs })).removed.map((report) => report.entry.name)).toEqual(["bash"]);
+	});
+
+	it("restarts retention when an ownerless workspace's session crashed and resumed before any sweep", async () => {
+		const crash = async () => {
+			const pid = exitedPid()!;
+			await writeRegistry(cwd, (await readRegistry(cwd)).map((item) => ({ ...item, pid, pidStart: { pid, start: EARLIER } })));
+		};
+		await touchWorkspace(cwd, { name: "bash", source: "tool", sessionId: session.id, pid: process.pid, ttlMs, now: new Date(0) });
+		await crash();
+		await reopenOwnedWorkspaces(cwd, access);
+		await runWorkspaceGc({ cwd, now: 1_000 });
+		expect(await entry("bash")).toMatchObject({ pid: process.pid });
+		expect(await entry("bash")).not.toHaveProperty("closedAt");
+		expect(await roots()).toEqual([]);
+		await crash();
+		const noticed = 10 * ttlMs;
+		expect((await runWorkspaceGc({ cwd, now: noticed })).removed).toEqual([]);
+		expect((await runWorkspaceGc({ cwd, now: noticed + ttlMs })).removed.map((report) => report.entry.name)).toEqual(["bash"]);
+	});
+
+	it("closes an ownerless workspace again after resume", async () => {
+		await touchWorkspace(cwd, { name: "bash", source: "tool", sessionId: session.id, pid: process.pid, ttlMs, now: new Date(0) });
+		await markSessionWorkspacesClosed(cwd, session.id, new Date(1_000), undefined, session.owner);
+		await reopenOwnedWorkspaces(cwd, access);
+		expect(await entry("bash")).not.toHaveProperty("closedAt");
+		expect(await entry("bash")).toMatchObject({ pid: process.pid });
+		await markSessionWorkspacesClosed(cwd, session.id, new Date(100_000), undefined, session.owner);
+		expect(await entry("bash")).toMatchObject({ closedAt: new Date(100_000).toISOString() });
+		expect(await entry("bash")).not.toHaveProperty("pid");
+		expect(await entry("bash")).not.toHaveProperty("owner");
+	});
+
 	it("does not stamp a live owner, an inconclusive probe, or a lease with no recorded pid", async () => {
 		const live = (await group()).pid!;
 		await touchWorkspace(cwd, { name: "live", source: "tool", ttlMs, pid: live, now: new Date(0) });
