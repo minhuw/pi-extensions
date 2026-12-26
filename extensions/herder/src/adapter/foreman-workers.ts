@@ -98,6 +98,7 @@ export function withForemanWorkers(pi: ExtensionAPI, context: () => ExtensionCon
 				throw new AgentError("rate_limit", error.message, {
 					...(error.cause !== undefined && { cause: error.cause }),
 					...(error.transcriptRef !== undefined && { transcriptRef: error.transcriptRef }),
+					retryImmediately: true,
 				});
 			}
 		},

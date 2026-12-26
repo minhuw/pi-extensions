@@ -256,7 +256,7 @@ For an exact replay, scripts must call `integrate()` serially, from the top leve
 | Check timeout | 10 minutes unless `goal.md` sets one |
 | Script return value in the follow-up | first 4,000 characters; the rest goes to `outputs/` |
 
-Exceeding a cap throws at the call site. A usage-limit error stops new agents in the launch and returns `failed` with class `usage_limit`, except that Foreman without Arena retries with another approved worker that has not reached its limit; when none remains, the launch stops as before. Auth errors, fatal errors, and timeouts are final.
+Exceeding a cap throws at the call site. A usage-limit error stops new agents in the launch and returns `failed` with class `usage_limit`, except that Foreman without Arena retries with another approved worker that has not reached its limit. Each switch starts the next attempt immediately without consuming the transient/rate-limit retry budget. When none remains, the launch stops as before. Auth errors, fatal errors, and timeouts are final.
 
 ## Roles
 

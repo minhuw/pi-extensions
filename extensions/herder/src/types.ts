@@ -6,11 +6,14 @@ export type ErrorClass = "transient" | "rate_limit" | "usage_limit" | "stall" | 
 export class AgentError extends Error {
 	readonly errorClass: ErrorClass;
 	readonly transcriptRef?: string;
-	constructor(errorClass: ErrorClass, message: string, options?: ErrorOptions & { transcriptRef?: string }) {
+	/** Another Foreman worker is ready: start the next attempt at once without consuming the retry budget. */
+	readonly retryImmediately?: true;
+	constructor(errorClass: ErrorClass, message: string, options?: ErrorOptions & { transcriptRef?: string; retryImmediately?: true }) {
 		super(message, options);
 		this.name = "AgentError";
 		this.errorClass = errorClass;
 		if (options?.transcriptRef) this.transcriptRef = options.transcriptRef;
+		if (options?.retryImmediately) this.retryImmediately = true;
 	}
 }
 
@@ -98,7 +101,7 @@ export interface Limits {
 	concurrentAgents: number; concurrentWriters: number;
 	agentsPerLaunch: number; agentsPerRun: number; itemsPerCall: number;
 	timeoutMs: number; stallMs: number;
-	retryBackoffMs: number[];  // one entry per transient/rate-limit retry
+	retryBackoffMs: number[];  // one entry per ordinary transient/rate-limit retry
 	stallRestarts: number;
 }
 

@@ -6,7 +6,7 @@ import { withForemanWorkers } from "../../src/adapter/foreman-workers.ts";
 import { Occurrences } from "../../src/journal/keys.ts";
 import { AgentError, type AgentRunner, type AgentRunRequest, type AgentRunResult } from "../../src/types.ts";
 import { fakeRole } from "../support/fake-runner.ts";
-import { withRun } from "../steps/harness.ts";
+import { TEST_LIMITS, withRun } from "../steps/harness.ts";
 
 type WorkerBinding = { provider: string; modelId: string };
 type QuotaPayload = { respond: (result: Promise<readonly ForemanQuota[]>) => void };
@@ -203,10 +203,105 @@ describe("withForemanWorkers", () => {
 		expect(first).toMatchObject({ status: "ok", text: "first", reused: false });
 		expect(second).toMatchObject({ status: "ok", text: "second", reused: false });
 		expect(fx.calls.map((call) => [call.step?.attempt, call.worker?.modelId])).toEqual([[1, "alpha"], [2, "beta"], [1, "beta"]]);
-		expect(h.sleeps).toEqual([5]);
+		expect(h.sleeps).toEqual([]);
 		expect(h.events().filter((event) => event.t === "step.failed")).toMatchObject([
 			{ attempt: 1, errorClass: "rate_limit", message: "alpha usage limit", final: false, transcriptRef: "outputs/alpha.txt" },
 		]);
+		h.assertClean();
+	}));
+
+	it("switches through every limited worker without spending the retry budget", () => withRun(async (h) => {
+		const workers = ["alpha", "beta", "gamma", "delta", "epsilon"].map((modelId) => ({ provider: "local", modelId }));
+		h.runner.add({ match: "last", files: { "last.txt": "last\n" }, text: "last" });
+		const fx = setup({
+			pool: { workers }, catalog: workers,
+			run(request) {
+				if (request.worker?.modelId !== "epsilon") {
+					throw new AgentError("usage_limit", `${request.worker?.modelId} usage limit`);
+				}
+				return h.runner.run(request);
+			},
+		});
+		serveQuota(fx.events, () => workers.map((_, index) => ({ slot: index + 1, status: "unknown" })));
+		const executor = h.executor({ runner: fx.wrapped });
+
+		const result = await executor.run("last", {}, { launch: 1, occurrences: new Occurrences() });
+		expect(result).toMatchObject({ status: "ok", text: "last", reused: false });
+		expect(fx.calls.map((call) => [call.step?.attempt, call.worker?.modelId])).toEqual([
+			[1, "alpha"], [2, "beta"], [3, "gamma"], [4, "delta"], [5, "epsilon"],
+		]);
+		expect(h.sleeps).toEqual([]);
+		const failures = h.events().filter((event) => event.t === "step.failed");
+		expect(failures.map((event) => [event.attempt, event.errorClass, event.final])).toEqual([
+			[1, "rate_limit", false], [2, "rate_limit", false], [3, "rate_limit", false], [4, "rate_limit", false],
+		]);
+		h.assertClean();
+	}));
+
+	it("keeps three ordinary retries before a worker switch", () => withRun(async (h) => {
+		const workers: WorkerBinding[] = [
+			{ provider: "local", modelId: "alpha" },
+			{ provider: "local", modelId: "beta" },
+		];
+		let alphaCalls = 0;
+		h.runner.add({ match: "recover", files: { "recovered.txt": "ok\n" }, text: "recovered" });
+		const fx = setup({
+			pool: { workers }, catalog: workers,
+			run(request) {
+				if (request.worker?.modelId === "alpha") {
+					alphaCalls++;
+					if (alphaCalls <= 3) throw new AgentError("transient", `transient ${alphaCalls}`);
+					throw new AgentError("usage_limit", "alpha usage limit");
+				}
+				return h.runner.run(request);
+			},
+		});
+		serveQuota(fx.events, () => [
+			{ slot: 1, status: "available" },
+			{ slot: 2, status: "unknown" },
+		]);
+		const executor = h.executor({ runner: fx.wrapped, limits: { ...TEST_LIMITS, retryBackoffMs: [5, 11, 17] } });
+
+		const result = await executor.run("recover", {}, { launch: 1, occurrences: new Occurrences() });
+		expect(result).toMatchObject({ status: "ok", text: "recovered", reused: false });
+		expect(fx.calls.map((call) => [call.step?.attempt, call.worker?.modelId])).toEqual([
+			[1, "alpha"], [2, "alpha"], [3, "alpha"], [4, "alpha"], [5, "beta"],
+		]);
+		expect(h.sleeps).toEqual([5, 11, 17]);
+		const failures = h.events().filter((event) => event.t === "step.failed");
+		expect(failures.map((event) => [event.attempt, event.errorClass, event.final])).toEqual([
+			[1, "transient", false], [2, "transient", false], [3, "transient", false], [4, "rate_limit", false],
+		]);
+		h.assertClean();
+	}));
+
+	it("starts the ordinary retry budget after a worker switch", () => withRun(async (h) => {
+		const workers: WorkerBinding[] = [
+			{ provider: "local", modelId: "alpha" },
+			{ provider: "local", modelId: "beta" },
+		];
+		let betaCalls = 0;
+		h.runner.add({ match: "after switch", files: { "after.txt": "ok\n" }, text: "done" });
+		const fx = setup({
+			pool: { workers }, catalog: workers,
+			run(request) {
+				if (request.worker?.modelId === "alpha") throw new AgentError("usage_limit", "alpha usage limit");
+				if (++betaCalls === 1) throw new AgentError("transient", "beta transient");
+				return h.runner.run(request);
+			},
+		});
+		serveQuota(fx.events, () => [
+			{ slot: 1, status: "unknown" },
+			{ slot: 2, status: "unknown" },
+		]);
+		const executor = h.executor({ runner: fx.wrapped, limits: { ...TEST_LIMITS, retryBackoffMs: [5, 11, 17] } });
+
+		const result = await executor.run("after switch", {}, { launch: 1, occurrences: new Occurrences() });
+		expect(result).toMatchObject({ status: "ok", text: "done", reused: false });
+		expect(fx.calls.map((call) => [call.step?.attempt, call.worker?.modelId])).toEqual([
+			[1, "alpha"], [2, "beta"], [3, "beta"],
+		]);
+		expect(h.sleeps).toEqual([5]);
 		h.assertClean();
 	}));
 
@@ -235,7 +330,7 @@ describe("withForemanWorkers", () => {
 		expect(first).toMatchObject({ status: "failed", error: { class: "usage_limit", message: "beta usage limit" } });
 		expect(await executor.run("later", {}, firstCtx)).toMatchObject({ status: "failed", error: { class: "usage_limit" } });
 		expect(fx.calls.map((call) => call.worker?.modelId)).toEqual(["alpha", "beta"]);
-		expect(h.sleeps).toEqual([5]);
+		expect(h.sleeps).toEqual([]);
 
 		limited = false;
 		const next = await executor.run("next", {}, { launch: 2, occurrences: new Occurrences() });

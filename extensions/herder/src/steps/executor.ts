@@ -80,7 +80,7 @@ class Crash {
 
 const ARENA_FAILURES: Partial<Record<ErrorClass, ArenaFailure>> = { timeout: "timeout", stall: "timeout", usage_limit: "quota", rate_limit: "quota" };
 
-interface Failure { errorClass: ErrorClass | "stopped"; message: string; transcriptRef?: string; session?: StepSessionInfo }
+interface Failure { errorClass: ErrorClass | "stopped"; message: string; transcriptRef?: string; retryImmediately?: true; session?: StepSessionInfo }
 
 /**
  * Journal fields naming an attempt's Pi session; none before the session exists or while its file is unwritten (Pi
@@ -218,7 +218,7 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 			if (signal.aborted) return { errorClass: "stopped", message: error instanceof Error ? error.message : String(signal.reason ?? "stopped") };
 			const message = error instanceof Error ? error.message : String(error);
 			if (!(error instanceof AgentError)) return { errorClass: "fatal", message };
-			return { errorClass: error.errorClass, message, transcriptRef: error.transcriptRef };
+			return { errorClass: error.errorClass, message, transcriptRef: error.transcriptRef, retryImmediately: error.retryImmediately };
 		};
 
 		/** One attempt in a clean worktree at `base`; resolves to the step's result or the attempt's failure. */
@@ -330,9 +330,10 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 				failed(number, outcome, true);
 				return { status: "stopped", key, reused: false };
 			}
-			const backoff = outcome.errorClass === "transient" || outcome.errorClass === "rate_limit" ? limits.retryBackoffMs[retries] : undefined;
+			const immediate = outcome.errorClass === "rate_limit" && outcome.retryImmediately === true;
+			const backoff = !immediate && (outcome.errorClass === "transient" || outcome.errorClass === "rate_limit") ? limits.retryBackoffMs[retries] : undefined;
 			const restart = outcome.errorClass === "stall" && restarts < limits.stallRestarts;
-			const final = backoff === undefined && !restart;
+			const final = !immediate && backoff === undefined && !restart;
 			failed(number, outcome, final);
 			if (final) {
 				return { status: "failed", key, error: { class: outcome.errorClass, message: outcome.message }, reused: false };
@@ -340,7 +341,7 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 			if (backoff !== undefined) {
 				retries++;
 				try { await sleep(backoff, signal); } catch { return stopped(number + 1); }
-			} else restarts++;
+			} else if (!immediate) restarts++;
 		}
 	}
 
