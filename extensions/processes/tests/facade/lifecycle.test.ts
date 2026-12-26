@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_TIMING } from "../../src/bash.ts";
 import { registerProcesses } from "../../src/extension.ts";
 import { CHANGED } from "../../src/footer.ts";
-import { COALESCE_MS } from "../../src/notify.ts";
+import { COALESCE_MS, MESSAGE_TYPE } from "../../src/notify.ts";
 import { MANAGER_KEY, sharedState, withUserStop } from "../../src/state.ts";
 import type { ManagerOptions, ProcessEvent } from "../../src/types.ts";
 import { createBus, createCtx, createPi, FakeManager, info, resetShared } from "./fakes.ts";
@@ -61,6 +61,39 @@ describe("manager lifecycle", () => {
 			vi.useRealTimers();
 		}
 	});
+	it("resends a notice Pi dropped from its queue at settlement, and not one it delivered", async () => {
+		vi.useFakeTimers();
+		try {
+			let idle = false;
+			const ctx = createCtx("session-a", { isIdle: () => idle });
+			const pi = instance();
+			await pi.fire("session_start", { reason: "startup" }, ctx);
+			const exit: ProcessEvent = { type: "exit", requested: false, tail: [], process: info({ status: "exited", exitCode: 1 }) };
+			/** Queues one notice in a running turn. */
+			const queue = async () => {
+				created[0]!.emit(exit);
+				await pi.fire("turn_end", { message: { role: "assistant", stopReason: "toolUse" } }, ctx);
+			};
+			await queue();
+			expect(pi.sent).toHaveLength(1);
+			await pi.fire("message_end", { message: { role: "custom", customType: MESSAGE_TYPE, details: pi.sent[0]!.message.details } }, ctx);
+			idle = true;
+			await pi.fire("agent_settled", {}, ctx);
+			expect(pi.sent).toHaveLength(1);
+
+			// Esc cleared the queue: no message_end comes, and another extension's message does not count.
+			await queue();
+			expect(pi.sent).toHaveLength(2);
+			await pi.fire("message_end", { message: { role: "custom", customType: "other-extension", details: pi.sent[1]!.message.details } }, ctx);
+			await pi.fire("agent_settled", {}, ctx);
+			expect(pi.sent).toHaveLength(3);
+			expect(pi.sent[2]!.message.content).toBe(pi.sent[1]!.message.content);
+			await pi.fire("session_shutdown", { reason: "quit" }, ctx);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("creates one manager on the first session start, with the agent dir and the shell", async () => {
 		const pi = instance();
 		expect(created).toHaveLength(0);
@@ -328,6 +361,8 @@ describe("manager lifecycle", () => {
 			expect(second.pi.sent[0]!.options.triggerTurn).toBe(true);
 			expect(second.pi.sent[0]!.message.details.events).toMatchObject([{ type: completion.startsWith("its wait") ? "wait_done" : "exit", id: "p_1" }]);
 
+			// Pi put the message into the conversation; only one it dropped from its queue waits for the next notifier.
+			for (const { message } of second.pi.sent) await second.pi.fire("message_end", { message: { role: "custom", customType: MESSAGE_TYPE, details: message.details } }, second.ctx);
 			await second.close("reload");
 			const third = await open("a", "reload");
 			await flush();

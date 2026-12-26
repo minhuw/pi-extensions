@@ -113,6 +113,8 @@ export interface Notifier {
 	handle(event: ProcessEvent): void;
 	turnEnd(stopReason: string | undefined): void;
 	settled(): void;
+	/** Pi put one of our sent messages into the conversation; one it dropped from its queue never arrives. */
+	delivered(details: unknown): void;
 	/** Drops anything pending; with `keep`, what would have triggered a turn waits for the session's next notifier. */
 	dispose(keep?: boolean): void;
 }
@@ -132,6 +134,12 @@ export function holdUndelivered(event: ProcessEvent): void {
 /** Routes events for the session `sessionId` running in `ctx`. */
 export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "appendEntry" | "events">, ctx: Pick<ExtensionContext, "hasUI" | "mode" | "ui" | "isIdle" | "signal">, sessionId: string): Notifier {
 	let pending: Pending[] = [];
+	/**
+	 * Batches sent with `triggerTurn`, until Pi reports them in the conversation: it queues them behind other steering
+	 * messages, and Esc clears its queue without a trace. A batch that triggers no turn is never queued, so it is not
+	 * kept here.
+	 */
+	let sent: { batch: Pending[]; details: ProcessEventDetails }[] = [];
 	let timer: ReturnType<typeof setTimeout> | undefined;
 
 	const flush = () => {
@@ -143,6 +151,7 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "appendEnt
 		if (batch.length === 0) return;
 		const details: ProcessEventDetails = { events: batch.map((item) => item.summary) };
 		const triggerTurn = batch.some((item) => item.trigger);
+		if (triggerTurn) sent.push({ batch, details });
 		pi.sendMessage<ProcessEventDetails>(
 			{ customType: MESSAGE_TYPE, content: batch.map((item) => item.summary.text).join("\n\n"), display: true, details },
 			{ deliverAs: "steer", triggerTurn },
@@ -175,8 +184,15 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "appendEnt
 			if (stopReason !== "aborted" && stopReason !== "error" && !ctx.signal?.aborted) flush();
 		},
 		settled() {
+			// What Pi dropped from its queue goes first, ahead of what arrived since.
+			pending.unshift(...sent.flatMap((entry) => entry.batch));
+			sent = [];
 			if (ctx.isIdle()) flush();
 			else arm();
+		},
+		delivered(details) {
+			const index = sent.findIndex((entry) => entry.details === details);
+			if (index !== -1) sent.splice(index, 1);
 		},
 		handle(event) {
 			if (event.type === "changed") return;
@@ -211,8 +227,12 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage" | "appendEnt
 		dispose(keep = false) {
 			clearTimeout(timer);
 			timer = undefined;
-			if (keep) sharedState().undelivered.set(sessionId, pending.filter((item) => item.trigger).map((item) => item.event));
+			if (keep) {
+				const kept = [...sent.flatMap((entry) => entry.batch), ...pending].filter((item) => item.trigger);
+				sharedState().undelivered.set(sessionId, kept.map((item) => item.event));
+			}
 			pending = [];
+			sent = [];
 		},
 	};
 }

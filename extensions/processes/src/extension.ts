@@ -6,7 +6,7 @@ import { getAgentDir, getShellConfig, type ExtensionAPI } from "@earendil-works/
 import { announceChange, serveFooter } from "./footer.ts";
 import { registerBash } from "./bash.ts";
 import { registerBashGuard } from "./guard.ts";
-import { createNotifier, holdUndelivered, type Notifier } from "./notify.ts";
+import { createNotifier, holdUndelivered, MESSAGE_TYPE, type Notifier } from "./notify.ts";
 import { registerRenderers } from "./render.ts";
 import { registerSandbox } from "./sandbox/adapter.ts";
 import { foregroundFactory } from "./sandbox/foreground.ts";
@@ -38,6 +38,11 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 	let notifier: Notifier | undefined;
 	pi.on("turn_end", event => notifier?.turnEnd(event.message.role === "assistant" ? event.message.stopReason : undefined));
 	pi.on("agent_settled", () => notifier?.settled());
+	// Pi queues a steered message behind others and drops what Esc clears, so a batch counts as delivered only here.
+	pi.on("message_end", event => {
+		const { message } = event;
+		if (message.role === "custom" && message.customType === MESSAGE_TYPE) notifier?.delivered(message.details);
+	});
 
 	const gateFor = registerSandbox(pi, requireManager);
 	registerTools(pi, requireManager, gateFor);

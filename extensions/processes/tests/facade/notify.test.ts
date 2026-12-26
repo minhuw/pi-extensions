@@ -349,4 +349,82 @@ describe("createNotifier", () => {
 		vi.advanceTimersByTime(COALESCE_MS);
 		expect(pi.sent).toEqual([]);
 	});
+
+	it("resends a batch Pi dropped from its queue once the session settles, again after a second Esc", () => {
+		let idle = false;
+		const { pi, notifier } = setup("session-a", { isIdle: () => idle });
+		notifier.handle(crash);
+		notifier.turnEnd("toolUse");
+		expect(pi.sent).toHaveLength(1);
+		// Esc: Pi clears its steering queue, so the message never reaches the conversation.
+		idle = true;
+		notifier.settled();
+		expect(pi.sent).toHaveLength(2);
+		expect(pi.sent[1]!.message).toMatchObject({ customType: MESSAGE_TYPE, content: pi.sent[0]!.message.content });
+		expect(pi.sent[1]!.options).toEqual({ deliverAs: "steer", triggerTurn: true });
+		notifier.settled();
+		expect(pi.sent).toHaveLength(3);
+		// Nothing resends on a timer: a notice comes back only after a run ended.
+		vi.advanceTimersByTime(COALESCE_MS * 4);
+		expect(pi.sent).toHaveLength(3);
+	});
+
+	it("sends each batch once when Pi reports it, also several in one run and from idle", () => {
+		let idle = false;
+		const { pi, notifier } = setup("session-a", { isIdle: () => idle });
+		notifier.handle(crash);
+		notifier.turnEnd("toolUse");
+		notifier.handle(ready);
+		notifier.turnEnd("toolUse");
+		expect(pi.sent).toHaveLength(2);
+		for (const { message } of pi.sent) notifier.delivered(message.details);
+		idle = true;
+		notifier.settled();
+		expect(pi.sent).toHaveLength(2);
+
+		const { pi: fromIdle, notifier: idleNotifier } = setup();
+		idleNotifier.handle(crash);
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(fromIdle.sent).toHaveLength(1);
+		idleNotifier.delivered(fromIdle.sent[0]!.message.details);
+		idleNotifier.settled();
+		expect(fromIdle.sent).toHaveLength(1);
+	});
+
+	it("never tracks a batch that triggers no turn, and its arrival leaves a sent one pending", () => {
+		const stop = (): ProcessEvent => ({ type: "exit", requested: true, tail: [], process: info({ status: "stopped" }) });
+		sharedState().userStops.set("p_1", 1);
+		const quiet = setup();
+		quiet.notifier.handle(stop());
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(quiet.pi.sent[0]!.options).toEqual({ deliverAs: "steer", triggerTurn: false });
+		quiet.notifier.settled();
+		expect(quiet.pi.sent).toHaveLength(1);
+
+		let idle = false;
+		const { pi, notifier } = setup("session-a", { isIdle: () => idle });
+		notifier.handle(crash);
+		notifier.turnEnd("toolUse");
+		idle = true;
+		notifier.handle(stop());
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(pi.sent).toHaveLength(2);
+		// Pi appends the quiet message at the end of a turn; that is not the sent batch arriving.
+		notifier.delivered(pi.sent[1]!.message.details);
+		notifier.settled();
+		expect(pi.sent).toHaveLength(3);
+		expect(pi.sent[2]!.message.content).toBe(pi.sent[0]!.message.content);
+	});
+
+	it("keeps a batch Pi never delivered for the next notifier when disposed with keep", () => {
+		const { pi, notifier } = setup("session-a", { isIdle: () => false });
+		notifier.handle(crash);
+		notifier.turnEnd("toolUse");
+		expect(pi.sent).toHaveLength(1);
+		notifier.dispose(true);
+		const next = setup();
+		vi.advanceTimersByTime(COALESCE_MS);
+		expect(next.pi.sent).toHaveLength(1);
+		expect(next.pi.sent[0]!.message.content).toBe(describeEvent(crash));
+	});
 });

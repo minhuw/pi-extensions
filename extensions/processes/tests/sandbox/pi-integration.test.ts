@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHandle } from "@earendil-works/pi-ai/providers/faux";
 import {
 	createAgentSession, createEventBus, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
 	type AgentSession, type EventBusController, type ExtensionFactory,
@@ -11,6 +11,8 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SANDBOX_ENTRY } from "../../../sandbox-contract.ts";
 import { groupAlive, pidAlive } from "../../src/core/group.ts";
+import { MESSAGE_TYPE } from "../../src/notify.ts";
+import { sharedState } from "../../src/state.ts";
 
 const workspace = fileURLToPath(new URL("../../../workspace/index.ts", import.meta.url));
 const processes = fileURLToPath(new URL("../../index.ts", import.meta.url));
@@ -72,7 +74,7 @@ async function start(options: { cwd?: string; paths?: string[]; manager?: Sessio
 	}
 	const switches = () => sessionManager.getEntries().flatMap((entry) =>
 		entry.type === "custom" && entry.customType === SANDBOX_ENTRY ? [entry.data] : []);
-	return { session, notes, switches, call };
+	return { session, faux, notes, switches, call };
 }
 
 describe.runIf(process.platform === "darwin")("Pi command sandbox on macOS", () => {
@@ -243,4 +245,104 @@ describe.runIf(process.platform === "darwin")("Pi command sandbox on macOS", () 
 		expect(await child.call("bash", { command: "/bin/sh probe.sh unexpected" })).toMatchObject({ isError: true, text: expect.stringMatching(/bash not found/i) });
 		expect(existsSync(attempts)).toBe(false);
 	}, 10_000);
+});
+
+describe("process notices in Pi's steering queue", () => {
+	beforeEach(() => {
+		eventBus = createEventBus();
+		root = realpathSync.native(mkdtempSync(join(tmpdir(), "pi-notify-")));
+		agentDir = join(root, "agent");
+		cwd = join(root, "project");
+		mkdirSync(agentDir);
+		mkdirSync(cwd, { recursive: true });
+		vi.stubEnv("HOME", root);
+		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+	});
+
+	afterEach(async () => {
+		try {
+			for (const session of sessions.splice(0).reverse()) {
+				await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+				session.dispose();
+			}
+			expect(errors.splice(0)).toEqual([]);
+		} finally {
+			eventBus.clear();
+			vi.unstubAllEnvs();
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	function deferred() {
+		let resolve!: () => void;
+		const promise = new Promise<void>((settle) => { resolve = settle; });
+		return { promise, resolve };
+	}
+
+	const notices = (session: AgentSession) => session.messages.flatMap((message) => (message.role === "custom" && message.customType === MESSAGE_TYPE ? [message] : []));
+	const steered = (session: AgentSession) => session.messages
+		.flatMap((message) => (message.role === "user" && typeof message.content !== "string" ? message.content : []))
+		.flatMap((part) => (part.type === "text" ? [part.text] : []))
+		.filter((text) => text === "also check the logs");
+
+	/**
+	 * A run whose first turn ends after a process exit, so the notice is steered behind a user message that came first.
+	 * Returns once the second turn began: that turn took the user's message, and the notice still waits in Pi's queue.
+	 */
+	async function queueNoticeBehindUserMessage(session: AgentSession, faux: FauxProviderHandle, release: string) {
+		const firstTurn = deferred();
+		const secondTurn = deferred();
+		const gates = [deferred(), deferred()];
+		faux.setResponses([
+			async () => { firstTurn.resolve(); await gates[0]!.promise; return fauxAssistantMessage("working"); },
+			async () => { secondTurn.resolve(); await gates[1]!.promise; return fauxAssistantMessage("checked the logs"); },
+			fauxAssistantMessage("noted the exit"),
+		]);
+		const running = session.prompt("Run the job");
+		await firstTurn.promise;
+		await session.steer("also check the logs");
+		// The notifier must hold the exit before the turn ends, since it steers the notice at turn_end.
+		const exited = new Promise<void>((settle) => {
+			const off = sharedState().manager!.subscribe((event) => { if (event.type === "exit") { off(); settle(); } });
+		});
+		writeFileSync(release, "");
+		await exited;
+		gates[0]!.resolve();
+		await secondTurn.promise;
+		return { running, gates };
+	}
+
+	/** Starts a job that exits once `release` exists, and queues its notice behind a steered user message. */
+	async function queueNotice() {
+		const { session, faux, call } = await start({ paths: [processes] });
+		const release = join(root, "release");
+		const job = await call("process_start", { name: "job", kind: "task", command: `while [ ! -f "${release}" ]; do sleep 0.05; done` });
+		expect(job).toMatchObject({ isError: false });
+		return { session, ...(await queueNoticeBehindUserMessage(session, faux, release)) };
+	}
+
+	it("delivers a notice once after Esc cleared it from the steering queue", async () => {
+		const { session, running, gates } = await queueNotice();
+		expect(session.agent.peekQueuedMessages().map((message) => message.role)).toEqual(["custom"]);
+		// Esc in the TUI: the queued messages go, then the run stops.
+		session.clearQueue();
+		const aborted = session.abort();
+		gates[1]!.resolve();
+		await aborted;
+		await running;
+
+		const delivered = notices(session);
+		expect(delivered).toHaveLength(1);
+		expect(delivered[0]!.content).toEqual(expect.stringContaining("[process job] exited with code 0"));
+	}, 20_000);
+
+	it("delivers the user's message and the notice once each without Esc", async () => {
+		const { session, running, gates } = await queueNotice();
+		expect(session.agent.peekQueuedMessages().map((message) => message.role)).toEqual(["custom"]);
+		gates[1]!.resolve();
+		await running;
+
+		expect(notices(session)).toHaveLength(1);
+		expect(steered(session)).toHaveLength(1);
+	}, 20_000);
 });
