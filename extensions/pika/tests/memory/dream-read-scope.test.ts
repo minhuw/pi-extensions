@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { grepGlobTargetsPikaDir, inProjectPikaDir, outsideProject } from "../../memory/dream/child.ts";
@@ -63,7 +64,7 @@ it.each(READ_TOOLS)("%s is blocked outside the project and in .pi/pika/, and sti
 	const at = (dir: string, name: string) => tool === "read" ? `${dir}/${name}` : dir;
 	const args = (path?: string) => ({ ...(tool === "grep" ? { pattern: "." } : tool === "find" ? { pattern: "*" } : {}), ...(path === undefined ? {} : { path }) });
 	const absolute = at(join(home, "outside"), "notes.txt");
-	const outside = { absolute, home: at("~/outside", "notes.txt"), at: `@${absolute}`, parent: at("../home/outside", "notes.txt"), symlink: at("vendor", "notes.txt"), url: `file://${absolute}` };
+	const outside = { absolute, home: at("~/outside", "notes.txt"), parent: at("../home/outside", "notes.txt"), symlink: at("vendor", "notes.txt"), url: `file://${absolute}` };
 	const pikaDir = { pika: at(".pi/pika/dreams", "old-dream.jsonl"), pikaUrl: `file://${at(dreamSessionDir(env.workspace.cwd), "old-dream.jsonl")}` };
 	const inside = { file: "README.md", directory: "src", absoluteInside: join(env.workspace.cwd, "src", "main.ts"), at: "@src" };
 	const byId = await runDreamCalls([
@@ -100,7 +101,7 @@ it.each(READ_TOOLS)("%s is blocked outside the project and in .pi/pika/, and sti
 	}
 	if (tool === "ls") {
 		expect(byId["inside-directory"]).toMatchObject({ isError: false, text: expect.stringContaining("main.ts") });
-		// Pi 1.11 keeps the leading `@`, so `ls` of `@src` names that directory rather than `src`.
+		// Pi keeps the leading `@`, so `ls` of `@src` names that directory rather than `src`.
 		expect(byId["inside-at"]!.text).toContain("@src");
 		expect(byId["inside-at"]!.text).not.toContain("main.ts");
 		expect(byId["inside-none"]).toMatchObject({ isError: false, text: expect.stringContaining("README.md") });
@@ -109,7 +110,7 @@ it.each(READ_TOOLS)("%s is blocked outside the project and in .pi/pika/, and sti
 });
 
 it("blocks a leading @ or a unicode space when that spelling itself leaves the project", async () => {
-	// The stripped spellings stay inside: `vendor` and `my notes` are ordinary directories.
+	// The names without the `@` and with a plain space stay inside: `vendor` and `my notes` are ordinary directories.
 	await symlink(join(home, "outside"), join(env.workspace.cwd, "@vendor"));
 	await symlink(join(home, "outside"), join(env.workspace.cwd, "my\u00A0notes"));
 	await mkdir(join(env.workspace.cwd, "vendor"));
@@ -130,16 +131,20 @@ it("blocks a leading @ or a unicode space when that spelling itself leaves the p
 	}
 });
 
-it("resolves a path as the tools do: read's fallback spelling and a no-break space both lead through a symlink out of the project", async () => {
-	// `read` opens `it’s` when `it's` does not exist, and every tool reads a no-break space as a space.
+it("resolves a path as the tools do: a fallback spelling and a no-break space both lead through a symlink out of the project", async () => {
+	// Every read tool opens `it’s` when `it's` does not exist, and `my notes` when the name with a no-break space does not.
 	await symlink(join(home, "outside"), join(env.workspace.cwd, "it\u2019s"));
 	await symlink(join(home, "outside"), join(env.workspace.cwd, "my notes"));
 	const byId = await runDreamCalls([
 		fauxToolCall("read", { path: "it's/notes.txt" }, { id: "spelling" }),
+		fauxToolCall("ls", { path: "it's" }, { id: "ls-spelling" }),
+		fauxToolCall("grep", { path: "it's", pattern: "." }, { id: "grep-spelling" }),
+		fauxToolCall("find", { path: "it's", pattern: "*" }, { id: "find-spelling" }),
+		fauxToolCall("read", { path: pathToFileURL(join(env.workspace.cwd, "it's", "notes.txt")).href }, { id: "url-spelling" }),
 		fauxToolCall("read", { path: "my\u00A0notes/notes.txt" }, { id: "space" }),
 		fauxToolCall("ls", { path: "my\u00A0notes" }, { id: "ls-space" }),
 	]);
-	for (const id of ["spelling", "space", "ls-space"]) {
+	for (const id of ["spelling", "ls-spelling", "grep-spelling", "find-spelling", "url-spelling", "space", "ls-space"]) {
 		expect(byId[id], id).toMatchObject({ isError: true });
 		expect(byId[id]!.text, id).toContain(OUTSIDE);
 		expect(byId[id]!.text, id).not.toContain(SECRET);
@@ -164,7 +169,9 @@ it("compares real paths: a working directory reached through a symlink holds its
 
 	expect(outsideProject("/work/p", "/work/p2/x")).toBe(true);
 	expect(outsideProject("/work/p", "src/../../p2")).toBe(true);
-	expect(outsideProject("/work/p", "@~")).toBe(true);
+	expect(outsideProject("/work/p", "~")).toBe(true);
+	expect(outsideProject("/work/p", "@~")).toBe(false);
+	expect(outsideProject("/work/p", "@/work/p2/x")).toBe(false);
 	expect(outsideProject("/work/p", "file:///work/p2/x")).toBe(true);
 	// A `file://` URL that names no local path opens nothing.
 	expect(outsideProject("/work/p", "file://elsewhere/work/p/x")).toBe(true);

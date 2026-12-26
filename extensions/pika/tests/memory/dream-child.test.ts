@@ -215,7 +215,8 @@ it("keeps the read tools out of .pi/pika/, where earlier dreams' sessions are", 
 	}
 	expect(byId["read-readme"]).toMatchObject({ isError: false, text: expect.stringContaining("the project's readme") });
 	expect(byId["grep-all"]!.text).not.toContain("an earlier dream's transcript");
-	expect(inProjectPikaDir("/work/p", "@.pi/pika")).toBe(true);
+	expect(inProjectPikaDir("/work/p", ".pi/pika")).toBe(true);
+	expect(inProjectPikaDir("/work/p", "@.pi/pika")).toBe(false);
 	expect(inProjectPikaDir("/work/p", "src/../.pi/pika/dreams/x.jsonl")).toBe(true);
 	expect(inProjectPikaDir("/work/p", ".pi")).toBe(false);
 	expect(inProjectPikaDir("/work/p", ".pi/pikachu")).toBe(false);

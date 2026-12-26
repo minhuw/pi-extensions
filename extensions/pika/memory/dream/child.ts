@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,14 +36,18 @@ const real = (path: string): string => {
 };
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-const curly = (path: string) => path.replace(/'/g, "\u2019");
 
-/**
- * One spelling of `path`, as `resolveToCwd` reads it, and for `read` the spelling it falls back to when the path does
- * not exist as given; undefined for a `file://` URL that names no local path, which the tools refuse. Does not strip
- * a leading `@` or turn Unicode spaces into plain ones: callers try those spellings separately.
- */
-function resolveToolPath(cwd: string, path: string, tool?: string): string | undefined {
+/** The spellings Pi's read tools try for `path`, as in its `readCandidates`: they open the first that exists. */
+function pathSpellings(path: string): string[] {
+	const variants = (value: string) => {
+		const nfd = value.normalize("NFD");
+		return [value, value.replace(/ (AM|PM)\./gi, "\u202F$1."), nfd, value.replace(/'/g, "\u2019"), nfd.replace(/'/g, "\u2019")];
+	};
+	return [...new Set([...variants(path), ...variants(path.replace(UNICODE_SPACES, " "))])];
+}
+
+/** One spelling of a path, resolved in `cwd` as Pi's `resolveToCwd` does. */
+function resolveSpelling(cwd: string, path: string): string {
 	let bare = path;
 	const windows = process.platform === "win32";
 	// A Git Bash, MSYS, Cygwin, or WSL drive path.
@@ -51,27 +55,16 @@ function resolveToolPath(cwd: string, path: string, tool?: string): string | und
 	if (drive) bare = `${drive[1]!.toUpperCase()}:\\${drive[2]?.replaceAll("/", "\\") ?? ""}`;
 	if (bare === "~") bare = homedir();
 	else if (bare.startsWith("~/") || (windows && bare.startsWith("~\\"))) bare = join(homedir(), bare.slice(2));
-	else if (/^file:\/\//.test(bare)) {
-		try { bare = fileURLToPath(bare); } catch { return undefined; }
+	return resolve(cwd, bare);
+}
+
+/** Every path a read tool may open for `path`; undefined for a `file://` URL that names no local path, which the tools refuse. */
+function toolTargets(cwd: string, path: string): string[] | undefined {
+	let given = path;
+	if (/^file:\/\//.test(path)) {
+		try { given = fileURLToPath(path); } catch { return undefined; }
 	}
-	const target = resolve(cwd, bare);
-	if (tool !== "read") return target;
-	const nfd = target.normalize("NFD");
-	return [target, target.replace(/ (AM|PM)\./gi, "\u202F$1."), nfd, curly(target), curly(nfd)].find((spelling) => existsSync(spelling)) ?? target;
-}
-
-/**
- * Spellings Pi may open. 1.11 keeps a leading `@` and Unicode spaces and also tries the plain-space form; older
- * versions strip one leading `@` and turn those spaces into plain ones. The path as written is first.
- */
-function pathSpellings(path: string): string[] {
-	const spaced = path.replace(UNICODE_SPACES, " ");
-	const legacy = spaced.replace(/^@/, "");
-	return [...new Set([path, spaced, legacy])];
-}
-
-function toolTargets(cwd: string, path: string, tool?: string): Array<string | undefined> {
-	return pathSpellings(path).map((spelling) => resolveToolPath(cwd, spelling, tool));
+	return pathSpellings(given).map((spelling) => resolveSpelling(cwd, spelling));
 }
 
 /**
@@ -79,18 +72,18 @@ function toolTargets(cwd: string, path: string, tool?: string): Array<string | u
  * Whether `path`, as `read`, `ls`, `grep`, and `find` take it in `cwd`, names `<cwd>/.pi/pika/` or something in it.
  * True when any spelling Pi might open does.
  */
-export function inProjectPikaDir(cwd: string, path: string, tool?: string): boolean {
+export function inProjectPikaDir(cwd: string, path: string): boolean {
 	const dir = projectPikaDir(cwd);
-	return toolTargets(cwd, path, tool).some((target) => target !== undefined && (within(dir, target) || within(real(dir), real(target))));
+	return (toolTargets(cwd, path) ?? []).some((target) => within(dir, target) || within(real(dir), real(target)));
 }
 
 /**
  * Test seam: read-scope tests characterize path resolution outside the project directly.
- * Whether `path`, as `tool` takes it in `cwd`, leads out of `cwd`: by itself or through a symlink. Real paths are compared, so a `cwd` reached through a symlink holds its own files.
+ * Whether `path`, as the read tools take it in `cwd`, leads out of `cwd`: by itself or through a symlink. Real paths are compared, so a `cwd` reached through a symlink holds its own files.
  * True when any spelling Pi might open does, including a `file://` URL that names no local path.
  */
-export function outsideProject(cwd: string, path: string, tool?: string): boolean {
-	return toolTargets(cwd, path, tool).some((target) => target === undefined || !within(real(cwd), real(target)));
+export function outsideProject(cwd: string, path: string): boolean {
+	return toolTargets(cwd, path)?.some((target) => !within(real(cwd), real(target))) ?? true;
 }
 
 const MAX_BRACE_BRANCHES = 256;
@@ -282,13 +275,10 @@ function pikaRelative(cwd: string, root: string): string | undefined {
 	return rel === undefined ? undefined : rel.split(sep).join("/");
 }
 
-/** Roots `grep` may search for `searchPath`: the path as written, its plain-space form, and the older `@`-stripped form. */
+/** Roots `grep` may search for `searchPath`. */
 function grepSearchRoots(cwd: string, searchPath: string | undefined): string[] {
 	if (searchPath === undefined || searchPath === "") return [resolve(cwd)];
-	return pathSpellings(searchPath).flatMap((spelling) => {
-		const root = resolveToolPath(cwd, spelling, "grep");
-		return root === undefined ? [] : [root];
-	});
+	return toolTargets(cwd, searchPath) ?? [];
 }
 
 /** Whether `glob`, from one resolved grep root, targets `<cwd>/.pi/pika/`. */
@@ -348,8 +338,8 @@ const pikaDirGuard = (cwd: string): InlineExtension => ({
 			const input = event.input as { path?: unknown; glob?: unknown };
 			const path = input.path;
 			if (typeof path === "string") {
-				if (outsideProject(cwd, path, event.toolName)) return { block: true, reason: "A dream reads only inside the project: this path leads outside its working directory." };
-				if (inProjectPikaDir(cwd, path, event.toolName)) return { block: true, reason: ".pi/pika/ holds earlier dreams' own sessions, not the user's: a dream does not read it." };
+				if (outsideProject(cwd, path)) return { block: true, reason: "A dream reads only inside the project: this path leads outside its working directory." };
+				if (inProjectPikaDir(cwd, path)) return { block: true, reason: ".pi/pika/ holds earlier dreams' own sessions, not the user's: a dream does not read it." };
 			}
 			if (event.toolName === "grep" && typeof input.glob === "string" && grepGlobTargetsPikaDir(cwd, typeof path === "string" ? path : undefined, input.glob)) {
 				return { block: true, reason: ".pi/pika/ holds earlier dreams' own sessions, not the user's: a dream does not read it." };
