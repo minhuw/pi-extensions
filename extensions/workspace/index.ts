@@ -232,7 +232,10 @@ async function inspectWorkspaces(cwd: string, signal?: AbortSignal): Promise<Wor
 	throwIfAborted(signal);
 	const entries = await syncWorkspaces(cwd);
 	const { activeSessionIds } = getSharedState();
-	return Promise.all(entries.map((entry) => inspectWorkspaceSafety(entry, { activeSessionIds, signal })));
+	// One at a time: each inspection runs in a worker thread of its own.
+	const reports: WorkspaceSafetyReport[] = [];
+	for (const entry of entries) reports.push(await inspectWorkspaceSafety(entry, { activeSessionIds, signal }));
+	return reports;
 }
 
 // Keep internal removal plans out of tool results and session transcripts.
