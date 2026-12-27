@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { lstat, mkdir, readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { createLockFile, readLockFile, replaceLockFile, type LockFile } from "../lock-file.ts";
@@ -15,7 +16,7 @@ import {
 	workspacesDir,
 	writeJsonAtomicSync,
 } from "./policy.ts";
-import { inspectRemoval, type RemovalPlan } from "./removal.ts";
+import { inspectRemoval, isAbortError, throwIfAborted, type RemovalPlan } from "./removal.ts";
 import { sameDirectory } from "./sandbox-grants.ts";
 
 /** Lifecycle tunables. These are starting guesses; the `pi-extensions.workspace` telemetry entries exist to tune them. */
@@ -96,6 +97,7 @@ export interface InspectWorkspaceSafetyOptions {
 	activeSessionIds?: ReadonlySet<string>;
 	now?: number;
 	checkPid?: boolean;
+	signal?: AbortSignal;
 }
 
 export interface ReleaseWorkspaceOptions {
@@ -139,6 +141,7 @@ export interface RegistryLockOptions {
 	timeoutMs?: number;
 	/** Base backoff delay in ms between acquisition retries (default: 5). */
 	retryDelayMs?: number;
+	signal?: AbortSignal;
 }
 
 const DEFAULT_REGISTRY_LOCK_STALE_MS = 30_000;
@@ -196,6 +199,7 @@ async function acquireRegistryLockFile(lockPath: string, options?: RegistryLockO
 	let attempt = 0;
 
 	while (true) {
+		throwIfAborted(options?.signal);
 		if (createLockFile(lockPath, payload)) return token;
 
 		let snapshot: LockFile | undefined;
@@ -223,7 +227,7 @@ async function acquireRegistryLockFile(lockPath: string, options?: RegistryLockO
 		const jitter = Math.floor(Math.random() * baseDelayMs);
 		const delay = Math.min(remainingMs, backoff + jitter);
 		attempt += 1;
-		await new Promise<void>((resolve) => setTimeout(resolve, delay));
+		await sleep(delay, undefined, { signal: options?.signal });
 	}
 }
 
@@ -265,6 +269,7 @@ export async function withRegistryLock<T>(
 	options?: RegistryLockOptions,
 ): Promise<T> {
 	const canonicalDir = resolveCanonicalPath(projectDir);
+	throwIfAborted(options?.signal);
 	const held = registryLockContext.getStore();
 	if (held?.has(canonicalDir)) {
 		return await fn();
@@ -280,6 +285,7 @@ export async function withRegistryLock<T>(
 
 	await prev;
 	try {
+		throwIfAborted(options?.signal);
 		checkWorkspaceRoot(canonicalDir);
 		await ensureWorkspacesClosure(canonicalDir);
 		const lockPath = registryLockFilePath(canonicalDir);
@@ -889,6 +895,7 @@ export async function inspectWorkspaceSafety(
 	entry: WorkspaceEntry,
 	options?: InspectWorkspaceSafetyOptions,
 ): Promise<WorkspaceSafetyReport> {
+	throwIfAborted(options?.signal);
 	const retention = workspaceRetention(entry, options);
 	if (retention) return { entry, ...retention, sizeBytes: 0, sizeUnknown: true };
 
@@ -897,7 +904,7 @@ export async function inspectWorkspaceSafety(
 		const identity = directoryIdentity(entry.path);
 		if ((entry.directoryId && !sameDirectory(entry.directoryId, identity)) ||
 			(entry.managedId && !sameDirectory(entry.managedId, identity))) throw new Error("workspace directory changed");
-		const plan = await inspectRemoval(entry.path);
+		const plan = await inspectRemoval(entry.path, options?.signal);
 		if (!sameDirectory(identity, directoryIdentity(entry.path))) throw new Error("workspace directory changed");
 		return {
 			entry, plan, sizeBytes: plan.sizeBytes,
@@ -905,6 +912,7 @@ export async function inspectWorkspaceSafety(
 			reasons: [entry.disposable ? (entry.releasedAt ? "released" : "retention TTL expired") : "not marked for automatic deletion"],
 		};
 	} catch (error) {
+		if (isAbortError(error)) throw error;
 		return blockWorkspaceRemoval({ entry }, error);
 	}
 }

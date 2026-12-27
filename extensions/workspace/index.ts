@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { type Static, Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { releaseAndCollectWorkspace, runScheduledSweep, runWorkspaceGc, summarizeGc, type GcResult } from "./gc.ts";
+import { throwIfAborted } from "./removal.ts";
 import { handleRecoverCommand } from "./recover-command.ts";
 import { createSessionState, SandboxSession } from "./sandbox-session.ts";
 import { reopenOwnedWorkspaces, touchAuthorizedWorkspace, WorkspaceClaimRequiredError } from "./sandbox-registry.ts";
@@ -227,10 +228,11 @@ function formatBytes(bytes: number): string {
 	return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-async function inspectWorkspaces(cwd: string): Promise<WorkspaceSafetyReport[]> {
+async function inspectWorkspaces(cwd: string, signal?: AbortSignal): Promise<WorkspaceSafetyReport[]> {
+	throwIfAborted(signal);
 	const entries = await syncWorkspaces(cwd);
 	const { activeSessionIds } = getSharedState();
-	return Promise.all(entries.map((entry) => inspectWorkspaceSafety(entry, { activeSessionIds })));
+	return Promise.all(entries.map((entry) => inspectWorkspaceSafety(entry, { activeSessionIds, signal })));
 }
 
 // Keep internal removal plans out of tool results and session transcripts.
@@ -672,7 +674,7 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 		promptSnippet: "Manage isolated side workspaces under .pi/workspaces/<name> (create, list, pin, unpin, release).",
 		parameters: WorkspaceToolParameters,
 		prepareArguments: prepareWorkspaceArguments,
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const sandbox = current(ctx);
 			const sessionId = sandbox.id;
 			const guard = sandbox.guard();
@@ -736,6 +738,7 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 					sessionId,
 					owner: sandbox.owner,
 					activeSessionIds: getSharedState().activeSessionIds,
+					signal,
 				});
 				if (!outcome) {
 					throw new Error(`Workspace "${params.name}" does not exist.`);
@@ -753,7 +756,7 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 				});
 				const { status, reasons, sizeBytes, sizeUnknown, removalBlocked } = report;
 				let action = `Kept workspace "${entry.name}"`;
-				if (removed) action = `Released and removed workspace "${entry.name}" permanently without backup`;
+				if (removed) action = `Released and removed workspace "${entry.name}" permanently without backup${signal?.aborted ? " (cancelled after removal had begun; deletion finished)" : ""}`;
 				else if (entry.releasedAt && status !== "PINNED") action = `Released workspace "${entry.name}" but kept it`;
 				let note = "";
 				if (status === "REVIEW" && !removalBlocked) note = ". Use /workspace gc for manual review.";
@@ -786,7 +789,7 @@ function installWorkspace(pi: ExtensionAPI, fromChildHook: boolean): void {
 			}
 
 			// action === "list"
-			const reports = await inspectWorkspaces(ctx.cwd);
+			const reports = await inspectWorkspaces(ctx.cwd, signal);
 			return {
 				content: [{ type: "text", text: formatWorkspaceList(ctx.cwd, reports, "tool") }],
 				details: { action: "list", workspaces: reports.map(listDetails) },

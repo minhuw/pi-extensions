@@ -27,20 +27,23 @@ export type RemovalWorkerTask =
 	| { op: "scan"; base: string; root: string }
 	| { op: "rm"; root: string };
 
+export const abortError = (msg = "Workspace check aborted.") => Object.assign(new Error(msg), { name: "AbortError" });
+export const isAbortError = (err: unknown) => err instanceof Error && err.name === "AbortError";
+export const throwIfAborted = (signal?: AbortSignal, msg?: string) => { if (signal?.aborted) throw abortError(msg); };
+
 /** Runs bulk filesystem scans and recursive deletions off the main event loop. */
 export const removalWorker = {
-	run<T>(task: RemovalWorkerTask): Promise<T> {
+	run<T>(task: RemovalWorkerTask, signal?: AbortSignal): Promise<T> {
+		throwIfAborted(signal);
 		return new Promise<T>((resolve, reject) => {
-			let settled = false;
+			let done = false;
 			const worker = new Worker(WORKER_URL, { workerData: task });
-			const finish = (fn: () => void) => {
-				if (settled) return;
-				settled = true;
-				fn();
-			};
-			worker.once("message", (result: T) => finish(() => resolve(result)));
-			worker.once("error", (error) => finish(() => reject(error)));
-			worker.once("exit", (code) => finish(() => reject(new Error(`workspace removal worker exited with code ${code}`))));
+			const end = (fn: () => void) => { if (!done) { done = true; signal?.removeEventListener("abort", onAbort); fn(); } };
+			const onAbort = () => end(() => { const fail = () => reject(abortError()); void worker.terminate().then(fail, fail); });
+			signal?.addEventListener("abort", onAbort, { once: true });
+			worker.once("message", (result: T) => end(() => resolve(result)));
+			worker.once("error", (error) => end(() => reject(error)));
+			worker.once("exit", (code) => end(() => reject(new Error(`workspace removal worker exited with code ${code}`))));
 		});
 	},
 };
@@ -66,12 +69,13 @@ async function assertNoLinuxMounts(root: string): Promise<void> {
 }
 
 /** Never discover a repository from a checkout or use an inherited Git directory, config, hook or trace destination. */
-async function git(location: string, args: string[]): Promise<string> {
+async function git(location: string, args: string[], signal?: AbortSignal): Promise<string> {
+	throwIfAborted(signal);
 	const common = args[0] === "worktree" ? location : undefined;
 	const cwd = common ?? path.parse(location).root;
 	try {
 		const { stdout, stderr } = await execFileAsync("git", ["-C", cwd, ...args], {
-			encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 30_000,
+			encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 30_000, signal,
 			env: {
 				PATH: process.env.PATH, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0",
 				GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: devNull,
@@ -82,6 +86,7 @@ async function git(location: string, args: string[]): Promise<string> {
 		if (stderr) throw new Error(stderr);
 		return stdout;
 	} catch (error) {
+		if (signal?.aborted || isAbortError(error)) throw abortError();
 		throw new Error(`git ${args.slice(0, 2).join(" ")} failed at ${location}`, { cause: error });
 	}
 }
@@ -110,7 +115,7 @@ function assertRepository(common: string): void {
 	}
 }
 
-async function verifyRegistration({ root, common, admin }: Worktree): Promise<void> {
+async function verifyRegistration({ root, common, admin }: Worktree, signal?: AbortSignal): Promise<void> {
 	const marker = path.join(root, ".git");
 	if (await pointer(marker, "gitdir: ") !== admin || path.dirname(admin) !== path.join(common, "worktrees") ||
 		await pointer(path.join(admin, "commondir")) !== common || await pointer(path.join(admin, "gitdir")) !== marker ||
@@ -119,7 +124,7 @@ async function verifyRegistration({ root, common, admin }: Worktree): Promise<vo
 	}
 	assertRepository(common);
 	if (optionalStat(path.join(admin, "locked"))) throw new Error(`Git worktree is locked at ${root}`);
-	const raw = await git(common, ["worktree", "list", "--porcelain", "-z"]);
+	const raw = await git(common, ["worktree", "list", "--porcelain", "-z"], signal);
 	const records = raw.slice(0, -2).split("\0\0").map((record) => record.split("\0"));
 	const matches = records.filter(([field]) => field === `worktree ${root}`);
 	if (!raw.endsWith("\0\0") || matches.length !== 1 || matches[0] === records[0] ||
@@ -129,7 +134,8 @@ async function verifyRegistration({ root, common, admin }: Worktree): Promise<vo
 }
 
 // A submodule has a standalone Git directory. Only trust a direct backlink in its own config.
-async function checkRepository(common: string, root: string, admins: Set<string>, checkout?: string): Promise<void> {
+async function checkRepository(common: string, root: string, admins: Set<string>, checkout?: string, signal?: AbortSignal): Promise<void> {
+	throwIfAborted(signal);
 	const registrations = path.join(common, "worktrees");
 	const entries = optionalStat(registrations);
 	if (entries) {
@@ -145,7 +151,7 @@ async function checkRepository(common: string, root: string, admins: Set<string>
 		const stat = optionalStat(file);
 		if (!stat) continue;
 		if (!stat.isFile()) throw new Error(`invalid Git config at ${file}`);
-		const value = await git(file, ["config", "--file", file, "--no-includes", "--null", "--default", "", "--get", "core.worktree"]);
+		const value = await git(file, ["config", "--file", file, "--no-includes", "--null", "--default", "", "--get", "core.worktree"], signal);
 		if (value === "\0") continue;
 		const target = path.resolve(common, value.replace(/\0$/, ""));
 		if (!containsPath(root, target) || (checkout && target !== checkout) || await realpath(target) !== target) {
@@ -157,7 +163,8 @@ async function checkRepository(common: string, root: string, admins: Set<string>
 }
 
 /** Inspect everything Git or rm will delete. Ordinary file contents never enter the plan. */
-export async function inspectRemoval(dir: string): Promise<RemovalPlan> {
+export async function inspectRemoval(dir: string, signal?: AbortSignal): Promise<RemovalPlan> {
+	throwIfAborted(signal);
 	const root = await workspaceRoot(dir);
 	const worktrees: Worktree[] = [];
 	const repositories = new Set<string>();
@@ -166,10 +173,11 @@ export async function inspectRemoval(dir: string): Promise<RemovalPlan> {
 
 	async function scan(base: string): Promise<void> {
 		await assertNoLinuxMounts(base);
-		const scanned = await removalWorker.run<TreeScanResult>({ op: "scan", base, root });
+		const scanned = await removalWorker.run<TreeScanResult>({ op: "scan", base, root }, signal);
 		sizeBytes += scanned.sizeBytes;
 		for (const repo of scanned.repositories) repositories.add(repo);
 		for (const file of scanned.gitMarkers) {
+			throwIfAborted(signal);
 			const admin = await pointer(file, "gitdir: ");
 			if (!optionalStat(admin)?.isDirectory()) throw new Error(`invalid Git pointer at ${file}`);
 			const checkout = path.dirname(file);
@@ -185,7 +193,7 @@ export async function inspectRemoval(dir: string): Promise<RemovalPlan> {
 	await scan(root);
 	const admins = new Set(worktrees.map((tree) => tree.admin));
 	for (const tree of worktrees) {
-		await verifyRegistration(tree);
+		await verifyRegistration(tree, signal);
 		// Git also recursively removes its registration, including any submodule repositories.
 		if (!containsPath(root, tree.admin)) await scan(tree.admin);
 	}
@@ -193,7 +201,7 @@ export async function inspectRemoval(dir: string): Promise<RemovalPlan> {
 		if (!repositories.has(admin)) throw new Error(`external or invalid Git pointer at ${checkout}/.git`);
 		assertRepository(admin);
 	}
-	for (const common of repositories) await checkRepository(common, root, admins, standalone.get(common));
+	for (const common of repositories) await checkRepository(common, root, admins, standalone.get(common), signal);
 
 	// A checkout can itself contain another checkout or its owning repository. Remove dependents first.
 	const ordered: Worktree[] = [];

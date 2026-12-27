@@ -99,8 +99,8 @@ describe("workspace deletion boundaries", () => {
 		const mount = join(kind === "workspace" ? root : link(root), "mount");
 		fs.mkdirSync(mount);
 		const origRun = removalWorker.run;
-		vi.spyOn(removalWorker, "run").mockImplementation(async (task) => {
-			if (task.op !== "scan") return origRun(task);
+		vi.spyOn(removalWorker, "run").mockImplementation(async (task, signal) => {
+			if (task.op !== "scan") return origRun(task, signal);
 			return scanTreeSync(task.base, task.root, {
 				lstatSync: (target) => {
 					const stat = fs.lstatSync(target);

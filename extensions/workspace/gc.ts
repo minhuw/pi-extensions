@@ -20,7 +20,7 @@ import {
 	type WorkspaceSafetyReport,
 	type WorkspaceSafetyStatus,
 } from "./registry.ts";
-import { inspectRemoval, removeWorkspaceDirectory } from "./removal.ts";
+import { abortError, inspectRemoval, isAbortError, removeWorkspaceDirectory, throwIfAborted } from "./removal.ts";
 import { sameDirectory } from "./sandbox-grants.ts";
 
 export interface GcOptions {
@@ -31,6 +31,7 @@ export interface GcOptions {
 	activeSessionIds?: ReadonlySet<string>;
 	now?: number;
 	checkPid?: boolean;
+	signal?: AbortSignal;
 	confirmReview?: (report: WorkspaceSafetyReport) => Promise<"remove" | "pin" | "skip">;
 }
 
@@ -104,14 +105,16 @@ async function collectWorkspace(options: GcOptions, rootId: string, entry: Works
 				return { report: { ...report, entry: updated, status: "PINNED", reasons: ["pinned"] }, removed: false, pinned: true };
 			}
 
-			const plan = await inspectRemoval(entry.path);
+			const plan = await inspectRemoval(entry.path, options.signal);
 			if (!isDeepStrictEqual(report.plan, plan)) throw new Error("workspace removal plan changed");
 			// A writer outside the lock may have changed ownership or added a hold during the scan.
 			const changed = revalidate(await readRegistry(cwd));
 			if (changed) return changed;
+			throwIfAborted(options.signal);
 			await removeWorkspaceDirectory(entry.path, plan);
 			if (fs.lstatSync(entry.path, { throwIfNoEntry: false })) throw new Error("directory still exists after removal");
 		} catch (error) {
+			if (isAbortError(error)) throw error;
 			return { report: blockWorkspaceRemoval(report, error), removed: false };
 		}
 
@@ -119,10 +122,11 @@ async function collectWorkspace(options: GcOptions, rootId: string, entry: Works
 		const remaining = state.entries.filter((item) => !isDeepStrictEqual(item, entry));
 		if (remaining.length !== state.entries.length) writeRegistryStateUnlocked(cwd, { ...state, entries: remaining });
 		return { report, removed: true };
-	});
+	}, { signal: options.signal });
 }
 
 export async function runWorkspaceGc(options: GcOptions): Promise<GcResult> {
+	throwIfAborted(options.signal);
 	const dryRun = options.dryRun === true;
 	const removed: WorkspaceSafetyReport[] = [];
 	const kept: WorkspaceSafetyReport[] = [];
@@ -149,6 +153,7 @@ export async function runWorkspaceGc(options: GcOptions): Promise<GcResult> {
 			options.agentDir,
 		);
 		for (const entry of entries) {
+			throwIfAborted(options.signal);
 			const outcome = await collectWorkspace({ ...options, cwd: projectCwd }, rootId, entry, entries);
 			if (outcome.pinned) pinned.push(outcome.report);
 			if (outcome.removed) removed.push(outcome.report);
@@ -181,7 +186,9 @@ export async function releaseAndCollectWorkspace(options: {
 	activeSessionIds?: ReadonlySet<string>;
 	now?: number;
 	checkPid?: boolean;
+	signal?: AbortSignal;
 }): Promise<ReleaseOutcome | undefined> {
+	throwIfAborted(options.signal, `Aborted release of workspace "${options.name}" before starting; directory and registration were not changed.`);
 	const projectCwd = resolveCanonicalPath(options.cwd);
 	if (!fs.existsSync(workspacesDir(projectCwd))) return undefined;
 	const rootId = directoryIdentity(workspacesDir(projectCwd));
@@ -198,10 +205,13 @@ export async function releaseAndCollectWorkspace(options: {
 		},
 	);
 	if (!entry) return undefined;
-	const { agentDir, activeSessionIds, now, checkPid } = options;
+	const { agentDir, activeSessionIds, now, checkPid, signal } = options;
 	const { report, removed } = await collectWorkspace(
-		{ cwd: projectCwd, agentDir, activeSessionIds, now, checkPid }, rootId, entry, await readRegistry(projectCwd),
-	);
+		{ cwd: projectCwd, agentDir, activeSessionIds, now, checkPid, signal }, rootId, entry, await readRegistry(projectCwd),
+	).catch((error) => {
+		if (!isAbortError(error)) throw error;
+		throw abortError(`Aborted release of workspace "${entry.name}" during inspection; ${entry.releasedAt ? "its lease was released, and " : ""}the directory and registration were kept (${entry.path}).`);
+	});
 	return { entry, report, removed };
 }
 

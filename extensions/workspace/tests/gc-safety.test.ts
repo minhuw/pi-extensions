@@ -35,9 +35,9 @@ let root: string;
 
 beforeEach(async () => {
 	const origRun = removalWorker.run;
-	vi.spyOn(removalWorker, "run").mockImplementation(async (task) => {
+	vi.spyOn(removalWorker, "run").mockImplementation(async (task, signal) => {
 		if (task.op === "scan") await beforeRead?.(task.base);
-		return origRun(task);
+		return origRun(task, signal);
 	});
 	sandbox = fs.realpathSync(await mkdtemp(path.join(os.tmpdir(), "pi-gc-safety-")));
 	cwd = path.join(sandbox, "test project");
