@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { MessageChannel } from "node:worker_threads";
+import { MessageChannel, type Worker } from "node:worker_threads";
 import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
 import type {
 	ExtensionAPI,
@@ -88,6 +88,28 @@ describe("abort during release and inspection", () => {
 		expect(await readRegistry(cwd)).toEqual([]);
 	});
 
+	it("keeps the directory when the abort arrives after the last walk, before the delete", async () => {
+		const entry = await disposable("demo");
+		const file = path.join(entry.path, "keep.txt");
+		await writeFile(file, "important");
+
+		const controller = new AbortController();
+		const origRun = removalWorker.run;
+		const tasks: string[] = [];
+		vi.spyOn(removalWorker, "run").mockImplementation(async (task, signal) => {
+			const result = await origRun(task, signal);
+			if (tasks.push(task.op) === 2) controller.abort();
+			return result;
+		});
+
+		await expect(
+			releaseAndCollectWorkspace({ cwd, agentDir, name: "demo", signal: controller.signal }),
+		).rejects.toMatchObject({ name: "AbortError" });
+		expect(tasks).toEqual(["scan", "scan"]);
+		expect(fs.readFileSync(file, "utf8")).toBe("important");
+		expect(await readRegistry(cwd)).toMatchObject([{ name: "demo" }]);
+	});
+
 	it("aborts a registry lock wait promptly without waiting for the lock timeout", async () => {
 		const lockPath = registryLockFilePath(cwd);
 		await writeFile(lockPath, JSON.stringify({ pid: process.ppid, token: "live-owner", ts: Date.now() }));
@@ -100,7 +122,7 @@ describe("abort during release and inspection", () => {
 		expect(fs.existsSync(lockPath)).toBe(true);
 	});
 
-	it.skipIf(process.platform === "win32")("aborts a stalled git worktree check promptly on signal", async () => {
+	it.skipIf(process.platform === "win32").each(["worktree list", "config --file"])("aborts a stalled git %s promptly on signal", async (command) => {
 		const mainRepo = path.join(sandbox, "main");
 		const runGit = (dir: string, ...args: string[]) => execFileSync("git", [
 			"-c", "user.name=Test", "-c", "user.email=test@example.com", ...args,
@@ -113,14 +135,15 @@ describe("abort during release and inspection", () => {
 		runGit(mainRepo, "add", "tracked");
 		runGit(mainRepo, "commit", "-m", "seed");
 		const entry = await disposable("wt");
-		runGit(mainRepo, "worktree", "add", "--detach", entry.path);
+		if (command === "worktree list") runGit(mainRepo, "worktree", "add", "--detach", entry.path);
+		else runGit(sandbox, "clone", mainRepo, entry.path);
 
 		const ready = path.join(sandbox, "git-ready");
 		const bin = path.join(sandbox, "bin");
 		await mkdir(bin);
 		await writeFile(path.join(bin, "git"), `#!/bin/sh
 PATH=\${PATH#*:}
-if [ "$3 $4" = 'worktree list' ]; then
+if [ "$3 $4" = '${command}' ]; then
   : > "${ready}"
   exec sleep 60
 fi
@@ -145,6 +168,29 @@ exec git "$@"
 });
 
 describe("removal worker", () => {
+	it("rejects an aborted check only once its thread has ended", async () => {
+		const started = new Promise<Worker>((resolve) => process.once("worker", resolve));
+		const controller = new AbortController();
+		const pending = removalWorker.run({ op: "scan", base: cwd, root: cwd }, controller.signal);
+		controller.abort();
+		await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+		// Node resets the id when the thread is gone.
+		expect((await started).threadId).toBe(-1);
+	});
+
+	it("rejects when the thread ends without an answer", async () => {
+		// The worker ignores an unknown task and exits normally.
+		await expect(removalWorker.run({ op: "unknown" } as never)).rejects.toThrow(/worker exited with code 0/);
+	});
+
+	it("refuses a name that is not valid UTF-8", async () => {
+		// Node lists invalid bytes as U+FFFD. macOS cannot store them, but it can store that character itself.
+		const dir = path.join(sandbox, "names");
+		await mkdir(path.join(dir, "nested"), { recursive: true });
+		await writeFile(path.join(dir, "nested", "bad-\ufffd"), "");
+		await expect(inspectRemoval(dir)).rejects.toThrow(`ambiguous file name at ${path.join(dir, "nested")}`);
+	});
+
 	it.each([
 		["the workspaces directory by a link to an outside one", (root: string, moved: string, outside: string) => {
 			fs.renameSync(root, moved);
