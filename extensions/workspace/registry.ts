@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { lstat, mkdir, readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { createLockFile, readLockFile, replaceLockFile, type LockFile } from "../lock-file.ts";
@@ -16,7 +15,7 @@ import {
 	workspacesDir,
 	writeJsonAtomicSync,
 } from "./policy.ts";
-import { inspectRemoval, isAbortError, throwIfAborted, type RemovalPlan } from "./removal.ts";
+import { abortError, inspectRemoval, isAbortError, throwIfAborted, type RemovalPlan } from "./removal.ts";
 import { sameDirectory } from "./sandbox-grants.ts";
 
 /** Lifecycle tunables. These are starting guesses; the `pi-extensions.workspace` telemetry entries exist to tune them. */
@@ -227,7 +226,11 @@ async function acquireRegistryLockFile(lockPath: string, options?: RegistryLockO
 		const jitter = Math.floor(Math.random() * baseDelayMs);
 		const delay = Math.min(remainingMs, backoff + jitter);
 		attempt += 1;
-		await sleep(delay, undefined, { signal: options?.signal });
+		await new Promise<void>((resolve, reject) => {
+			const onAbort = () => { clearTimeout(timer); reject(abortError()); };
+			const timer = setTimeout(() => { options?.signal?.removeEventListener("abort", onAbort); resolve(); }, delay);
+			options?.signal?.addEventListener("abort", onAbort, { once: true });
+		});
 	}
 }
 
