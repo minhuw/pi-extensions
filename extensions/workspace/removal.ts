@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
-import { lstat, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { devNull } from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
+import { Worker } from "node:worker_threads";
 import { containsPath } from "./policy.ts";
+import type { TreeScanResult } from "./removal-worker.mjs";
 
 interface Worktree {
 	root: string;
@@ -19,6 +21,29 @@ export interface RemovalPlan {
 
 const optionalStat = (file: string) => lstatSync(file, { throwIfNoEntry: false });
 const execFileAsync = promisify(execFile);
+const WORKER_URL = new URL("./removal-worker.mjs", import.meta.url);
+
+export type RemovalWorkerTask =
+	| { op: "scan"; base: string; root: string }
+	| { op: "rm"; root: string };
+
+/** Runs bulk filesystem scans and recursive deletions off the main event loop. */
+export const removalWorker = {
+	run<T>(task: RemovalWorkerTask): Promise<T> {
+		return new Promise<T>((resolve, reject) => {
+			let settled = false;
+			const worker = new Worker(WORKER_URL, { workerData: task });
+			const finish = (fn: () => void) => {
+				if (settled) return;
+				settled = true;
+				fn();
+			};
+			worker.once("message", (result: T) => finish(() => resolve(result)));
+			worker.once("error", (error) => finish(() => reject(error)));
+			worker.once("exit", (code) => finish(() => reject(new Error(`workspace removal worker exited with code ${code}`))));
+		});
+	},
+};
 
 async function workspaceRoot(dir: string): Promise<string> {
 	// Canonicalize the parent only. A replacement link must never nominate the path for recursive removal.
@@ -141,26 +166,10 @@ export async function inspectRemoval(dir: string): Promise<RemovalPlan> {
 
 	async function scan(base: string): Promise<void> {
 		await assertNoLinuxMounts(base);
-		const device = (await lstat(path.dirname(base))).dev;
-		async function visit(file: string): Promise<void> {
-			const stat = await lstat(file);
-			if (stat.dev !== device) throw new Error(`mount point at ${file}`);
-			if (stat.isDirectory()) {
-				const names = await readdir(file);
-				// Also find bare repos and submodule metadata that can own other checkouts.
-				if (path.basename(file) === ".git" || (names.includes("HEAD") && (names.includes("objects") || names.includes("worktrees")))) {
-					repositories.add(file);
-				}
-				for (const name of names.sort()) {
-					if (name.includes("\ufffd")) throw new Error(`ambiguous file name at ${file}`);
-					await visit(path.join(file, name));
-				}
-				return;
-			}
-			if (base === root && stat.isFile()) sizeBytes += stat.size;
-			if (path.basename(file).toLowerCase() !== ".git") return;
-			if (stat.isFile() && stat.size === 0) return;
-			if (!stat.isFile() || base !== root) throw new Error(`unsupported Git marker at ${file}`);
+		const scanned = await removalWorker.run<TreeScanResult>({ op: "scan", base, root });
+		sizeBytes += scanned.sizeBytes;
+		for (const repo of scanned.repositories) repositories.add(repo);
+		for (const file of scanned.gitMarkers) {
 			const admin = await pointer(file, "gitdir: ");
 			if (!optionalStat(admin)?.isDirectory()) throw new Error(`invalid Git pointer at ${file}`);
 			const checkout = path.dirname(file);
@@ -171,7 +180,6 @@ export async function inspectRemoval(dir: string): Promise<RemovalPlan> {
 				standalone.set(admin, checkout);
 			}
 		}
-		await visit(base);
 	}
 
 	await scan(root);
@@ -208,6 +216,6 @@ export async function removeWorkspaceDirectory(dir: string, plan: RemovalPlan): 
 		await git(tree.common, ["worktree", "remove", "--force", "--", tree.root]);
 		if (optionalStat(tree.root) || optionalStat(tree.admin)) throw new Error(`git worktree remove incomplete at ${tree.root}`);
 	}
-	if (!plan.worktrees.some((tree) => tree.root === root)) await rm(root, { recursive: true });
+	if (!plan.worktrees.some((tree) => tree.root === root)) await removalWorker.run<boolean>({ op: "rm", root });
 	if (optionalStat(root)) throw new Error(`directory still exists after removal at ${root}`);
 }

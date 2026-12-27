@@ -14,26 +14,13 @@ import {
 	touchWorkspace,
 	type WorkspaceEntry,
 } from "../registry.ts";
+import { removalWorker } from "../removal.ts";
+import { scanTreeSync } from "../removal-worker.mjs";
 import { backdate } from "./support/backdate.ts";
 
 // Simulate a mount without needing privileges, and observe whether the first scan descended into it.
 let mount: string | undefined;
 let enteredMount = false;
-vi.mock("node:fs/promises", async (importOriginal) => {
-	const actual = await importOriginal<typeof import("node:fs/promises")>();
-	return {
-		...actual,
-		lstat: async (...args: Parameters<typeof actual.lstat>) => {
-			const stat = await actual.lstat(...args);
-			if (args[0] === mount && stat) Object.assign(stat, { dev: -1n });
-			return stat;
-		},
-		readdir: async (...args: Parameters<typeof actual.readdir>) => {
-			if (args[0] === mount) enteredMount = true;
-			return actual.readdir(...args);
-		},
-	};
-});
 
 let sandbox: string;
 let cwd: string;
@@ -53,6 +40,7 @@ beforeEach(async () => {
 afterEach(() => {
 	mount = undefined;
 	enteredMount = false;
+	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 	fs.rmSync(sandbox, { recursive: true, force: true });
 });
@@ -221,6 +209,21 @@ describe("managed safety", () => {
 		const entry = await managed();
 		mount = path.join(entry.path, "mount");
 		write(mount, "outside");
+		const origRun = removalWorker.run;
+		vi.spyOn(removalWorker, "run").mockImplementation(async (task) => {
+			if (task.op !== "scan") return origRun(task);
+			return scanTreeSync(task.base, task.root, {
+				lstatSync: (target) => {
+					const stat = fs.lstatSync(target);
+					if (target === mount) Object.assign(stat, { dev: -1n });
+					return stat;
+				},
+				readdirSync: (target) => {
+					if (target === mount) enteredMount = true;
+					return fs.readdirSync(target);
+				},
+			}) as never;
+		});
 		const report = await inspectWorkspaceSafety(entry);
 		expect(enteredMount).toBe(false);
 		expect(report).toMatchObject({ status: "REVIEW", removalBlocked: true });

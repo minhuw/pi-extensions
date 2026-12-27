@@ -3,7 +3,8 @@ import * as fs from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { inspectRemoval, removeWorkspaceDirectory } from "../removal.ts";
+import { inspectRemoval, removalWorker, removeWorkspaceDirectory } from "../removal.ts";
+import { scanTreeSync } from "../removal-worker.mjs";
 
 let mountInfo: string | undefined;
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -97,11 +98,17 @@ describe("workspace deletion boundaries", () => {
 		seed();
 		const mount = join(kind === "workspace" ? root : link(root), "mount");
 		fs.mkdirSync(mount);
-		const { lstat } = fs.promises;
-		vi.spyOn(fs.promises, "lstat").mockImplementation(async (target, options) => {
-			const stat = await lstat(target, options);
-			if (target === mount && stat) Object.assign(stat, { dev: -1 });
-			return stat;
+		const origRun = removalWorker.run;
+		vi.spyOn(removalWorker, "run").mockImplementation(async (task) => {
+			if (task.op !== "scan") return origRun(task);
+			return scanTreeSync(task.base, task.root, {
+				lstatSync: (target) => {
+					const stat = fs.lstatSync(target);
+					if (target === mount) Object.assign(stat, { dev: -1 });
+					return stat;
+				},
+				readdirSync: (dir) => fs.readdirSync(dir),
+			}) as never;
 		});
 		await expect(inspectRemoval(root)).rejects.toThrow(/mount point/);
 	});

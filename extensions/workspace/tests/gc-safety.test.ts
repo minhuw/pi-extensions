@@ -15,6 +15,7 @@ import {
 	touchWorkspace,
 	WorkspaceOwnershipError,
 } from "../registry.ts";
+import { removalWorker } from "../removal.ts";
 
 // Interrupt one filesystem read deterministically, including on systems where chmod cannot deny access.
 let beforeRead: ((dir: string) => Promise<void>) | undefined;
@@ -24,10 +25,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		...actual,
 		get open() { return fs.promises.open; },
 		get readFile() { return fs.promises.readFile; },
-		readdir: async (...args: Parameters<typeof actual.readdir>) => {
-			await beforeRead?.(String(args[0]));
-			return actual.readdir(...args);
-		},
 	};
 });
 
@@ -37,6 +34,11 @@ let agentDir: string;
 let root: string;
 
 beforeEach(async () => {
+	const origRun = removalWorker.run;
+	vi.spyOn(removalWorker, "run").mockImplementation(async (task) => {
+		if (task.op === "scan") await beforeRead?.(task.base);
+		return origRun(task);
+	});
 	sandbox = fs.realpathSync(await mkdtemp(path.join(os.tmpdir(), "pi-gc-safety-")));
 	cwd = path.join(sandbox, "test project");
 	agentDir = path.join(sandbox, "agent");
