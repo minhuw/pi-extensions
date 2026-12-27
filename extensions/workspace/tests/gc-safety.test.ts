@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -238,6 +238,8 @@ describe("GC revalidation", () => {
 		const dir = kind === "worktree" ? worktree("draft") : (await touchWorkspace(cwd, { name: "draft" }, agentDir)).entry.path;
 		const file = path.join(dir, "draft");
 		await writeFile(file, "old");
+		// The spies see this thread only. Without read permission, a read in the worker fails too and blocks the removal (except as root).
+		await chmod(file, 0o200);
 		const open = vi.spyOn(fs.promises, "open");
 		const read = vi.spyOn(fs.promises, "readFile");
 		const scans: boolean[] = [];
@@ -264,12 +266,15 @@ describe("GC revalidation", () => {
 		const outside = path.join(sandbox, "outside");
 		await writeFile(outside, "keep");
 		await symlink(outside, link);
+		// The spy sees this thread only. In the worker, opening the FIFO never returns, and reading through the link fails (except as root).
+		await chmod(outside, 0o200);
 		const open = vi.spyOn(fs.promises, "open");
 		const confirmReview = vi.fn(confirmRemove);
 		const result = await runWorkspaceGc({ cwd, agentDir, confirmReview });
 		expect(open.mock.calls.some(([file]) => file === fifo || file === link || file === outside)).toBe(false);
 		expect(confirmReview).toHaveBeenCalledTimes(1);
 		expect(result.removed).toMatchObject([{ entry: { name: "links" } }]);
+		await chmod(outside, 0o600);
 		expect(await readFile(outside, "utf8")).toBe("keep");
 	});
 
