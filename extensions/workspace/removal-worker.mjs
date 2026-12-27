@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, rmSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 
@@ -32,5 +32,13 @@ export function scanTreeSync(base, root, fsOps = { lstatSync, readdirSync }) {
 
 if (!isMainThread && parentPort) {
 	if (workerData.op === "scan") parentPort.postMessage(scanTreeSync(workerData.base, workerData.root));
-	else if (workerData.op === "rm") { rmSync(workerData.root, { recursive: true }); parentPort.postMessage(true); }
+	else if (workerData.op === "rm") {
+		// Nothing may come between this check and rmSync: a swapped directory would send the delete outside the workspace.
+		const { root, ids } = workerData, parent = path.dirname(root);
+		const canonical = realpathSync.native(parent) === parent;
+		const same = [root, parent].every((dir, i) => { const { dev, ino } = lstatSync(dir, { bigint: true }); return `${dev}:${ino}` === ids[i]; });
+		if (!canonical || !same) throw new Error(`workspace directory or its parent was replaced before removal at ${root}`);
+		rmSync(root, { recursive: true });
+		parentPort.postMessage(true);
+	}
 }

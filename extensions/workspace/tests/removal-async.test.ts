@@ -144,6 +144,46 @@ exec git "$@"
 	});
 });
 
+describe("removal worker", () => {
+	it.each([
+		["the workspaces directory by a link to an outside one", (root: string, moved: string, outside: string) => {
+			fs.renameSync(root, moved);
+			fs.symlinkSync(outside, root);
+		}],
+		["the workspace itself", (root: string, moved: string) => {
+			fs.renameSync(path.join(root, "demo"), moved);
+			fs.mkdirSync(path.join(root, "demo"));
+			fs.writeFileSync(path.join(root, "demo/keep.txt"), "new");
+		}],
+		["the workspaces directory around the same workspace", (root: string, moved: string) => {
+			fs.renameSync(root, moved);
+			fs.mkdirSync(root);
+			fs.renameSync(path.join(moved, "demo"), path.join(root, "demo"));
+		}],
+		["an ancestor by a link to its new location", (root: string, moved: string) => {
+			fs.renameSync(path.dirname(root), moved);
+			fs.symlinkSync(moved, path.dirname(root));
+		}],
+	])("refuses to delete after a swap of %s while the worker starts", async (_label, swap) => {
+		const entry = await disposable("demo");
+		const file = path.join(entry.path, "keep.txt");
+		await writeFile(file, "important");
+		const outside = path.join(sandbox, "outside");
+		await mkdir(path.join(outside, "demo"), { recursive: true });
+		await writeFile(path.join(outside, "demo/keep.txt"), "outside");
+
+		const origRun = removalWorker.run;
+		vi.spyOn(removalWorker, "run").mockImplementation((task, signal) => {
+			if (task.op === "rm") swap(path.dirname(entry.path), path.join(sandbox, "moved"), outside);
+			return origRun(task, signal);
+		});
+		const plan = await inspectRemoval(entry.path);
+		await expect(removeWorkspaceDirectory(entry.path, plan)).rejects.toThrow(/replaced before removal/);
+		expect(fs.existsSync(file)).toBe(true);
+		expect(fs.readFileSync(path.join(outside, "demo/keep.txt"), "utf8")).toBe("outside");
+	});
+});
+
 describe("workspace tool AbortSignal handling", () => {
 	let wsSandbox: WorkspaceSandbox;
 

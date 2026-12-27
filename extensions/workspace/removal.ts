@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { lstatSync } from "node:fs";
+import { lstatSync, statSync, type BigIntStats } from "node:fs";
 import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { devNull } from "node:os";
 import * as path from "node:path";
@@ -25,7 +25,7 @@ const WORKER_URL = new URL("./removal-worker.mjs", import.meta.url);
 
 export type RemovalWorkerTask =
 	| { op: "scan"; base: string; root: string }
-	| { op: "rm"; root: string };
+	| { op: "rm"; root: string; ids: string[] };
 
 export const abortError = (msg = "Workspace check aborted.") => Object.assign(new Error(msg), { name: "AbortError" });
 export const isAbortError = (err: unknown) => err instanceof Error && err.name === "AbortError";
@@ -216,6 +216,10 @@ export async function inspectRemoval(dir: string, signal?: AbortSignal): Promise
 
 /** Called after the registry has rechecked identity, retention and the entire plan under its lock. */
 export async function removeWorkspaceDirectory(dir: string, plan: RemovalPlan): Promise<void> {
+	// Read in the same turn as the caller's checks. Git and the worker's start leave time to swap a directory on this path.
+	const entry = path.resolve(dir);
+	const id = ({ dev, ino }: BigIntStats) => `${dev}:${ino}`;
+	const ids = [id(lstatSync(entry, { bigint: true })), id(statSync(path.dirname(entry), { bigint: true }))];
 	const root = await workspaceRoot(dir);
 	for (const tree of plan.worktrees) {
 		if (!containsPath(root, tree.root)) throw new Error(`Git worktree outside workspace at ${tree.root}`);
@@ -224,6 +228,6 @@ export async function removeWorkspaceDirectory(dir: string, plan: RemovalPlan): 
 		await git(tree.common, ["worktree", "remove", "--force", "--", tree.root]);
 		if (optionalStat(tree.root) || optionalStat(tree.admin)) throw new Error(`git worktree remove incomplete at ${tree.root}`);
 	}
-	if (!plan.worktrees.some((tree) => tree.root === root)) await removalWorker.run<boolean>({ op: "rm", root });
+	if (!plan.worktrees.some((tree) => tree.root === root)) await removalWorker.run<boolean>({ op: "rm", root, ids });
 	if (optionalStat(root)) throw new Error(`directory still exists after removal at ${root}`);
 }
