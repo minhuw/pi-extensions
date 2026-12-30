@@ -119,6 +119,7 @@
 			"./extensions/molt/index.ts",
 			"./extensions/language/index.ts",
 			"./extensions/soul/index.ts",
+			"./extensions/soul/gpt-dont.ts",
 			"./extensions/deps/index.ts",
 			"./extensions/vcs/index.ts",
 			"./extensions/spokesman/index.ts",
