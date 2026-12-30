@@ -1,5 +1,5 @@
 // The GPT-only section in a real Pi session on the faux provider, asserting on the system prompt the provider receives.
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -38,7 +38,7 @@ it.each([
 	expect(isGptModel(id)).toBe(expected);
 });
 
-it("follows the model and live edits of gpt-dont.md on the next prompt", async () => {
+it("follows the model on the next prompt", async () => {
 	const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
 	const faux = fauxProvider({ api: "gpt-dont-api", provider: "magpie", models: [{ id: "gpt-6.3-astra" }, { id: "claude-opus-5-6" }] });
 	let system = "";
@@ -46,7 +46,7 @@ it("follows the model and live edits of gpt-dont.md on the next prompt", async (
 		system = getCurrentSystemPrompt(messages);
 		return fauxAssistantMessage("ok");
 	};
-	faux.setResponses(Array.from({ length: 6 }, () => respond));
+	faux.setResponses(Array.from({ length: 3 }, () => respond));
 	const services = await createAgentSessionServices({
 		cwd: root,
 		agentDir: root,
@@ -70,22 +70,13 @@ it("follows the model and live edits of gpt-dont.md on the next prompt", async (
 
 	try {
 		await session.bindExtensions({});
-		expect(await run()).toContain("<gpt-dont>\n## DON'T (v1)\n");
-
-		await writeFile(join(root, "gpt-dont.md"), "custom rule\n");
-		expect(await run()).toContain("<gpt-dont>\ncustom rule\n</gpt-dont>");
+		expect(await run()).toContain("<gpt-dont>\n## DON'T (v2)\n");
 
 		await session.setModel(faux.getModel("claude-opus-5-6")!);
 		expect(await run()).not.toContain("<gpt-dont>");
 
 		await session.setModel(faux.getModel("gpt-6.3-astra")!);
-		expect(await run()).toContain("custom rule");
-
-		await writeFile(join(root, "gpt-dont.md"), " \n");
-		expect(await run()).not.toContain("<gpt-dont>");
-
-		await rm(join(root, "gpt-dont.md"));
-		expect(await run()).toContain("## DON'T (v1)");
+		expect(await run()).toContain("<gpt-dont>\n## DON'T (v2)\n");
 	} finally {
 		session.dispose();
 	}

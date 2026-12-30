@@ -44,7 +44,7 @@ While any session is open, the extension registers itself in `globalThis[Symbol.
 
 `gpt-dont.ts` is a separate extension entry, independent of `/soul`. While the active model's name starts with `gpt` or `chatgpt` after any route prefix (`gpt-6.3-astra`, `codex/gpt-6-luna`), it adds a short `<gpt-dont>` section to the system prompt; other models never get it added.
 
-`<agentDir>/gpt-dont.md` (usually `~/.pi/agent/gpt-dont.md`) replaces the built-in text. It is read at every prompt, so an edit applies to the next one without a reload, at the cost of one prompt-cache miss. An empty file turns the section off; deleting the file restores the built-in text.
+The text lives in `gpt-dont.ts` and changes only there.
 
 Child sessions get the section only when they load the collection's extensions (`worker`, but not `recon`, `analyst`, or Herder steps).
 
