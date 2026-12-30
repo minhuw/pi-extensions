@@ -8,6 +8,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { calculateCost, type Message, type Model, type Usage } from "@earendil-works/pi-ai";
 import { parseMagpieGatewayOrigin } from "../gateway-url.ts";
+import type { MagpieRouteMetadata } from "../model-aliases.ts";
 import { markMagpieUsage } from "../pricing.ts";
 
 // Keep the persisted discriminator so existing v1/v2 sessions remain replayable.
@@ -83,6 +84,15 @@ function normalizeResponseInputItem(item: ResponseItem): ResponseItem {
 
 export function modelKey(model: Pick<Model<any>, "provider" | "api" | "id">): string {
 	return `${model.provider}:${model.api}:${model.id}`;
+}
+
+/**
+ * Whether a checkpoint was written on this model's route. The gateway can start advertising a short ID that was a local
+ * alias before, so the same selection then resolves to another ID; discovery proves the two are one route by `canonicalId`.
+ */
+export function isCheckpointModel(details: NativeCompactionDetails, model: Model<any> & MagpieRouteMetadata): boolean {
+	const canonicalId = model.magpieRoute?.canonicalId ?? model.id;
+	return details.modelKey === modelKey(model) || details.modelKey === modelKey({ ...model, id: canonicalId });
 }
 
 function isResponseItem(value: unknown): value is ResponseItem {
@@ -282,7 +292,7 @@ function requireReplayable(
 	if (lookup.status === "invalid") {
 		throw new Error("The latest native Responses compaction checkpoint is malformed.");
 	}
-	if (lookup.checkpoint.details.modelKey !== modelKey(model)) {
+	if (!isCheckpointModel(lookup.checkpoint.details, model)) {
 		throw new Error("The latest native compaction checkpoint belongs to a different model.");
 	}
 	return lookup.checkpoint;

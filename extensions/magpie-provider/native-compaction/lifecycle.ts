@@ -8,6 +8,7 @@ import {
 	callRemoteCompaction,
 	effectiveInputForBranch,
 	findNativeCheckpoint,
+	isCheckpointModel,
 	modelKey,
 	NATIVE_COMPACTION_KIND,
 	NATIVE_COMPACTION_VERSION,
@@ -95,7 +96,7 @@ export function registerNativeCompaction(
 		const model = activeModel(ctx);
 		// Guard corrupt/foreign history even when its original provider extension is no longer loaded.
 		return checkpoint.status === "invalid" ||
-			(checkpoint.status === "valid" && (!model || checkpoint.checkpoint.details.modelKey !== modelKey(model))) ||
+			(checkpoint.status === "valid" && (!model || !isCheckpointModel(checkpoint.checkpoint.details, model))) ||
 			model?.provider === MAGPIE_PROVIDER_ID;
 	};
 

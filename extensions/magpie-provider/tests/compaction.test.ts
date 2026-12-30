@@ -235,6 +235,36 @@ it.each(["gpt-6-astra", "custom-relay/gpt-6-astra"])("compacts and replays %s wh
 	expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("request blocked"), "error");
 });
 
+it("replays an automatic alias's checkpoint after the gateway advertises its short ID only when both are one route", async () => {
+	const name = "gpt-6-astra";
+	const group = { id: `auto/${name}`, owned_by: "codex", native_endpoints: ["/v1/responses"], context_window: 272000 };
+	const parse = (...rows: unknown[]) => parseModels({ data: [group, ...rows] }, "http://127.0.0.1:3425");
+	const catalog = parse();
+	const { handlers, session, ctx, event, input } = harness(catalog.find(model => model.id === name)!, catalog);
+	const fetch = vi.fn().mockImplementation(async () => Response.json({ output: [{ type: "compaction", encrypted_content: "auto-sealed" }] }));
+	vi.stubGlobal("fetch", fetch);
+	const { compaction } = await handlers.get("session_before_compact")!(event(), ctx);
+	expect(compaction.details.modelKey).toBe(`magpie:openai-responses:${group.id}`);
+	session.appendCompaction(compaction.summary, compaction.firstKeptEntryId, compaction.tokensBefore, compaction.details);
+	session.appendMessage({ role: "user", content: "continue", timestamp: 1 });
+	const replay = async () => handlers.get("before_provider_request")!({ payload: { model: name, input: await input() } }, ctx);
+
+	const select = (rows: ReturnType<typeof parse>) => {
+		ctx.model = rows.find(model => model.id === name)!;
+		expect(ctx.model).not.toHaveProperty("magpieAliasTarget");
+		vi.spyOn(ctx.modelRegistry, "getAll").mockReturnValue(rows);
+	};
+	// A reload replaces the selected alias with the row the gateway now advertises under the same ID.
+	select(parse({ ...group, id: name }));
+	expect((await replay()).input).toContainEqual({ type: "compaction", encrypted_content: "auto-sealed" });
+	expect((await handlers.get("session_before_compact")!(event(), ctx)).compaction).toBeDefined();
+	expect(ctx.abort).not.toHaveBeenCalled();
+
+	select(parse({ ...group, id: name, context_window: 128000 }));
+	expect((await replay()).input).toEqual([]);
+	expect(ctx.abort).toHaveBeenCalledOnce();
+});
+
 it("binds a local Claude alias's compaction and replay to its physical source", async () => {
 	const catalog = parseModels({ data: [{ id: "claude1/claude-opus-5-5", owned_by: "claude1", native_endpoints: ["/v1/responses"] }] }, "http://127.0.0.1:3425");
 	const source = catalog[0];
