@@ -76,7 +76,7 @@ export function addMagpieModelAliases(models: readonly Model<MagpieApi>[], entri
 		}
 		return { ...model, magpieRoute: route };
 	});
-	// Reserve exact auto shortcuts before concrete Claude aliases compete for names.
+	// Reserve exact auto shortcuts before concrete aliases compete for names.
 	for (const source of [...result]) {
 		const name = magpieModelName(source.id);
 		if (!name || source.id !== `auto/${name}` || advertised.has(name)) continue;
@@ -86,7 +86,7 @@ export function addMagpieModelAliases(models: readonly Model<MagpieApi>[], entri
 	const families = new Map<string, MagpieModel[]>();
 	for (const model of result) {
 		const name = magpieModelName(model.id);
-		if (!name || !/^claude-/.test(name) || model.magpieRoute!.group) continue;
+		if (!name || model.magpieRoute!.group) continue;
 		const family = families.get(name) ?? [];
 		family.push(model);
 		families.set(name, family);

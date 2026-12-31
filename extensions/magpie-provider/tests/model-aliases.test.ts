@@ -99,8 +99,31 @@ describe("source-aware catalog aliases", () => {
 		expect(aliasOf(models)).toMatchObject({ id, name: id, magpieAliasTarget: `claude1/${id}` });
 	});
 
-	it.each(["gpt-5.4", "opus-5-5", "Claude-opus-5-5", "claude-model bad", "claude-model*"])("does not synthesize aliases for %s", id => {
+	it.each(["gpt-5.4", "opus-5-5", "Claude-opus-5-5", "deepseek-v4p1-flash-1214-ultrafast"])("synthesizes a short alias for unique concrete %s", id => {
+		const models = parse([{ ...raw, id: `claude1/${id}` }]);
+		expect(aliasOf(models)).toMatchObject({ id, name: id, magpieAliasTarget: `claude1/${id}` });
+		expect(aliasOf(models).magpieRoute).toEqual({ canonicalId: `claude1/${id}`, owner: "claude1", group: false });
+	});
+
+	it.each(["claude-model bad", "claude-model*", "model bad", "model*"])("does not synthesize aliases for invalid name %s", id => {
 		expect(aliases(parse([{ ...raw, id: `claude1/${id}` }]))).toEqual([]);
+	});
+
+	it("shortens a unique concrete fireworks route to its exact final name", () => {
+		const modelName = "deepseek-v4p1-flash-1214-ultrafast";
+		const canonical = `nexus-plan/accounts/fireworks/routers/${modelName}`;
+		const route = { owned_by: "nexus-plan", native_endpoints: ["/v1/chat/completions"] };
+		const entries = [
+			{ ...route, id: canonical },
+			{ ...route, id: `accounts/fireworks/routers/${modelName}` },
+		];
+		const models = parse(entries);
+		expect(models.map(model => model.id)).toEqual([...entries.map(row => row.id), modelName]);
+		expect(models[0].magpieRoute).toEqual({ canonicalId: canonical, owner: "nexus-plan", group: false });
+		expect(models[1].magpieRoute).toEqual(models[0].magpieRoute);
+		expect(models[2]).toEqual({ ...models[0], id: modelName, name: modelName, magpieAliasTarget: canonical });
+		expect(() => assertMagpieAliasRoute(models[2], models, [])).not.toThrow();
+		expect(resolveMagpieAlias(models[2])).toEqual({ ...models[2], id: canonical });
 	});
 
 	it("keeps input models unchanged and ignores entries that did not produce a usable model", () => {
