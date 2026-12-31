@@ -33,30 +33,72 @@ afterEach(() => {
 });
 
 describe("source-aware picker selection", () => {
-	it("reserves the Claude shortcut for auto and keeps even a sole concrete source qualified", () => {
+	it("reserves the Claude shortcut for auto and hides same-name concrete sources from the picker", () => {
 		const models = parse([
 			{ ...claude, id: "auto/claude-opus-5-5", native_endpoints: undefined }, ...catalog,
 		]);
 		const selected = selectMagpiePickerModels(models);
-		expect(selected.map(model => model.id)).toEqual(["claude-opus-5-5", "gpt-6-astra", "contabo/claude/claude-opus-5-5"]);
+		expect(selected.map(model => model.id)).toEqual(["claude-opus-5-5", "gpt-6-astra"]);
 		expect(selected[0].magpieRoute?.group).toBe(true);
 		expect(selected[0].magpieAliasTarget).toBe("auto/claude-opus-5-5");
+		const scoped = selectMagpiePickerModels(models, true);
+		expect(scoped).toEqual(models);
+		expect(scoped.map(model => model.id)).toEqual([
+			"auto/claude-opus-5-5", "codex/gpt-6-astra", "contabo/claude/claude-opus-5-5",
+			"gpt-6-astra", "claude/claude-opus-5-5", "claude-opus-5-5",
+		]);
 	});
 
-	it.each([false, true])("prefers the auto bare alias (advertised=%s) and retains explicit providers", advertised => {
+	it.each([false, true])("prefers the auto bare alias (advertised=%s) and hides same-name concrete providers", advertised => {
 		const auto = { ...gpt, id: "auto/gpt-6-astra", native_endpoints: undefined, context_window: 64000 };
 		const rows = [auto, { ...gpt, id: "codex/gpt-6-astra" },
 			{ ...gpt, owned_by: "token-zhang-s-gateway", id: "token-zhang-s-gateway/codex/gpt-6-astra" },
 			...(advertised ? [{ ...auto, id: "gpt-6-astra" }] : [])];
 		const models = parse(rows);
 		const selected = selectMagpiePickerModels(models);
-		expect(selected.map(model => model.id)).toEqual([
-			"gpt-6-astra", "codex/gpt-6-astra", "token-zhang-s-gateway/codex/gpt-6-astra",
-		]);
+		expect(selected.map(model => model.id)).toEqual(["gpt-6-astra"]);
 		expect(selected[0]).toMatchObject({ api: "openai-responses", contextWindow: 64000 });
-		expect(selected.slice(1).every(model => model.api === "openai-responses")).toBe(true);
+		// Scope and exact-ID lookup keep every explicit route in the full catalog.
 		expect(selectMagpiePickerModels(models, true)).toEqual(models);
-		expect(models.slice(0, rows.length).map(model => model.id)).toEqual(rows.map(row => row.id));
+		const ids = rows.map(row => row.id);
+		expect(models.slice(0, rows.length).map(model => model.id)).toEqual(ids);
+		expect(models.find(model => model.id === "codex/gpt-6-astra")).toBeDefined();
+		expect(models.find(model => model.id === "token-zhang-s-gateway/codex/gpt-6-astra")).toBeDefined();
+	});
+
+	it("hides concrete providers and explicit groups with the auto short name", () => {
+		const models = parse([
+			{ ...gpt, id: "auto/gpt-6-astra", native_endpoints: undefined },
+			{ ...gpt, id: "codex/gpt-6-astra" },
+			{ ...gpt, owned_by: "token-zhang-s-gateway", id: "token-zhang-s-gateway/codex/gpt-6-astra" },
+			{ ...gpt, id: "group/gpt-6-astra" },
+		]);
+		const selected = selectMagpiePickerModels(models);
+		expect(selected.map(model => model.id)).toEqual(["gpt-6-astra"]);
+		expect(selected[0]).toMatchObject({ id: "gpt-6-astra", name: "gpt-6-astra", magpieAliasTarget: "auto/gpt-6-astra" });
+		expect(selected[0].magpieRoute).toEqual({ canonicalId: "auto/gpt-6-astra", owner: "codex", group: true });
+		expect(selectMagpiePickerModels(models, true)).toEqual(models);
+		expect(models.map(model => model.id)).toEqual([
+			"auto/gpt-6-astra", "codex/gpt-6-astra", "token-zhang-s-gateway/codex/gpt-6-astra",
+			"group/gpt-6-astra", "gpt-6-astra",
+		]);
+	});
+
+	it("selects a unique concrete source by its generalized short ID while keeping canonical rows", () => {
+		const modelName = "deepseek-v4p1-flash-1214-ultrafast";
+		const canonical = `nexus-plan/accounts/fireworks/routers/${modelName}`;
+		const raw = { owned_by: "nexus-plan", native_endpoints: ["/v1/chat/completions"] };
+		const rows = [
+			{ ...raw, id: canonical },
+			{ ...raw, id: `accounts/fireworks/routers/${modelName}` },
+		];
+		const models = parse(rows);
+		expect(models.map(model => model.id)).toEqual([...rows.map(row => row.id), modelName]);
+		expect(models[2]).toMatchObject({ id: modelName, name: modelName, magpieAliasTarget: canonical });
+		const selected = selectMagpiePickerModels(models);
+		expect(selected.map(model => model.id)).toEqual([modelName]);
+		expect(selected[0]).toMatchObject({ id: modelName, name: modelName, magpieAliasTarget: canonical });
+		expect(selectMagpiePickerModels(models, true)).toEqual(models);
 	});
 
 	it("keeps conflicting bare rows and explicit groups qualified", () => {
@@ -137,7 +179,7 @@ describe("native availability integration", () => {
 		models.setProvider(provider);
 		expect((await models.refresh({ providers: ["magpie"], force: true })).errors.size).toBe(0);
 		for (const id of [...ids, "gpt-6-astra"]) expect(models.getModel("magpie", id)?.id).toBe(id);
-		expect((await models.getAvailable("magpie")).map(model => model.id)).toEqual(["gpt-6-astra", ...ids.slice(1)]);
+		expect((await models.getAvailable("magpie")).map(model => model.id)).toEqual(["gpt-6-astra"]);
 		scoped = true;
 		expect((await models.getAvailable("magpie")).map(model => model.id)).toEqual([...ids, "gpt-6-astra"]);
 		expect((await models.getAllAvailable("magpie")).map(model => model.id)).toEqual([...ids, "gpt-6-astra"]);

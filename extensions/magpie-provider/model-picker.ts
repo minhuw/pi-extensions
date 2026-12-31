@@ -36,7 +36,7 @@ export function magpieRuntimeModels<T extends PickerModel>(models: T[], preserve
 	return renamed;
 }
 
-/** Collapse proven aliases of one source; equally named sources and groups remain distinct. */
+/** Collapse proven aliases of one source and same-name routes behind a safe auto shortcut; equal concrete sources remain distinct. */
 export function selectMagpiePickerModels<T extends PickerModel>(models: readonly T[], preserveScope = false): T[] {
 	// Keep the complete catalog for exact-ID, wildcard and display-name scopes.
 	if (preserveScope) return [...models];
@@ -62,7 +62,18 @@ export function selectMagpiePickerModels<T extends PickerModel>(models: readonly
 			? Number(previous.id === canonicalId) - Number(model.id === canonicalId) : 0;
 		if (!previous || (canonicalPreference || compareRoutes(model, previous)) < 0) selected.set(canonicalId, model);
 	}
-	return Array.from(selected.values(), model => {
+	const entries = Array.from(selected.values());
+	// A safe exact auto shortcut owns its short name; hide the same-name routes it represents.
+	const shortAuto = new Map(entries.flatMap(model => {
+		const name = magpieModelName(model.id);
+		return name && model.id === name && model.magpieRoute?.group === true &&
+			model.magpieRoute.canonicalId === `auto/${name}` ? [[name, model] as const] : [];
+	}));
+	const visible = shortAuto.size ? entries.filter(model => {
+		const owner = shortAuto.get(magpieModelName(model.id) ?? "");
+		return !owner || owner === model;
+	}) : entries;
+	return visible.map(model => {
 		const name = magpieModelName(model.id) ?? model.id;
 		return { ...model, name: model.magpieRoute?.group || autoNames.has(name) || (sources.get(name)?.size ?? 0) > 1 ? model.id : name };
 	});
