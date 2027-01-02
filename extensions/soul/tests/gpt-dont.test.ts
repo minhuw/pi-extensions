@@ -71,13 +71,13 @@ it("follows the model on the next prompt", async () => {
 
 	try {
 		await session.bindExtensions({});
-		expect(await run()).toContain("<gpt-dont>\n## DON'T (v7)\n");
+		expect(await run()).toContain("<gpt-dont>\n## DON'T (v8)\n");
 
 		await session.setModel(faux.getModel("claude-sonnet-5-6")!);
 		expect(await run()).not.toContain("<gpt-dont>");
 
 		await session.setModel(faux.getModel("gpt-6.3-astra")!);
-		expect(await run()).toContain("<gpt-dont>\n## DON'T (v7)\n");
+		expect(await run()).toContain("<gpt-dont>\n## DON'T (v8)\n");
 	} finally {
 		session.dispose();
 	}
