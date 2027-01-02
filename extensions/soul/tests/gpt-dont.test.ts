@@ -12,7 +12,7 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import gptDontExtension, { isGptModel } from "../gpt-dont.ts";
+import gptDontExtension, { getsDontList } from "../gpt-dont.ts";
 
 let root: string;
 
@@ -30,17 +30,18 @@ it.each([
 	["gpt-6.3-astra", true],
 	["codex/gpt-6-luna", true],
 	["openai/GPT-5.5", true],
-	["claude-opus-5-6", false],
+	["claude-opus-5-6", true],
+	["magpie/claude-opus-5-6", true],
 	["chatgpt/claude-sonnet-5-6", false],
 	["gemini-3-pro", false],
 	["deepseek/deepseek-v4", false],
-])("isGptModel(%s) is %s", (id, expected) => {
-	expect(isGptModel(id)).toBe(expected);
+])("getsDontList(%s) is %s", (id, expected) => {
+	expect(getsDontList(id)).toBe(expected);
 });
 
 it("follows the model on the next prompt", async () => {
 	const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
-	const faux = fauxProvider({ api: "gpt-dont-api", provider: "magpie", models: [{ id: "gpt-6.3-astra" }, { id: "claude-opus-5-6" }] });
+	const faux = fauxProvider({ api: "gpt-dont-api", provider: "magpie", models: [{ id: "gpt-6.3-astra" }, { id: "claude-sonnet-5-6" }] });
 	let system = "";
 	const respond: FauxResponseFactory = ({ messages }) => {
 		system = getCurrentSystemPrompt(messages);
@@ -72,7 +73,7 @@ it("follows the model on the next prompt", async () => {
 		await session.bindExtensions({});
 		expect(await run()).toContain("<gpt-dont>\n## DON'T (v7)\n");
 
-		await session.setModel(faux.getModel("claude-opus-5-6")!);
+		await session.setModel(faux.getModel("claude-sonnet-5-6")!);
 		expect(await run()).not.toContain("<gpt-dont>");
 
 		await session.setModel(faux.getModel("gpt-6.3-astra")!);

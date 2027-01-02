@@ -40,9 +40,9 @@ While any session is open, the extension registers itself in `globalThis[Symbol.
 - Resumed subagents keep the `<soul>` section they started with and receive a hidden override if their parent session switched `/soul` meanwhile.
 - Internal non-coding helper children (`memory-dream` and `@mention clone`) are left untouched, and `/soul` commands run only in top-level TUI and RPC sessions.
 
-## GPT-only DON'T list
+## DON'T list for GPT and Claude Opus
 
-`gpt-dont.ts` is a separate extension entry, independent of `/soul`. While the active model's name starts with `gpt` or `chatgpt` after any route prefix (`gpt-6.3-astra`, `codex/gpt-6-luna`), it adds a short `<gpt-dont>` section to the system prompt; other models never get it added.
+`gpt-dont.ts` is a separate extension entry, independent of `/soul`. While the active model's name starts with `gpt`, `chatgpt` or `claude-opus` after any route prefix (`gpt-6.3-astra`, `magpie/claude-opus-5-6`), it adds a short `<gpt-dont>` section to the system prompt; other models never get it added.
 
 The text lives in `gpt-dont.ts` and changes only there.
 

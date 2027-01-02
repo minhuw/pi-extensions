@@ -11,12 +11,12 @@ We are a small internal team on trusted machines — not defending against a hos
 5. DON'T keep patching when every review finds a new problem. The design is usually too complex: say so, and look for a simpler one.
 6. DON'T ask other agents for code or tests that this list forbids. Many of them never see it.`;
 
-/** Matches the model name after any route prefix: `gpt-5.5`, `codex/gpt-6-luna`, `openai/gpt-5`. */
-export const isGptModel = (id: string): boolean => /(?:^|\/)(?:chat)?gpt[^/]*$/i.test(id);
+/** Matches GPT and Claude Opus by the model name after any route prefix: `gpt-5.5`, `codex/gpt-6-luna`, `magpie/claude-opus-5-6`. */
+export const getsDontList = (id: string): boolean => /(?:^|\/)(?:(?:chat)?gpt|claude-opus)[^/]*$/i.test(id);
 
-/** Adds a `<gpt-dont>` system prompt section for GPT models only. Pi drops it on the next prompt after a switch away. */
+/** Adds a `<gpt-dont>` system prompt section for GPT and Claude Opus only. Pi drops it on the next prompt after a switch away. */
 export default function gptDontExtension(pi: ExtensionAPI): void {
 	pi.on("before_agent_start", (event, ctx) => {
-		if (ctx.model && isGptModel(ctx.model.id)) event.systemPromptOptions.sections["gpt-dont"] = PROMPT;
+		if (ctx.model && getsDontList(ctx.model.id)) event.systemPromptOptions.sections["gpt-dont"] = PROMPT;
 	});
 }
