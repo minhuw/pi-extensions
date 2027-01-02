@@ -1,0 +1,13 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "pika-relay",
+  "displayName": "Pika Relay",
+  "version": "0.1.0",
+  "description": "Put agy conversations on pika relay so they can exchange messages with Pi sessions and other relay sessions.",
+  "author": {
+    "name": "minhuw",
+    "url": "https://github.com/minhuw"
+  },
+  "repository": "https://github.com/minhuw/pi-extensions",
+  "license": "MIT"
+}

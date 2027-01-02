@@ -41,7 +41,7 @@ function tryConnect(path) {
     });
 }
 /** Starts a detached broker that outlives its caller, logging to `broker.log`. */
-export function spawnBroker(dir) {
+export function spawnBroker(dir, host) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const log = logPath(dir);
     let flags = "a";
@@ -53,7 +53,7 @@ export function spawnBroker(dir) {
     const fd = openSync(log, flags, 0o600);
     try {
         const script = join(dirname(fileURLToPath(import.meta.url)), "broker.js");
-        spawn(process.execPath, [script], { detached: true, stdio: ["ignore", fd, fd], cwd: homedir(), env: process.env }).unref();
+        spawn(process.execPath, host ? [script, host] : [script], { detached: true, stdio: ["ignore", fd, fd], cwd: homedir(), env: process.env }).unref();
     }
     finally {
         closeSync(fd);
@@ -70,7 +70,7 @@ export async function connectBroker(dir, options) {
         if (!options.spawn)
             throw error;
     }
-    spawnBroker(dir);
+    spawnBroker(dir, options.host);
     for (;;) {
         await sleep(40);
         try {

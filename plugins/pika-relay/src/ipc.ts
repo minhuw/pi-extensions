@@ -44,7 +44,7 @@ function tryConnect(path: string): Promise<Socket> {
 }
 
 /** Starts a detached broker that outlives its caller, logging to `broker.log`. */
-export function spawnBroker(dir: string): void {
+export function spawnBroker(dir: string, host?: string): void {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const log = logPath(dir);
     let flags = "a";
@@ -52,20 +52,20 @@ export function spawnBroker(dir: string): void {
     const fd = openSync(log, flags, 0o600);
     try {
         const script = join(dirname(fileURLToPath(import.meta.url)), "broker.js");
-        spawn(process.execPath, [script], { detached: true, stdio: ["ignore", fd, fd], cwd: homedir(), env: process.env }).unref();
+        spawn(process.execPath, host ? [script, host] : [script], { detached: true, stdio: ["ignore", fd, fd], cwd: homedir(), env: process.env }).unref();
     } finally {
         closeSync(fd);
     }
 }
 
 /** Connects to the broker, starting one when `spawn` is set and none answers; rejects after `timeoutMs`. */
-export async function connectBroker(dir: string, options: { spawn: boolean; timeoutMs: number }): Promise<Socket> {
+export async function connectBroker(dir: string, options: { spawn: boolean; timeoutMs: number; host?: string }): Promise<Socket> {
     const path = socketPath(dir);
     const deadline = Date.now() + options.timeoutMs;
     try { return await tryConnect(path); } catch (error) {
         if (!options.spawn) throw error;
     }
-    spawnBroker(dir);
+    spawnBroker(dir, options.host);
     for (;;) {
         await sleep(40);
         try { return await tryConnect(path); } catch (error) {

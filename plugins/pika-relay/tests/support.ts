@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { vi } from "vitest";
 import { FakeRelay, TOKEN } from "../../../extensions/pika/tests/relay/support/relay-server.ts";
 import { BrokerClient, connectBroker } from "../src/ipc.ts";
@@ -44,7 +44,10 @@ export class Env {
         await writeFile(join(this.agentDir, "pika.json"), JSON.stringify(config));
     }
     vars(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-        const vars: NodeJS.ProcessEnv = { ...process.env, PIKA_RELAY_CODEX_DIR: this.stateDir, PI_CODING_AGENT_DIR: this.agentDir, PIKA_RELAY_BROKER_IDLE_MS: "60000", ...extra };
+        const vars: NodeJS.ProcessEnv = {
+            ...process.env, PIKA_RELAY_CODEX_DIR: this.stateDir, PIKA_RELAY_AGY_DIR: this.stateDir,
+            PI_CODING_AGENT_DIR: this.agentDir, PIKA_RELAY_BROKER_IDLE_MS: "60000", ...extra,
+        };
         for (const name of ["PIKA_URL", "PIKA_TOKEN", "PIKA_DISABLED"]) if (!(name in extra)) delete vars[name];
         return vars;
     }
@@ -101,7 +104,7 @@ export function runHook(env: Env, event: string, input: Record<string, unknown>,
 
 export interface ToolResult { content: { type: string; text: string }[]; isError: boolean }
 
-/** `dist/mcp.js` over stdio, as Codex spawns it. */
+/** `dist/mcp.js` over stdio, as Codex or agy spawns it (from the plugin directory). */
 export class Mcp {
     readonly child: ChildProcessWithoutNullStreams;
     private next = 1;
@@ -109,17 +112,27 @@ export class Mcp {
     readonly responses = new Map<number, { result?: any; error?: any }>();
     private readonly waiting = new Map<number, (value: { result?: any; error?: any }) => void>();
 
-    constructor(env: Env) {
-        this.child = spawn(process.execPath, ["./dist/mcp.js"], { cwd: PLUGIN, env: env.vars() });
+    constructor(env: Env, readonly host: "codex" | "agy" = "codex", options: { roots?: string[]; extra?: Record<string, string> } = {}) {
+        const args = host === "agy" ? [join(DIST, "mcp.js"), "agy"] : ["./dist/mcp.js"];
+        const roots = options.roots ?? [env.cwd];
+        this.child = spawn(process.execPath, args, { cwd: PLUGIN, env: env.vars(options.extra) });
         this.child.stdout.setEncoding("utf8");
         this.child.stdout.on("data", (chunk: string) => {
             this.buffer += chunk;
             for (let newline = this.buffer.indexOf("\n"); newline >= 0; newline = this.buffer.indexOf("\n")) {
                 const line = this.buffer.slice(0, newline);
                 this.buffer = this.buffer.slice(newline + 1);
-                const message = JSON.parse(line) as { id: number; result?: unknown; error?: unknown };
-                this.responses.set(message.id, message);
-                this.waiting.get(message.id)?.(message);
+                const message = JSON.parse(line) as { id?: number | string; method?: string; result?: unknown; error?: unknown };
+                if (typeof message.method === "string") {
+                    if (host === "agy" && message.method === "roots/list" && message.id !== undefined) {
+                        this.send({ id: message.id, result: { roots: roots.map((path) => ({ uri: pathToFileURL(path).href })) } });
+                    }
+                    continue;
+                }
+                if (typeof message.id === "number") {
+                    this.responses.set(message.id, message);
+                    this.waiting.get(message.id)?.(message);
+                }
             }
         });
     }
@@ -135,22 +148,23 @@ export class Mcp {
     }
 
     async initialize(): Promise<any> {
-        const { response } = this.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "codex-mcp-client", version: "test" } });
+        const capabilities = this.host === "agy" ? { roots: { listChanged: true } } : {};
+        const { response } = this.request("initialize", { protocolVersion: "2025-06-18", capabilities, clientInfo: { name: `${this.host}-mcp-client`, version: "test" } });
         const answer = await response;
         this.send({ method: "notifications/initialized" });
         return answer.result;
     }
 
-    callAsync(thread: string, name: string, args: Record<string, unknown> = {}): { id: number; result: Promise<ToolResult> } {
-        const { id, response } = this.request("tools/call", {
-            name, arguments: args,
-            _meta: { threadId: thread, sessionId: thread, callId: `call-${this.next}`, "x-codex-turn-metadata": { session_id: thread, thread_id: thread, turn_id: "turn-1", model: "gpt-5.5" } },
-        });
+    callAsync(thread: string, name: string, args: Record<string, unknown> = {}, sub?: string): { id: number; result: Promise<ToolResult> } {
+        const _meta = this.host === "agy"
+            ? { "antigravity.google/root_conversation_id": thread, "antigravity.google/conversation_id": sub ?? thread }
+            : { threadId: thread, sessionId: thread, callId: `call-${this.next}`, "x-codex-turn-metadata": { session_id: thread, thread_id: thread, turn_id: "turn-1", model: "gpt-5.5" } };
+        const { id, response } = this.request("tools/call", { name, arguments: args, _meta });
         return { id, result: response.then((answer) => answer.result as ToolResult) };
     }
 
-    async call(thread: string, name: string, args: Record<string, unknown> = {}): Promise<{ text: string; isError: boolean }> {
-        const result = await this.callAsync(thread, name, args).result;
+    async call(thread: string, name: string, args: Record<string, unknown> = {}, sub?: string): Promise<{ text: string; isError: boolean }> {
+        const result = await this.callAsync(thread, name, args, sub).result;
         return { text: result.content.map((part) => part.text).join(""), isError: result.isError };
     }
 

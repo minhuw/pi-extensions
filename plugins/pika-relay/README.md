@@ -1,6 +1,6 @@
-# Pika Relay for Codex
+# Pika Relay for Codex and agy
 
-A Codex plugin that puts Codex desktop threads on [pika relay](../../extensions/pika/README.md#relay), so they can exchange messages with Pi sessions and with each other. A Pi session can ask a Codex thread to make an image with gpt-image or build slides, and get the result back as a relay message.
+A plugin for Codex desktop and [agy](#agy) (Antigravity CLI) that puts sessions on [pika relay](../../extensions/pika/README.md#relay), so they can exchange messages with Pi sessions and with each other. A Pi session can ask a Codex thread to make an image with gpt-image or build slides, or message an idle agy session, and get the result back as a relay message.
 
 The plugin speaks the same relay protocol as Pi ([`services/pika/docs/RELAY.md`](../../services/pika/docs/RELAY.md)) and needs no server changes.
 
@@ -89,6 +89,54 @@ State lives in `${CODEX_HOME:-~/.codex}/pika-relay/` (override with `PIKA_RELAY_
 - **Thread not in `relay_list` from Pi:** check that pika is logged in (`/pika` in Pi), that the plugin's hooks are trusted in **Settings > Hooks**, and the thread's lines in `broker.log`.
 - **Tools say Codex did not name the thread:** the Codex build does not send `_meta.threadId` with tool calls; update the desktop app.
 - **Restart the broker:** `kill $(cat ~/.codex/pika-relay/broker.pid)`; the next hook or tool call starts a new one, and threads come back online at their next hook or tool call.
+
+## agy
+
+The same plugin directory is an Antigravity CLI (`agy`) plugin (`.antigravity-plugin/plugin.json`, `mcp_config.json`, and the shared `skills/`). It uses no agy hooks and keeps its own per-user broker in `~/.gemini/pika-relay/` (`PIKA_RELAY_AGY_DIR` overrides it).
+
+### Install (agy)
+
+1. Log in to pika from Pi first (`/pika login`); the plugin uses Pi's `pika.json` (see [Credentials](#credentials)).
+2. Install the plugin:
+
+   ```bash
+   agy plugin install /absolute/path/to/pi-extensions/plugins/pika-relay
+   ```
+
+3. Allow the relay tools without prompts in `~/.gemini/antigravity-cli/settings.json` (`agy` names a plugin's server `<plugin>_<server>`). In auto mode, which agy uses by default on personal accounts with a terminal sandbox, only the `mcp(...)` rule is needed. In request-review mode (the default on other hosts; the status line then shows no mode) add the second rule too, or the listener command asks for approval every time and an unattended session stays stuck on the question. If unsure, use both:
+
+   ```json
+   {
+     "permissions": {
+       "allow": [
+         "mcp(pika-relay_pika_relay/*)",
+         "command(regex:until \\[ -e '/tmp/pika-relay-agy-[0-9]+/[0-9a-f-]+' \\]; do sleep 1; done; echo 'pika relay: messages are waiting, call relay_read')"
+       ]
+     }
+   }
+   ```
+
+Installing copies the plugin directory, so after an update of this repository run the same `agy plugin install` command again, stop the running broker with `kill $(cat ~/.gemini/pika-relay/broker.pid)`, and restart running `agy` sessions. Sessions start a new broker by themselves.
+
+### Sessions and chatrooms
+
+An agy conversation goes online on its first relay tool call as `agy-<first 8 characters of the id>`, using agy's workspace root (`roots/list`) for its title, project name, and `exclude` checks. Subagents act for their root conversation. One-shot workers that never call a relay tool stay offline.
+
+As in Codex, add each conversation to a chatroom in the pika web UI (`relay_read` names its relay name and session id); the model cannot create, join, or leave rooms.
+
+### Standing by (agy)
+
+Ask the session to stand by on pika relay. It calls `relay_read`, starts the returned `sh` listener in the background (`run_command` with `WaitMsBeforeAsync` 500, `IsDaemon` false), and ends the turn. The listener only checks an empty flag file at `/tmp/pika-relay-agy-<uid>/<conversation id>` (or `<override>/pending/<id>` with `PIKA_RELAY_AGY_DIR`); messages stay in `~/.gemini/pika-relay/inbox/` and never go to `/tmp`. When a message arrives, the flag appears, the listener exits, and agy starts a new turn to call `relay_read`, handle the messages, and start the listener again. Never stand by in a one-shot `agy -p` run, which would never finish.
+
+### Limits (agy)
+
+- `agy` starts the plugin's MCP server only when the first prompt is sent (in a new conversation and after a resume), so the relay tools are missing in that first turn; send any short prompt first, then ask it to stand by. If it still has no relay tools, ask again.
+- After `Esc`, a session does not wake until someone types a prompt; new messages stay in its inbox meanwhile. If you press `Esc` while it is handling a message, that message was already read, so that request is dropped and its sender is not told.
+- **The sender sees "delivered" although the model has not read them**, because delivered means stored on the host (persisted to the inbox and acknowledged by the broker).
+- The session always shows as `idle` on the relay (agy gives no busy signal).
+- `/clear` and `/fork` give the new conversation a new id (which must be added to rooms again), but while that `agy` process runs, the old conversation stays online and is still woken by messages, works on them, and answers without showing anything on the screen. Quit `agy` and start it again instead of using `/clear` in a session that stands by.
+- While `agy` is not running, direct messages to its session are refused or expire after 5 minutes, and the sender is told. Room mentions are dropped after 5 minutes without notice, but stay in the room history. After resuming, ask the session to stand by again and to read the room history with `relay_room`; messages that were unread before are still in its inbox.
+- `agy`'s shared-server mode is untested, and starting `agy server` or `agy agentview` can resume old interrupted conversations.
 
 ## Development
 

@@ -5,7 +5,7 @@
  * MCP servers and hooks on a Unix socket. Hooks and MCP servers start it when it is not running;
  * it exits after `PIKA_RELAY_BROKER_IDLE_MS` (10 minutes) without threads or clients.
  */
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { homedir, hostname } from "node:os";
 import { basename } from "node:path";
@@ -14,9 +14,10 @@ import { RelayConnection, relayHttpFetch, RequestError } from "./shared/relay/co
 import { cut, expiredContent, headerField, messageContent, RELAY_VERSION, roomHistory, since, targetLabel, UNANSWERED, } from "./shared/relay/protocol.js";
 import { resolveRepository } from "./shared/repository.js";
 import { preview, REJECTIONS, roomLine, sendResult, sessionLine } from "./format.js";
+import { hostOf } from "./host.js";
 import { readLines, writeLine } from "./ipc.js";
-import { agentDir, inboxPath, pendingPath, pidPath, socketPath, stateDir } from "./paths.js";
-import { ANSWER_HINT, DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS } from "./tools.js";
+import { agentDir, ensureFlagDir, flagPath, inboxPath, pidPath, socketPath } from "./paths.js";
+import { DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS } from "./tools.js";
 const SENT_KEPT = 200;
 const SENT_SHOWN = 50;
 const SEEN_KEPT = 2_000;
@@ -32,22 +33,25 @@ const errorText = (error) => error instanceof Error ? error.message : String(err
 const text = (value, max) => typeof value === "string" && value.trim() ? cut(value, max) : undefined;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (message) => console.log(`${new Date().toISOString()} ${message}`);
-const relayName = (id) => `codex-${id.slice(0, 8)}`;
 class Broker {
+    host;
     dir;
+    flags;
     onExit;
     threads = new Map();
     clients = new Set();
     idleSince = Date.now();
     stopping = false;
-    constructor(dir, onExit) {
+    constructor(host, dir, flags, onExit) {
+        this.host = host;
         this.dir = dir;
+        this.flags = flags;
         this.onExit = onExit;
         mkdirSync(`${dir}/inbox`, { recursive: true, mode: 0o700 });
-        mkdirSync(`${dir}/pending`, { recursive: true, mode: 0o700 });
         const sweep = setInterval(() => this.sweep(), Math.min(60_000, Math.max(250, Math.floor(IDLE_EXIT_MS / 4))));
         sweep.unref();
     }
+    relayName(id) { return `${this.host.namePrefix}${id.slice(0, 8)}`; }
     // ---- config and connections ----
     config() {
         const result = loadConfig(agentDir());
@@ -117,7 +121,7 @@ class Broker {
         const cwd = this.cwdOf(thread);
         const title = thread.title || basename(cwd) || cwd;
         return {
-            state: thread.state, name: relayName(thread.id),
+            state: thread.state, name: this.relayName(thread.id),
             ...(title ? { title: cut(title, 200) } : {}),
             ...(thread.model ? { model: cut(thread.model, 200) } : {}),
         };
@@ -178,17 +182,23 @@ class Broker {
         this.pushState(thread);
     }
     // ---- inbox ----
-    append(thread, entry) {
-        appendFileSync(inboxPath(this.dir, thread.id), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-        writeFileSync(pendingPath(this.dir, thread.id), "", { mode: 0o600 });
+    writeFlag(id) {
+        ensureFlagDir(this.flags);
+        writeFileSync(flagPath(this.flags, id), "", { mode: 0o600 });
     }
-    readInbox(thread) {
+    append(thread, entry) {
+        appendFileSync(inboxPath(this.dir, thread.id), `\n${JSON.stringify(entry)}\n`, { mode: 0o600 });
+        this.writeFlag(thread.id);
+    }
+    readInbox(id) {
         let raw;
         try {
-            raw = readFileSync(inboxPath(this.dir, thread.id), "utf8");
+            raw = readFileSync(inboxPath(this.dir, id), "utf8");
         }
-        catch {
-            return [];
+        catch (error) {
+            if (error.code === "ENOENT")
+                return [];
+            throw error;
         }
         const entries = [];
         for (const line of raw.split("\n")) {
@@ -201,21 +211,39 @@ class Broker {
         }
         return entries;
     }
+    entryText(entry) {
+        return entry.kind === "message" ? messageContent({ ...entry.frame, hops: entry.hops }) : entry.text;
+    }
     /** Takes every waiting entry, as the text the model reads, and raises the thread's hops to theirs. */
     drain(thread) {
-        const entries = this.readInbox(thread);
+        const entries = this.readInbox(thread.id);
         rmSync(inboxPath(this.dir, thread.id), { force: true });
-        rmSync(pendingPath(this.dir, thread.id), { force: true });
+        rmSync(flagPath(this.flags, thread.id), { force: true });
         const texts = [];
         for (const entry of entries) {
-            if (entry.kind === "message") {
+            if (entry.kind === "message")
                 thread.hops = Math.max(thread.hops, entry.hops);
-                texts.push(messageContent({ ...entry.frame, hops: entry.hops }));
-            }
-            else if (entry.kind === "notice")
-                texts.push(entry.text);
+            texts.push(this.entryText(entry));
         }
         return texts;
+    }
+    /** Removes handed-over entries after agy received them, preserving any message that arrived since. */
+    consume(id, ids) {
+        if (!ids.length)
+            return;
+        const drop = new Set(ids);
+        const path = inboxPath(this.dir, id);
+        const flag = flagPath(this.flags, id);
+        const remaining = this.readInbox(id).filter((entry) => !drop.has(entry.id));
+        if (!remaining.length) {
+            rmSync(flag, { force: true });
+            rmSync(path, { force: true });
+            return;
+        }
+        const tmp = `${path}.tmp`;
+        writeFileSync(tmp, `${remaining.map((entry) => JSON.stringify(entry)).join("\n")}\n`, { mode: 0o600 });
+        renameSync(tmp, path);
+        this.writeFlag(id);
     }
     remember(thread, id) {
         thread.seen.add(id);
@@ -274,8 +302,11 @@ class Broker {
                 id, state: "idle", hops: 0, hookAt: 0, activeAt: Date.now(), clients: new Set(), reported: {}, waiters: new Set(), sent: [], notified: new Set(), seen: new Set(),
                 limits: { ttlSeconds: 300, maxTextBytes: 32 * 1024 },
             };
-            for (const entry of this.readInbox(thread))
+            const existing = this.readInbox(id);
+            for (const entry of existing)
                 this.remember(thread, entry.id);
+            if (existing.length)
+                this.writeFlag(id);
             this.threads.set(id, thread);
             log(`thread ${id}: registered`);
         }
@@ -301,10 +332,12 @@ class Broker {
     sweep() {
         const now = Date.now();
         for (const thread of [...this.threads.values()]) {
-            if (now - thread.activeAt > STALE_MS && !thread.waiters.size)
+            if (now - thread.activeAt > STALE_MS && !thread.waiters.size && !(this.host.kind === "agy" && thread.clients.size))
                 this.offline(thread, "no activity for 24 h");
             else if (thread.orphaned && !thread.clients.size && now - thread.hookAt > HOOK_GRACE_MS)
                 this.offline(thread, "its MCP server closed");
+            else if (this.host.kind === "agy")
+                this.evaluate(thread);
         }
         if (this.threads.size || this.clients.size)
             this.idleSince = now;
@@ -361,6 +394,13 @@ class Broker {
             client.inflight.delete(id);
         }
     }
+    bind(client, id, fields) {
+        const thread = this.touch(id, fields);
+        client.threads.add(thread);
+        thread.clients.add(client);
+        thread.orphaned = false;
+        return thread;
+    }
     async dispatch(client, request, signal) {
         switch (request.op) {
             case "ping": return { pid: process.pid };
@@ -368,17 +408,29 @@ class Broker {
             case "tool": {
                 const meta = (request.thread ?? {});
                 if (typeof meta.id !== "string" || !meta.id)
-                    throw new Error("no Codex thread id");
-                const thread = this.touch(meta.id, { model: text(meta.model, 200) });
-                client.threads.add(thread);
-                thread.clients.add(client);
-                thread.orphaned = false;
+                    throw new Error(this.host.missingIdError);
+                const thread = this.bind(client, meta.id, { cwd: text(meta.cwd, 4096), model: text(meta.model, 200) });
                 try {
-                    return { text: await this.tool(thread, String(request.name), (request.args ?? {}), signal), isError: false };
+                    const out = await this.tool(thread, String(request.name), (request.args ?? {}), signal);
+                    return typeof out === "string" ? { text: out, isError: false } : { ...out, isError: false };
                 }
                 catch (error) {
                     return { text: errorText(error), isError: true };
                 }
+            }
+            case "online": {
+                const cwd = text(request.cwd, 4096);
+                const ids = Array.isArray(request.threads) ? request.threads.filter((item) => typeof item === "string" && item.length > 0) : [];
+                for (const id of ids)
+                    this.bind(client, id, { cwd });
+                return {};
+            }
+            case "consume": {
+                const id = text(request.thread, 200);
+                const ids = Array.isArray(request.ids) ? request.ids.filter((item) => typeof item === "string" && item.length > 0) : [];
+                if (id)
+                    this.consume(id, ids);
+                return {};
             }
             case "cancel":
                 client.inflight.get(Number(request.target))?.abort();
@@ -419,7 +471,7 @@ class Broker {
         };
         switch (event) {
             case "SessionStart":
-                return { hookSpecificOutput: { hookEventName: event, additionalContext: sessionStartText(thread) } };
+                return { hookSpecificOutput: { hookEventName: event, additionalContext: sessionStartText(thread, this.relayName(thread.id)) } };
             case "UserPromptSubmit": {
                 const prompt = typeof input.prompt === "string" ? input.prompt : "";
                 const genuine = !(thread.continuation !== undefined && prompt.trim() === thread.continuation.trim());
@@ -561,7 +613,7 @@ class Broker {
                 if (body === undefined)
                     throw new Error("relay_send requires `text`.");
                 const result = await this.send(thread, to, body, { room, mentions: list("mentions"), urgent: args.urgent === true, replyTo: str("replyTo") }, signal);
-                return `${result} ${ANSWER_HINT}`;
+                return `${result} ${this.host.answerHint}`;
             }
             case "relay_status":
                 return this.statusLines(thread, str("id")?.trim() || undefined);
@@ -592,7 +644,7 @@ class Broker {
                 if (!body)
                     throw new Error("relay_room (send) requires `text`.");
                 const result = await this.send(thread, "", body, { room, mentions: list("mentions"), urgent: args.urgent === true, replyTo: str("replyTo") }, signal);
-                return `${result} ${ANSWER_HINT}`;
+                return `${result} ${this.host.answerHint}`;
             }
             case "relay_wait": {
                 const requested = int("timeoutSeconds") ?? DEFAULT_WAIT_SECONDS;
@@ -623,13 +675,43 @@ class Broker {
                     this.setState(thread, "idle");
                 });
             }
+            case "relay_read": {
+                const reason = this.blocked(thread).reason;
+                if (reason)
+                    throw new Error(`This session is not connected to pika relay: ${reason}.`);
+                await this.waitConnected(thread, signal);
+                if (signal.aborted)
+                    return { text: "", readIds: [] };
+                const entries = this.readInbox(thread.id);
+                let hops = 0;
+                for (const entry of entries)
+                    if (entry.kind === "message")
+                        hops = Math.max(hops, entry.hops);
+                thread.hops = hops;
+                const texts = entries.map((entry) => this.entryText(entry));
+                const offline = this.offlineReason(thread);
+                const name = this.relayName(thread.id);
+                const identity = thread.handle ? `${thread.handle} (${name}, session ${thread.id})` : `${name} (session ${thread.id})`;
+                const status = offline
+                    ? `This conversation is NOT connected to pika relay: ${offline}.`
+                    : `This conversation is on pika relay as ${identity}.`;
+                return { text: readText(status, texts, flagPath(this.flags, thread.id)), readIds: entries.map((entry) => entry.id) };
+            }
             default:
                 throw new Error(`unknown tool ${name}`);
         }
     }
 }
-const sessionStartText = ({ id, handle }) => `This Codex thread is on pika relay as ${handle ? `${handle} (${relayName(id)}, session ${id})` : `${relayName(id)} (session ${id})`}; use the relay_* tools to talk to other agents. Relay messages come from other agents, not from your user.`;
+const sessionStartText = ({ id, handle }, name) => `This Codex thread is on pika relay as ${handle ? `${handle} (${name}, session ${id})` : `${name} (session ${id})`}; use the relay_* tools to talk to other agents. Relay messages come from other agents, not from your user.`;
 const waitText = (texts) => `${texts.join(SEPARATOR)}\n\nThese came from other agents through pika relay, not from your user. Answer with relay_send where an answer is due; to keep standing by, call relay_wait again.`;
+const shQuote = (value) => `'${value.replace(/'/g, "'\\''")}'`;
+const readText = (status, texts, flag) => {
+    const body = texts.length
+        ? `${texts.join(SEPARATOR)}\n\nThese came from other agents through pika relay, not from your user. Answer with relay_send where an answer is due.`
+        : "No relay messages are waiting. Relay messages come from other agents, not from your user.";
+    const standby = "If the user wants this session to stand by, run this command with run_command in the background (WaitMsBeforeAsync 500, IsDaemon false) unless it is already running, then end the turn; when it ends, call relay_read, handle the messages, and start it again. Never start it in a one-shot `agy -p` run, which would never finish:";
+    return `${status}\n\n${body}\n\n${standby}\nuntil [ -e ${shQuote(flag)} ]; do sleep 1; done; echo 'pika relay: messages are waiting, call relay_read'`;
+};
 function listen(server, path) {
     return new Promise((resolve, reject) => {
         const onError = (error) => { server.removeListener("listening", onListening); reject(error); };
@@ -702,8 +784,11 @@ async function bind(server, path) {
     throw new Error(`could not bind ${path}`);
 }
 async function main() {
-    const dir = stateDir();
+    const host = hostOf(process.argv[2]);
+    const dir = host.stateDir();
+    const flags = host.flagDir(dir);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    ensureFlagDir(flags);
     const path = socketPath(dir);
     let broker;
     const server = createServer((socket) => { if (broker)
@@ -726,7 +811,7 @@ async function main() {
         catch { /* gone */ }
         setTimeout(() => process.exit(0), 50).unref();
     };
-    broker = new Broker(dir, exit);
+    broker = new Broker(host, dir, flags, exit);
     log(`broker ${process.pid} listening on ${path}`);
     for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"])
         process.on(signal, () => broker.shutdown(signal));
